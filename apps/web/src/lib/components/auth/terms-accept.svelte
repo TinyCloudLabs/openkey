@@ -86,7 +86,7 @@
 
     <section class="decline" aria-labelledby="decline-heading">
       <h2 id="decline-heading" class="decline-title">If you don’t agree</h2>
-      <p class="nb-note">We’ll sign you out. You can’t use OpenKey or sign in to apps with it until you agree. Your account and data stay as they are.</p>
+      <p class="nb-note">We’ll sign you out. You can’t use OpenKey or sign in to apps with it until you agree. Your account and data stay as they are, but apps that renew their access on their own will stop renewing.</p>
       <div class="nb-center">
         <button type="button" class="nb-link" onclick={ondecline} disabled={busy !== null}>
           {busy === 'decline' ? 'Signing out…' : 'Don’t agree and sign out'}
@@ -159,7 +159,7 @@
 
         <section class="mt-7 border-t border-surface-200 pt-6" aria-labelledby="decline-heading">
           <h2 id="decline-heading" class="mb-1 text-sm font-semibold text-surface-900">If you don’t agree</h2>
-          <p class="mb-3 text-sm text-surface-500">We’ll sign you out. You can’t use OpenKey or sign in to apps with it until you agree. Your account and data stay as they are.</p>
+          <p class="mb-3 text-sm text-surface-500">We’ll sign you out. You can’t use OpenKey or sign in to apps with it until you agree. Your account and data stay as they are, but apps that renew their access on their own will stop renewing.</p>
           <Button variant="secondary" onclick={ondecline} disabled={busy !== null} class="w-full">
             {busy === 'decline' ? 'Signing out…' : 'Don’t agree and sign out'}
           </Button>
