@@ -61,8 +61,8 @@
         </p>
       {:else}
         <h1 class="mb-2 text-2xl font-bold text-surface-900">You’re signed out</h1>
-        <p class="mb-7 text-sm text-surface-500">You can’t use OpenKey until you agree to the Terms of Service. Sign in again whenever you’re ready.</p>
-        <Button href={href({ state: 'first' })} class="w-full">Sign in again</Button>
+        <p class="mb-7 text-sm text-surface-500">To use OpenKey again, sign in and agree to the Terms of Service.</p>
+        <Button href={href({ state: 'first' })} class="w-full">Sign in</Button>
       {/if}
     </Card>
   </div>

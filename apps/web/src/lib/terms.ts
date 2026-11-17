@@ -9,6 +9,8 @@ export interface TermsRelease {
   id: string;
   /** Human date the terms take effect. */
   effective: string;
+  /** True when the Privacy Policy changed in the same release (title then names both). */
+  privacyChanged?: boolean;
   /** One plain line on what changed. Shown only when a user is re-accepting. */
   whatChanged?: string;
 }

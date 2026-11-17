@@ -23,15 +23,20 @@
 
   let { kind, surface, release, email, appName = null, busy = null, onaccept, ondecline }: Props = $props();
 
-  const title = $derived(kind === 'updated' ? 'We’ve updated our Terms' : 'Accept the Terms and Privacy Policy');
+  const title = $derived(
+    kind === 'updated'
+      ? release.privacyChanged ? 'We’ve updated our Terms and Privacy Policy' : 'We’ve updated our Terms of Service'
+      : 'Accept the Terms and Privacy Policy',
+  );
   const lede = $derived(
     kind === 'updated'
-      ? 'To keep using your OpenKey account, agree to the updated Terms of Service. The Privacy Policy is linked below.'
+      ? 'To keep using your OpenKey account, agree to the updated Terms of Service.'
       : 'OpenKey and TinyCloud are run by TinyCloud, Inc. To use your account, agree to our Terms of Service. Our Privacy Policy explains what we collect, why, and your rights.',
   );
+  // The version id stays in the stored record, not on screen.
   const documents = $derived([
-    { label: 'Terms of Service', detail: `Version ${release.id} · effective ${release.effective}`, href: TERMS_URL },
-    { label: 'Privacy Policy', detail: 'What we collect, why, and your rights', href: PRIVACY_URL },
+    { label: 'Terms of Service', rest: `, effective ${release.effective}`, href: TERMS_URL },
+    { label: 'Privacy Policy', rest: ': what we collect, why, and your rights', href: PRIVACY_URL },
   ]);
 </script>
 
@@ -53,7 +58,7 @@
     <p class="nb-lede">{lede}</p>
 
     {#if appName}
-      <p class="nb-note app-note" data-testid="terms-app-note">Next: <strong>{appName}</strong>. You’ll go straight back after you agree.</p>
+      <p class="nb-note app-note" data-testid="terms-app-note">After you agree, you’ll go back to <strong>{appName}</strong>.</p>
     {/if}
     {#if kind === 'updated' && release.whatChanged}
       <p class="nb-note changed" data-testid="terms-what-changed"><strong>What changed:</strong> {release.whatChanged.replace(/^What changed:\s*/, '')}</p>
@@ -64,7 +69,7 @@
         <li>
           <a class="doc" href={doc.href} target="_blank" rel="noopener noreferrer">
             <span class="doc-icon">{@render docIcon()}</span>
-            <span class="doc-text"><span class="doc-label">{doc.label}</span><span class="doc-detail">{doc.detail}</span></span>
+            <span class="doc-text"><span class="doc-detail"><span class="doc-label">{doc.label}</span>{doc.rest}</span></span>
             {@render externalIcon()}
             <span class="sr-only">(opens in a new tab)</span>
           </a>
@@ -76,15 +81,15 @@
       <button type="button" class="nb-button nb-primary" onclick={onaccept} disabled={busy !== null} aria-busy={busy === 'accept'}>
         {busy === 'accept' ? 'Saving…' : 'Agree and continue'}
       </button>
-      <p class="nb-note fine">By selecting Agree and continue, you agree to the Terms of Service and confirm you’ve had the chance to read the Privacy Policy.</p>
+      <p class="nb-note fine">By selecting Agree and continue, you agree to the Terms of Service and acknowledge the Privacy Policy.</p>
     </div>
 
     <section class="decline" aria-labelledby="decline-heading">
       <h2 id="decline-heading" class="decline-title">If you don’t agree</h2>
-      <p class="nb-note">We’ll sign you out. You can’t use OpenKey, or sign in to apps with it, until you agree.</p>
+      <p class="nb-note">We’ll sign you out. You can’t use OpenKey or sign in to apps with it until you agree. Your account and data stay as they are.</p>
       <div class="nb-center">
         <button type="button" class="nb-link" onclick={ondecline} disabled={busy !== null}>
-          {busy === 'decline' ? 'Signing out…' : 'Don’t agree, sign out'}
+          {busy === 'decline' ? 'Signing out…' : 'Don’t agree and sign out'}
         </button>
       </div>
     </section>
@@ -116,7 +121,7 @@
 
         {#if appName}
           <p class="mb-4 rounded-xl border border-surface-200 bg-surface-50 px-3 py-2 text-center text-sm text-surface-700" data-testid="terms-app-note">
-            Next: <span class="font-semibold text-surface-900">{appName}</span>. You’ll go straight back after you agree.
+            After you agree, you’ll go back to <span class="font-semibold text-surface-900">{appName}</span>.
           </p>
         {/if}
         {#if kind === 'updated' && release.whatChanged}
@@ -136,8 +141,7 @@
               >
                 <span class="text-surface-500">{@render docIcon()}</span>
                 <span class="flex min-w-0 flex-1 flex-col">
-                  <span class="text-sm font-semibold text-surface-900">{doc.label}</span>
-                  <span class="text-xs text-surface-500">{doc.detail}</span>
+                  <span class="text-sm text-surface-500"><span class="font-semibold text-surface-900">{doc.label}</span>{doc.rest}</span>
                 </span>
                 <span class="text-surface-400">{@render externalIcon()}</span>
                 <span class="sr-only">(opens in a new tab)</span>
@@ -150,14 +154,14 @@
           {busy === 'accept' ? 'Saving…' : 'Agree and continue'}
         </Button>
         <p class="mt-3 text-center text-xs text-surface-500">
-          By selecting Agree and continue, you agree to the Terms of Service and confirm you’ve had the chance to read the Privacy Policy.
+          By selecting Agree and continue, you agree to the Terms of Service and acknowledge the Privacy Policy.
         </p>
 
         <section class="mt-7 border-t border-surface-200 pt-6" aria-labelledby="decline-heading">
           <h2 id="decline-heading" class="mb-1 text-sm font-semibold text-surface-900">If you don’t agree</h2>
-          <p class="mb-3 text-sm text-surface-500">We’ll sign you out. You can’t use OpenKey, or sign in to apps with it, until you agree.</p>
+          <p class="mb-3 text-sm text-surface-500">We’ll sign you out. You can’t use OpenKey or sign in to apps with it until you agree. Your account and data stay as they are.</p>
           <Button variant="secondary" onclick={ondecline} disabled={busy !== null} class="w-full">
-            {busy === 'decline' ? 'Signing out…' : 'Don’t agree, sign out'}
+            {busy === 'decline' ? 'Signing out…' : 'Don’t agree and sign out'}
           </Button>
         </section>
       </Card>
@@ -211,12 +215,13 @@
   }
 
   .doc-label {
-    font-size: 16px;
     font-weight: 600;
+    color: var(--nb-fg);
   }
 
   .doc-detail {
-    font-size: 13px;
+    font-size: 15px;
+    line-height: 1.35;
     color: var(--nb-muted);
   }
 
