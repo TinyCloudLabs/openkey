@@ -40,8 +40,7 @@ export function ownerRevocationAddress(request: OwnerRevocationRequest): string 
 }
 
 /**
- * The exact message the owner's key signs to revoke `request.cid`. Some callers pass stored rows, not a parsed
- * request, so every field is checked here: none can carry a line break (another SIWE field) into the signed text.
+ * The exact message the owner's key signs to revoke `request.cid`. Every field is checked here, whichever caller passes it.
  */
 export function buildOwnerRevocationSiwe(request: OwnerRevocationRequest, domain: string, issuedAt: Date): string {
   const match = didPattern.exec(request.ownerDid);
