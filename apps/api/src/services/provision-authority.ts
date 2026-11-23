@@ -1,4 +1,5 @@
 import { REGISTRY_RECORD_SIGN_ORIGINS } from '@openkey/capability-review';
+import { isNativeAppLinkPair } from './native-delegation/native-app-link';
 
 /**
  * What lets OpenKey set up an account on the node (host a space, run the account bootstrap) as a side effect of a
@@ -15,7 +16,11 @@ export const FIRST_PARTY_PROVISION_ORIGINS: readonly string[] = [...REGISTRY_REC
 /** OAuth clients of the signer route (`/api/delegate/sign`), by client id. Empty. `skipConsent` is not a marker: an organization can set it on its own client. */
 export const FIRST_PARTY_PROVISION_OAUTH_CLIENT_IDS: readonly string[] = [];
 
-/** Native clients, by exact client id and exact registered redirect URI together; neither alone, never a prefix. */
+/**
+ * Native clients, by exact client id and exact registered redirect URI together; neither alone, never a prefix. This
+ * list holds the private-use scheme pair; the same client's https app-link pair is in `native-app-link.ts` and is
+ * counted with it by `mayProvision`.
+ */
 export const FIRST_PARTY_PROVISION_NATIVE_CLIENTS: readonly { clientId: string; redirectUri: string }[] = [
   { clientId: 'ok_e1d13d0b220379f37a553aa0391d28a4', redirectUri: 'xyz.tinycloud.exo://openkey/callback' },
 ];
@@ -86,8 +91,10 @@ export function mayProvision(authority: ProvisionAuthority): boolean {
     case 'oauth-client':
       return typeof authority.clientId === 'string' && FIRST_PARTY_PROVISION_OAUTH_CLIENT_IDS.includes(authority.clientId);
     case 'native-client':
-      return FIRST_PARTY_PROVISION_NATIVE_CLIENTS.some(
-        (client) => client.clientId === authority.clientId && client.redirectUri === authority.redirectUri,
+      return (
+        FIRST_PARTY_PROVISION_NATIVE_CLIENTS.some(
+          (client) => client.clientId === authority.clientId && client.redirectUri === authority.redirectUri,
+        ) || isNativeAppLinkPair(authority.clientId, authority.redirectUri)
       );
     case 'own-page':
       return OWN_PAGE_APPROVAL_ENABLED[authority.approval] === true;

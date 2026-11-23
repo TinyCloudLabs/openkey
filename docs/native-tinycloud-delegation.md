@@ -1970,8 +1970,51 @@ Two different attacks use the private-use redirect scheme
   - a short delegation TTL;
   - withdrawal and blocking from the account page.
 
-  Claimed HTTPS redirects (Universal Links / App Links) and a verified-app
-  label would let OpenKey tell apps apart. They are not part of this version.
+  An HTTPS redirect that the operating system verifies for the app closes the
+  interception half for the first-party client (see the next section). It
+  leaves this impersonation half open: no attestation of who started the PAR
+  request exists (TC-4133).
+
+### First-party native client over a verified app link
+
+The first-party native client has two exact pairs of client id and redirect
+URI, and the server treats each as the first-party native client (the
+`first-party-native-client` provisioning authority):
+
+| Pair | Redirect URI | Status |
+| --- | --- | --- |
+| private-use scheme | `xyz.tinycloud.exo://openkey/callback` | kept until no installed app build uses it |
+| verified app link | `https://tinycloud.one/openkey/callback` | `NATIVE_APP_LINK_CLIENTS` in `services/native-delegation/native-app-link.ts` |
+
+The server does not read or fetch the association files and does not ask the
+platform anything. A pair counts when both strings equal the constants, by `===`:
+another host, path, scheme, port, query, fragment, letter case or client id
+does not count. The redirect URI is checked as an exact string against the
+client's registered `redirectUris` at PAR, is rebuilt from the stored request at
+authorize, and is bound to the code at the token endpoint, which refuses a
+different string.
+
+The operating system hands `https://tinycloud.one/openkey/callback` only to an
+app that the domain's files list (`apple-app-site-association` with a
+`webcredentials` entry; `assetlinks.json` with the app's package name and signing
+certificate SHA-256). The return of the code therefore reaches the genuine app.
+It does not show who started the request (TC-4133).
+
+Data an admin sets on client `ok_e1d13d0b220379f37a553aa0391d28a4` (a data
+change, not a deploy), through `PATCH /api/admin/oauth/clients/:id` or
+`register-oauth-client.yml`:
+
+- `redirectUris`: `["xyz.tinycloud.exo://openkey/callback", "https://tinycloud.one/openkey/callback"]`. The list replaces the stored one, so it names both.
+- Every other field, including `type` (`native`), `scopes` and the `tinycloudNativeDelegation` ceiling, is unchanged. The ceiling belongs to the client, not to a redirect URI.
+
+Add the https value only once the Play app signing certificate SHA-256
+(`<PLAY_APP_SIGNING_SHA256>`, a placeholder in this document until the value
+comes from the Play Console) is in `assetlinks.json` and the iOS association
+file lists the app with `webcredentials`. Before then the https redirect is
+registered but no Android build can receive it, so the Android release waits on
+that value. When the private-use scheme is retired, remove it from
+`redirectUris`; the constant for it in `provision-authority.ts` goes in a later
+change.
 
 ### Why PKCE alone is not enough
 
