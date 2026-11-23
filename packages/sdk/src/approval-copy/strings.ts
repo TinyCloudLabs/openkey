@@ -69,13 +69,13 @@ export const UNVERIFIED_REQUESTER = {
 } as const;
 
 /**
- * The owner approves in OpenKey's own page and OpenKey sets up their TinyCloud space as part of it (a signed approval
- * request or a device request). `creates` is for an account known to have no space yet; `mayCreate` for one that
- * can't be told. `requesterText` labels the requester's reason as written by the requester.
+ * The owner approves in OpenKey's own page and OpenKey sets up their TinyCloud account as part of it (a signed approval
+ * request or a device request). `creates` is for an account the server says this approval sets up; `mayCreate` for one
+ * whose setup can't be told and may be partial. `requesterText` labels the requester's reason as written by the requester.
  */
 export const OWN_PAGE_APPROVAL = {
-  creates: 'Approving also creates your TinyCloud space, where your data from this request is kept.',
-  mayCreate: "If you don't have a TinyCloud space, approving creates one.",
+  creates: 'Approving also sets up your TinyCloud account, including the spaces where your data is kept.',
+  mayCreate: "If your TinyCloud account isn't fully set up, approving finishes setting it up, including the spaces where your data is kept. Auto-Sign is on, so OpenKey does this for you.",
   requesterText: "Written by whoever sent this request. OpenKey can't confirm it.",
 } as const;
 

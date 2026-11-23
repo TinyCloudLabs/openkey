@@ -2180,7 +2180,7 @@
           <div role="note" class="p-3 border rounded-xl text-sm bg-surface-50 border-surface-200 text-surface-700">{ownFolderLine}</div>
         {/if}
         {#if spaceSetup?.plan === 'setup' || (ownPageApproval && !spaceSetup && setsUpAccount)}
-          <!-- The server says the account has no space and this approval sets it up (or, for an approval or device request that can't be told, may): said once, in place of the generic setup note. -->
+          <!-- The server says this approval sets the account up (or, for an approval or device request whose setup can't be told, that it may, and finishes a partial one): said once, in place of the generic setup note. -->
           <div role="note" class="p-3 border rounded-xl text-sm bg-blue-50 border-blue-200 text-blue-700">
             {spaceSetup ? OWN_PAGE_APPROVAL.creates : OWN_PAGE_APPROVAL.mayCreate}
           </div>

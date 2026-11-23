@@ -24,10 +24,8 @@ export function parseSpaceSetup(value: unknown): SpaceSetupNotice | null {
   return { space, plan };
 }
 
+/** The note for a plan that does not set the account up. The page says plan 'setup' with its own line (`OWN_PAGE_APPROVAL`), never through here. */
 export function spaceSetupNoticeText(notice: SpaceSetupNotice): string {
-  if (notice.plan === 'setup') {
-    return `If your ‘${notice.space}’ space in TinyCloud isn't set up yet, approving will also finish setting it up. Auto-Sign is on, so OpenKey does this for you.`;
-  }
   if (notice.plan === 'auto-sign-off') {
     return `Your ‘${notice.space}’ space in TinyCloud may not be set up yet. Auto-Sign is off, so approving won't set it up. If it's needed, the app will tell you what to do.`;
   }

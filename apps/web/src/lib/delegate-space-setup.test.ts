@@ -19,8 +19,6 @@ describe('parseSpaceSetup', () => {
 
 describe('spaceSetupNoticeText', () => {
   test('only setup says approving sets the space up', () => {
-    expect(spaceSetupNoticeText(notice('setup'))).toContain('agents');
-    expect(spaceSetupNoticeText(notice('setup'))).toContain('approving will also finish setting it up');
     for (const plan of ['auto-sign-off', 'external-wallet'] as const) {
       expect(spaceSetupNoticeText(notice(plan))).toContain('agents');
       expect(spaceSetupNoticeText(notice(plan))).toContain("won't set it up");

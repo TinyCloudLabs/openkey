@@ -15,8 +15,8 @@ const AUDIENCE = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
 const KV_GET = 'tinycloud.kv/get';
 const NOTES = { service: 'tinycloud.kv', space: SPACE, path: 'notes/', ability: KV_GET, resource: `${SPACE}/kv/notes/` };
 
-const CREATES = 'Approving also creates your TinyCloud space, where your data from this request is kept.';
-const MAY_CREATE = "If you don't have a TinyCloud space, approving creates one.";
+const CREATES = 'Approving also sets up your TinyCloud account, including the spaces where your data is kept.';
+const MAY_CREATE = "If your TinyCloud account isn't fully set up, approving finishes setting it up, including the spaces where your data is kept. Auto-Sign is on, so OpenKey does this for you.";
 const REQUESTER_TEXT = "Written by whoever sent this request. OpenKey can't confirm it.";
 const UNVERIFIED_LINK = 'OpenKey can’t confirm who made this link.';
 
@@ -113,7 +113,7 @@ async function expectReasonLabel(page: Page, reason: string) {
 test.use({ viewport: { width: 390, height: 844 } });
 
 test.describe('an approval request page', () => {
-  test('says approving may create the space, and who wrote the request text', async ({ page }) => {
+  test('says approving finishes a partial account setup, and who wrote the request text', async ({ page }) => {
     const bodies = await mockApi(page, null);
     await page.goto(requestPath);
     await expect(approveButton(page)).toBeEnabled();
@@ -128,7 +128,7 @@ test.describe('an approval request page', () => {
     await shot(page, 'approval-request');
   });
 
-  test('says approving creates the space when the account is known to have none', async ({ page }) => {
+  test('says approving sets the account up when the server says it will', async ({ page }) => {
     await mockApi(page, { space: 'default', plan: 'setup' });
     await page.goto(requestPath);
     await expect(approveButton(page)).toBeEnabled();
@@ -138,7 +138,7 @@ test.describe('an approval request page', () => {
     await shot(page, 'approval-request-creates');
   });
 
-  test('does not say approving may create the space when the server says it will not set the account up', async ({ page }) => {
+  test('does not say approving may set the account up when the server says it will not', async ({ page }) => {
     await mockApi(page, null, false);
     await page.goto(requestPath);
     await expect(approveButton(page)).toBeEnabled();
