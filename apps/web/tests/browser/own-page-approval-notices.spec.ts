@@ -1,4 +1,4 @@
-// TC-4115: on OpenKey's own approval pages, the owner is told that approving may create their TinyCloud space, and that the
+// TC-4115: on OpenKey's own approval pages, the owner is told that approving sets up their TinyCloud account (or may finish setting it up), and that the
 // requester's name and reason are the requester's own words. A link says how it returns the delegation, so the server can tell
 // an owner approving a CLI link from a link that is neither. Real pages, API fixtures only.
 import { test, expect, type Page, type Route } from '@playwright/test';
@@ -15,8 +15,13 @@ const AUDIENCE = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
 const KV_GET = 'tinycloud.kv/get';
 const NOTES = { service: 'tinycloud.kv', space: SPACE, path: 'notes/', ability: KV_GET, resource: `${SPACE}/kv/notes/` };
 
-const CREATES = 'Approving also sets up your TinyCloud account, including the spaces where your data is kept.';
-const MAY_CREATE = "If your TinyCloud account isn't fully set up, approving finishes setting it up, including the spaces where your data is kept. Auto-Sign is on, so OpenKey does this for you.";
+const CREATES = 'Approving also sets up your TinyCloud account, including the spaces where your data is kept. Auto-Sign is on, so OpenKey does this for you.';
+const MAY_CREATE = "If your TinyCloud account isn't fully set up, approving may finish setting it up, including the spaces where your data is kept.";
+const NOT_SET_UP = {
+  'auto-sign-off': "Your ‘default’ space in TinyCloud may not be set up. Auto-Sign is off, so approving won't set it up. If it's needed, the app will tell you what to do.",
+  'no-setup': "Your ‘default’ space in TinyCloud may not be set up. Approving this link won't set it up. If it's needed, the app will tell you what to do.",
+  'external-wallet': "Your ‘default’ space in TinyCloud may not be set up. Approving with an external wallet won't set it up. If it's needed, the app will tell you what to do.",
+} as const;
 const REQUESTER_TEXT = "Written by whoever sent this request. OpenKey can't confirm it.";
 const UNVERIFIED_LINK = 'OpenKey can’t confirm who made this link.';
 
@@ -113,7 +118,7 @@ async function expectReasonLabel(page: Page, reason: string) {
 test.use({ viewport: { width: 390, height: 844 } });
 
 test.describe('an approval request page', () => {
-  test('says approving finishes a partial account setup, and who wrote the request text', async ({ page }) => {
+  test('says approving may finish a partial account setup, and who wrote the request text', async ({ page }) => {
     const bodies = await mockApi(page, null);
     await page.goto(requestPath);
     await expect(approveButton(page)).toBeEnabled();
@@ -146,6 +151,19 @@ test.describe('an approval request page', () => {
     await expect(page.getByText(MAY_CREATE)).toHaveCount(0);
     await expect(page.getByText(CREATES)).toHaveCount(0);
   });
+
+  for (const plan of ['auto-sign-off', 'external-wallet'] as const) {
+    test(`says approving won't set the account up when the plan is ${plan}`, async ({ page }) => {
+      await mockApi(page, { space: 'default', plan });
+      await page.goto(requestPath);
+      await expect(approveButton(page)).toBeEnabled();
+
+      await expect(page.getByRole('note').filter({ hasText: NOT_SET_UP[plan] })).toHaveText(NOT_SET_UP[plan]);
+      await expect(page.getByText(CREATES)).toHaveCount(0);
+      await expect(page.getByText(MAY_CREATE)).toHaveCount(0);
+      await shot(page, `approval-request-${plan}`);
+    });
+  }
 });
 
 test.describe('a link', () => {
@@ -177,7 +195,7 @@ test.describe('a link', () => {
 
     await expect(page.getByText(CREATES)).toHaveCount(0);
     await expect(page.getByText(MAY_CREATE)).toHaveCount(0);
-    await expect(page.getByRole('note').filter({ hasText: "Approving this link won't set it up." })).toBeVisible();
+    await expect(page.getByRole('note').filter({ hasText: NOT_SET_UP['no-setup'] })).toHaveText(NOT_SET_UP['no-setup']);
     await shot(page, 'link-no-setup');
   });
 });

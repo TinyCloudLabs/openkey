@@ -362,7 +362,7 @@
           <p class="note">{model.metadataTrust.reason}</p>
         {/if}
         {#if preview.hostPlan}
-          <p class="note">If your applications space does not exist on {preview.hostPlan.host} yet, OpenKey will create it there. This is a permanent hosting authorization for that node.</p>
+          <p class="note">If your applications space isn't on {preview.hostPlan.host}, OpenKey creates it there. This is a permanent hosting authorization for that node.</p>
         {/if}
 
         <h2>Exact grants</h2>

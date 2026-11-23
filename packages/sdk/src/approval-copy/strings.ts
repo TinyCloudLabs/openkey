@@ -74,8 +74,8 @@ export const UNVERIFIED_REQUESTER = {
  * whose setup can't be told and may be partial. `requesterText` labels the requester's reason as written by the requester.
  */
 export const OWN_PAGE_APPROVAL = {
-  creates: 'Approving also sets up your TinyCloud account, including the spaces where your data is kept.',
-  mayCreate: "If your TinyCloud account isn't fully set up, approving finishes setting it up, including the spaces where your data is kept. Auto-Sign is on, so OpenKey does this for you.",
+  creates: 'Approving also sets up your TinyCloud account, including the spaces where your data is kept. Auto-Sign is on, so OpenKey does this for you.',
+  mayCreate: "If your TinyCloud account isn't fully set up, approving may finish setting it up, including the spaces where your data is kept.",
   requesterText: "Written by whoever sent this request. OpenKey can't confirm it.",
 } as const;
 
@@ -171,7 +171,7 @@ export const DONE = {
     pending: 'Your ‘{space}’ space in TinyCloud is being set up. This can take a minute. The app will continue when it’s ready.',
     unknown: 'OpenKey couldn’t confirm that your ‘{space}’ space in TinyCloud is set up. The app will tell you what to do.',
     failed: 'Setting up your ‘{space}’ space in TinyCloud didn’t finish. The app will tell you what to do.',
-    notReady: 'Your ‘{space}’ space in TinyCloud isn’t set up yet. The app will tell you what to do.',
+    notReady: 'Your ‘{space}’ space in TinyCloud isn’t set up. The app will tell you what to do.',
     details: 'Details',
   },
 } as const;

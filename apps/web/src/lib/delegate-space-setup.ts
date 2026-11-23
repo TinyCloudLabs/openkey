@@ -27,12 +27,12 @@ export function parseSpaceSetup(value: unknown): SpaceSetupNotice | null {
 /** The note for a plan that does not set the account up. The page says plan 'setup' with its own line (`OWN_PAGE_APPROVAL`), never through here. */
 export function spaceSetupNoticeText(notice: SpaceSetupNotice): string {
   if (notice.plan === 'auto-sign-off') {
-    return `Your ‘${notice.space}’ space in TinyCloud may not be set up yet. Auto-Sign is off, so approving won't set it up. If it's needed, the app will tell you what to do.`;
+    return `Your ‘${notice.space}’ space in TinyCloud may not be set up. Auto-Sign is off, so approving won't set it up. If it's needed, the app will tell you what to do.`;
   }
   if (notice.plan === 'no-setup') {
-    return `Your ‘${notice.space}’ space in TinyCloud may not be set up yet. Approving this link won't set it up. If it's needed, the app will tell you what to do.`;
+    return `Your ‘${notice.space}’ space in TinyCloud may not be set up. Approving this link won't set it up. If it's needed, the app will tell you what to do.`;
   }
-  return `Your ‘${notice.space}’ space in TinyCloud may not be set up yet. Approving with an external wallet won't set it up. If it's needed, the app will tell you what to do.`;
+  return `Your ‘${notice.space}’ space in TinyCloud may not be set up. Approving with an external wallet won't set it up. If it's needed, the app will tell you what to do.`;
 }
 
 export interface SpaceReadiness {
