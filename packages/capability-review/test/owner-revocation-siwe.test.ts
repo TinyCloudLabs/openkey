@@ -65,7 +65,7 @@ describe('a plain message that revokes a delegation', () => {
 
 describe('the short form of the revoked CID', () => {
   test('keeps the start and the end of a long CID, and a short one whole', () => {
-    expect(shortRevokedCid(cid)).toBe('bafyreib…7nazxe');
+    expect(shortRevokedCid(cid)).toBe('bafyreib…qcsgzz7nazxe');
     expect(shortRevokedCid('bafy1234')).toBe('bafy1234');
   });
 

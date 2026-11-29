@@ -77,7 +77,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       const frame = page.frameLocator('#sign');
       await expect(frame.locator('#signing-approval-headline')).toHaveText('Remove access');
       await expect(frame.locator('#signing-approval-hint')).toHaveText("You're signing to stop an app using a permission.");
-      await expect(frame.getByTestId('revoked-permission')).toContainText('Permission: food.example (bafyreib…7nazxe)');
+      await expect(frame.getByTestId('revoked-permission')).toContainText('Permission: food.example (bafyreib…qcsgzz7nazxe)');
       await expect(frame.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
       await page.waitForTimeout(300);
       await shot(page, 'revoke');
@@ -87,7 +87,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       await openFrame(page, []);
       await send(page, NEAR);
       const frame = page.frameLocator('#sign');
-      await expect(frame.getByTestId('revoked-permission')).toHaveText('Permission: bafyreib…7nazxe');
+      await expect(frame.getByTestId('revoked-permission')).toHaveText('Permission: bafyreib…qcsgzz7nazxe');
     });
 
     test('a revoke with a far end time is refused: no approve control, no sign call', async ({ page }) => {
@@ -97,7 +97,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       const refusal = frame.getByTestId('owner-revocation-refusal');
       await expect(refusal).toBeVisible();
       await expect(refusal).toContainText("This request can't be signed");
-      await expect(refusal).toContainText('it has no end time, one more than 10 minutes away, or other permissions attached');
+      await expect(refusal).toContainText("it isn't a plain request: its end time is missing or more than 10 minutes away, or it asks for other permissions too");
       await expect(refusal.getByRole('button', { name: 'Back to the app' })).toBeVisible();
       await expect(frame.getByRole('button', { name: /approve/i })).toHaveCount(0);
       await page.waitForTimeout(300);
@@ -113,7 +113,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       const lines = NEAR.split('\n');
       await send(page, [...lines.slice(0, 3), 'I further authorize the stated URI to perform the following actions on my behalf:', ...lines.slice(3), 'Resources:', '- urn:recap:eyJhdHQiOnt9fQ'].join('\n'));
       const frame = page.frameLocator('#sign');
-      await expect(frame.getByTestId('owner-revocation-refusal')).toContainText('other permissions attached');
+      await expect(frame.getByTestId('owner-revocation-refusal')).toContainText('other permissions too');
       await expect(frame.getByRole('button', { name: /approve/i })).toHaveCount(0);
       expect(signCalls).toEqual([]);
     });

@@ -163,8 +163,8 @@ describe('the signing screen for a message that revokes a delegation', () => {
   });
 
   test('says which permission, by a short CID, and names the host where OpenKey knows it', () => {
-    expect(screen(REVOKE).permission).toBe('Permission: bafyreib…7nazxe');
-    expect(screen(REVOKE, { revokedHolder: 'food.example' }).permission).toBe('Permission: food.example (bafyreib…7nazxe)');
+    expect(screen(REVOKE).permission).toBe('Permission: bafyreib…qcsgzz7nazxe');
+    expect(screen(REVOKE, { revokedHolder: 'food.example' }).permission).toBe('Permission: food.example (bafyreib…qcsgzz7nazxe)');
   });
 
   test('shows a holder as text, not markup', () => {
