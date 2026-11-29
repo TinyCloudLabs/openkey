@@ -80,8 +80,9 @@ const revoke = (expiry: string | null, uri = `ucan:${CID}`) => [
   'Issued At: 2026-10-26T12:00:00.000Z', ...(expiry === null ? [] : [`Expiration Time: ${expiry}`]),
 ].join('\n');
 const hex = (text: string) => `0x${Buffer.from(text, 'utf8').toString('hex')}`;
+const withResources = (message: string, resources: string[]) => [message, 'Resources:', ...resources.map((r) => `- ${r}`)].join('\n');
 const REFUSAL = {
-  error: 'A request to remove access must end within 10 minutes of when it was made. This one does not, so it was not signed.',
+  error: 'A request to remove access must end within 10 minutes of when it was made and carry no other permissions. This one does not, so it was not signed.',
   code: 'owner_revocation_window_refused',
 };
 
@@ -92,6 +93,9 @@ describe('a revoke that could be held and sent later is refused', () => {
     ['an end 10 minutes and a millisecond away', revoke('2026-10-26T12:10:00.001Z'), undefined],
     ['an upper-case CID', revoke('2099-01-01T00:00:00.000Z', `ucan:${CID.toUpperCase()}`), undefined],
     ['0x hex of a far end', hex(revoke('2099-01-01T00:00:00.000Z')), 'raw'],
+    ['a ReCap, though it ends in time', withResources(revoke('2026-10-26T12:05:00.000Z'), ['urn:recap:eyJhdHQiOnt9fQ']), undefined],
+    ['any other resource, though it ends in time', withResources(revoke('2026-10-26T12:05:00.000Z'), ['https://example.com/']), undefined],
+    ['0x hex of a ReCap', hex(withResources(revoke('2026-10-26T12:05:00.000Z'), ['urn:recap:eyJhdHQiOnt9fQ'])), 'raw'],
   ];
 
   test.each(refused)('%s', async (_label, message, format) => {

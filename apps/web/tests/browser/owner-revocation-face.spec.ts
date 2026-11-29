@@ -97,7 +97,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       const refusal = frame.getByTestId('owner-revocation-refusal');
       await expect(refusal).toBeVisible();
       await expect(refusal).toContainText("This request can't be signed");
-      await expect(refusal).toContainText('no end time, or one more than 10 minutes away');
+      await expect(refusal).toContainText('it has no end time, one more than 10 minutes away, or other permissions attached');
       await expect(refusal.getByRole('button', { name: 'Back to the app' })).toBeVisible();
       await expect(frame.getByRole('button', { name: /approve/i })).toHaveCount(0);
       await page.waitForTimeout(300);
@@ -106,6 +106,16 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       const refusals = await page.evaluate(() => (window as unknown as { received: Array<{ type: string; success?: boolean; error?: { message: string } }> }).received
         .filter((m) => m.type === 'openkey:sign:response').map((m) => [m.success, m.error?.message]));
       expect(refusals).toEqual([[false, 'OWNER_REVOCATION_WINDOW_REFUSED']]);
+    });
+
+    test('a revoke that carries a ReCap is refused, not shown as a grant', async ({ page }) => {
+      const signCalls = await openFrame(page, [lease]);
+      const lines = NEAR.split('\n');
+      await send(page, [...lines.slice(0, 3), 'I further authorize the stated URI to perform the following actions on my behalf:', ...lines.slice(3), 'Resources:', '- urn:recap:eyJhdHQiOnt9fQ'].join('\n'));
+      const frame = page.frameLocator('#sign');
+      await expect(frame.getByTestId('owner-revocation-refusal')).toContainText('other permissions attached');
+      await expect(frame.getByRole('button', { name: /approve/i })).toHaveCount(0);
+      expect(signCalls).toEqual([]);
     });
   });
 }

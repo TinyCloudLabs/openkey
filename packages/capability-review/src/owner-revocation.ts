@@ -74,18 +74,18 @@ export const OWNER_REVOCATION_COPY = {
   permission: 'Permission:',
 } as const;
 
-/** Words for the refusal of a revoke with no end or a far one, in one place: the popup page, the embed page and the API. */
+/** Words for the refusal of a revoke that is not a plain, short-lived one, in one place: the popup page, the embed page and the API. */
 export const OWNER_REVOCATION_REFUSED = {
   code: 'owner_revocation_window_refused',
   title: "This request can't be signed",
   popupBody:
-    "It would remove access, but it has no end time, or one more than 10 minutes away, so it could be used later without you seeing it. Nothing was signed. You can close this window.",
+    "It would remove access, but it is not a plain request: it has no end time, one more than 10 minutes away, or other permissions attached. Nothing was signed. You can close this window.",
   embedBody:
-    "It would remove access, but it has no end time, or one more than 10 minutes away, so it could be used later without you seeing it. Nothing was signed. You can go back to the app.",
+    "It would remove access, but it is not a plain request: it has no end time, one more than 10 minutes away, or other permissions attached. Nothing was signed. You can go back to the app.",
   popupButton: 'Close',
   embedButton: 'Back to the app',
   apiMessage:
-    'A request to remove access must end within 10 minutes of when it was made. This one does not, so it was not signed.',
+    'A request to remove access must end within 10 minutes of when it was made and carry no other permissions. This one does not, so it was not signed.',
 } as const;
 
 const UCAN_SCHEME = 'ucan:';
@@ -110,15 +110,19 @@ export function shortRevokedCid(cid: string): string {
 function windowRefused(text: string): boolean {
   const parsed = parseSiweFields(text);
   if (!parsed.ok || !parsed.fields.uri.startsWith(UCAN_SCHEME)) return false;
-  const { expirationTime, issuedAt } = parsed.fields;
+  const { expirationTime, issuedAt, resources } = parsed.fields;
+  // The node reads the scheme alone as a revoke and ignores resources, so a ReCap or any resource here would be shown
+  // as a grant while it revokes; no client builds one.
+  if (resources !== undefined) return true;
   if (expirationTime === undefined) return true;
   return Date.parse(expirationTime) - Date.parse(issuedAt) > OWNER_REVOCATION_WINDOW_MS;
 }
 
 /**
  * The refusal for a revoke (a SIWE whose `URI` is `ucan:<CID>`, as written or as the UTF-8 text a `0x` hex string
- * covers) with no `Expiration Time` or one more than ten minutes after `Issued At`: the node checks only the expiry,
- * so a revoke without a near one could be held and sent whenever the requester likes. Null for every other message.
+ * covers) that carries resources (a ReCap included), has no `Expiration Time`, or has one more than ten minutes after
+ * `Issued At`: the node checks only the expiry and ignores resources, so such a message could be held and sent
+ * whenever the requester likes, or be shown as a grant while it revokes. Null for every other message.
  */
 export function ownerRevocationWindowRefusal(message: string): { reason: 'owner_revocation_window'; message: string } | null {
   const decoded = decodeHexUtf8(message);

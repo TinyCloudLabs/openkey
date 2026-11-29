@@ -98,6 +98,15 @@ describe('a revoke that could be held and sent later', () => {
     expect(ownerRevocationWindowRefusal(hex(revokeWith(null)))).not.toBeNull();
   });
 
+  test('is refused when it carries a ReCap or any other resource, though it ends in time', () => {
+    const near = revokeWith('2026-10-26T12:05:00.000Z');
+    const recap = `${near}\nResources:\n- urn:recap:eyJhdHQiOnt9fQ`;
+    expect(ownerRevocationWindowRefusal(recap)).not.toBeNull();
+    expect(ownerRevocationWindowRefusal(`${near}\nResources:\n- https://example.com/`)).not.toBeNull();
+    expect(ownerRevocationWindowRefusal(recap.replace('\n\nURI', '\nI further authorize the stated URI to perform the following actions on my behalf:\n\nURI'))).not.toBeNull();
+    expect(ownerRevocationWindowRefusal(hex(recap))).not.toBeNull();
+  });
+
   test('is signed when it ends within ten minutes, as the SDK, the Account app and OpenKey itself make it', () => {
     expect(ownerRevocationWindowRefusal(sdkRevoke.join('\n'))).toBeNull();
     expect(ownerRevocationWindowRefusal(hex(sdkRevoke.join('\n')))).toBeNull();
