@@ -94,6 +94,7 @@ const preTc488AdditiveMigrations: ReadonlyMap<string, string> = new Map([
   ['20261125_0001_account_setup_request', '4e7aa3d81c35c67126bb04a733eba0e47a9679aeeec9b6330fb824da68a41cee'],
   ['20261125_0002_bootstrap_authority_account_setup', '585f1528893926937e54c73055d96cff060b6e9e82bbb3a67c6066403e7c76a8'],
   ['20261129_0001_account_setup_custom_placement', 'ed6e011290d985352b93275603727ae377fae551f9a81e2a4e770181ad58afd2'],
+  ['20261130_0001_account_deletion_audit', '246a66a0bf6939026392943fb894bdbff2d83a14697e47a916d4875d9b6517ed'],
 ]);
 
 export type MigrationRow = {
