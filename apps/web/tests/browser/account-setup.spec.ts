@@ -155,6 +155,9 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
       await expect(popup.getByTestId('account-setup-set-up')).toBeEnabled();
       expect(calls.prepare[0]).toEqual({ keyId: 'selected-key', placement: 'tinycloud', requestOrigin: ORIGIN });
+      // "Advanced options" was opened at the top of this test and stays open: the record details show above the own-node choice.
+      await expect(advanced).toHaveAttribute('aria-expanded', 'true');
+      await expect(popup.getByTestId('account-setup-details')).toBeVisible();
       await expect(popup.getByTestId('account-setup-details')).toContainText('node.tinycloud.xyz');
       await shot(popup, `one-screen-advanced-${name}`);
 
