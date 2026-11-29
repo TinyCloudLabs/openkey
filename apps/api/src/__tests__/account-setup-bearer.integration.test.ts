@@ -323,7 +323,7 @@ if (process.env.OPENKEY_ACCOUNT_SETUP_BEARER_CHILD !== '1') {
 
       const prepared = await prepare(owner, auth);
       // The record the owner approves and where it goes: no address book, no email, no key material, no other row.
-      expect(Object.keys(prepared).sort()).toEqual(['expiresAt', 'id', 'nodeUrl', 'record', 'state', 'stepUp']);
+      expect(Object.keys(prepared).sort()).toEqual(['expiresAt', 'id', 'nodeDid', 'nodeUrl', 'placement', 'record', 'state', 'stepUp']);
       expect(JSON.stringify(prepared)).not.toContain(owner.userId);
       expect(JSON.stringify(prepared)).not.toContain('example.test');
       const row = await prisma.accountSetupRequest.findUniqueOrThrow({ where: { id: prepared.id } });
