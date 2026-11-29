@@ -5,16 +5,15 @@ import { HOST, ORIGIN } from './e2e-port';
 import { TERMS_ACCEPTED } from './terms-fixtures';
 
 // The account setup window prepares the TinyCloud hosting request by itself once it knows the key. A set-up account
-// answers `present` and the window closes with no screen. Any other account gets one screen: the public-record
-// sentence directly above one button, whose tap is the passkey approval (or the email code). The own-node path under
-// "Advanced options" keeps its own confirm screen and its Back.
+// answers `present` and the window closes with no screen. Any other account gets one screen with one button, whose
+// tap is the passkey approval (or the email code). The public-record sentence ships empty, so no screen shows it. The
+// own-node path under "Advanced options" keeps its own confirm screen and its Back.
 // An obviously made-up account: these screenshots go into briefs and the PR.
 const address = '0x1234567890123456789012345678901234567890';
 const tinycloudNode = 'https://node.tinycloud.xyz';
 const ownNode = 'https://node.example.com';
 const nodeDid = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
 const REFUSAL = "We couldn't set up on this node. Check the address, and that it's an online TinyCloud node.";
-const SENTENCE = 'Setup publishes a public record of where your data lives.';
 const key = { id: 'selected-key', address, publicKey: '0x02', keyIndex: 0, label: 'Selected', keyType: 'MANAGED', createdAt: '2026-01-01T00:00:00Z', isPrimary: true };
 const recordFor = (url: string) => JSON.stringify({
   version: 2, subject: `did:pkh:eip155:1:${address}`, sequence: 0, updated_at: '2026-11-29T00:00:00.000Z',
@@ -167,10 +166,8 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await expect(popup.getByTestId('account-setup-requester')).toContainText(`Requested by ${HOST}`);
       await expect(popup.getByTestId('account-setup-account')).toHaveText(`Account: ${address}`);
       await expect(popup.getByText('You set up your account once, for all your apps.')).toBeVisible();
-      // The sentence sits directly above the one button: its next sibling holds the button.
-      const sentence = popup.getByTestId('account-setup-public-record');
-      await expect(sentence).toHaveText(SENTENCE);
-      await expect(popup.locator('[data-testid="account-setup-public-record"] + div [data-testid="account-setup-set-up"]')).toHaveCount(1);
+      // The public-record sentence ships empty: no screen shows it.
+      await expect(popup.getByTestId('account-setup-public-record')).toHaveCount(0);
       await expect(popup.getByRole('button', { name: 'Cancel' })).toBeVisible();
       await expect(popup.getByRole('button', { name: 'Advanced options' })).toHaveAttribute('aria-expanded', 'false');
       await expect(popup.getByRole('heading', { name: 'Confirm setup' })).toHaveCount(0);
@@ -192,7 +189,7 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       const { popup, answers } = await openSetup(page, viewport);
       const send = popup.getByTestId('account-setup-send-code');
       await expect(send).toHaveText('Email me a code');
-      await expect(popup.getByTestId('account-setup-public-record')).toHaveText(SENTENCE);
+      await expect(popup.getByTestId('account-setup-public-record')).toHaveCount(0);
       await expect(popup.getByText("We'll email a code to n•••@mail.com to confirm setup.")).toBeVisible();
       await expect(popup.getByTestId('account-setup-set-up')).toHaveCount(0);
       expect(calls.emailCodes).toBe(0);
@@ -248,7 +245,7 @@ test('the own-node path keeps its confirm screen and Back, and the one screen ke
   await submit.click();
   await expect(popup.getByRole('heading', { name: 'Set up your account on node.example.com' })).toBeVisible();
   await expect(popup.getByTestId('account-setup-confirm')).toHaveText('Confirm with your passkey');
-  await expect(popup.getByTestId('account-setup-public-record')).toHaveText(SENTENCE);
+  await expect(popup.getByTestId('account-setup-public-record')).toHaveCount(0);
   await shot(popup, 'own-node-confirm-mobile');
   await popup.getByTestId('account-setup-back').click();
   await expect(popup.getByLabel('Node address')).toHaveValue(ownNode);

@@ -35,9 +35,10 @@ export const NODE_ADDRESS_FORMAT_ERROR = 'Use an https:// address.';
 export const ACCOUNT_SETUP_COPY = {
   /**
    * Directly above the one button that sets the account up, and on the own-node confirm screen. An empty string
-   * hides it everywhere.
+   * hides it everywhere. Empty until the sentence is approved; to show it, set it to
+   * 'Setup publishes a public record of where your data lives.'
    */
-  publicRecord: 'Setup publishes a public record of where your data lives.',
+  publicRecord: '',
   passkeyButton: 'Set up with your passkey',
   /** No passkey that counts: the first tap mails a code, the second sets the account up with it. */
   emailButton: 'Email me a code',
