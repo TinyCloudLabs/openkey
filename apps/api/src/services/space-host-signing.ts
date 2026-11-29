@@ -7,7 +7,7 @@
 
 import { ensureEip55 } from '@tinycloud/node-sdk-wasm';
 import { mayProvision, type ProvisionAuthority } from './provision-authority';
-import { isTinyCloudBootstrapComplete, trustedTinyCloudBootstrapHost, type PrismaLike } from './tinycloud-bootstrap';
+import { isTinyCloudBootstrapComplete, ownerChoseOwnNode, trustedTinyCloudBootstrapHost, type PrismaLike } from './tinycloud-bootstrap';
 import { spaceHostRequest } from './tinycloud-siwe';
 
 const PRIMARY_SPACE = 'default';
@@ -39,13 +39,17 @@ export async function hostSigningRefusalBody(prisma: PrismaLike, key: { id: stri
  * `/api/delegate/sign` for a cookie session, an OAuth session-scope token and an OAuth manage-key token).
  *
  * `authorities` are the first-party facts the route knows server-side (a checked origin, an OAuth client id, a
- * registered client origin); none of them comes from the message. If any of them may provision, the message is signed.
- * Otherwise it is signed when it asks for no space ability, or when every `host` target is a space of this key's owner
- * (`default` included) and the owner's primary space is hosted. "Hosted" is a stored bootstrap row that is `complete`
- * for each target's chain on the trusted node, whoever set it up: a missing, pending or failed row is not hosted, so
- * a third party never creates the owner's first space. The guard writes no row and asks no node, so there is no answer
- * to mistake (a 404, a 401, a timeout). A request with `noBoundContext` is never signed for a `default` target.
- * Anything that cannot be read or checked refuses.
+ * registered client origin); none of them comes from the message. If any of them may provision, the message is signed,
+ * unless the owner chose their own node (below). Otherwise it is signed when it asks for no space ability, or when every
+ * `host` target is a space of this key's owner (`default` included) and the owner's primary space is hosted. "Hosted" is
+ * a stored bootstrap row that is `complete` for each target's chain on the trusted node, whoever set it up: a missing,
+ * pending or failed row is not hosted, so a third party never creates the owner's first space. The guard writes no row
+ * and asks no node, so there is no answer to mistake (a 404, a 401, a timeout). A request with `noBoundContext` is never
+ * signed for a `default` target. Anything that cannot be read or checked refuses.
+ *
+ * An owner whose latest approved account setup chose their own node gets no host message signed for any app, first-party
+ * or not (TC-4436): a host message does not say which node it is for, and nothing of theirs may be set up on TinyCloud
+ * hosting. Keying this on the node the account's record names is TC-4476.
  */
 export async function refusesThirdPartySpaceHost(input: {
   prisma: PrismaLike;
@@ -58,9 +62,10 @@ export async function refusesThirdPartySpaceHost(input: {
    */
   noBoundContext?: true;
 }): Promise<boolean> {
-  if (input.authorities.some(mayProvision)) return false;
+  const firstParty = input.authorities.some(mayProvision);
   const request = spaceHostRequest(input.message);
   if (request.kind === 'none') return false;
+  if (firstParty) return ownerChoseOwnNode(input.prisma, input.key.id);
   if (request.kind === 'unreadable') return true;
   try {
     const owner = ensureEip55(input.key.address);
@@ -70,7 +75,7 @@ export async function refusesThirdPartySpaceHost(input: {
     for (const chainId of new Set(request.targets.map((target) => target.chainId))) {
       if (!(await isTinyCloudBootstrapComplete(input.prisma, { keyId: input.key.id, chainId, host }))) return true;
     }
-    return false;
+    return await ownerChoseOwnNode(input.prisma, input.key.id);
   } catch {
     return true;
   }

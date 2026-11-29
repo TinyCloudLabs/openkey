@@ -1,17 +1,22 @@
-// OpenKey's own account setup page (/widget/account-setup): the owner sets their account up on TinyCloud hosting.
+// OpenKey's own account setup page (/widget/account-setup): the owner sets their account up on TinyCloud hosting, or
+// on a node of their own that they type on this page (TC-4436).
 //
 // Every route is for a cookie session from an OpenKey browser origin: a bearer token or another site's Origin is
 // refused before anything is read. A request row belongs to one user and one session, and every route finds it by
-// `{ id, userId, sessionId }`. The record text, the chain and the node are the server's; a request field never
-// changes them.
+// `{ id, userId, sessionId }`; once its session ends the row stays (its `sessionId` goes null) but no route finds it
+// again. The record text and the chain are the server's. The node is the server's TinyCloud node
+// unless the owner typed one on this page: `prepare`'s `nodeUrl`, which the page sends only from its own field, never
+// from the app. An owner's node is reached only through the egress guard (services/own-node-egress.ts), and every
+// refusal of one answers the same body (OWN_NODE_REFUSAL), no sooner than OWN_NODE_REFUSAL_MIN_MS.
 //
-// prepare   the owner tapped "Set up": the request row (created on this tap) with the exact record text, or `present`.
+// prepare   the owner tapped "Continue": the request row (created on this tap) with the exact record text, or `present`.
 // passkey   a passkey challenge bound to the row id and the stored record digest; without a step-up passkey, the
 //           email code is offered instead (or nothing, when the account has no verified email).
 // email-code  mails the code, only for an account without a step-up passkey, only on the owner's tap.
 // approve   one approval per row: lease, step-up, consume, then the setup and the record.
 // finish    the setup's status, and the next attempt of a consumed row's setup and record.
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Hono, type Context } from 'hono';
 import { createPrismaClient, type PrismaClient } from '@openkey/db';
 import { requireSession, type SessionContext } from '../middleware/session';
@@ -27,18 +32,26 @@ import {
 import {
   ACCOUNT_SETUP_APPROVING_LEASE_MS,
   ACCOUNT_SETUP_CHAIN_ID,
+  ACCOUNT_SETUP_CUSTOM_PLACEMENT,
   ACCOUNT_SETUP_PLACEMENT,
   ACCOUNT_SETUP_PUBLISHING_LEASE_MS,
   ACCOUNT_SETUP_RECORD_WINDOW_MS,
   ACCOUNT_SETUP_TTL_MS,
   AccountSetupError,
+  OWN_NODE_REFUSAL,
   accountSetupPayload,
+  prepareOwnNode,
   readNodeDid,
   registryHasRecord,
   runAccountSetup,
 } from '../services/account-setup';
 import { gradeAccountSetupCode, sendAccountSetupCode } from '../services/account-setup-step-up';
 import { trustedTinyCloudBootstrapHost } from '../services/tinycloud-bootstrap';
+import { canonicalTrustedTinyCloudHost } from '../services/tinycloud-hosts';
+import { canonicalOwnNodeOrigin, takeOwnNodeAttempt } from '../services/own-node-egress';
+
+/** No refusal of an owner's node answers sooner: one refused before any connection looks like one that failed later. */
+export const OWN_NODE_REFUSAL_MIN_MS = 1_000;
 
 export const ACCOUNT_SETUP_UNAVAILABLE = {
   error: "Account setup isn't available here. Finish setup in TinyCloud One.",
@@ -113,32 +126,58 @@ function liveRow(c: Context<SessionContext>, now: Date) {
   });
 }
 
+/**
+ * Where the owner asked to set up. No `nodeUrl` (or a typed address of TinyCloud's own nodes): TinyCloud hosting.
+ * Anything else must be an exact https origin; the guard decides the rest.
+ */
+function requestedNode(input: Record<string, unknown>): { placement: 'tinycloud' } | { placement: 'custom'; origin: string | null } | null {
+  if (input.placement === undefined || input.placement === ACCOUNT_SETUP_PLACEMENT) return { placement: 'tinycloud' };
+  if (input.placement !== ACCOUNT_SETUP_CUSTOM_PLACEMENT) return null;
+  if (canonicalTrustedTinyCloudHost(input.nodeUrl, trustedTinyCloudBootstrapHost()) !== null) return { placement: 'tinycloud' };
+  return { placement: 'custom', origin: canonicalOwnNodeOrigin(input.nodeUrl) };
+}
+
 accountSetupRouter.post('/prepare', async (c) => {
+  const started = Date.now();
   const user = c.get('user');
   const session = c.get('session');
   const input = await body(c);
   if (typeof input.keyId !== 'string' || input.keyId.length === 0 || input.keyId.length > 64) {
     return c.json(KEY_NOT_FOUND, 404);
   }
-  if (input.placement !== undefined && input.placement !== ACCOUNT_SETUP_PLACEMENT) {
-    return c.json(ACCOUNT_SETUP_UNAVAILABLE, 400);
-  }
+  const requested = requestedNode(input);
+  if (!requested) return c.json(ACCOUNT_SETUP_UNAVAILABLE, 400);
   const key = await db().ethereumKey.findFirst({
     where: { id: input.keyId, userId: user.id, archivedAt: null }, select: SETUP_KEY_SELECT,
   });
   if (!key) return c.json(KEY_NOT_FOUND, 404);
   if (key.keyType !== 'MANAGED' || !key.sealedBlob) return c.json(WALLET_KEY_UNAVAILABLE, 403);
 
+  const refuseOwnNode = async () => {
+    await sleep(Math.max(0, started + OWN_NODE_REFUSAL_MIN_MS - Date.now()));
+    return c.json(OWN_NODE_REFUSAL, 422);
+  };
   let nodeUrl: string;
   let nodeDid: string;
   try {
     if (await registryHasRecord(key.address)) return c.json({ state: 'present' });
-    nodeUrl = trustedTinyCloudBootstrapHost();
-    nodeDid = await readNodeDid(nodeUrl);
+    if (requested.placement === 'tinycloud') {
+      nodeUrl = trustedTinyCloudBootstrapHost();
+      nodeDid = await readNodeDid(nodeUrl);
+    } else {
+      if (requested.origin === null || !takeOwnNodeAttempt(user.id)) return await refuseOwnNode();
+      nodeUrl = requested.origin;
+      try {
+        nodeDid = await prepareOwnNode(nodeUrl);
+      } catch {
+        return await refuseOwnNode();
+      }
+    }
   } catch (error) {
     if (error instanceof AccountSetupError) return c.json({ error: error.message, code: error.code }, 503);
     return c.json(ACCOUNT_SETUP_UNAVAILABLE, 503);
   }
+  const placement = requested.placement;
 
   const now = new Date();
   // An account that can confirm neither by passkey nor by email code gets no row.
@@ -150,12 +189,21 @@ accountSetupRouter.post('/prepare', async (c) => {
     await tx.$queryRaw`SELECT id FROM "ethereum_keys" WHERE id = ${key.id} FOR UPDATE`;
     const live = await tx.accountSetupRequest.findFirst({
       where: {
-        keyId: key.id, userId: user.id, sessionId: session.id,
+        keyId: key.id, userId: user.id, sessionId: session.id, placement, nodeUrl, nodeDid,
         consumedAt: null, supersededAt: null, approvingAt: null, expiresAt: { gt: now },
       },
       orderBy: { createdAt: 'desc' },
     });
     if (live) return live;
+    // Requests outlive their session (the owner's approved placement must, TC-4436), so the key's dead ones go here:
+    // never approved, already replaced or past their window, and not under an approval's lease.
+    await tx.accountSetupRequest.deleteMany({
+      where: {
+        keyId: key.id, consumedAt: null,
+        OR: [{ supersededAt: { not: null } }, { expiresAt: { lte: now } }],
+        AND: [{ OR: [{ approvingAt: null }, { approvingAt: { lt: leaseStart } }] }],
+      },
+    });
     // A row another call is approving keeps its lease; any other open row for the key ends here.
     await tx.accountSetupRequest.updateMany({
       where: {
@@ -172,7 +220,7 @@ accountSetupRouter.post('/prepare', async (c) => {
       keyId: key.id,
       chainId: ACCOUNT_SETUP_CHAIN_ID,
       requestOrigin: exactOrigin(input.requestOrigin),
-      placement: ACCOUNT_SETUP_PLACEMENT,
+      placement,
       nodeUrl,
       nodeDid,
       payload: record.payload,
@@ -185,7 +233,9 @@ accountSetupRouter.post('/prepare', async (c) => {
     state: 'ready',
     id: row.id,
     record: row.payload,
+    placement: row.placement,
     nodeUrl: row.nodeUrl,
+    nodeDid: row.nodeDid,
     expiresAt: row.expiresAt.toISOString(),
     stepUp,
   });

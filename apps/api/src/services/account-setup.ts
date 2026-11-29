@@ -1,12 +1,16 @@
 // Account setup on OpenKey's own page (/widget/account-setup, routes/account-setup.ts).
 //
 // One approval does two things for the owner's managed key, in this order:
-// 1. sets the account up on TinyCloud hosting (the bootstrap, `ownPageProvisionAuthority('account-setup')`);
-// 2. publishes the owner's location record on the TinyCloud registry, naming the TinyCloud node for the six account
-//    spaces, signed by the managed key.
-// The record text is built here when the owner taps "Set up", stored on the request row and shown on the page. It is
-// the only text the key signs: the publisher's prepared record must equal it byte for byte. Nothing the app sends
-// reaches the record: the subject comes from the key, the chain is 1, the node is OpenKey's trusted TinyCloud node.
+// 1. sets the account up on the row's node (the bootstrap, `ownPageProvisionAuthority('account-setup')`);
+// 2. publishes the owner's location record on the TinyCloud registry, naming that node for the six account spaces
+//    and as the encryption node, signed by the managed key.
+// The node is TinyCloud hosting, or a node the owner typed on the page (placement `custom`, TC-4436). OpenKey reaches
+// an owner's node only through the egress guard (own-node-egress.ts), checks before anything is signed that the node
+// still states the DID the owner approved, and publishes the record only after the setup completed on that node.
+// The record text is built here when the owner taps "Continue", stored on the request row and shown on the page. It
+// is the only text the key signs: the publisher's prepared record must equal it byte for byte. Nothing the app sends
+// reaches the record: the subject comes from the key, the chain is 1, the node is OpenKey's trusted TinyCloud node or
+// the one the owner typed.
 //
 // Create-only is OpenKey's own choice: the registry accepts a record with a higher sequence, but this flow never
 // writes over a record that exists. An owner with a record is told the account is set up (`present`).
@@ -23,11 +27,27 @@ import {
 import { publishLocationRecordV2 } from '@tinycloud/sdk-core/registry-publication';
 import { signManagedKey, unsealManagedKey } from './managed-key-signing';
 import { ownPageProvisionAuthority } from './provision-authority';
-import { ensureTinyCloudBootstrap } from './tinycloud-bootstrap';
+import { ensureTinyCloudBootstrap, type TinyCloudBootstrapOwnNode } from './tinycloud-bootstrap';
+import { ED25519_DID_KEY, canonicalOwnNodeOrigin, openOwnNode, withOwnNodeSlot, type OwnNodeConnection } from './own-node-egress';
 
 /** The record's owner subject is on chain 1 whatever chain an app signs in on. */
 export const ACCOUNT_SETUP_CHAIN_ID = 1;
 export const ACCOUNT_SETUP_PLACEMENT = 'tinycloud';
+/** A node the owner typed on the page (TC-4436). */
+export const ACCOUNT_SETUP_CUSTOM_PLACEMENT = 'custom';
+/**
+ * The one answer for an owner's node that OpenKey won't use, whatever the reason (an address that isn't public, a node
+ * that doesn't answer, answers badly or states the wrong identity, a limit): the guard can't be used to probe.
+ */
+export const OWN_NODE_REFUSAL = {
+  error: "We couldn't set up on this node. Check the address, and that it's an online TinyCloud node.",
+  code: 'account_setup_node_refused',
+} as const;
+/** TinyCloud's own identities (the node and its renewer): an owner's node that states one of them is refused. */
+export const TINYCLOUD_NODE_DIDS: ReadonlySet<string> = new Set([
+  'did:key:z6MkjHi79SMX4doJyo2w7jDTM6Fa7iX6EVZWXNbJ6RzBm3Wi',
+  'did:key:z6MkgWpiYdQV8pAr3dtHLdQsoZR3wF5wsS7fpkzAuX6q1PZj',
+]);
 /** How long a prepared request may wait for the owner's approval. */
 export const ACCOUNT_SETUP_TTL_MS = 5 * 60 * 1000;
 /** How long one approve call holds a request; a crashed call frees it after this. */
@@ -103,6 +123,21 @@ export async function readNodeDid(nodeUrl: string, fetchImpl: AccountSetupFetch 
   return info.nodeId;
 }
 
+/**
+ * The DID of an owner's node, read through the guard's pinned connection, as `readNodeDid` reads it. Only an Ed25519
+ * `did:key` that isn't one of TinyCloud's own identities is taken: a node that echoes TinyCloud's `/info` is refused.
+ */
+export async function readOwnNodeDid(node: OwnNodeConnection): Promise<string> {
+  const did = await readNodeDid(node.origin, node.fetch);
+  if (!ED25519_DID_KEY.test(did) || TINYCLOUD_NODE_DIDS.has(did)) throw new AccountSetupError(OWN_NODE_REFUSAL.code, OWN_NODE_REFUSAL.error);
+  return did;
+}
+
+/** For prepare: the DID of the owner's node at `origin`, in one of the process's own-node slots. */
+export async function prepareOwnNode(origin: string): Promise<string> {
+  return withOwnNodeSlot(async () => readOwnNodeDid(await openOwnNode(origin)));
+}
+
 /** Has the owner a location record on the registry? Any answer other than a record or a clean 404 refuses. */
 export async function registryHasRecord(address: string, fetchImpl: AccountSetupFetch = fetch): Promise<boolean> {
   const key = encodeURIComponent(getAddress(address));
@@ -160,6 +195,8 @@ type SetupKey = { id: string; userId: string | null; address: string; keyType: s
 export type AccountSetupRow = {
   id: string;
   userId: string;
+  /** `custom` for a node the owner typed; anything else is TinyCloud hosting. */
+  placement?: string;
   nodeUrl: string;
   nodeDid: string;
   payload: string;
@@ -207,9 +244,26 @@ export type AccountSetupRunResult =
   | { state: 'working' }
   | { state: 'failed'; code: string; message: string };
 
+const OWN_NODE_FAILED = { state: 'failed', code: OWN_NODE_REFUSAL.code, message: OWN_NODE_REFUSAL.error } as const;
+
+/** The stored record names the row's node, and only it, for storage and encryption (the owner approved that text). */
+function recordNamesRowNode(row: AccountSetupRow): boolean {
+  try {
+    const record = JSON.parse(row.payload) as Partial<LocationRecordV2Payload>;
+    const node = Array.isArray(record.nodes) && record.nodes.length === 1 ? record.nodes[0] : undefined;
+    return node?.did === row.nodeDid && node.url === row.nodeUrl && record.encryptionNode === row.nodeDid;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Sets the account up on the row's node and publishes the record. Runs only for a consumed row (the owner approved
  * it): the caller holds the row's publishing lease.
+ *
+ * For the owner's own node: the node is resolved and pinned once for this run, its DID is read again through the pin
+ * and must equal the approved one before anything is signed, and every request of the setup and of the publisher's
+ * identity check goes through that pin. A failure on the node answers the one refusal.
  */
 export async function runAccountSetup(
   prisma: PrismaClient, row: AccountSetupRow, key: SetupKey, fetchImpl?: AccountSetupFetch,
@@ -218,6 +272,29 @@ export async function runAccountSetup(
     return { state: 'failed', code: 'account_setup_unavailable', message: 'This key cannot be set up here.' };
   }
   const blob = key.sealedBlob;
+  if (row.placement !== ACCOUNT_SETUP_CUSTOM_PLACEMENT) return setUpAndPublish(prisma, row, key, blob, undefined, fetchImpl);
+  if (canonicalOwnNodeOrigin(row.nodeUrl) !== row.nodeUrl || !recordNamesRowNode(row)) return OWN_NODE_FAILED;
+  try {
+    return await withOwnNodeSlot(async () => {
+      const node = await openOwnNode(row.nodeUrl);
+      if (await readOwnNodeDid(node) !== row.nodeDid) return OWN_NODE_FAILED;
+      // The publisher reads the registry and checks the node's identity: the node only through the pin.
+      const publishFetch: AccountSetupFetch = (input, init) => (
+        new URL(input instanceof Request ? input.url : String(input)).origin === node.origin ? node.fetch(input, init) : (fetchImpl ?? fetch)(input, init)
+      );
+      const result = await setUpAndPublish(prisma, row, key, blob, { fetch: node.fetch, nodeDid: row.nodeDid }, publishFetch);
+      // A failed setup on the node gets the one refusal; a registry failure keeps its own answer.
+      return result.state === 'failed' && result.code.startsWith('tinycloud_bootstrap') ? OWN_NODE_FAILED : result;
+    });
+  } catch {
+    return OWN_NODE_FAILED;
+  }
+}
+
+async function setUpAndPublish(
+  prisma: PrismaClient, row: AccountSetupRow, key: SetupKey, blob: string,
+  ownNode: TinyCloudBootstrapOwnNode | undefined, fetchImpl: AccountSetupFetch | undefined,
+): Promise<AccountSetupRunResult> {
   const bootstrap = await ensureTinyCloudBootstrap({
     authority: ownPageProvisionAuthority('account-setup'),
     prisma,
@@ -225,6 +302,7 @@ export async function runAccountSetup(
     key: { id: key.id, address: key.address, keyType: key.keyType },
     privateKey: () => unsealManagedKey(key, blob),
     host: row.nodeUrl,
+    ...(ownNode ? { ownNode } : {}),
     chainId: ACCOUNT_SETUP_CHAIN_ID,
   });
   if (bootstrap.status === 'skipped') {
