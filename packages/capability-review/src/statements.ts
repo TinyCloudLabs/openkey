@@ -157,6 +157,28 @@ const RECOGNIZED_SQL_NAMESPACE_ACTIONS = new Set<string>([
   "tinycloud.sql/read",
   "sql/read",
 ]);
+
+/**
+ * Abilities that only look: the recognized KV get/list/metadata, SQL read
+ * and capabilities/read shapes. Everything else may change something.
+ */
+function isLookOnlyAbility(ability: string): boolean {
+  return (
+    RECOGNIZED_KV_NAMESPACE_ACTIONS.has(ability) ||
+    RECOGNIZED_SQL_NAMESPACE_ACTIONS.has(ability) ||
+    RECOGNIZED_CAPABILITY_ACTIONS.has(ability)
+  );
+}
+
+// Account-space review lines (wording provisional, TC-4485).
+const ACCOUNT_MANAGE_TEXT = {
+  owner: "Manage your TinyCloud account",
+  unknownOwner: "Manage a TinyCloud account",
+} as const;
+const ACCOUNT_LOOK_ONLY_TEXT = {
+  owner: "See your TinyCloud account, but not change it",
+  unknownOwner: "See a TinyCloud account, but not change it",
+} as const;
 // Sol MAJOR-3: `create` matches short-verb abilities (e.g. `foo/create`).
 // The production encryption service uses the compound verb
 // `network.create`, so we ALSO recognize that specific form here; the
@@ -1168,8 +1190,8 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
     ) !== null;
   if (splittable) {
     return [
-      buildStatement({ ...grant, actions: otherActions }),
-      buildStatement({ ...grant, actions: schemaActions }),
+      buildStatementWithin({ ...grant, actions: otherActions }, grant.actions),
+      buildStatementWithin({ ...grant, actions: schemaActions }, grant.actions),
     ];
   }
   // A KV `del` on one app folder is its own row, like the app rows: the
@@ -1196,8 +1218,8 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
     grant.actions.every((a) => KV_RECOGNIZED_ABILITIES.has(a.ability));
   if (!delSplittable) return [buildStatement(grant)];
   return [
-    buildStatement({ ...grant, actions: keepActions }),
-    buildStatement({ ...grant, actions: deleteActions }),
+    buildStatementWithin({ ...grant, actions: keepActions }, grant.actions),
+    buildStatementWithin({ ...grant, actions: deleteActions }, grant.actions),
   ];
 }
 
@@ -1224,6 +1246,17 @@ function sqlWriteStatementText(path: string): string {
  *   4. Anything else → literal fallback
  */
 export function buildStatement(input: CapabilityGrant): StatementEntry {
+  return buildStatementWithin(input, input.actions);
+}
+
+/**
+ * `wholeActions` is every action of the grant this row was split from, so a
+ * row built from part of the grant is worded for the whole request.
+ */
+function buildStatementWithin(
+  input: CapabilityGrant,
+  wholeActions: readonly CapabilityAction[],
+): StatementEntry {
   const courier = courierTexts(input);
   if (courier) return { primaryText: courier.join("; "), service: input.service, resource: resourceOf(input) };
   const appKeyRows = appKeyStatements(input);
@@ -1689,11 +1722,18 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
     spaceName === "account" &&
     (grant.family === "bootstrap-kv" || grant.family === "bootstrap-sql")
   ) {
+    // Look-only is an allowlist over the WHOLE grant (a schema or `del` row
+    // split off above still counts): any ability outside the recognized read
+    // shapes (put, del, schema, sql write/execute, unknown verbs) keeps "Manage".
+    const lookOnly =
+      wholeActions.length > 0 &&
+      wholeActions.every((action) => isLookOnlyAbility(action.ability));
+    const accountLine = lookOnly
+      ? ACCOUNT_LOOK_ONLY_TEXT
+      : ACCOUNT_MANAGE_TEXT;
     return {
       primaryText:
-        grant.ownedBySelf === null
-          ? "Manage a TinyCloud account"
-          : "Manage your TinyCloud account",
+        grant.ownedBySelf === null ? accountLine.unknownOwner : accountLine.owner,
       service,
       resource,
     };

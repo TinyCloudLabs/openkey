@@ -297,7 +297,7 @@ describe("buildStatement — KV catalog: registered abilities preserved", () => 
     });
     // Account bootstrap details fold into one consequence-first summary.
     expect(buildStatement(grant).primaryText).toBe(
-      "Manage your TinyCloud account",
+      "See your TinyCloud account, but not change it",
     );
   });
 });
