@@ -12,7 +12,10 @@
 // (services/own-node-egress.ts), and every refusal of one answers the same body (OWN_NODE_REFUSAL), no sooner than
 // OWN_NODE_REFUSAL_MIN_MS.
 //
-// prepare   the owner tapped "Continue": the request row (created on this tap) with the exact record text, or `present`.
+// prepare   the setup page asks on load, with no tap (TinyCloud hosting), or when the owner continues with a typed node:
+//           the request row with the exact record text, or `present` (no row). A row made without a tap gives nothing
+//           by itself: approve needs the owner's step-up. The key row lock keeps one live row per key, a repeat call
+//           with the same node returns that row, and the row ends at its expiry (ACCOUNT_SETUP_TTL_MS).
 // passkey   a passkey challenge bound to the row id and the stored record digest; without a step-up passkey, the
 //           email code is offered instead (or nothing, when the account has no verified email).
 // email-code  mails the code, only for an account without a step-up passkey, only on the owner's tap.

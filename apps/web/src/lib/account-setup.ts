@@ -29,6 +29,28 @@ export const ACCOUNT_SETUP_RATE_LIMITED_MESSAGE = 'Too many attempts in the last
 export const NODE_ADDRESS_FORMAT_ERROR = 'Use an https:// address.';
 
 /**
+ * The words of the one setup screen (TinyCloud hosting). Provisional: the copy owner signs these off, so they live
+ * here and nowhere else. The own-node confirm screen keeps its own labels.
+ */
+export const ACCOUNT_SETUP_COPY = {
+  /**
+   * Directly above the one button that sets the account up, and on the own-node confirm screen. An empty string
+   * hides it everywhere.
+   */
+  publicRecord: 'Setup publishes a public record of where your data lives.',
+  passkeyButton: 'Set up with your passkey',
+  /** No passkey that counts: the first tap mails a code, the second sets the account up with it. */
+  emailButton: 'Email me a code',
+  codeButton: 'Set up your account',
+  /** Under "Advanced options", above the own-node choice: the node and the record the one button approves. */
+  recordHeading: 'Your public record',
+  recordNode: 'Node address',
+  recordText: 'The location record you approve:',
+  /** The second step of the progress list while the account is set up. */
+  progressRecord: 'Publish a public record of where your data lives',
+} as const;
+
+/**
  * The owner's node address as the page sends it, or null when it isn't `https://` and a DNS name (port 443, nothing
  * after the name). The server checks again and decides the rest; this only spares a request for a typo.
  */
