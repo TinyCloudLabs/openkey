@@ -1132,8 +1132,21 @@ export function splitStatementCode(text: string): Array<{ text: string; code: bo
  * abilities, and a separate row for schema. Schema is never merged into an
  * update row. Callers must render every returned row; `buildStatement` alone
  * renders only the non-schema part of a mixed grant.
+ *
+ * `request` is every grant of the request the grant belongs to. The account
+ * line ("See…" or "Manage…") is decided once over all of them, so two grants on
+ * the account space never show "See…" beside "Manage…". Without it, the grant
+ * is judged alone.
  */
-export function buildStatements(input: CapabilityGrant): StatementEntry[] {
+export function buildStatements(
+  input: CapabilityGrant,
+  request?: readonly CapabilityGrant[],
+): StatementEntry[] {
+  const scope = request ?? [input];
+  const accountActions = [
+    ...scope.filter((g) => spaceNameOf(g.space) === "account").flatMap((g) => g.actions),
+    ...input.actions,
+  ];
   const courier = courierTexts(input);
   if (courier) return courier.map(primaryText => ({ primaryText, service: input.service, resource: resourceOf(input) }));
   const appKeyRows = appKeyStatements(input);
@@ -1143,17 +1156,17 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
   if (deletes.length > 0) {
     const others = input.actions.filter((a) => !isKeyDeleteAction(a));
     return [
-      ...(others.length > 0 ? buildStatements({ ...input, actions: others }) : []),
-      ...deletes.map((action) => buildStatement({ ...input, actions: [action] })),
+      ...(others.length > 0 ? buildStatements({ ...input, actions: others }, scope) : []),
+      ...deletes.map((action) => buildStatementWithin({ ...input, actions: [action] }, accountActions)),
     ];
   }
   // One sentence per feed connect grant; schema is not split off it.
-  if (feedGrantStatement(input) !== null) return [buildStatement(input)];
+  if (feedGrantStatement(input) !== null) return [buildStatementWithin(input, accountActions)];
   const view = canonicalEncryptionUrn(input);
-  if (view.kind === "invalid") return [buildStatement(input)];
+  if (view.kind === "invalid") return [buildStatementWithin(input, accountActions)];
   const grant = view.kind === "urn" ? view.grant : input;
   if (view.kind === "urn" && view.parsed.kind !== "network" && grant.actions.length > 1) {
-    return grant.actions.map((action) => buildStatement({ ...grant, actions: [action] }));
+    return grant.actions.map((action) => buildStatementWithin({ ...grant, actions: [action] }, accountActions));
   }
   // Key actions and decryption actions on one encryption resource get a row
   // each, so neither is folded into the other's words.
@@ -1166,8 +1179,8 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
     grant.actions.every((a) => ENCRYPTION_RECOGNIZED_ABILITIES.has(a.ability))
   ) {
     return [
-      buildStatement({ ...grant, actions: grant.actions.filter((a) => !keyActions.includes(a)) }),
-      buildStatement({ ...grant, actions: keyActions }),
+      buildStatementWithin({ ...grant, actions: grant.actions.filter((a) => !keyActions.includes(a)) }, accountActions),
+      buildStatementWithin({ ...grant, actions: keyActions }, accountActions),
     ];
   }
   const schemaActions = grant.actions.filter(
@@ -1190,8 +1203,8 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
     ) !== null;
   if (splittable) {
     return [
-      buildStatementWithin({ ...grant, actions: otherActions }, grant.actions),
-      buildStatementWithin({ ...grant, actions: schemaActions }, grant.actions),
+      buildStatementWithin({ ...grant, actions: otherActions }, accountActions),
+      buildStatementWithin({ ...grant, actions: schemaActions }, accountActions),
     ];
   }
   // A KV `del` on one app folder is its own row, like the app rows: the
@@ -1216,10 +1229,10 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
     !isSenderHistoryGrant(grant, spaceName) &&
     appFolderOf(grant, spaceName) !== null &&
     grant.actions.every((a) => KV_RECOGNIZED_ABILITIES.has(a.ability));
-  if (!delSplittable) return [buildStatement(grant)];
+  if (!delSplittable) return [buildStatementWithin(grant, accountActions)];
   return [
-    buildStatementWithin({ ...grant, actions: keepActions }, grant.actions),
-    buildStatementWithin({ ...grant, actions: deleteActions }, grant.actions),
+    buildStatementWithin({ ...grant, actions: keepActions }, accountActions),
+    buildStatementWithin({ ...grant, actions: deleteActions }, accountActions),
   ];
 }
 
@@ -1250,12 +1263,13 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
 }
 
 /**
- * `wholeActions` is every action of the grant this row was split from, so a
- * row built from part of the grant is worded for the whole request.
+ * `accountActions` is every action on the account space across the request
+ * this row belongs to, so the account line is worded for the whole request and
+ * not for the one grant (or split-off part of a grant) the row was built from.
  */
 function buildStatementWithin(
   input: CapabilityGrant,
-  wholeActions: readonly CapabilityAction[],
+  accountActions: readonly CapabilityAction[],
 ): StatementEntry {
   const courier = courierTexts(input);
   if (courier) return { primaryText: courier.join("; "), service: input.service, resource: resourceOf(input) };
@@ -1722,12 +1736,13 @@ function buildStatementWithin(
     spaceName === "account" &&
     (grant.family === "bootstrap-kv" || grant.family === "bootstrap-sql")
   ) {
-    // Look-only is an allowlist over the WHOLE grant (a schema or `del` row
-    // split off above still counts): any ability outside the recognized read
-    // shapes (put, del, schema, sql write/execute, unknown verbs) keeps "Manage".
+    // Look-only is an allowlist over every action on the account space in the
+    // request (a schema or `del` row split off, or another grant, still counts):
+    // any ability outside the recognized read shapes (put, del, schema, sql
+    // write/execute, unknown verbs) keeps "Manage".
     const lookOnly =
-      wholeActions.length > 0 &&
-      wholeActions.every((action) => isLookOnlyAbility(action.ability));
+      accountActions.length > 0 &&
+      accountActions.every((action) => isLookOnlyAbility(action.ability));
     const accountLine = lookOnly
       ? ACCOUNT_LOOK_ONLY_TEXT
       : ACCOUNT_MANAGE_TEXT;
@@ -2317,7 +2332,7 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
   // A read of one secret names it when its own key is requested, or when nothing in the request decrypts more than
   // one secret's own key: a wider decrypt (a prefix or the whole network) opens secrets the row would not name.
   const readsAlone = !grants.some((grant) => grant.actions.some((action) => action.ability.endsWith("/decrypt")) && ownSecretKeyPath(grant) === null);
-  const rows = grants.map((grant) => ({ grant, statements: secretKeyRows(grant, names, decryptKeys, readsAlone) ?? buildStatements(grant) }));
+  const rows = grants.map((grant) => ({ grant, statements: secretKeyRows(grant, names, decryptKeys, readsAlone) ?? buildStatements(grant, grants) }));
   // The plural row names its secret when every grant behind it reads that one secret in that one space.
   const reads = rows
     .filter((row) => row.statements.some((statement) => statement.primaryText === READ_SECRETS_ROW))

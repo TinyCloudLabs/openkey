@@ -3,6 +3,7 @@ import { describe, expect, it } from "bun:test";
 import {
   buildStatement,
   buildStatements,
+  buildSummaryStatements,
   type CapabilityAction,
   type CapabilityGrant,
 } from "../src/index.js";
@@ -79,5 +80,47 @@ describe("account space read-only line", () => {
   it("a lone unknown ability never reads as See", () => {
     const text = buildStatement(accountGrant(["tinycloud.kv/exfiltrate"])).primaryText;
     expect(text).not.toContain("See ");
+  });
+});
+
+describe("account line is decided over the whole request", () => {
+  const kvGet = () => accountGrant(["tinycloud.kv/get"]);
+  const sqlWrite = () => accountGrant(["tinycloud.sql/write"], true, "sql");
+  const sqlRead = () => accountGrant(["tinycloud.sql/read"], true, "sql");
+  // What PreparedHandoff renders: buildStatements(grant, request) for each grant.
+  const handoffRows = (request: CapabilityGrant[]) =>
+    request.flatMap((grant) => buildStatements(grant, request).map((row) => row.primaryText));
+
+  it("kv get + sql write on the account: only Manage, in the summary", () => {
+    expect(buildSummaryStatements([kvGet(), sqlWrite()]).map((row) => row.primaryText)).toEqual([
+      "Manage your TinyCloud account",
+    ]);
+  });
+
+  it("kv get + sql write on the account: only Manage, in the handoff rows", () => {
+    const rows = handoffRows([kvGet(), sqlWrite()]);
+    expect(rows).toEqual(["Manage your TinyCloud account", "Manage your TinyCloud account"]);
+  });
+
+  it("kv get + sql read on the account: one See row in the summary and See in the handoff", () => {
+    expect(buildSummaryStatements([kvGet(), sqlRead()]).map((row) => row.primaryText)).toEqual([
+      "See your TinyCloud account, but not change it",
+    ]);
+    expect(new Set(handoffRows([kvGet(), sqlRead()]))).toEqual(
+      new Set(["See your TinyCloud account, but not change it"]),
+    );
+  });
+
+  it("a grant with an unknown ability on the account makes the look-only grant say Manage", () => {
+    const rows = buildSummaryStatements([kvGet(), accountGrant(["tinycloud.kv/exfiltrate"])]).map(
+      (row) => row.primaryText,
+    );
+    expect(rows.some((text) => text.startsWith("See "))).toBe(false);
+  });
+
+  it("a lone grant with no request still judges itself", () => {
+    expect(buildStatements(kvGet()).map((row) => row.primaryText)).toEqual([
+      "See your TinyCloud account, but not change it",
+    ]);
   });
 });
