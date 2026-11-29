@@ -21,6 +21,27 @@ export const ACCOUNT_SETUP_PROTOCOL_VERSION = 1;
 /** Where an owner finishes a setup OpenKey cannot do here: a wallet key, or a location of their own. First-party. */
 export const TINYCLOUD_ONE_SETUP_URL = 'https://tinycloud.one/?finish-setup=registry';
 
+/** The one format hint the page gives before any request. Everything the server refuses reads alike. */
+export const NODE_ADDRESS_FORMAT_ERROR = 'Use an https:// address.';
+
+/**
+ * The owner's node address as the page sends it, or null when it isn't `https://` and a DNS name (port 443, nothing
+ * after the name). The server checks again and decides the rest; this only spares a request for a typo.
+ */
+export function ownNodeAddress(raw: string): string | null {
+  const candidate = raw.trim().replace(/\/$/, '').toLowerCase();
+  if (!candidate.startsWith('https://')) return null;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  const labels = url.hostname.split('.');
+  if (url.origin !== candidate || url.port !== '' || labels.length < 2 || /^\d+$/.test(labels.at(-1) ?? '')) return null;
+  return candidate;
+}
+
 export type AccountSetupErrorCode = 'USER_CANCELLED' | 'ACCOUNT_SETUP_FAILED' | 'ACCOUNT_SETUP_UNAVAILABLE';
 
 export interface AccountSetupRequest {
@@ -117,6 +138,10 @@ export type AccountSetupPrepared =
     /** The exact record text the approval covers. Shown under "Advanced details". */
     record: string;
     nodeUrl: string;
+    /** `custom`: a node the owner typed on the page. */
+    placement?: 'tinycloud' | 'custom';
+    /** The DID the node stated; shown under "Advanced details" for the owner's own node. */
+    nodeDid?: string;
     expiresAt: string;
     stepUp: 'passkey' | 'email';
   };
@@ -138,8 +163,9 @@ export type AccountSetupHandoffResult =
 const POPUP_FEATURES = 'popup=true,width=440,height=720';
 
 /**
- * Opens OpenKey's own account setup window for an OpenKey page (the embedded hand-off, a sign widget's card) and relays
- * its answer. Call it straight from the owner's tap: the browser opens a window only from a user gesture.
+ * Opens OpenKey's own account setup window for an OpenKey page (the embedded hand-off, a sign widget's card), relays
+ * its answer and closes the window once it answers. Call it straight from the owner's tap: the browser opens a window
+ * only from a user gesture.
  *
  * The window is OpenKey's own origin. It is told the app this page verified (`requestOrigin`) and the key, and its
  * answer counts only from that window, from OpenKey's origin and for the request it was sent.
@@ -178,6 +204,12 @@ export function openAccountSetupWindow(input: { keyId: string | null; requestOri
       }
       if (data.type !== ACCOUNT_SETUP_RESPONSE || data.requestId !== requestId || data.protocolVersion !== ACCOUNT_SETUP_PROTOCOL_VERSION) return;
       settle(readHandoffAnswer(data));
+      // The answer is in: the setup window has nothing more to do, so the owner lands back where they started.
+      try {
+        popup!.close();
+      } catch {
+        // Already closed, or a window this page can no longer close.
+      }
     }
     const closedPoll = setInterval(() => {
       if (popup.closed) settle({ success: false, error: { code: 'USER_CANCELLED', message: 'The owner closed account setup.' } });

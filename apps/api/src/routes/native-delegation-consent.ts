@@ -25,7 +25,7 @@ import { mayProvision, nativeClientProvisionAuthority } from '../services/provis
 import { ParError, validatePermissions, type NativePermission } from '../services/native-delegation/par';
 import { GRANT_CUTOFF_MS, StepUpEntryError, validateStepUpPermissions, type StepUpPermission } from '../services/native-delegation/step-up';
 import { revokeDelegationOnNode, revokeOwnerDelegation, revokePendingRecord } from '../services/native-delegation/revoke-pending';
-import { RECLAIM_FAILED_CODE } from '../services/tinycloud-bootstrap';
+import { ownerChoseOwnNode, RECLAIM_FAILED_CODE } from '../services/tinycloud-bootstrap';
 import { prepareDelegationSession, actionKey } from './delegate-session';
 import { approvalPasskeyOfferInFlow, approvalRequestDigest, checkApprovalPasskeyInFlow, clearFlowPasskey, messageApprovalSensitivity, type ApprovalBinding, type ApprovalPasskeyMethod } from '../services/approval-passkey';
 
@@ -209,8 +209,11 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       pending.siweNonce ?? 'AAAAAAAAAAAA', Math.min(pending.ttlSeconds, preCeiling.maxDelegationTtlSeconds, preCeiling.grantLifetimeSeconds), new Date()).spaceId;
     if (preReviewer && (!preExisting || preKey.id !== preReviewer.binding.keyId || preSpace !== preReviewer.binding.spaceId
       || preCeiling.tinycloudHost !== preReviewer.binding.nodeHost)) fail(403, 'reviewer_host_required');
+    // An owner who chose their own node on the account setup page gets no space on this node (TC-4436): no peer lookup,
+    // no plan. The check is repeated under the locks, and again before an approved plan is signed.
+    const preOwnNode = await ownerChoseOwnNode(db, preKey.id);
     let peerId: string | null = null;
-    if (!preExisting && nativeMayProvision(pending)) {
+    if (!preExisting && !preOwnNode && nativeMayProvision(pending)) {
       try { peerId = await withinTimeout(hostOps.fetchPeerId(preCeiling.tinycloudHost, preSpace), 5_000); }
       catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
@@ -248,7 +251,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       const existing = await tx.tinyCloudBootstrapState.findFirst({ where: { keyId: key.id, chainId: 1, tinycloudHost: ceiling.tinycloudHost, status: 'complete' } });
       if (reviewer && (!existing || prepared.spaceId !== reviewer.binding.spaceId || ceiling.tinycloudHost !== reviewer.binding.nodeHost)) fail(403, 'reviewer_host_required');
       let hostPlan: { host: string; spaceId: string; peerId: string; hostSiwe: string } | null = null;
-      if (!existing && nativeMayProvision(row)) {
+      if (!existing && nativeMayProvision(row) && !await ownerChoseOwnNode(tx, key.id)) {
         if (!peerId || prepared.spaceId !== preSpace) fail(409, 'preparation_superseded');
         hostPlan = { host: ceiling.tinycloudHost, spaceId: prepared.spaceId, peerId,
           hostSiwe: generateHostSIWEMessage({ address, chainId: 1, domain: ceiling.siweDomain ?? 'openkey.so', issuedAt: new Date().toISOString(), spaceId: prepared.spaceId, peerId }) };
@@ -411,7 +414,8 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     try {
       const activated = await hostOps.activateSessionWithHost(result.artifact.tinycloudHost, result.artifact.delegationHeader);
       if (activated.success && activated.activated?.includes(result.artifact.spaceId)) hosting = 'existing';
-      else if (nativeMayProvision(pending) && result.hostPlan && activated.skipped?.includes(result.artifact.spaceId)) {
+      else if (nativeMayProvision(pending) && result.hostPlan && activated.skipped?.includes(result.artifact.spaceId)
+        && !await ownerChoseOwnNode(db, result.key.id)) {
         const marked = await db.tinyCloudNativeRequest.updateMany({ where: { id: result.rowId, hostSignedAt: null }, data: { hostSignedAt: new Date() } });
         if (marked.count === 1) {
           const signature = await signManagedKey(result.key, result.key.sealedBlob, result.hostPlan.hostSiwe);
