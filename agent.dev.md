@@ -136,3 +136,8 @@ bun dev:portless
   Its publication gate uses the newest completed non-cancelled attempt for the
   exact SHA; unpublished web skips smoke, real deployment/smoke failures stay red.
   The successful API-deploy and manual smoke paths remain available (TC-3683).
+- The API reaches an owner-typed node (account setup on the owner's own node, TC-4436) only
+  through `apps/api/src/services/own-node-egress.ts`: `https://` DNS names on port 443, one
+  pinned public address per lookup, no redirects, capped bodies and timeouts, and a per-user
+  attempt limit. Never `fetch` a user-supplied URL directly. Every refusal to the owner reads
+  the same (`OWN_NODE_REFUSAL`, at least one second); keep the reason out of the answer.
