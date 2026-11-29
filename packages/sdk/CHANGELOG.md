@@ -1,5 +1,92 @@
 # @openkey/sdk
 
+## 0.13.0-beta.5
+
+### Minor Changes
+
+- cc2edd2: `setupAccount()` opens OpenKey's account setup page, where the owner sets their TinyCloud account up on TinyCloud hosting with one approval. It resolves with `{ outcome: 'published' | 'present' }` and rejects with `USER_CANCELLED`, `POPUP_BLOCKED`, `ACCOUNT_SETUP_FAILED` or `ACCOUNT_SETUP_UNAVAILABLE` (with `setupUrl`). A sign request refused after the owner set the account up from the sign widget's "Finish setup" card rejects with `ACCOUNT_SETUP_COMPLETED`: the app repeats its request without hosting the account's spaces.
+
+  Details: TC-4344
+
+### Patch Changes
+
+- 300a24a: Add `UNVERIFIED_REQUESTER.reasons` and `RECIPIENT_KEY` to `@openkey/sdk/approval-copy`: one text for each reason a listed requester's link is shown as not verified, and the label of the line that names the key an approval request's access goes to.
+
+  Details: TC-4400
+
+- 7fdc471: Add `OWN_PAGE_APPROVAL` to `@openkey/sdk/approval-copy`: the space-creation lines and the note on the requester's reason that the approval pages show. The device page's reason note uses the same sentence.
+
+  Details: TC-4115
+
+- b1b25a4: An embedded flow no longer opens a popup just because the OpenKey frame is slow. The popup holds a different OpenKey session than the frame, so switching made people sign in twice, and a sign-out there left the frame signed in.
+  - A frame that sends nothing within 3 seconds, on an instance where no frame has loaded before, is taken as blocked. The flow falls back to a popup as before.
+  - Once a frame has reported that its page is loading (`openkey:loading`), or an earlier flow on the same `OpenKey` instance ran embedded, the SDK never opens a popup by itself. If the frame is not ready after 15 seconds, the card shows "Open in a new window" with the line "You may need to sign in again there." A popup opens only when the user clicks it. Until then the card waits for ready, for the user to close it, or for the 5-minute `TIMEOUT`. An app WebView, which cannot open a popup, gets no offer.
+  - The console warning gives the real cause: a Content Security Policy violation the page reported for the frame, a frame that started loading but was not ready, or no message at all.
+
+  Details: TC-4438
+
+- 4370699: An embedded flow opens a popup by itself only when the page reports that its Content Security Policy blocked the OpenKey frame, and then it does so at once.
+  - A frame that stays silent is treated like a slow one, with no popup at 3 seconds. After 15 seconds the card offers "Open in a new window", and the user chooses. A block the page does not report, such as one from a browser extension, waits 15 seconds and needs that click.
+  - Once a flow on an `OpenKey` instance runs in a popup (a fallback, the user's choice, or `mode: 'popup'`), the `'iframe'` flows after it on that instance open a popup directly, inside the app's call. An app session therefore never mixes the frame's and the popup's OpenKey sessions. `setupAccount()` does not switch the instance. A page reload starts embedded.
+
+  Details: TC-4438
+
+- Updated dependencies [7d256a2]
+- Updated dependencies [4389d88]
+  - @openkey/core@0.13.0-beta.5
+
+## 0.13.0-beta.4
+
+### Patch Changes
+
+- 20f3efb: Approval pages end on one code page, where the code box copies itself and counts down, or one done page with a short receipt and nothing to copy.
+
+  Details: TC-3441
+
+- 911925f: Add the `@openkey/sdk/approval-copy` entry point: the texts of the approval pages, the table that maps a server reply to one of them, and `fill()` for the `{placeholders}`.
+
+  Details: TC-3441
+
+- 6800837: The approval copy line for requests that can open all your secrets or all your encrypted data says they start at 1 hour and can be made longer, up to what the app asked for.
+
+  Details: TC-3111
+
+- b7a3937: Approval copy has a line for the 1-hour start on requests that can open all your secrets or all your encrypted data, and a line for the limit in the duration picker.
+
+  Details: TC-3510
+
+- 4f3532d: When an approval can't continue, OpenKey shows one Stop page with the next step, for delegate approvals, prepared sign-in and revoke.
+
+  Details: TC-3441
+
+- 5520118: Approval copy has the heading, the line under it and the decrypt-row note for a one-tap request to use one named secret (`ONE_SECRET`).
+
+  Details: TC-3695
+
+- e952d08: The Google and Apple sign-in window and the revoke review match the other approval pages. The revoke review shows the full permission ID, which can be copied, with Cancel and Revoke buttons.
+
+  Details: TC-3441
+
+- 233c73c: `signMessage()` accepts an optional `presentation` (`SignMessagePresentationV1`: `displayName`, `reason`, `onBehalfOf`, `iconUrl`). The OpenKey window shows it under the verified origin as the app's own, unchecked words; the signed bytes don't include it. The request carries `presentation` only to an OpenKey window whose `openkey:ready` message says `presentation: 1`, and a window without that flag never receives it. `OpenKey.signMessagePresentation` is `1`, a marker that this client sends it. `OpenKey.signMessageShowsApproval` is true when `signMessage()` opens the OpenKey approval screen and false when it goes straight to the person's own wallet.
+
+  Details: TC-3706
+
+- 377d81f: `signOut({ onProgress })` can report when the sign-out dialog is ready and when the owner confirms.
+
+  Details: TC-2792
+
+- 353cfa8: Approval copy for secret keys: `ONE_SECRET.decryptNote` is "Lets it open only this secret.", and `APPROVAL_EXPIRY` has `lengthen` and `lengthFixed`, the length line of a request for a secret's own key.
+
+  Details: TC-3800
+
+- 98a11cf: An approval for access that can open all your secrets or all your encrypted data starts at 1 hour. Under "How long" the owner picks "1 hour" or the length the app asked for, for example "7 days (what the app asked)". When the server limits the length, that option reads "7 days (the longest allowed)". The longer length applies only once the owner picks it, and the length shown is the length signed. A request for 1 hour or less shows no choice. A line under the choice says what the access can open: "This access can open all your encrypted data.", "This access can open all your secrets." or "This access can open a wide range of your data." The choice appears on the sign-in popup, the embedded sign-in and the approval link page. Removing the broad access and adding it back sets the length to 1 hour. `@openkey/capability-review` exports `grantOnceReach` and the `OnceReach` type. `APPROVAL_EXPIRY.onceStart` in `@openkey/sdk` is deprecated.
+
+  Details: TC-4156
+
+- c913aad: The delegate page shows the API's `renewal_refused` words inline (approval-copy stop `renewalRefused`) when a renewal lease on a grant that reaches secrets is refused.
+
+  Details: TC-3821
+
 ## 0.13.0-beta.3
 
 ### Minor Changes
