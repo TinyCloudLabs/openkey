@@ -142,10 +142,13 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await expect(popup.getByTestId('account-setup-requester')).toContainText(`Requested by ${HOST}`);
       await expect(popup.getByTestId('account-setup-account')).toHaveText(`Account: ${address}`);
       await expect(popup.getByText('You set up your account once, for all your apps.')).toBeVisible();
+      const advanced = popup.getByRole('button', { name: 'Advanced options' });
+      await expect(advanced).toHaveAttribute('aria-expanded', 'false');
+      await advanced.click();
+      await expect(advanced).toHaveAttribute('aria-expanded', 'true');
       const extraSetup = popup.getByText('Some apps need extra setup in');
       await expect(extraSetup).toHaveText('Some apps need extra setup in TinyCloud One.');
       await expect(extraSetup.getByRole('link', { name: 'TinyCloud One', exact: true })).toHaveAttribute('href', 'https://tinycloud.one/?finish-setup=registry');
-      await expect(popup.locator('summary')).toHaveText(['More options']);
       await shot(popup, `default-${name}`);
 
       await popup.getByTestId('account-setup-set-up').click();

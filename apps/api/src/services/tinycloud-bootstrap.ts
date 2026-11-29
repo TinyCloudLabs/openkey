@@ -29,6 +29,7 @@ import {
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { PrismaClient } from '@openkey/db';
 import { DEFAULT_TINYCLOUD_BOOTSTRAP_HOST, TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS } from './tinycloud-hosts';
+import { ED25519_DID_KEY, OwnNodeError, canonicalOwnNodeOrigin, type OwnNodeFetch } from './own-node-egress';
 import { tinyCloudBootstrapNodeCallTimeoutMs, tinyCloudBootstrapNodeInvokeTimeoutMs } from './tinycloud-node-timeouts';
 import { kvSpaceRegistryStore, registerMissingBootstrapSpaces } from './tinycloud-space-registry';
 import { hostRequestedSpaceWithinBudget, SWEEP_RETRYABLE_CODES } from './tinycloud-bootstrap-budget';
@@ -52,6 +53,8 @@ const BOOTSTRAP_RUN_DEADLINE_MS = 180 * 1000;
 const BOOTSTRAP_MAX_LOCK_LIFETIME_MS = BOOTSTRAP_RUN_DEADLINE_MS + 30 * 1000;
 /** Carries the current run's signal to nodeFetch without threading it through every call. */
 const bootstrapRunSignal = new AsyncLocalStorage<AbortSignal>();
+/** The owner's own node for this run (TC-4436): nodeFetch reaches it only through its pinned fetch. */
+const bootstrapOwnNode = new AsyncLocalStorage<TinyCloudBootstrapOwnNode>();
 /** Recorded when a run that re-claimed a `complete` row fails. Not in SWEEP_RETRYABLE_CODES: the sweep never re-runs it. */
 export const RECLAIM_FAILED_CODE = 'tinycloud_bootstrap_reclaim_failed';
 const BOOTSTRAP_WAIT_MS = 500;
@@ -103,10 +106,23 @@ export interface EnsureTinyCloudBootstrapInputCore {
   /** Resolved inside the lock, so a sweep claim that loses never unseals the key. */
   privateKey: string | (() => Promise<string>);
   host?: string;
+  /**
+   * A node the owner typed on OpenKey's account setup page and approved (TC-4436). Taken only from a consumed
+   * account-setup row: with it, and only with the `account-setup` authority, `host` may be that node rather than an
+   * allowlisted one.
+   */
+  ownNode?: TinyCloudBootstrapOwnNode;
   /** Spaces this run is for: hosted first inside the lock, then reported together after node confirmation. */
   requestedSpaces?: TinyCloudBootstrapRequestedSpaces;
   /** Set by the background sweep: the lock is taken only if the row still matches what it observed. */
   sweepClaim?: TinyCloudBootstrapSweepClaim;
+}
+
+export interface TinyCloudBootstrapOwnNode {
+  /** The guard's fetch, pinned to the node's vetted address (own-node-egress.ts). */
+  fetch: OwnNodeFetch;
+  /** The node DID the owner approved: the encryption network's audience, never a live `/info` answer. */
+  nodeDid: string;
 }
 
 /** A sweep's claim on one row: the state it observed, and a hook fired only once the lock is won. */
@@ -390,13 +406,23 @@ export async function ensureTinyCloudBootstrap(
   if (!isSupportedTinyCloudChainId(chainId)) return { status: 'skipped' };
   let tinycloudHost: string;
   try {
-    tinycloudHost = input.host ?? trustedTinyCloudBootstrapHost();
-    if (!TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS.has(tinycloudHost)) {
-      // Keep local development support consistent with the host resolver.
-      if (input.host && input.host === trustedTinyCloudBootstrapHost()) {
-        tinycloudHost = input.host;
-      } else {
+    if (input.ownNode) {
+      // The one exception to the allowlist: the owner's approved node, for the account setup page only. The sign-in
+      // bootstrap, the sweep, delegate activation and third-party host signing never pass `ownNode`.
+      const ownPageSetup = input.authority.kind === 'own-page' && input.authority.approval === 'account-setup';
+      if (!ownPageSetup || !input.host || canonicalOwnNodeOrigin(input.host) !== input.host || TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS.has(input.host)) {
         throw new TinyCloudBootstrapError('TinyCloud bootstrap host is not trusted.', 'tinycloud_bootstrap_untrusted_host', false);
+      }
+      tinycloudHost = input.host;
+    } else {
+      tinycloudHost = input.host ?? trustedTinyCloudBootstrapHost();
+      if (!TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS.has(tinycloudHost)) {
+        // Keep local development support consistent with the host resolver.
+        if (input.host && input.host === trustedTinyCloudBootstrapHost()) {
+          tinycloudHost = input.host;
+        } else {
+          throw new TinyCloudBootstrapError('TinyCloud bootstrap host is not trusted.', 'tinycloud_bootstrap_untrusted_host', false);
+        }
       }
     }
   } catch (error) {
@@ -460,7 +486,7 @@ export async function ensureTinyCloudBootstrap(
   input.sweepClaim?.onClaimed();
 
   try {
-    await withBootstrapLockHeartbeat(input.prisma, cacheKey, attemptId, async () => {
+    const work = () => withBootstrapLockHeartbeat(input.prisma, cacheKey, attemptId, async () => {
       const privateKey = await resolvePrivateKey(input.privateKey);
       const runInput: TinyCloudBootstrapRunInput = {
         address: ensureEip55(input.key.address),
@@ -478,6 +504,7 @@ export async function ensureTinyCloudBootstrap(
       await bootstrapProbe(runInput);
       await bootstrapExecutor(runInput);
     });
+    await (input.ownNode ? bootstrapOwnNode.run(input.ownNode, work) : work());
 
     const completed = await input.prisma.tinyCloudBootstrapState.updateMany({
       where: { ...cacheKey, attemptId },
@@ -960,7 +987,12 @@ async function nodeFetchPeerId(host: string, spaceId: string): Promise<string> {
     await discardNodeBody(response);
     throw new Error(`Failed to get peer ID: HTTP ${response.status}`);
   }
-  return readNodeText(response);
+  const peerId = await readNodeText(response);
+  // The owner's own node: the peer id goes into a host delegation the managed key signs, so it must be a key DID.
+  if (bootstrapOwnNode.getStore() && !ED25519_DID_KEY.test(peerId)) {
+    throw new TinyCloudBootstrapError("The node's peer id isn't a key DID.", 'tinycloud_bootstrap_failed');
+  }
+  return peerId;
 }
 
 interface NodeActivation {
@@ -1063,17 +1095,24 @@ async function nodeFetch(url: string, init: RequestInit, timeoutMs: number): Pro
   const runSignal = bootstrapRunSignal.getStore();
   const callSignal = AbortSignal.timeout(timeoutMs);
   const signal = runSignal ? AbortSignal.any([callSignal, runSignal]) : callSignal;
+  const ownNode = bootstrapOwnNode.getStore();
   let response: Response;
   try {
-    // A node never sends a request on to another address: a redirect fails the call and no body is resent.
-    response = await fetch(url, { ...init, redirect: 'error', signal });
+    // A node never sends a request on to another address: a redirect fails the call and no body is resent. The
+    // owner's own node is reached only through the egress guard's pinned fetch.
+    response = await (ownNode?.fetch ?? fetch)(url, { ...init, redirect: 'error', signal });
   } catch (error) {
     if (runSignal?.aborted) throw runSignal.reason;
-    if (callSignal.aborted) {
+    if (callSignal.aborted || (error instanceof OwnNodeError && error.code === 'own_node_timeout')) {
       throw new TinyCloudBootstrapError(
         `TinyCloud node request timed out after ${timeoutMs} ms.`,
         'tinycloud_bootstrap_node_timeout',
       );
+    }
+    if (error instanceof OwnNodeError) {
+      if (error.code === 'own_node_redirect') throw nodeRedirected();
+      if (error.code === 'own_node_response_too_large') throw nodeResponseTooLarge();
+      throw new TinyCloudBootstrapError("TinyCloud node couldn't be reached.", 'tinycloud_bootstrap_failed');
     }
     if (isRedirectRefusal(error)) throw nodeRedirected();
     throw error;
@@ -1235,13 +1274,18 @@ async function ensureEncryptionNetwork(
     throw new Error(`Failed to check encryption network ${networkId}: HTTP ${existing.status}`);
   }
 
-  const info = await nodeFetch(`${host}/info`, {}, tinyCloudBootstrapNodeInvokeTimeoutMs());
-  if (!info.ok) {
-    throw new Error(`Failed to fetch TinyCloud node info: HTTP ${info.status}`);
-  }
-  const { nodeId } = await readNodeJson(info) as { nodeId?: unknown };
-  if (typeof nodeId !== 'string' || nodeId.length === 0) {
-    throw new Error('TinyCloud node /info response did not include nodeId');
+  // On the owner's own node the audience is the DID the owner approved, never a live /info answer (TC-4436).
+  let nodeId = bootstrapOwnNode.getStore()?.nodeDid;
+  if (nodeId === undefined) {
+    const info = await nodeFetch(`${host}/info`, {}, tinyCloudBootstrapNodeInvokeTimeoutMs());
+    if (!info.ok) {
+      throw new Error(`Failed to fetch TinyCloud node info: HTTP ${info.status}`);
+    }
+    const { nodeId: liveNodeId } = await readNodeJson(info) as { nodeId?: unknown };
+    if (typeof liveNodeId !== 'string' || liveNodeId.length === 0) {
+      throw new Error('TinyCloud node /info response did not include nodeId');
+    }
+    nodeId = liveNodeId;
   }
 
   const body = {

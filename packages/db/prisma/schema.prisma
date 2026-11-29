@@ -497,7 +497,8 @@ model AccountSetupRequest {
   chainId       Int
   // The requesting app's origin as OpenKey's page read it from its message channel. Shown to the owner; never trusted.
   requestOrigin String?
-  // Where the account's data lives: 'tinycloud' (TinyCloud hosting). A CHECK keeps it to that value.
+  // Where the account's data lives: 'tinycloud' (TinyCloud hosting) or 'custom' (a node the owner typed on OpenKey's
+  // page, TC-4436). A CHECK keeps it to those values.
   placement     String
   nodeUrl       String
   nodeDid       String
