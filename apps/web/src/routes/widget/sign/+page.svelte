@@ -1321,7 +1321,7 @@
     revokedHolder = null;
     if (!cid || !$session.data || siweRefusal) return;
     let current = true;
-    void lookupRevokedGrantHost(cid).then((host) => {
+    void lookupRevokedGrantHost(() => api.listRenewalLeases(), cid).then((host) => {
       if (current) revokedHolder = host;
     });
     return () => {
