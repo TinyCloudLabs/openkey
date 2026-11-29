@@ -400,6 +400,112 @@ if (process.env.OPENKEY_ACCOUNT_SETUP_OWN_NODE_CHILD !== '1') {
     });
   });
 
+  describe('after an owner set up on their own node, nothing of theirs is set up on TinyCloud hosting', () => {
+    const TINYCLOUD_ONE = 'https://tinycloud.one';
+
+    async function ownNodeOwner(): Promise<Account> {
+      const owner = await account();
+      const passkey = await createSoftPasskey(prisma, owner.userId, true, web);
+      const prepared = await json(await prepareOwnNode(owner, NODE), 200);
+      expect(await json(await post(`/api/account-setup/${prepared.id}/approve`, owner.cookie, {
+        passkeyAssertion: await assertion(passkey, owner, prepared.id),
+      }), 200)).toEqual({ state: 'published' });
+      bootstrapRuns = 0;
+      return owner;
+    }
+
+    /** An owner whose latest approved setup is on TinyCloud hosting, with no setup row yet. */
+    async function tinyCloudOwner(): Promise<Account> {
+      const owner = await account();
+      await prisma.$executeRaw`
+        INSERT INTO "account_setup_request" ("id", "userId", "sessionId", "keyId", "chainId", "placement", "nodeUrl", "nodeDid",
+          "payload", "payloadDigest", "expiresAt", "createdAt", "consumedAt")
+        VALUES (${randomUUID()}, ${owner.userId}, ${owner.sessionId}, ${owner.keyId}, 1, 'tinycloud', ${tinycloudNode}, ${tinycloudDid},
+          '{}', 'x', now(), now(), now())`;
+      return owner;
+    }
+
+    const siwe = async (owner: Account, spaceName: string, abilities: Record<string, unknown>) => {
+      const { prepareSession } = await import('@tinycloud/node-sdk-wasm');
+      const now = Date.now();
+      return prepareSession({
+        address: owner.address, chainId: 1, domain: 'tinycloud.one',
+        issuedAt: new Date(now).toISOString(), expirationTime: new Date(now + 3_600_000).toISOString(),
+        spaceId: `tinycloud:pkh:eip155:1:${owner.address}:${spaceName}`,
+        jwk: { kty: 'OKP', crv: 'Ed25519', x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }, abilities,
+      } as never).siwe as string;
+    };
+    /** The sign-in TinyCloud One prepares for the account bootstrap. */
+    const accountSignIn = (owner: Account) => siwe(owner, 'account', { capabilities: { capabilities: ['tinycloud.capabilities/read'] } });
+    const hostMessage = async (owner: Account, spaceName: string) => (await import('@tinycloud/node-sdk-wasm')).generateHostSIWEMessage({
+      address: owner.address, chainId: 1, domain: 'tinycloud.one', issuedAt: new Date().toISOString(),
+      spaceId: `tinycloud:pkh:eip155:1:${owner.address}:${spaceName}`, peerId: tinycloudDid,
+    });
+    const signAtTinyCloudOne = (owner: Account, message: string) =>
+      post(`/api/keys/${owner.keyId}/sign`, owner.cookie, { message, requestOrigin: TINYCLOUD_ONE });
+    const rowsOnTinyCloud = (owner: Account) =>
+      prisma.tinyCloudBootstrapState.count({ where: { keyId: owner.keyId, tinycloudHost: tinycloudNode } });
+
+    test('a TinyCloud One sign-in is signed and sets up nothing on TinyCloud hosting', async () => {
+      const owner = await ownNodeOwner();
+      const signed = await json(await signAtTinyCloudOne(owner, await accountSignIn(owner)), 200);
+      expect(signed.tinycloudBootstrap).toEqual({ status: 'skipped' });
+      expect(bootstrapRuns).toBe(0);
+      expect(await rowsOnTinyCloud(owner)).toBe(0);
+    });
+
+    test('a TinyCloud One host message for the owner\'s space is refused', async () => {
+      const owner = await ownNodeOwner();
+      const refused = await json(await signAtTinyCloudOne(owner, await hostMessage(owner, 'default')), 403);
+      expect(refused.code).toBe('host_signing_first_party_only');
+      expect(bootstrapRuns).toBe(0);
+    });
+
+    test('an approval asking for spaces on TinyCloud\'s node sets up nothing there', async () => {
+      const owner = await ownNodeOwner();
+      const { ownPageProvisionAuthority } = await import('../services/provision-authority');
+      const outcome = await bootstrap.ensureTinyCloudBootstrap({
+        prisma, userId: owner.userId, key: { id: owner.keyId, address: owner.address, keyType: 'MANAGED' },
+        privateKey: () => { throw new Error('the key is never unsealed'); },
+        chainId: 1, host: tinycloudNode, authority: ownPageProvisionAuthority('approval-request'),
+        requestedSpaces: { spaces: ['default'], alreadyHosted: false, nodeReportedUnhosted: true, report: () => {} },
+      });
+      expect(outcome).toEqual({ status: 'skipped' });
+      expect(bootstrapRuns).toBe(0);
+      expect(await rowsOnTinyCloud(owner)).toBe(0);
+    });
+
+    test('the sweep neither claims nor completes an earlier failed TinyCloud setup', async () => {
+      const owner = await ownNodeOwner();
+      const sweep = await import('../services/tinycloud-bootstrap-sweep');
+      const failed = await prisma.tinyCloudBootstrapState.create({ data: {
+        userId: owner.userId, keyId: owner.keyId, address: owner.address, chainId: 1, tinycloudHost: tinycloudNode,
+        bootstrapVersion: bootstrap.TINYCLOUD_BOOTSTRAP_VERSION, status: 'failed', checkedAt: new Date(Date.now() - 3_600_000),
+        failureCode: 'tinycloud_bootstrap_failed', authority: 'first-party-origin',
+      } });
+      const saved = process.env.TINYCLOUD_BOOTSTRAP_SWEEP;
+      process.env.TINYCLOUD_BOOTSTRAP_SWEEP = 'on';
+      try {
+        const summary = await sweep.sweepTinyCloudBootstrapOnce({ prisma, delaysMs: [0], batch: 100 });
+        expect(summary.healed).toBe(0);
+      } finally {
+        process.env.TINYCLOUD_BOOTSTRAP_SWEEP = saved;
+      }
+      expect(bootstrapRuns).toBe(0);
+      expect(await prisma.tinyCloudBootstrapState.findUniqueOrThrow({ where: { id: failed.id } })).toEqual(failed);
+    });
+
+    test('an owner whose latest setup is on TinyCloud hosting is set up there by the same sign-in, and may host', async () => {
+      const owner = await tinyCloudOwner();
+      const signed = await json(await signAtTinyCloudOne(owner, await accountSignIn(owner)), 200);
+      expect(signed.tinycloudBootstrap).toEqual({ status: 'complete' });
+      expect(bootstrapRuns).toBe(1);
+      expect(await prisma.tinyCloudBootstrapState.findFirstOrThrow({ where: { keyId: owner.keyId, tinycloudHost: tinycloudNode } }))
+        .toMatchObject({ status: 'complete', authority: 'first-party-origin' });
+      await json(await signAtTinyCloudOne(owner, await hostMessage(owner, 'photos')), 200);
+    });
+  });
+
   describe('the database', () => {
     test('the placement CHECK takes custom and nothing else', async () => {
       const owner = await account();

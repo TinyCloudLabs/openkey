@@ -146,6 +146,7 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await expect(advanced).toHaveAttribute('aria-expanded', 'false');
       await advanced.click();
       await expect(advanced).toHaveAttribute('aria-expanded', 'true');
+      await expect(popup.locator('summary')).toHaveCount(0);
       const extraSetup = popup.getByText('Some apps need extra setup in');
       await expect(extraSetup).toHaveText('Some apps need extra setup in TinyCloud One.');
       await expect(extraSetup.getByRole('link', { name: 'TinyCloud One', exact: true })).toHaveAttribute('href', 'https://tinycloud.one/?finish-setup=registry');

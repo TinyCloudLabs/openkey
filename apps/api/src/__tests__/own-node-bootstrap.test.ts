@@ -3,7 +3,8 @@
 // goes through the pin; the encryption network's audience is the DID the owner approved, not the node's live /info;
 // redirects, oversize answers and a peer id that isn't a key DID fail the run. Real owner signatures over real TLS
 // to a loopback node; DNS is a fake and Prisma is in memory.
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { privateKeyToAccount } from 'viem/accounts';
 import { createFakeBootstrapStore, type FakeBootstrapStore } from './fake-bootstrap-state';
 import { FAKE_PEER_ID, startFakeTinyCloudNode, type FakeTinyCloudNode } from './fake-tinycloud-node';
@@ -199,6 +200,21 @@ describe('TC-4436 the allowlist exception is the account setup page\'s alone', (
     expect(await activateSessionWithinTimeout(NODE, { Authorization: 'x' })).toMatchObject({ success: false, hostNotKnown: true });
     expect(server.requests).toEqual([]);
     expect(unpinned).toEqual([]);
+  });
+
+  test('a run that lost its pinned connection reaches nothing: the global fetch never gets the owner\'s node', async () => {
+    const connection = await ownNode();
+    // Every async context store reads as missing, as if a callback ran outside the run's chain.
+    const lost = spyOn(AsyncLocalStorage.prototype, 'getStore').mockReturnValue(undefined);
+    try {
+      const outcome = await setUp({ ownNode: connection, requestedSpaces: { spaces: ['default'], alreadyHosted: false, nodeReportedUnhosted: true, report: () => {} } });
+      expect(outcome).toMatchObject({ status: 'failed', errorCode: 'tinycloud_bootstrap_untrusted_host' });
+    } finally {
+      lost.mockRestore();
+    }
+    expect(unpinned).toEqual([]);
+    expect(server.requests).toEqual([]);
+    expect(upstream.hostPosts).toEqual([]);
   });
 
   test('the sweep never retries a setup on the owner\'s node', async () => {

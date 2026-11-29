@@ -65,7 +65,30 @@ const BOOTSTRAP_DOMAIN = 'cli.tinycloud.xyz';
 const NETWORK_CREATE_ACTION = ENCRYPTION.NETWORK_CREATE;
 const NETWORK_ADMIN_TYPE = 'tinycloud.encryption.network-admin/v1';
 
-export type PrismaLike = Pick<PrismaClient, 'user' | 'tinyCloudBootstrapState'>;
+// `accountSetupRequest` is optional: the bootstrap's own unit stores keep no account setup requests, so no owner in
+// them chose a node of their own. The app's client always has it.
+export type PrismaLike = Pick<PrismaClient, 'user' | 'tinyCloudBootstrapState'> & Partial<Pick<PrismaClient, 'accountSetupRequest'>>;
+
+/**
+ * Did this key's owner choose their own node on OpenKey's account setup page (TC-4436)? True when the key's most
+ * recently approved account setup request has placement 'custom' (ACCOUNT_SETUP_CUSTOM_PLACEMENT in account-setup.ts,
+ * which imports this module). A later approved TinyCloud setup makes it false again. A lookup that fails counts as
+ * true: TinyCloud hosting is skipped rather than set up against the owner's choice. Our own database only.
+ */
+export async function ownerChoseOwnNode(prisma: PrismaLike, keyId: string): Promise<boolean> {
+  const requests = prisma.accountSetupRequest;
+  if (!requests) return false;
+  try {
+    const latest = await requests.findFirst({
+      where: { keyId, consumedAt: { not: null } },
+      orderBy: { consumedAt: 'desc' },
+      select: { placement: true },
+    });
+    return latest?.placement === 'custom';
+  } catch {
+    return true;
+  }
+}
 
 interface BootstrapStateRecord {
   id: string;
@@ -295,6 +318,14 @@ export async function ensureTinyCloudBootstrapForApprovedSign(
     return { status: 'skipped' };
   }
 
+  // Every caller of this hook (the widget sign, the sign approval and the OAuth manage-key sign) gets the same answer
+  // for an owner who chose their own node: nothing set up on TinyCloud hosting, not even in the background (TC-4436).
+  // ensureTinyCloudBootstrap checks it again for the other paths.
+  if (await ownerChoseOwnNode(input.prisma, input.key.id)) {
+    log('info', 'tinycloud_bootstrap_skipped_own_node');
+    return { status: 'skipped' };
+  }
+
   const expirationTime = parsed.expirationTime?.getTime();
   if (expirationTime !== undefined && expirationTime - Date.now() < MIN_USEFUL_SIWE_TTL_MS) {
     return {
@@ -428,6 +459,14 @@ export async function ensureTinyCloudBootstrap(
   } catch (error) {
     const bootstrapErr = error instanceof TinyCloudBootstrapError ? error : null;
     return { status: 'failed', errorCode: bootstrapErr?.code ?? 'tinycloud_bootstrap_untrusted_host', errorMessage: bootstrapErr?.message ?? String(error) };
+  }
+
+  // An owner who chose their own node on OpenKey's account setup page gets nothing on TinyCloud hosting from a sign-in,
+  // an approval or the sweep: no row, no host delegation, no schema, no encryption network (TC-4436). Before the row
+  // is read or claimed, so the sweep never claims one either. The account setup page's own runs pass `ownNode`.
+  if (!input.ownNode && await ownerChoseOwnNode(input.prisma, input.key.id)) {
+    log('info', 'tinycloud_bootstrap_skipped_own_node');
+    return { status: 'skipped' };
   }
 
   const cacheKey = {
@@ -1090,12 +1129,33 @@ async function readNodeJson(response: Response): Promise<unknown> {
   }
 }
 
+/** A host the bootstrap may reach with the global fetch: TinyCloud's own nodes, or the configured bootstrap host. */
+function reachableWithoutPin(url: string): boolean {
+  let origin: string;
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    return false;
+  }
+  if (TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS.has(origin)) return true;
+  try {
+    return origin === trustedTinyCloudBootstrapHost();
+  } catch {
+    return false;
+  }
+}
+
 async function nodeFetch(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
   // The run's signal is ambient (see runUnderSignal), so no call can forget to pass it on.
   const runSignal = bootstrapRunSignal.getStore();
   const callSignal = AbortSignal.timeout(timeoutMs);
   const signal = runSignal ? AbortSignal.any([callSignal, runSignal]) : callSignal;
   const ownNode = bootstrapOwnNode.getStore();
+  // Fail closed: with no pinned connection in scope, only TinyCloud's own hosts are reached. The owner's node through
+  // the global fetch would resolve its name again, unchecked, and take its peer id and DID unvetted.
+  if (!ownNode && !reachableWithoutPin(url)) {
+    throw new TinyCloudBootstrapError('TinyCloud bootstrap host is not trusted.', 'tinycloud_bootstrap_untrusted_host', false);
+  }
   let response: Response;
   try {
     // A node never sends a request on to another address: a redirect fails the call and no body is resent. The
