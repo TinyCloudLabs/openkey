@@ -504,6 +504,7 @@
       <h1 class="break-words text-lg font-semibold text-surface-900">Set up your account on {host}</h1>
       {@render requestedBy()}
       <p class="mt-3 text-sm text-surface-700">{host} will store your data and hold the keys to your secrets.</p>
+      <p class="mt-3 text-sm text-surface-700" data-testid="account-setup-public-record">Setup publishes a public record of where your data lives.</p>
       <p class="mt-3 text-sm font-semibold text-surface-900">You can't move your account off this node here yet.</p>
       {@render confirmControls(true)}
       {@render expander('Advanced details', detailsOpen, 'account-setup-details', () => { detailsOpen = !detailsOpen; })}
@@ -525,6 +526,7 @@
       </div>
     {:else if (phase === 'confirm' || phase === 'approving') && prepared}
       <h1 class="text-lg font-semibold text-surface-900">Confirm setup</h1>
+      <p class="mt-3 text-sm text-surface-700" data-testid="account-setup-public-record">Setup publishes a public record of where your data lives.</p>
       {@render confirmControls(false)}
       <details class="mt-4 text-xs text-surface-500" data-testid="account-setup-details">
         <summary class="cursor-pointer">Advanced details</summary>
