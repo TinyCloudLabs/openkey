@@ -388,3 +388,29 @@ describe('OAuth manage-key signer with a ucan: URI', () => {
     expect(signerCalls).toBe(1);
   });
 });
+
+// The CoordinationOS session signs requester text without signManagedKey. Its URI policy already covers a `ucan:`
+// message today; this holds even if that policy widens (here the policy is stubbed to let the message through).
+describe('CoordinationOS signer with a ucan: URI the policy lets through', () => {
+  test.each([
+    ['text', (message: string) => message],
+    ['0x hex', (message: string) => `0x${Buffer.from(message, 'utf8').toString('hex')}`],
+  ])('is denied and recorded, and signs nothing (%s)', async (_name, encode) => {
+    policyAllows = true;
+    const body = asRevoke(signingBody());
+    const response = await sign({ ...body, message: encode(body.message) });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ approved: false, code: 'wrong_capability' });
+    expect(signerCalls).toBe(0);
+    expect(grants).toHaveLength(0);
+    expect(bootstrapCalls).toHaveLength(0);
+    expect(decisions.map((decision) => [decision.decision, decision.reasonCode])).toEqual([['DENY', 'wrong_capability']]);
+  });
+
+  test('the same message with its own URI is signed once the policy lets it through', async () => {
+    policyAllows = true;
+    const response = await sign(signingBody());
+    expect(response.status).toBe(200);
+    expect(signerCalls).toBe(1);
+  });
+});

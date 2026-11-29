@@ -1329,10 +1329,12 @@ delegateRouter.post('/sign', async (c) => {
       },
     });
     if (!policy.allowed) return auditDenial(policy.code, policy.evidence);
-    // A message that names an app key or key.delete, or asks for more than 7 days on secret keys, is outside
-    // the approved storage records: it is denied and recorded like every other denial.
+    // A message that names an app key or key.delete, asks for more than 7 days on secret keys, or is shaped like a
+    // revoke (a ucan: URI with resources or a missing or far end, as text or 0x hex; this path signs requester text
+    // without signManagedKey) is outside the approved storage records: it is denied and recorded like every other denial.
     if (typeof candidate.message === 'string' &&
-      (appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now()))) {
+      (appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now())
+        || ownerRevocationWindowRefusal(candidate.message))) {
       return auditDenial('wrong_capability', policy.evidence);
     }
     if (!key || !key.sealedBlob || !policy.evidence.nonceDigest) {
