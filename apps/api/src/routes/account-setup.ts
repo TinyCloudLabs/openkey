@@ -3,7 +3,8 @@
 //
 // Every route is for a cookie session from an OpenKey browser origin: a bearer token or another site's Origin is
 // refused before anything is read. A request row belongs to one user and one session, and every route finds it by
-// `{ id, userId, sessionId }`. The record text and the chain are the server's. The node is the server's TinyCloud node
+// `{ id, userId, sessionId }`; once its session ends the row stays (its `sessionId` goes null) but no route finds it
+// again. The record text and the chain are the server's. The node is the server's TinyCloud node
 // unless the owner typed one on this page: `prepare`'s `nodeUrl`, which the page sends only from its own field, never
 // from the app. An owner's node is reached only through the egress guard (services/own-node-egress.ts), and every
 // refusal of one answers the same body (OWN_NODE_REFUSAL), no sooner than OWN_NODE_REFUSAL_MIN_MS.
@@ -194,6 +195,15 @@ accountSetupRouter.post('/prepare', async (c) => {
       orderBy: { createdAt: 'desc' },
     });
     if (live) return live;
+    // Requests outlive their session (the owner's approved placement must, TC-4436), so the key's dead ones go here:
+    // never approved, already replaced or past their window, and not under an approval's lease.
+    await tx.accountSetupRequest.deleteMany({
+      where: {
+        keyId: key.id, consumedAt: null,
+        OR: [{ supersededAt: { not: null } }, { expiresAt: { lte: now } }],
+        AND: [{ OR: [{ approvingAt: null }, { approvingAt: { lt: leaseStart } }] }],
+      },
+    });
     // A row another call is approving keeps its lease; any other open row for the key ends here.
     await tx.accountSetupRequest.updateMany({
       where: {

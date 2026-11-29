@@ -504,6 +504,90 @@ if (process.env.OPENKEY_ACCOUNT_SETUP_OWN_NODE_CHILD !== '1') {
         .toMatchObject({ status: 'complete', authority: 'first-party-origin' });
       await json(await signAtTinyCloudOne(owner, await hostMessage(owner, 'photos')), 200);
     });
+
+    /** A later sign-in to OpenKey on the same account: a new session. */
+    async function signInAgain(owner: Account): Promise<Account> {
+      const sessionId = randomUUID();
+      const token = randomBytes(32).toString('base64url');
+      await prisma.session.create({ data: { id: sessionId, userId: owner.userId, token, expiresAt: new Date(Date.now() + 86_400_000) } });
+      return { ...owner, sessionId, cookie: (await serializeSignedCookie(cookieName, token, secret)).split(';')[0]! };
+    }
+
+    /** The session that approved the own-node setup is gone; the approved request is still there, with no session. */
+    async function expectChoiceOutlived(owner: Account) {
+      expect(await prisma.session.count({ where: { id: owner.sessionId } })).toBe(0);
+      expect(await prisma.accountSetupRequest.findMany({
+        where: { keyId: owner.keyId }, select: { placement: true, sessionId: true, outcome: true },
+      })).toEqual([{ placement: 'custom', sessionId: null, outcome: 'published' }]);
+    }
+
+    /** A TinyCloud One sign-in from `later` is signed and sets up nothing on TinyCloud hosting. */
+    async function expectNothingSetUpFor(later: Account) {
+      const signed = await json(await signAtTinyCloudOne(later, await accountSignIn(later)), 200);
+      expect(signed.tinycloudBootstrap).toEqual({ status: 'skipped' });
+      expect(bootstrapRuns).toBe(0);
+      expect(await rowsOnTinyCloud(later)).toBe(0);
+    }
+
+    test('after the owner signs out, the next sign-in sets up nothing on TinyCloud hosting, and the sweep claims nothing', async () => {
+      const owner = await ownNodeOwner();
+      expect(await json(await post('/api/auth/sign-out', owner.cookie), 200)).toEqual({ success: true });
+      await expectChoiceOutlived(owner);
+      const later = await signInAgain(owner);
+      await expectNothingSetUpFor(later);
+      await json(await signAtTinyCloudOne(later, await hostMessage(later, 'default')), 403);
+
+      const sweep = await import('../services/tinycloud-bootstrap-sweep');
+      const failed = await prisma.tinyCloudBootstrapState.create({ data: {
+        userId: owner.userId, keyId: owner.keyId, address: owner.address, chainId: 1, tinycloudHost: tinycloudNode,
+        bootstrapVersion: bootstrap.TINYCLOUD_BOOTSTRAP_VERSION, status: 'failed', checkedAt: new Date(Date.now() - 3_600_000),
+        failureCode: 'tinycloud_bootstrap_failed', authority: 'first-party-origin',
+      } });
+      const saved = process.env.TINYCLOUD_BOOTSTRAP_SWEEP;
+      process.env.TINYCLOUD_BOOTSTRAP_SWEEP = 'on';
+      try {
+        expect((await sweep.sweepTinyCloudBootstrapOnce({ prisma, delaysMs: [0], batch: 100 })).healed).toBe(0);
+      } finally {
+        process.env.TINYCLOUD_BOOTSTRAP_SWEEP = saved;
+      }
+      expect(bootstrapRuns).toBe(0);
+      expect(await prisma.tinyCloudBootstrapState.findUniqueOrThrow({ where: { id: failed.id } })).toEqual(failed);
+    });
+
+    test('after the owner\'s session expires, the next sign-in sets up nothing on TinyCloud hosting', async () => {
+      const owner = await ownNodeOwner();
+      await prisma.session.update({ where: { id: owner.sessionId }, data: { expiresAt: new Date(Date.now() - 1_000) } });
+      // Reading an expired session deletes it.
+      const read = await app.fetch(new Request(`${api}/api/auth/get-session`, { headers: { origin: web, cookie: owner.cookie } }));
+      expect(read.status).toBe(200);
+      await expectChoiceOutlived(owner);
+      await expectNothingSetUpFor(await signInAgain(owner));
+    });
+
+    test('after another session signs the owner\'s other sessions out, it sets up nothing on TinyCloud hosting', async () => {
+      const owner = await ownNodeOwner();
+      const later = await signInAgain(owner);
+      expect(await json(await post('/api/auth/revoke-other-sessions', later.cookie), 200)).toEqual({ status: true });
+      await expectChoiceOutlived(owner);
+      await expectNothingSetUpFor(later);
+    });
+  });
+
+  describe('requests outlive their session', () => {
+    test('a prepare deletes the key\'s dead requests and keeps its approved one', async () => {
+      const owner = await account();
+      const row = (id: string, at: { consumedAt?: Date; supersededAt?: Date; expiresAt: Date }) => prisma.accountSetupRequest.create({ data: {
+        id, userId: owner.userId, sessionId: null, keyId: owner.keyId, chainId: 1, placement: 'custom', nodeUrl: NODE, nodeDid: OWNER_DID,
+        payload: '{}', payloadDigest: 'x', createdAt: new Date(Date.now() - 60_000), ...at,
+      } });
+      const past = new Date(Date.now() - 1_000);
+      await row('approved', { consumedAt: past, expiresAt: past });
+      await row('expired', { expiresAt: past });
+      await row('replaced', { supersededAt: past, expiresAt: new Date(Date.now() + 60_000) });
+      const prepared = await json(await prepareOwnNode(owner, NODE), 200);
+      const left = await prisma.accountSetupRequest.findMany({ where: { keyId: owner.keyId }, select: { id: true }, orderBy: { id: 'asc' } });
+      expect(left.map(({ id }) => id).sort()).toEqual(['approved', prepared.id].sort());
+    });
   });
 
   describe('the database', () => {

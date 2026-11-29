@@ -72,8 +72,10 @@ export type PrismaLike = Pick<PrismaClient, 'user' | 'tinyCloudBootstrapState'> 
 /**
  * Did this key's owner choose their own node on OpenKey's account setup page (TC-4436)? True when the key's most
  * recently approved account setup request has placement 'custom' (ACCOUNT_SETUP_CUSTOM_PLACEMENT in account-setup.ts,
- * which imports this module). A later approved TinyCloud setup makes it false again. A lookup that fails counts as
- * true: TinyCloud hosting is skipped rather than set up against the owner's choice. Our own database only.
+ * which imports this module). A later approved TinyCloud setup makes it false again. Looked up by key, never by session:
+ * a request outlives the session that approved it (its "sessionId" goes null when the session ends, migration
+ * 20261129_0001). A lookup that fails counts as true: TinyCloud hosting is skipped rather than set up against the
+ * owner's choice. Our own database only.
  */
 export async function ownerChoseOwnNode(prisma: PrismaLike, keyId: string): Promise<boolean> {
   const requests = prisma.accountSetupRequest;
