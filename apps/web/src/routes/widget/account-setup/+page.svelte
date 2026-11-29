@@ -1,10 +1,11 @@
 <script lang="ts">
   // OpenKey's own account setup page. Unframeable (frame-policy.ts): it runs in its own window, opened by the app, by
-  // an OpenKey hand-off (`?via=embed`) or on its own. The owner's tap on Continue asks the API for the record on
-  // TinyCloud hosting; under "Advanced options" the owner may type a node of their own instead (TC-4436). The address
-  // comes only from this page's field, never from the app. The owner confirms the record with a passkey (or an email
-  // code when the account has no passkey that counts), and the API sets up the account and publishes that record.
-  // The app gets only the outcome.
+  // an OpenKey hand-off (`?via=embed`) or on its own. Once it knows the key, the page asks the API for the record on
+  // TinyCloud hosting by itself, with no tap: an account that is set up answers `present` and the window closes with
+  // nothing shown. Any other account sees one screen, whose one button confirms that record with a passkey (or starts
+  // the email code when the account has no passkey that counts); the API then sets up the account and publishes the
+  // record. Under "Advanced options" the owner may type a node of their own instead (TC-4436), which keeps its own
+  // confirm screen. The address comes only from this page's field, never from the app. The app gets only the outcome.
   import { page } from '$app/stores';
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
@@ -13,6 +14,7 @@
   import { confirmWithPasskey, type ApprovalPasskeyOffer } from '$lib/approval-passkey';
   import { isFromWidgetCounterparty, resolveWidgetOrigin } from '$lib/widget-transport';
   import {
+    ACCOUNT_SETUP_COPY,
     accountSetupFailure,
     accountSetupSuccess,
     ACCOUNT_SETUP_RATE_LIMITED_CODE,
@@ -31,7 +33,7 @@
 
   type Phase =
     | 'waiting' | 'ready' | 'preparing' | 'confirm' | 'approving' | 'working'
-    | 'failed' | 'present' | 'done' | 'unavailable';
+    | 'failed' | 'done' | 'unavailable';
 
   const session = authClient.useSession();
   const relayed = $page.url.searchParams.get('via') === 'embed';
@@ -49,6 +51,9 @@
   let bearer = $state<string | null>(null);
   const signedIn = $derived(Boolean($session.data) || (bearer !== null && !$session.isPending));
   let answered = false;
+  // False until the first prepare answers: until then the page shows no setup screen, so an account that is set up
+  // sees nothing before its window closes.
+  let checked = $state(false);
   let phase = $state<Phase>('waiting');
   let key = $state<EthereumKey | null>(null);
   let prepared = $state<Extract<AccountSetupPrepared, { state: 'ready' }> | null>(null);
@@ -61,7 +66,7 @@
   let unavailableKind = $state<'tinycloud-one' | 'passkey'>('tinycloud-one');
   let offer = $state<ApprovalPasskeyOffer | null>(null);
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
-  // "Advanced options": the owner's own node. Starts closed, so the default path stays one tap.
+  // "Advanced options": the owner's own node. Starts closed, so the default path stays one screen.
   let advancedOpen = $state(false);
   let nodeAddress = $state('');
   let nodeError = $state<string | null>(null);
@@ -131,6 +136,7 @@
         return;
       }
       phase = 'ready';
+      void prepareSetup(null);
     }, () => showFailure('OpenKey could not read your keys. Reload this window.', false));
   });
 
@@ -175,6 +181,7 @@
     await prepareSetup(null);
   }
 
+  /** `nodeUrl` null: TinyCloud hosting, which the page prepares by itself once it knows the key. */
   async function prepareSetup(nodeUrl: string | null) {
     if (!key || phase === 'preparing') return;
     chosenNode = nodeUrl;
@@ -184,7 +191,7 @@
     try {
       const result = await api.accountSetup.prepare(key.id, request?.requester ?? null, nodeUrl);
       if (result.state === 'present') {
-        phase = 'present';
+        accountIsSetUp();
         return;
       }
       prepared = result;
@@ -198,13 +205,16 @@
     } catch (error) {
       if (errorCode(error) === 'ACCOUNT_SETUP_UNAVAILABLE') unavailableFrom(error);
       else if (nodeUrl !== null) {
-        // Every refusal of a node reads alike; the field keeps what the owner typed.
+        // Every refusal of a node reads alike; the field keeps what the owner typed. A refused node replaces no
+        // request, so the TinyCloud hosting one the page prepared stays ready on the same screen.
         advancedOpen = true;
         nodeError = errorMessage(error);
-        phase = 'ready';
+        phase = prepared && prepared.placement !== 'custom' ? 'confirm' : 'ready';
       } else showFailure(errorMessage(error), false);
     } finally {
       checkingNode = false;
+      // A window that answered `present` is closing: it keeps showing no screen.
+      if (!answered) checked = true;
     }
   }
 
@@ -221,13 +231,17 @@
     if (address) await prepareSetup(address);
   }
 
-  /** From the own-node confirm screen back to the address, as typed. */
+  /**
+   * From the own-node confirm screen back to the address, as typed. The node's request replaced the TinyCloud hosting
+   * one, so the page prepares that one again for the screen's button.
+   */
   function backToNode() {
     prepared = null;
     offer = null;
     notice = null;
     advancedOpen = true;
     phase = 'ready';
+    void prepareSetup(null);
   }
 
   /**
@@ -254,7 +268,8 @@
     try {
       assertion = await confirmWithPasskey(current);
     } catch {
-      notice = 'The passkey prompt closed. Tap Confirm with your passkey to open it.';
+      const label = prepared.placement === 'custom' ? 'Confirm with your passkey' : ACCOUNT_SETUP_COPY.passkeyButton;
+      notice = `The passkey prompt closed. Tap ${label} to open it.`;
       phase = 'confirm';
       return;
     }
@@ -321,7 +336,7 @@
       return;
     }
     if (state.state === 'present') {
-      phase = 'present';
+      accountIsSetUp();
       return;
     }
     if (state.state === 'working') {
@@ -344,8 +359,16 @@
     }
   }
 
-  function continueSetUp() {
-    if (request) answer(accountSetupSuccess(request, 'present'));
+  /**
+   * The account has a record: the window answers `present` and closes without a screen. Opened on its own, the page
+   * cannot close its tab, so it says the account is set up.
+   */
+  function accountIsSetUp() {
+    if (standalone || !request) {
+      phase = 'done';
+      return;
+    }
+    answer(accountSetupSuccess(request, 'present'));
     window.close();
   }
 
@@ -397,56 +420,83 @@
   </button>
 {/snippet}
 
-<!-- The step-up for a prepared request. `back`: the own-node screen, whose second button returns to the address. -->
-{#snippet confirmControls(back: boolean)}
+<!-- The one screen's controls for the request the page prepared on TinyCloud hosting: the public-record sentence, then
+     the one button. With no passkey that counts, that button mails a code and the code field takes its place. -->
+{#snippet oneScreenControls()}
+  {#if ACCOUNT_SETUP_COPY.publicRecord}
+    <p class="mt-3 text-sm text-surface-700" data-testid="account-setup-public-record">{ACCOUNT_SETUP_COPY.publicRecord}</p>
+  {/if}
   {#if !email}
-    {#if !back}
-      <p class="mt-3 text-sm text-surface-700">Confirm with your passkey to set up your account on TinyCloud hosting.</p>
-    {/if}
     <div class="mt-5 flex flex-col gap-3">
-      <Button onclick={confirmPasskey} disabled={phase === 'approving' || !offer} class="w-full rounded-xl" data-testid="account-setup-confirm">
-        {phase === 'approving' ? 'Confirming…' : 'Confirm with your passkey'}
+      <Button onclick={confirmPasskey} disabled={phase !== 'confirm' || !offer} class="w-full rounded-xl" data-testid="account-setup-set-up">
+        {phase === 'approving' ? 'Confirming…' : ACCOUNT_SETUP_COPY.passkeyButton}
       </Button>
-      {@render secondary(back)}
+      <Button variant="secondary" onclick={cancel} class="w-full rounded-xl">Cancel</Button>
     </div>
   {:else if !codeSent}
-    <p class="mt-3 text-sm text-surface-700">We'll email a code to {email ?? 'your email'} to confirm setup.</p>
+    <p class="mt-3 text-sm text-surface-700">We'll email a code to {email} to confirm setup.</p>
     <div class="mt-5 flex flex-col gap-3">
-      <Button onclick={sendCode} class="w-full rounded-xl" data-testid="account-setup-send-code">Send code</Button>
-      {@render secondary(back)}
+      <Button onclick={sendCode} disabled={phase !== 'confirm'} class="w-full rounded-xl" data-testid="account-setup-send-code">
+        {ACCOUNT_SETUP_COPY.emailButton}
+      </Button>
+      <Button variant="secondary" onclick={cancel} class="w-full rounded-xl">Cancel</Button>
     </div>
   {:else}
     <p class="mt-3 text-sm text-surface-700">We sent a code to {email}.</p>
-    <form class="mt-4 flex flex-col gap-3" onsubmit={(event) => { event.preventDefault(); void confirmCode(); }}>
-      <label class="text-xs font-medium text-surface-600" for="account-setup-code">Code</label>
-      <input
-        id="account-setup-code"
-        class="h-11 rounded-xl border border-surface-200 px-3 text-base tracking-widest"
-        inputmode="numeric"
-        autocomplete="one-time-code"
-        maxlength="6"
-        bind:value={code}
-      />
-      <Button type="submit" disabled={phase === 'approving' || !/^\d{6}$/.test(code.trim())} class="w-full rounded-xl">
-        {phase === 'approving' ? 'Confirming…' : 'Confirm'}
-      </Button>
-      <Button variant="ghost" type="button" onclick={sendCode} class="w-full rounded-xl">Send a new code</Button>
-      {#if back}
-        {@render secondary(back)}
-      {/if}
-    </form>
+    {@render codeForm(ACCOUNT_SETUP_COPY.codeButton, false)}
   {/if}
   {#if notice}
     <p class="mt-3 text-sm text-red-700" role="alert">{notice}</p>
   {/if}
 {/snippet}
 
-{#snippet secondary(back: boolean)}
-  {#if back}
-    <Button variant="secondary" type="button" onclick={backToNode} disabled={phase === 'approving'} class="w-full rounded-xl" data-testid="account-setup-back">Back</Button>
+<!-- The own-node confirm screen's step-up; its second button returns to the address. -->
+{#snippet confirmControls()}
+  {#if !email}
+    <div class="mt-5 flex flex-col gap-3">
+      <Button onclick={confirmPasskey} disabled={phase === 'approving' || !offer} class="w-full rounded-xl" data-testid="account-setup-confirm">
+        {phase === 'approving' ? 'Confirming…' : 'Confirm with your passkey'}
+      </Button>
+      {@render back()}
+    </div>
+  {:else if !codeSent}
+    <p class="mt-3 text-sm text-surface-700">We'll email a code to {email ?? 'your email'} to confirm setup.</p>
+    <div class="mt-5 flex flex-col gap-3">
+      <Button onclick={sendCode} class="w-full rounded-xl" data-testid="account-setup-send-code">Send code</Button>
+      {@render back()}
+    </div>
   {:else}
-    <Button variant="secondary" onclick={cancel} class="w-full rounded-xl">Cancel</Button>
+    <p class="mt-3 text-sm text-surface-700">We sent a code to {email}.</p>
+    {@render codeForm('Confirm', true)}
   {/if}
+  {#if notice}
+    <p class="mt-3 text-sm text-red-700" role="alert">{notice}</p>
+  {/if}
+{/snippet}
+
+{#snippet codeForm(submitLabel: string, withBack: boolean)}
+  <form class="mt-4 flex flex-col gap-3" onsubmit={(event) => { event.preventDefault(); void confirmCode(); }}>
+    <label class="text-xs font-medium text-surface-600" for="account-setup-code">Code</label>
+    <input
+      id="account-setup-code"
+      class="h-11 rounded-xl border border-surface-200 px-3 text-base tracking-widest"
+      inputmode="numeric"
+      autocomplete="one-time-code"
+      maxlength="6"
+      bind:value={code}
+    />
+    <Button type="submit" disabled={phase === 'approving' || !/^\d{6}$/.test(code.trim())} class="w-full rounded-xl">
+      {phase === 'approving' ? 'Confirming…' : submitLabel}
+    </Button>
+    <Button variant="ghost" type="button" onclick={sendCode} class="w-full rounded-xl">Send a new code</Button>
+    {#if withBack}
+      {@render back()}
+    {/if}
+  </form>
+{/snippet}
+
+{#snippet back()}
+  <Button variant="secondary" type="button" onclick={backToNode} disabled={phase === 'approving'} class="w-full rounded-xl" data-testid="account-setup-back">Back</Button>
 {/snippet}
 
 <div class="min-h-screen bg-[#fafafa] flex flex-col items-center justify-center px-4 py-8">
@@ -462,7 +512,9 @@
       </div>
     {:else if phase === 'waiting'}
       <p class="text-sm text-surface-500">Waiting for the app…</p>
-    {:else if phase === 'ready' || phase === 'preparing'}
+    {:else if phase === 'preparing' && !checked}
+      <p class="text-sm text-surface-500">Loading…</p>
+    {:else if (phase === 'ready' || phase === 'preparing' || phase === 'confirm' || phase === 'approving') && prepared?.placement !== 'custom'}
       <h1 class="text-lg font-semibold text-surface-900">Set up your TinyCloud account</h1>
       {@render requestedBy()}
       {#if key}
@@ -473,15 +525,32 @@
       <p class="mt-3 text-sm text-surface-700">
         You set up your account once, for all your apps. Each app asks for your approval before it gets access.
       </p>
-      <div class="mt-5 flex flex-col gap-3">
-        <Button onclick={setUp} disabled={phase === 'preparing'} class="w-full rounded-xl" data-testid="account-setup-set-up">
-          {phase === 'preparing' && !checkingNode ? 'Preparing…' : 'Continue'}
-        </Button>
-        <Button variant="secondary" onclick={cancel} class="w-full rounded-xl">Cancel</Button>
-      </div>
+      {#if prepared}
+        {@render oneScreenControls()}
+      {:else}
+        <!-- No request yet: the page is preparing one (after Back, or Start over). -->
+        <div class="mt-5 flex flex-col gap-3">
+          <Button onclick={setUp} disabled={phase === 'preparing'} class="w-full rounded-xl" data-testid="account-setup-set-up">
+            {phase === 'preparing' && !checkingNode ? 'Preparing…' : 'Continue'}
+          </Button>
+          <Button variant="secondary" onclick={cancel} class="w-full rounded-xl">Cancel</Button>
+        </div>
+      {/if}
       {@render expander('Advanced options', advancedOpen, 'account-setup-advanced', () => { advancedOpen = !advancedOpen; })}
       <div id="account-setup-advanced">
         {#if advancedOpen}
+          {#if prepared}
+            <!-- The request the one button approves. Collapsed with the section, so it costs no tap. -->
+            <section class="mt-2 border-t border-surface-100 pb-2 pt-4" aria-labelledby="account-setup-record-heading" data-testid="account-setup-details">
+              <h2 id="account-setup-record-heading" class="text-sm font-semibold text-surface-900">{ACCOUNT_SETUP_COPY.recordHeading}</h2>
+              <dl class="mt-2 text-xs text-surface-500">
+                <dt class="font-medium text-surface-600">{ACCOUNT_SETUP_COPY.recordNode}</dt>
+                <dd class="break-all font-mono text-surface-900">{prepared.nodeUrl}</dd>
+              </dl>
+              <p class="mt-2 text-xs text-surface-500">{ACCOUNT_SETUP_COPY.recordText}</p>
+              <pre class="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-surface-50 p-2 text-[11px] text-surface-500">{prettyRecord(prepared.record)}</pre>
+            </section>
+          {/if}
           <section class="mt-2 border-t border-surface-100 pt-4" aria-labelledby="account-setup-own-node-heading">
             <h2 id="account-setup-own-node-heading" class="text-sm font-semibold text-surface-900">Use my own node</h2>
             <form class="mt-3 flex flex-col gap-2" novalidate onsubmit={(event) => { event.preventDefault(); void continueWithNode(); }}>
@@ -518,7 +587,7 @@
                 variant="secondary"
                 size="sm"
                 class="mt-1 self-start rounded-xl"
-                disabled={!nodeAddress.trim() || checkingNode}
+                disabled={!nodeAddress.trim() || checkingNode || phase === 'preparing' || phase === 'approving'}
                 data-testid="account-setup-own-node-continue"
               >
                 {#if checkingNode}
@@ -539,8 +608,11 @@
       <h1 class="break-words text-lg font-semibold text-surface-900">Set up your account on {host}</h1>
       {@render requestedBy()}
       <p class="mt-3 text-sm text-surface-700">{host} will store your data and hold the keys to your secrets.</p>
+      {#if ACCOUNT_SETUP_COPY.publicRecord}
+        <p class="mt-3 text-sm text-surface-700" data-testid="account-setup-public-record">{ACCOUNT_SETUP_COPY.publicRecord}</p>
+      {/if}
       <p class="mt-3 text-sm font-semibold text-surface-900">You can't move your account off this node here yet.</p>
-      {@render confirmControls(true)}
+      {@render confirmControls()}
       {@render expander('Advanced details', detailsOpen, 'account-setup-details', () => { detailsOpen = !detailsOpen; })}
       <div id="account-setup-details" data-testid="account-setup-details">
         {#if detailsOpen}
@@ -558,20 +630,11 @@
           <pre class="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-surface-50 p-2 text-[11px] text-surface-500">{prettyRecord(prepared.record)}</pre>
         {/if}
       </div>
-    {:else if (phase === 'confirm' || phase === 'approving') && prepared}
-      <h1 class="text-lg font-semibold text-surface-900">Confirm setup</h1>
-      {@render confirmControls(false)}
-      <details class="mt-4 text-xs text-surface-500" data-testid="account-setup-details">
-        <summary class="cursor-pointer">Advanced details</summary>
-        <p class="mt-2">Node: {prepared.nodeUrl}</p>
-        <p class="mt-1">The location record you approve:</p>
-        <pre class="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-surface-50 p-2 text-[11px]">{prettyRecord(prepared.record)}</pre>
-      </details>
     {:else if phase === 'working'}
       <h1 class="text-lg font-semibold text-surface-900">Setting up your account</h1>
       <ol class="mt-4 space-y-2 text-sm text-surface-700">
         <li>Create your spaces</li>
-        <li>Record where your data lives</li>
+        <li>{ACCOUNT_SETUP_COPY.progressRecord}</li>
       </ol>
     {:else if phase === 'failed' && failure}
       <h1 class="text-lg font-semibold text-surface-900">Setup didn't finish</h1>
@@ -583,11 +646,6 @@
           <Button onclick={() => prepareSetup(chosenNode)} class="w-full rounded-xl" data-testid="account-setup-start-over">Start over</Button>
         {/if}
         <Button variant="secondary" onclick={cancel} class="w-full rounded-xl">Close</Button>
-      </div>
-    {:else if phase === 'present'}
-      <h1 class="text-lg font-semibold text-surface-900">Your TinyCloud account is set up</h1>
-      <div class="mt-5 flex flex-col gap-3">
-        <Button onclick={continueSetUp} class="w-full rounded-xl" data-testid="account-setup-continue">Continue</Button>
       </div>
     {:else if phase === 'done'}
       <h1 class="text-lg font-semibold text-surface-900">Your TinyCloud account is set up</h1>
