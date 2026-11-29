@@ -491,13 +491,17 @@ model NostrSigningDecision {
 model AccountSetupRequest {
   id            String    @id
   userId        String
-  sessionId     String
+  // The session that asked. Null once that session ends (sign-out, expiry, revocation): the request stays, because
+  // the owner's latest approved placement decides where OpenKey may set their account up (TC-4436), but no route
+  // finds it again, since every route looks a request up by its session.
+  sessionId     String?
   keyId         String
   // Always 1: the record's owner subject is on chain 1 whatever chain an app signs in on. A CHECK keeps it so.
   chainId       Int
   // The requesting app's origin as OpenKey's page read it from its message channel. Shown to the owner; never trusted.
   requestOrigin String?
-  // Where the account's data lives: 'tinycloud' (TinyCloud hosting). A CHECK keeps it to that value.
+  // Where the account's data lives: 'tinycloud' (TinyCloud hosting) or 'custom' (a node the owner typed on OpenKey's
+  // page, TC-4436). A CHECK keeps it to those values.
   placement     String
   nodeUrl       String
   nodeDid       String
@@ -519,7 +523,7 @@ model AccountSetupRequest {
   createdAt     DateTime
 
   user    User        @relation(fields: [userId], references: [id], onDelete: Cascade)
-  session Session     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  session Session?    @relation(fields: [sessionId], references: [id], onDelete: SetNull)
   key     EthereumKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
 
   @@index([userId, keyId])

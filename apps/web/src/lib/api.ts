@@ -258,10 +258,12 @@ export const api = {
       return fetchAPI('/api/keys', {}, true, heldSetupBearer());
     },
 
-    async prepare(keyId: string, requestOrigin: string | null): Promise<AccountSetupPrepared> {
+    /** `nodeUrl`: a node the owner typed in the page's own field, never one an app sent. Absent: TinyCloud hosting. */
+    async prepare(keyId: string, requestOrigin: string | null, nodeUrl: string | null = null): Promise<AccountSetupPrepared> {
+      const placement = nodeUrl === null ? { placement: 'tinycloud' } : { placement: 'custom', nodeUrl };
       return fetchAPI('/api/account-setup/prepare', {
         method: 'POST',
-        body: JSON.stringify({ keyId, placement: 'tinycloud', ...(requestOrigin ? { requestOrigin } : {}) }),
+        body: JSON.stringify({ keyId, ...placement, ...(requestOrigin ? { requestOrigin } : {}) }),
       }, true, heldSetupBearer());
     },
 
