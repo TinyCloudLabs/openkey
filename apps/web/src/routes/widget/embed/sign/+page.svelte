@@ -25,6 +25,7 @@
   import Button from '$lib/components/ui/button.svelte';
   import IframeSigningAdapter from '$lib/components/signing/iframe-signing-adapter.svelte';
   import { claimedPresentation, claimedPresentationView } from '$lib/claimed-presentation';
+  import { lookupRevokedGrantHost } from '$lib/revoked-grant-holder';
   import { originAuthority, requesterDisplayName } from '$lib/requester-display';
   import { requestedActionIds, selectionFromPreview } from '$lib/widget-selection';
   import { serverActionId } from '$lib/delegate-review-selection';
@@ -43,11 +44,15 @@
     checkSiweOrigin,
     REGISTRY_RECORD_SIGN_REFUSED,
     registryRecordSignRefusal,
+    OWNER_REVOCATION_REFUSED,
+    ownerRevocationSiweCid,
+    ownerRevocationWindowRefusal,
     isSiweShaped,
     siweExpirationTime,
   } from '@openkey/capability-review';
   import SiweOriginRefusal from '$lib/components/signing/siwe-origin-refusal.svelte';
   import RegistryRecordRefusal from '$lib/components/signing/registry-record-refusal.svelte';
+  import OwnerRevocationRefusal from '$lib/components/signing/owner-revocation-refusal.svelte';
   import ServerReplyRefusal from '$lib/components/signing/server-reply-refusal.svelte';
   import AccountSetupCard from '$lib/components/signing/account-setup-card.svelte';
   import { ACCOUNT_SETUP_COMPLETED, hostSigningRefusal } from '$lib/account-setup';
@@ -1443,9 +1448,33 @@
   const siweRefusal = $derived.by(() => {
     if (!message) return null;
     const registry = registryRecordSignRefusal(message, origin);
-    if (registry) return { registry: true as const, code: REGISTRY_RECORD_SIGN_REFUSED.code, message: registry.message };
+    if (registry) {
+      return { registry: true as const, revocation: false as const, code: REGISTRY_RECORD_SIGN_REFUSED.code, message: registry.message };
+    }
     const check = checkSiweOrigin(message, origin);
-    return check.siwe && !check.ok ? { registry: false as const, code: check.code, message: check.message } : null;
+    if (check.siwe && !check.ok) {
+      return { registry: false as const, revocation: false as const, code: check.code, message: check.message };
+    }
+    // A revoke (a ucan: URI) with no end time, or one more than ten minutes after it was made, is refused the same way.
+    const windowRefusal = ownerRevocationWindowRefusal(message);
+    return windowRefusal
+      ? { registry: false as const, revocation: true as const, code: OWNER_REVOCATION_REFUSED.code, message: windowRefusal.message }
+      : null;
+  });
+  // Which grant a revoke removes, where OpenKey knows it: the host its renewal lease was approved for.
+  const revokedCid = $derived(reviewModel?.protocol === 'siwe-plain' ? ownerRevocationSiweCid(reviewModel.rawMessage) : null);
+  let revokedHolder = $state<string | null>(null);
+  $effect(() => {
+    const cid = revokedCid;
+    revokedHolder = null;
+    if (!cid || !isAuthenticated || siweRefusal) return;
+    let current = true;
+    void lookupRevokedGrantHost(cid).then((host) => {
+      if (current) revokedHolder = host;
+    });
+    return () => {
+      current = false;
+    };
   });
   let refusalReported = false;
   $effect(() => {
@@ -1456,7 +1485,11 @@
       success: false,
       error: {
         code: 'UNKNOWN',
-        message: siweRefusal.registry ? 'REGISTRY_RECORD_SIGN_REFUSED' : `SIWE_ORIGIN_REFUSED: ${siweRefusal.code}`,
+        message: siweRefusal.registry
+          ? 'REGISTRY_RECORD_SIGN_REFUSED'
+          : siweRefusal.revocation
+            ? 'OWNER_REVOCATION_WINDOW_REFUSED'
+            : `SIWE_ORIGIN_REFUSED: ${siweRefusal.code}`,
       },
     });
   });
@@ -1647,6 +1680,8 @@
     {#if siweRefusal}
       {#if siweRefusal.registry}
         <RegistryRecordRefusal variant="embed" onclose={closeRefused} />
+      {:else if siweRefusal.revocation}
+        <OwnerRevocationRefusal variant="embed" onclose={closeRefused} />
       {:else}
         <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
       {/if}
@@ -1758,6 +1793,7 @@
           },
           invalidatePreview: invalidatePreviewForSelectionEdit,
           claimedPresentation: claimedView,
+          revokedHolder,
         }}
       />
     {:else}

@@ -66,6 +66,7 @@
     PROTOCOL_HINT,
     OWNER_REVOCATION_COPY,
     ownerRevocationSiweCid,
+    shortRevokedCid,
     SIWE_WITHOUT_EXPIRY,
     NAMED_SECRET_DECRYPT_ROW,
     oneNamedSecret,
@@ -226,6 +227,8 @@
      * from the request (the CLI link page). A manifest name or origin host the request carries is read from the model.
      */
     signInApp?: string | null;
+    /** The host a revoked grant was approved for, where OpenKey knows it; shown beside the short CID of a revoke. */
+    revokedHolder?: string | null;
     onApprove: () => void;
     onCancel: () => void;
     onRetry?: () => void;
@@ -268,6 +271,7 @@
     claimed = null,
     oneSecret = null,
     signInApp = null,
+    revokedHolder = null,
     unverifiedRequester = null,
     recipientKey = null,
     onApprove,
@@ -410,8 +414,9 @@
   const sensitiveCount = $derived(sensitiveSummaryCount(effectiveStatements));
   const renewalSensitive = $derived(renewalNeedsSensitiveConfirm(selectedWithRenewal));
   const oneSecretShown = $derived(oneSecret !== null && oneNamedSecret(selectedGrants) !== null);
-  // A plain message the node reads as the owner's revocation of one delegation says so, not "sign in".
-  const revokesAccess = $derived(model.protocol === "siwe-plain" && ownerRevocationSiweCid(model.rawMessage) !== null);
+  // A plain message the node reads as the owner's revocation of one delegation says so, not "sign in", and which one.
+  const revokedCid = $derived(model.protocol === "siwe-plain" ? ownerRevocationSiweCid(model.rawMessage) : null);
+  const revokesAccess = $derived(revokedCid !== null);
   const hint = $derived(
     oneSecretShown ? oneSecret!.hint : revokesAccess ? OWNER_REVOCATION_COPY.hint : PROTOCOL_HINT[model.protocol],
   );
@@ -1029,6 +1034,12 @@
       </details>
     {/if}
     <p id="signing-approval-hint" class="hint">{hint}</p>
+    {#if revokedCid !== null}
+      <p class="hint revoked-permission" data-testid="revoked-permission">
+        {OWNER_REVOCATION_COPY.permission}
+        {#if revokedHolder}{revokedHolder} (<span class="short-cid">{shortRevokedCid(revokedCid)}</span>){:else}<span class="short-cid">{shortRevokedCid(revokedCid)}</span>{/if}
+      </p>
+    {/if}
   </header>
 
   <!-- The app's own words about a plain sign request, under the verified origin and marked as unchecked. -->
@@ -1716,6 +1727,13 @@
     line-height: 1.5;
     color: #475569;
     margin: 0;
+  }
+  .revoked-permission {
+    overflow-wrap: anywhere;
+  }
+  /* The short CID breaks as a whole: its ellipsis is not a place to wrap. */
+  .short-cid {
+    white-space: nowrap;
   }
   .app-name,
   .app-id-headline {

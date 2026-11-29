@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createRequire } from 'node:module';
 import { Window } from 'happy-dom';
 import { compile } from 'svelte/compiler';
+import { revokedGrantHost, type RenewalLease } from './renewal-leases';
 import { parseCapabilityReview } from '../../../../packages/capability-review/src/index';
 import type { CapabilityReviewModel } from '../../../../packages/capability-review/src/index';
 import { FIXTURE_META, REAL_RECAP_WITH_PATH } from '../../../../packages/capability-review/test/fixtures/index';
@@ -130,19 +131,20 @@ function reviewOf(message: string): CapabilityReviewModel {
   });
 }
 
-function screen(message: string) {
+function screen(message: string, extra: Record<string, unknown> = {}) {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const model = reviewOf(message);
   const app = mount(Approval, {
     target,
-    props: { model, selection: new Set<string>(), editing: false, onApprove() {}, onCancel() {}, onSelectionChange() {}, onEditingChange() {} },
+    props: { model, selection: new Set<string>(), editing: false, onApprove() {}, onCancel() {}, onSelectionChange() {}, onEditingChange() {}, ...extra },
   });
   flushSync();
-  const text = (selector: string) => target.querySelector(selector)?.textContent?.trim() ?? null;
+  const text = (selector: string) => target.querySelector(selector)?.textContent?.replace(/\s+/g, ' ').trim() ?? null;
   const result = {
     headline: text('#signing-approval-headline'),
     hint: text('#signing-approval-hint'),
+    permission: text('[data-testid="revoked-permission"]'),
     requester: text('.requester-line'),
     exact: target.textContent ?? '',
   };
@@ -160,13 +162,55 @@ describe('the signing screen for a message that revokes a delegation', () => {
     expect(revoke.exact).toContain(`URI: ucan:${CID}`);
   });
 
+  test('says which permission, by a short CID, and names the host where OpenKey knows it', () => {
+    expect(screen(REVOKE).permission).toBe('Permission: bafyreib…7nazxe');
+    expect(screen(REVOKE, { revokedHolder: 'food.example' }).permission).toBe('Permission: food.example (bafyreib…7nazxe)');
+  });
+
+  test('shows a holder as text, not markup', () => {
+    const { permission } = screen(REVOKE, { revokedHolder: '<img src=x onerror=alert(1)>' });
+    expect(permission).toContain('<img src=x onerror=alert(1)>');
+    expect(document.querySelector('img')).toBeNull();
+  });
+
+  test('is the revoke face for any ucan: URI, whatever the CID encoding, statement or end time', () => {
+    const base = REVOKE.split('\n');
+    const withStatement = [...base.slice(0, 3), 'Keep my files safe', ...base.slice(3)].join('\n');
+    for (const message of [withStatement, REVOKE.replace(CID, CID.toUpperCase()), REVOKE.replace(CID, 'zdj7WhuEjrB52m1BisYCtmjH1tQbcDzHj2PMoJm4QqAT5yfSw'), base.slice(0, 9).join('\n')]) {
+      expect(screen(message).headline).toBe('Remove access');
+    }
+  });
+
   test('leaves a plain sign-in message as it was', () => {
     const signIn = screen(SIGN_IN);
     expect(signIn.headline).toBe('Sign in with Ethereum');
     expect(signIn.hint).toBe('You will sign this exact sign-in message.');
+    expect(signIn.permission).toBeNull();
   });
 
   test('leaves a sign-in with capabilities as it was', () => {
-    expect(screen(REAL_RECAP_WITH_PATH).headline).not.toBe('Remove access');
+    const recap = screen(REAL_RECAP_WITH_PATH);
+    expect(recap.headline).not.toBe('Remove access');
+    expect(recap.permission).toBeNull();
+  });
+});
+
+describe('the host a revoked grant was approved for', () => {
+  const lease = (overrides: Partial<RenewalLease>): RenewalLease => ({
+    leaseCid: 'bafylease', originalCid: CID, nodeOrigin: 'https://node.example', approvedAt: '2026-10-01T00:00:00Z',
+    leaseExpiresAt: '2026-12-01T00:00:00Z', grantExpiresAt: null, signer: 'openkey', reason: 'Disconnect Evil',
+    grantSiwe: SIGN_IN.replace('account.tinycloud.xyz wants', 'food.example wants').replace('https://account.tinycloud.xyz', 'https://food.example'),
+    ...overrides,
+  });
+
+  test('is the domain of the grant a lease holds, for the grant or its lease', () => {
+    expect(revokedGrantHost([lease({})], CID)).toBe('food.example');
+    expect(revokedGrantHost([lease({})], 'bafylease')).toBe('food.example');
+  });
+
+  test('is null for a grant OpenKey holds no lease for, and for a grant it cannot read', () => {
+    expect(revokedGrantHost([lease({})], 'bafyother')).toBeNull();
+    expect(revokedGrantHost([], CID)).toBeNull();
+    expect(revokedGrantHost([lease({ grantSiwe: 'not a sign-in message' })], CID)).toBeNull();
   });
 });

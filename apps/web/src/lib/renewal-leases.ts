@@ -1,5 +1,5 @@
 // Renewing permissions in Settings (TC-2946): the account's renewal leases and stopping one.
-import { buildSummaryStatements, parseCapabilityReview } from '@openkey/capability-review';
+import { buildSummaryStatements, parseCapabilityReview, parseSiweFields } from '@openkey/capability-review';
 
 export interface RenewalLease {
   leaseCid: string;
@@ -66,4 +66,15 @@ export function leaseStatements(grantSiwe: string): string[] {
 
 export function nodeHost(origin: string): string {
   try { return new URL(origin).host; } catch { return origin; }
+}
+
+/**
+ * The host the lease for `cid` (the grant or its lease) was approved for, or null. It is the SIWE domain of the signed
+ * grant, which OpenKey bound to the asking site when it was approved, never the requester's own words.
+ */
+export function revokedGrantHost(leases: RenewalLease[], cid: string): string | null {
+  const lease = leases.find((candidate) => candidate.originalCid === cid || candidate.leaseCid === cid);
+  if (!lease) return null;
+  const grant = parseSiweFields(lease.grantSiwe);
+  return grant.ok ? grant.fields.domain : null;
 }

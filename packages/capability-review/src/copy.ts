@@ -352,12 +352,6 @@ export function protocolHeadline(protocol: RequestProtocol, appName: string | nu
   return protocol === "tinycloud-siwe-recap" && appName ? `Sign in to ${appName}` : PROTOCOL_HEADLINE[protocol];
 }
 
-/** The review of a plain message that revokes a delegation (`ownerRevocationSiweCid`): it names the action, not a sign-in. */
-export const OWNER_REVOCATION_COPY = {
-  headline: "Remove access",
-  hint: "You're signing to stop an app using a permission.",
-} as const;
-
 export const PROTOCOL_HINT: Record<RequestProtocol, string> = {
   "legacy-message": "You will sign these exact bytes.",
   "siwe-plain": "You will sign this exact sign-in message.",

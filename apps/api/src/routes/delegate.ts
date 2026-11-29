@@ -25,7 +25,9 @@ import {
   makeSpaceId,
   siweToDelegationHeaders,
 } from '@tinycloud/node-sdk-wasm';
-import { buildOwnerRevocationSiwe, parseSiweFields, siweExpirationTime } from '@openkey/capability-review';
+import {
+  OWNER_REVOCATION_REFUSED, buildOwnerRevocationSiwe, ownerRevocationWindowRefusal, parseSiweFields, siweExpirationTime,
+} from '@openkey/capability-review';
 import {
   canonicalizeServiceName,
   entriesForSelectedActions,
@@ -1440,6 +1442,10 @@ delegateRouter.post('/sign', async (c) => {
   }
   const invalidSignSiwe = invalidSiweMessage(body.message);
   if (invalidSignSiwe) return c.json({ approved: false, code: invalidSignSiwe.code, reason: invalidSignSiwe.error }, 400);
+  // A revoke (a ucan: URI) with no end time, or one more than ten minutes after it was made, is never signed.
+  if (ownerRevocationWindowRefusal(body.message)) {
+    return c.json({ approved: false, code: OWNER_REVOCATION_REFUSED.code, reason: OWNER_REVOCATION_REFUSED.apiMessage }, 403);
+  }
 
   const signAppKeyRefusal = appKeyRefusalForSiwe(body.message);
   if (signAppKeyRefusal) {
