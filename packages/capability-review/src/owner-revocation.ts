@@ -79,9 +79,9 @@ export const OWNER_REVOCATION_REFUSED = {
   code: 'owner_revocation_window_refused',
   title: "This request can't be signed",
   popupBody:
-    "It would remove access, but it is not a plain request: it has no end time, one more than 10 minutes away, or other permissions attached. Nothing was signed. You can close this window.",
+    "It would remove access, but it isn't a plain request: its end time is missing or more than 10 minutes away, or it asks for other permissions too. Nothing was signed. You can close this window.",
   embedBody:
-    "It would remove access, but it is not a plain request: it has no end time, one more than 10 minutes away, or other permissions attached. Nothing was signed. You can go back to the app.",
+    "It would remove access, but it isn't a plain request: its end time is missing or more than 10 minutes away, or it asks for other permissions too. Nothing was signed. You can go back to the app.",
   popupButton: 'Close',
   embedButton: 'Back to the app',
   apiMessage:
@@ -102,9 +102,9 @@ export function ownerRevocationSiweCid(message: string): string | null {
   return parsed.fields.uri.slice(UCAN_SCHEME.length);
 }
 
-/** A CID short enough for one line: its start and its end, so two grants are told apart. */
+/** A CID short enough for one line: its first 8 characters (nearly constant) and its last 12, so two grants are told apart. */
 export function shortRevokedCid(cid: string): string {
-  return cid.length > 20 ? `${cid.slice(0, 8)}…${cid.slice(-6)}` : cid;
+  return cid.length > 20 ? `${cid.slice(0, 8)}…${cid.slice(-12)}` : cid;
 }
 
 function windowRefused(text: string): boolean {
