@@ -8,16 +8,20 @@
 --    cascade, signing out or a session expiring deleted it. The routes look a request up by { id, userId, sessionId },
 --    so a request whose session ended can no longer be approved, finished or read. Postgres cannot change a foreign
 --    key's ON DELETE in place either, so it is dropped and added again.
--- lock_timeout: the CHECK and the foreign key changes take ACCESS EXCLUSIVE on "account_setup_request", and the foreign
--- key changes take SHARE ROW EXCLUSIVE on "session" (sessions are not written while it is held). Waiting behind a long
--- reader would queue every later read and write of those tables behind this migration, so it gives up after five
--- seconds and the deploy fails instead; run it again. The migration runner sends each statement on its own, so the
--- script opens its own transaction: SET LOCAL applies only inside one, and every change commits together or not at
--- all, so a rerun starts from the old schema.
+-- Locks: dropping the foreign key takes ACCESS EXCLUSIVE on "session" as well as on "account_setup_request" (it removes
+-- the foreign key's triggers on "session"), so while this runs no session is read or written: every signed-in request
+-- waits. Both locks are taken first, "session" before "account_setup_request", the order a sign-out takes them in
+-- (the session row, then its requests), so the two cannot deadlock on that order. Every statement after the LOCK only
+-- changes the catalog, so the locks are held for milliseconds.
+-- lock_timeout: waiting behind a long reader would queue every later read and write of both tables behind this
+-- migration, so it gives up after five seconds and the deploy fails instead; run it again (also after a deadlock).
+-- The migration runner sends each statement on its own, so the script opens its own transaction: SET LOCAL applies only
+-- inside one, and every change commits together or not at all, so a rerun starts from the old schema.
 -- NOT VALID, as in 20261125_0002: neither ADD scans the table. Every existing row meets both: every placement is in
 -- the wider list, and every "sessionId" names a live session (the old foreign key held).
 BEGIN;
 SET LOCAL lock_timeout = '5s';
+LOCK TABLE "session", "account_setup_request" IN ACCESS EXCLUSIVE MODE;
 ALTER TABLE "account_setup_request" DROP CONSTRAINT "account_setup_request_placement_check";
 ALTER TABLE "account_setup_request" ADD CONSTRAINT "account_setup_request_placement_check"
   CHECK ("placement" IN ('tinycloud', 'custom')) NOT VALID;

@@ -588,6 +588,23 @@ if (process.env.OPENKEY_ACCOUNT_SETUP_OWN_NODE_CHILD !== '1') {
       const left = await prisma.accountSetupRequest.findMany({ where: { keyId: owner.keyId }, select: { id: true }, orderBy: { id: 'asc' } });
       expect(left.map(({ id }) => id).sort()).toEqual(['approved', prepared.id].sort());
     });
+
+    test('a prepare keeps a request an approval is still holding, even past its window', async () => {
+      const owner = await account();
+      const past = new Date(Date.now() - 1_000);
+      const request = (id: string, approvingAt: Date) => prisma.accountSetupRequest.create({ data: {
+        id, userId: owner.userId, sessionId: owner.sessionId, keyId: owner.keyId, chainId: 1, placement: 'custom', nodeUrl: NODE,
+        nodeDid: OWNER_DID, payload: '{}', payloadDigest: 'x', createdAt: new Date(Date.now() - 300_000), expiresAt: past, approvingAt,
+      } });
+      // An approval leased this request just before its window closed, and has not consumed it yet.
+      const held = await request(randomUUID(), new Date(Date.now() - 5_000));
+      // An approval that leased this one stopped long ago: its lease (two minutes) is over, so it goes.
+      await request(randomUUID(), new Date(Date.now() - 180_000));
+      const prepared = await json(await prepareOwnNode(owner, NODE), 200);
+      const left = await prisma.accountSetupRequest.findMany({ where: { keyId: owner.keyId } });
+      expect(left.map(({ id }) => id).sort()).toEqual([held.id, prepared.id].sort());
+      expect(left.find(({ id }) => id === held.id)).toEqual(held);
+    });
   });
 
   describe('the database', () => {
