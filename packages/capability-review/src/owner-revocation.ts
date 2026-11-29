@@ -1,4 +1,5 @@
 import { getAddress, isAddress } from 'viem';
+import { parseSiweFields } from './siwe-fields.js';
 export type OwnerRevocationRequest = {
   kind: 'owner-revocation';
   ownerDid: string;
@@ -57,4 +58,21 @@ export function buildOwnerRevocationSiwe(request: OwnerRevocationRequest, domain
 export function ownerRevocationResult(siwe: string, signature: string) {
   if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) throw new Error('Invalid owner signature');
   return { siwe, signature };
+}
+
+/**
+ * The delegation CID a plain sign-in message revokes, or null when the message is anything else. The node reads
+ * exactly this shape (no statement, `URI: ucan:<CID>`, an expiry, no other field) as the owner's revocation of that
+ * CID, so every app that asks the owner's wallet for one (the node SDK's `signOwnerRevocation`, the Account app)
+ * sends it. The review names that action instead of calling it a sign-in.
+ */
+export function ownerRevocationSiweCid(message: string): string | null {
+  const parsed = parseSiweFields(message);
+  if (!parsed.ok) return null;
+  const { statement, uri, expirationTime, notBefore, requestId, resources } = parsed.fields;
+  if (statement !== undefined || expirationTime === undefined || notBefore !== undefined || requestId !== undefined || resources !== undefined) {
+    return null;
+  }
+  const cid = uri.startsWith('ucan:') ? uri.slice('ucan:'.length) : '';
+  return cidPattern.test(cid) ? cid : null;
 }

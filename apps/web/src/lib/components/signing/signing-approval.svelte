@@ -64,6 +64,8 @@
     grantHeading,
     protocolHeadline,
     PROTOCOL_HINT,
+    OWNER_REVOCATION_COPY,
+    ownerRevocationSiweCid,
     SIWE_WITHOUT_EXPIRY,
     NAMED_SECRET_DECRYPT_ROW,
     oneNamedSecret,
@@ -408,7 +410,11 @@
   const sensitiveCount = $derived(sensitiveSummaryCount(effectiveStatements));
   const renewalSensitive = $derived(renewalNeedsSensitiveConfirm(selectedWithRenewal));
   const oneSecretShown = $derived(oneSecret !== null && oneNamedSecret(selectedGrants) !== null);
-  const hint = $derived(oneSecretShown ? oneSecret!.hint : PROTOCOL_HINT[model.protocol]);
+  // A plain message the node reads as the owner's revocation of one delegation says so, not "sign in".
+  const revokesAccess = $derived(model.protocol === "siwe-plain" && ownerRevocationSiweCid(model.rawMessage) !== null);
+  const hint = $derived(
+    oneSecretShown ? oneSecret!.hint : revokesAccess ? OWNER_REVOCATION_COPY.hint : PROTOCOL_HINT[model.protocol],
+  );
 
   // A signed request that can open all secrets or all encrypted data starts as a whole at one hour or less.
   const onceGrants = $derived(shortenOnlyExpiry ? model.permissions : selectedGrants);
@@ -547,7 +553,13 @@
     model.requester.manifestNameProvenance === "verified" ? appDisplayName(model.requester.manifestName) : null,
   );
   const headingApp = $derived(hostsSpace ? null : (verifiedAppName ?? originHost ?? signInApp));
-  const headline = $derived(oneSecretShown ? oneSecret!.headline : protocolHeadline(model.protocol, headingApp));
+  const headline = $derived(
+    oneSecretShown
+      ? oneSecret!.headline
+      : revokesAccess
+        ? OWNER_REVOCATION_COPY.headline
+        : protocolHeadline(model.protocol, headingApp),
+  );
   // The id on a matched manifest comes from that manifest; an id the app sent beside a matched manifest that names
   // none is the app's own word, which the manifest neither confirms nor contradicts.
   const manifestMatched = $derived(model.metadataTrust.status === "origin-bound" || model.metadataTrust.status === "verified");
