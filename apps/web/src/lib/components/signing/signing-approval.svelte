@@ -1183,7 +1183,6 @@
         {renewal}
         {renewalPending}
         sensitive={renewalSensitive}
-        {requestedBy}
         chooser={false}
         permissionCount={effectiveStatements.length}
       />

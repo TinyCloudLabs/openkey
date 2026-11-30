@@ -410,8 +410,6 @@
   // A renewed grant repeats this window. Use the device suggestion while the owner leaves the window at its default.
   const deviceRenewalDefaultMs = $derived(renewalLeaseMs !== null && !expiryChosen ? deviceRenewalSuggestedMs : null);
   const reviewedExpiryParam = $derived(deviceRenewalDefaultMs === null ? expiryParam : `${deviceRenewalDefaultMs / 1000}s`);
-  // TC-3821: the owner confirmed "Renew sensitive access?" for the ticked lease; cleared when the box is unticked.
-  let renewalConfirmed = $state(false);
   // Spec D12: standing access starts ticked; D7: never in the Once tier (secrets or decrypt); D11: no purpose is a task.
   // Ticking it re-prepares, so the preview the owner approves is the one that carries the lease.
   $effect(() => {
@@ -425,20 +423,19 @@
   function renewalChoiceBody(forceFinite = false) {
     if (deviceRenewalMaxLeaseMs === null && renewalMaxLeaseMs === null) return null;
     if (forceFinite || renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000), ...(renewalConfirmed ? { sensitiveConfirmed: true } : {}) };
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
   }
   const RENEWAL_NOT_SET_UP = "Renewal wasn't set up, so nothing was approved. Try again.";
   // While an external wallet signs the lease: how long renewal lasts, shown in the prompt.
   let renewalSigningMs = $state<number | null>(null);
-  // A changed lease (and, from the sensitive-access step, the window) is a new preview: prepare once with both.
-  async function changeRenewal(leaseMs: number | null, windowMs?: number | null, sensitiveConfirmed?: true) {
+  // A changed lease (and, for sensitive grants, the 7-day window) is a new preview: prepare once with both.
+  async function changeRenewal(leaseMs: number | null, windowMs?: number | null) {
     if (!selectedKey || !jwk) {
       error = 'Missing key or JWK parameter.';
       return;
     }
-    const previous = { lease: renewalLeaseMs, confirmed: renewalConfirmed, choice: expiryChoiceMs, chosen: expiryChosen, param: expiryParam, requested: requestedExpiryParam };
+    const previous = { lease: renewalLeaseMs, choice: expiryChoiceMs, chosen: expiryChosen, param: expiryParam, requested: requestedExpiryParam };
     renewalLeaseMs = leaseMs;
-    renewalConfirmed = leaseMs !== null && (sensitiveConfirmed === true || renewalConfirmed);
     if (windowMs !== undefined) {
       requestedExpiryParam ??= expiryParam;
       expiryChoiceMs = windowMs;
@@ -452,12 +449,11 @@
       applyPreparedDelegation(data);
     } catch (e: any) {
       renewalLeaseMs = previous.lease;
-      renewalConfirmed = previous.confirmed;
       expiryChoiceMs = previous.choice;
       expiryChosen = previous.chosen;
       expiryParam = previous.param;
       requestedExpiryParam = previous.requested;
-      error = delegateErrorMessage(e, () => changeRenewal(leaseMs, windowMs, sensitiveConfirmed), true);
+      error = delegateErrorMessage(e, () => changeRenewal(leaseMs, windowMs), true);
     } finally {
       updatingPermissions = false;
     }
@@ -952,7 +948,6 @@
         renewalPurpose = 'standing';
         renewalDefaulted = false;
         renewalLeaseMs = null;
-        renewalConfirmed = false;
       }
       const data = await prepareDelegation(key);
       applyPreparedDelegation(data);
@@ -1364,7 +1359,6 @@
       const data = await prepareDelegation(selectedKey, nextKeys, forceFinite);
       if (forceFinite) {
         renewalLeaseMs = null;
-        renewalConfirmed = false;
       }
       applyPreparedDelegation(data);
       editingPermissions = true;
@@ -2284,7 +2278,7 @@
                     leaseMs: renewalLeaseMs,
                     maxLeaseMs: renewalMaxLeaseMs,
                     ...(deviceTransactionId ? { deviceSignIn: true } : {}),
-                    onChange: (ms: number | null, windowMs?: number | null, sensitiveConfirmed?: true) => { void changeRenewal(ms, windowMs, sensitiveConfirmed); },
+                    onChange: (ms: number | null, windowMs?: number | null) => { void changeRenewal(ms, windowMs); },
                   },
                 } : {}),
               }}

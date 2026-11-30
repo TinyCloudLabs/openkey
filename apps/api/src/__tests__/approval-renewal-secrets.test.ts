@@ -108,9 +108,11 @@ const SECRET_DECRYPT = { [`${network}/secrets/`]: ['tinycloud.encryption/decrypt
 const NETWORK_DECRYPT = { [network]: ['tinycloud.encryption/decrypt'] };
 
 describe('the /a/ preview', () => {
-  test('refuses a bare leased choice on secrets/ or network decrypt, and a confirmed one over 7 days', () => {
+  test('allows a leased choice on secrets/ or network decrypt up to 7 days without extra confirmation, and refuses over 7 days', () => {
     for (const abilities of [SECRET_DECRYPT, NETWORK_DECRYPT]) {
-      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, DAY), LEASED)).toThrow('needs your confirmation');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, DAY), LEASED)).not.toThrow();
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY), LEASED)).not.toThrow();
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY), LEASED)).toThrow('at most 7 days');
       expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY), CONFIRMED)).toThrow('at most 7 days');
       expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY), CONFIRMED)).not.toThrow();
       expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY), { choice: 'finite' })).not.toThrow();
@@ -121,26 +123,24 @@ describe('the /a/ preview', () => {
 
 describe('saving an /a/ approval on a grant that reaches secrets', () => {
   for (const [name, abilities] of [['secrets/', SECRET_DECRYPT], ['network decrypt', NETWORK_DECRYPT]] as const) {
-    test(`${name}: a lease without the owner confirm is refused; nothing is saved and the node is not asked`, async () => {
+    test(`${name}: a leased choice within 7 days succeeds without extra confirmation`, async () => {
       const request = await admitted();
-      await expect(route.saveApprovalDelegation(request, 'owner', await grant(abilities, DAY), { renewal: LEASED, host: NODE, sessionId: null }))
-        .rejects.toMatchObject({ code: 'renewal_refused', status: 400 });
-      const record = (await store().findById(ID))!;
-      expect(record.renewal ?? null).toBeNull();
-      expect(nodeCalls).toEqual([]);
+      const answer = await route.saveApprovalDelegation(request, 'owner', await grant(abilities, 7 * DAY), { renewal: LEASED, host: NODE, sessionId: null });
+      expect(answer).toMatchObject({ renewalSignature: { leaseLifetimeSeconds: 90 * DAY } });
+      expect((await store().findById(ID))!.renewal!.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
     });
   }
 
-  test('owner-confirmed with a 7-day window: the lease message is built for the chosen length', async () => {
+  test('legacy sensitiveConfirmed with a 7-day window: the lease message is built for the chosen length', async () => {
     const request = await admitted();
     const answer = await route.saveApprovalDelegation(request, 'owner', await grant(SECRET_DECRYPT, 7 * DAY), { renewal: CONFIRMED, host: NODE, sessionId: null });
     expect(answer).toMatchObject({ renewalSignature: { leaseLifetimeSeconds: 90 * DAY } });
     expect((await store().findById(ID))!.renewal!.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
   });
 
-  test('owner-confirmed with a window over 7 days is refused', async () => {
+  test('a window over 7 days is refused', async () => {
     const request = await admitted();
-    await expect(route.saveApprovalDelegation(request, 'owner', await grant(NETWORK_DECRYPT, 7 * DAY + 1), { renewal: CONFIRMED, host: NODE, sessionId: null }))
+    await expect(route.saveApprovalDelegation(request, 'owner', await grant(NETWORK_DECRYPT, 7 * DAY + 1), { renewal: LEASED, host: NODE, sessionId: null }))
       .rejects.toMatchObject({ code: 'renewal_refused', status: 400 });
     expect(nodeCalls).toEqual([]);
   });
