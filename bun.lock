@@ -136,7 +136,7 @@
     },
     "packages/sdk": {
       "name": "@openkey/sdk",
-      "version": "0.12.2",
+      "version": "0.13.0-beta.0",
       "dependencies": {
         "@openkey/core": "workspace:*",
       },
