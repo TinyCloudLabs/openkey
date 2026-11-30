@@ -3,6 +3,7 @@
 // sends back as `passkeyAssertion`.
 import {
   startAuthentication,
+  WebAuthnError,
   type AuthenticationResponseJSON,
   type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
@@ -54,6 +55,45 @@ export class PasskeyPromptError extends Error {
   }
 }
 
+const APPROVAL_PASSKEY_ERROR_NAMES = new Set([
+  'AbortError', 'ConstraintError', 'DataError', 'Error', 'InvalidCharacterError', 'InvalidStateError',
+  'NotAllowedError', 'NotReadableError', 'NotSupportedError', 'OperationError', 'SecurityError', 'TypeError', 'UnknownError',
+]);
+
+const APPROVAL_PASSKEY_ERROR_CODES = new Set([
+  'ERROR_AUTHENTICATOR_GENERAL_ERROR', 'ERROR_CEREMONY_ABORTED', 'ERROR_INVALID_DOMAIN',
+  'ERROR_INVALID_RP_ID', 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY',
+]);
+
+type PasskeyPermissionsPolicy = { allowsFeature(feature: string): boolean };
+
+function approvalPasskeyContext() {
+  const page = typeof document === 'undefined' ? undefined : document as Document & {
+    permissionsPolicy?: PasskeyPermissionsPolicy;
+    featurePolicy?: PasskeyPermissionsPolicy;
+  };
+  const policy = page?.permissionsPolicy ?? page?.featurePolicy;
+  return {
+    embedded: typeof window === 'undefined' ? null : window.top !== window,
+    secureContext: globalThis.isSecureContext ?? null,
+    userActivation: globalThis.navigator?.userActivation?.isActive ?? null,
+    focused: page?.hasFocus() ?? null,
+    credentialsGetAllowed: policy?.allowsFeature('publickey-credentials-get') ?? null,
+  };
+}
+
+function reportApprovalPasskeyFailure(error: unknown, context: ReturnType<typeof approvalPasskeyContext>) {
+  const wrapped = error instanceof WebAuthnError ? error : null;
+  const cause = wrapped?.cause ?? error;
+  const name = cause instanceof DOMException || cause instanceof Error ? cause.name : null;
+  // Error text and request data can contain private values. Log only recognized error codes and browser state.
+  console.warn('[OpenKey] Approval passkey failed', {
+    errorName: name && APPROVAL_PASSKEY_ERROR_NAMES.has(name) ? name : 'Unknown',
+    webAuthnCode: wrapped && APPROVAL_PASSKEY_ERROR_CODES.has(wrapped.code) ? wrapped.code : null,
+    ...context,
+  });
+}
+
 /**
  * The `passkeyAssertion` an approval sends: undefined when the setting doesn't ask, else the answer to the offer.
  * Call it straight from the Approve tap, before any other await, so the browser still sees the gesture.
@@ -63,9 +103,11 @@ export async function answerApprovalPasskey(
   need: ApprovalPasskeyNeed | null | undefined,
 ): Promise<ApprovalPasskeyAssertion | undefined> {
   if (!need?.required) return undefined;
+  const context = approvalPasskeyContext();
   try {
     return await confirmWithPasskey(need);
   } catch (error) {
+    reportApprovalPasskeyFailure(error, context);
     throw new PasskeyPromptError(error);
   }
 }
