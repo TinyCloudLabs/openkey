@@ -151,16 +151,11 @@ test('the lease is changed under the fold, as a new preview', async ({ page }) =
   await expect.poll(() => lastPrepare(calls)).toMatchObject({ renewal: { choice: 'leased', leaseLifetimeSeconds: 365 * DAY } });
 });
 
-test('ongoing access to decrypt starts unticked, and ticking asks first', async ({ page }) => {
+test('ongoing access to decrypt starts unticked, and ticking turns renewal on directly', async ({ page }) => {
   await open(page, { purpose: 'standing', sensitive: true });
   await expect(box(page)).not.toBeChecked();
-  // The box stays unticked until the owner confirms, so this is a click, not `check()`.
-  await box(page).click();
-  await expect(page.getByRole('alertdialog', { name: 'Renew sensitive access?' })).toBeVisible();
-  await page.getByRole('button', { name: "Don't renew" }).click();
-  await expect(box(page)).not.toBeChecked();
-  await box(page).click();
-  await page.getByRole('button', { name: 'Turn on renewal' }).click();
+  await box(page).check();
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
   await expect(box(page)).toBeChecked();
 });
 

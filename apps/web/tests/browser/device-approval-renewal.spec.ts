@@ -140,15 +140,14 @@ for (const failure of renewalFailures) {
   });
 }
 
-test('starts sensitive grants unticked and binds explicit confirmation with the shorter signed window', async ({ page }) => {
+test('starts sensitive grants unticked and enables renewal directly with the shorter signed window', async ({ page }) => {
   const device = await openDevice(page, { sensitive: true });
   await expect(renewalBox(page)).not.toBeChecked();
   expect(device.choices.at(-1)).toEqual({ choice: 'finite' });
-  await renewalBox(page).click();
-  await expect(page.getByRole('alertdialog', { name: 'Renew sensitive access?' })).toContainText('Each renewal lasts up to 7 days.');
-  await page.getByRole('button', { name: 'Turn on renewal' }).click();
+  await renewalBox(page).check();
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
   await expect(renewalBox(page)).toBeChecked();
-  expect(device.choices.at(-1)).toEqual({ choice: 'leased', leaseLifetimeSeconds: 30 * 86_400, sensitiveConfirmed: true });
+  expect(device.choices.at(-1)).toEqual({ choice: 'leased', leaseLifetimeSeconds: 30 * 86_400 });
   expect(device.grantWindows.at(-1)).toBe('3600s');
 });
 

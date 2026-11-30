@@ -256,39 +256,18 @@ describe('the renewal box', () => {
   });
 });
 
-describe('renewing secrets or decrypt asks first (spec D7)', () => {
-  test('ticking shows the warning and leaves the box unticked', () => {
+describe('renewing secrets or decrypt turns on directly with the 7-day window', () => {
+  test('ticking reports the lease and the 7-day window immediately without a confirmation dialog', () => {
     const { target, calls, cleanup } = render({ sensitive: true, leaseMs: null });
     toggle(target);
-    expect(calls.lease).toEqual([]);
-    expect(text(target.querySelector('.renewal-confirm-heading'))).toBe('Renew sensitive access?');
-    // The warning names who keeps the access and for how long; its sentences are not pinned (TC-2946).
-    const warning = text(target.querySelector('#renewal-confirm-body'));
-    expect(warning).toContain('courier.tinycloud.xyz');
-    expect(warning).toContain('90 days');
-    expect(box(target)).toBeNull();
-    cleanup();
-  });
-
-  test("Don't renew goes back to the unticked box and reports nothing", () => {
-    const { target, calls, cleanup } = render({ sensitive: true, leaseMs: null });
-    toggle(target);
-    click(buttonNamed(target, "Don't renew"));
-    expect(box(target)!.checked).toBe(false);
-    expect(calls).toEqual({ lease: [], expiry: [], windowWithLease: [] });
-    cleanup();
-  });
-
-  test('Turn on renewal reports the lease and the 7-day window (spec D6 rule 3)', () => {
-    const { target, calls, cleanup } = render({ sensitive: true, leaseMs: null });
-    toggle(target);
-    click(buttonNamed(target, 'Turn on renewal'));
+    expect(target.querySelector('.renewal-confirm')).toBeNull();
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
     // One change carries both, so the preview is prepared once with the lease and the 7-day window.
     expect(calls).toEqual({ lease: [90 * D], expiry: [], windowWithLease: [7 * D] });
     cleanup();
   });
 
-  test('ordinary data turns renewal on without the warning', () => {
+  test('ordinary data turns renewal on without changing the window', () => {
     const { target, calls, cleanup } = render({ leaseMs: null });
     toggle(target);
     expect(target.querySelector('.renewal-confirm')).toBeNull();
