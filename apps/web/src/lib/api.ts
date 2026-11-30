@@ -448,14 +448,14 @@ export const api = {
   },
 
   async updateTinyCloudManageKeyApp(
-    clientId: string, enabled: boolean, policyEpoch: number, confirmation: string,
+    clientId: string, enabled: boolean, policyEpoch: number,
     passkeyAssertion?: ApprovalPasskeyAssertion,
   ): Promise<{
     clientId: string; enabled: boolean; status: string; policyEpoch: number;
   }> {
     return fetchAPI(`/api/account/tinycloud-apps/${encodeURIComponent(clientId)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ enabled, expectedEpoch: policyEpoch, confirmation, passkeyAssertion }),
+      body: JSON.stringify({ enabled, expectedEpoch: policyEpoch, passkeyAssertion }),
     }, true);
   },
 
@@ -469,18 +469,18 @@ export const api = {
 
   async disconnectTinyCloudApp(clientId: string): Promise<{ clientId: string; disconnected: boolean }> {
     return fetchAPI(`/api/account/tinycloud-apps/${encodeURIComponent(clientId)}`, {
-      method: 'DELETE', body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      method: 'DELETE',
     }, true);
   },
 
   async disconnectMcpApp(consentId: string): Promise<{ consentId: string; disconnected: boolean }> {
     return fetchAPI(`/api/account/tinycloud-apps/mcp/${encodeURIComponent(consentId)}`, {
-      method: 'DELETE', body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      method: 'DELETE',
     }, true);
   },
   async disconnectIdentityApp(consentId: string): Promise<{ consentId: string; disconnected: boolean }> {
     return fetchAPI(`/api/account/tinycloud-apps/identity/${encodeURIComponent(consentId)}`, {
-      method: 'DELETE', body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      method: 'DELETE',
     }, true);
   },
 
