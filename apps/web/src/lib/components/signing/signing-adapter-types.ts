@@ -147,6 +147,8 @@ export interface WidgetSigningTransport {
 
   /** True while the passkey offer Approve needs is still being fetched: Approve waits, as it does for a preview. */
   passkeyPending?: boolean;
+  /** True when the current offer requires a browser passkey prompt. */
+  passkeyRequired?: boolean;
 
   /** Sign the ready sealed preview, or the original bytes on the legacy path. */
   approveAndSign: () => void | Promise<void>;

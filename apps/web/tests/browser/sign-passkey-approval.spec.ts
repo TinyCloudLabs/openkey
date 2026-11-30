@@ -1,7 +1,7 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { HOST, ORIGIN } from './e2e-port';
-import { makeRecapResource, siweWithResources } from '../../../../packages/capability-review/test/fixtures/index';
+import { FIXTURE_META, makeRecapResource, siweWithResources } from '../../../../packages/capability-review/test/fixtures/index';
 import { TERMS_ACCEPTED } from './terms-fixtures';
 
 // TC-3442: Approve on a message signature answers the API's passkey offer when the account's setting asks for it, and
@@ -43,8 +43,13 @@ async function virtualAuthenticator(page: Page) {
 }
 
 /** Mocks the API for one signing request; `required` decides every offer, `refuseFirst` refuses the first approval. */
-async function mockApi(page: Page, opts: { required: boolean; refuseFirst: boolean }) {
+async function mockApi(page: Page, opts: {
+  required: boolean;
+  refuseFirst: boolean;
+  elevated?: { message: string; releasePreview: Promise<void> };
+}) {
   const calls = { offers: [] as Body[], signs: [] as Body[], previews: 0 };
+  const signedMessage = opts.elevated?.message ?? recapSiwe;
   const offerFor = (n: number) => (opts.required ? offer(`token-${n}`) : { required: false });
   await page.context().addInitScript(() => sessionStorage.setItem('openkey_session_token', 'test-session'));
   await page.context().route('**/api/**', async (route) => {
@@ -61,11 +66,12 @@ async function mockApi(page: Page, opts: { required: boolean; refuseFirst: boole
     }
     if (path === '/api/delegate/authorize-sign-preview') {
       const n = ++calls.previews;
-      const body = request.postDataJSON() as { selectedActionIds: string[] };
+      const body = request.postDataJSON() as { selectedActionIds: string[]; elevatedDecision?: unknown };
+      if (body.elevatedDecision && opts.elevated) await opts.elevated.releasePreview;
       return json(route, {
         authorizationContextToken: 'context', previewApprovalToken: `preview-${n}`,
         previewApprovalExpiresAt: new Date(Date.now() + 60_000).toISOString(),
-        signedMessage: recapSiwe, selectedActionKeys: body.selectedActionIds, passkey: offerFor(n),
+        signedMessage, selectedActionKeys: body.selectedActionIds, passkey: offerFor(n),
         permissions: body.selectedActionIds.map((id) => {
           const [service, space, path, ability] = id.split('\0');
           return { service, space, path, actions: [ability] };
@@ -75,7 +81,7 @@ async function mockApi(page: Page, opts: { required: boolean; refuseFirst: boole
     if (path === '/api/delegate/authorize-sign' || path === '/api/keys/selected-key/sign') {
       calls.signs.push(request.postDataJSON());
       if (opts.refuseFirst && calls.signs.length === 1) return json(route, refusal, 403);
-      return json(route, { signature: `0x${'11'.repeat(65)}`, address, signedMessage: recapSiwe, selectedActionKeys: [], permissions: [] });
+      return json(route, { signature: `0x${'11'.repeat(65)}`, address, signedMessage, selectedActionKeys: [], permissions: [] });
     }
     return json(route, {});
   });
@@ -209,6 +215,66 @@ test('a browser passkey failure records a safe diagnostic before sending an appr
   expect(warning.text()).not.toContain('private test challenge');
   await expect(h.view.getByText("Your passkey didn't confirm this. Try again.", { exact: true })).toBeVisible();
   expect(calls.signs).toHaveLength(0);
+});
+
+test('elevated approval waits for a fresh tap when its preview outlasts user activation', async ({ page }) => {
+  const owner = `did:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}`;
+  const message = siweWithResources([makeRecapResource({
+    [`urn:tinycloud:encryption:${owner}:default`]: { 'tinycloud.encryption/decrypt': [{}] },
+  })], { domain: HOST, uri: ORIGIN });
+  const preview = Promise.withResolvers<void>();
+  const calls = await mockApi(page, {
+    required: true,
+    refuseFirst: false,
+    elevated: { message, releasePreview: preview.promise },
+  });
+  // The host and iframe share an origin in this harness. Enforce the gesture requirement of a cross-origin embed.
+  await page.context().addInitScript(() => {
+    const getCredential = navigator.credentials.get.bind(navigator.credentials);
+    Object.defineProperty(navigator.credentials, 'get', {
+      value: (options?: CredentialRequestOptions) => {
+        if (!navigator.userActivation.isActive) {
+          document.documentElement.dataset.approvalWithoutGesture = 'true';
+          return Promise.reject(new DOMException('User activation required', 'NotAllowedError'));
+        }
+        return getCredential(options);
+      },
+    });
+  });
+  const h = await openSigning(page, 'iframe', message);
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await h.ready();
+    await h.approve.click();
+    await h.view.getByRole('button', { name: 'Allow this permission' }).click();
+    await h.view.getByRole('button', { name: 'Continue', exact: true }).click();
+    await expect.poll(() => calls.previews).toBeGreaterThan(1);
+    // Playwright evaluations refresh user activation. Read the browser state without creating a gesture.
+    await expect.poll(async () => (await cdp.send('Runtime.evaluate', {
+      expression: 'document.querySelector("#sign").contentWindow.navigator.userActivation.isActive',
+      userGesture: false,
+    })).result.value, { timeout: 10000 }).toBe(false);
+    preview.resolve();
+
+    await expect.poll(async () => (await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const doc = document.querySelector('#sign').contentDocument;
+        return {
+          focused: doc.activeElement?.matches('button.approve') === true,
+          premature: doc.documentElement.dataset.approvalWithoutGesture === 'true',
+        };
+      })()`,
+      returnByValue: true,
+      userGesture: false,
+    })).result.value, { timeout: 8000 }).toEqual({ focused: true, premature: false });
+    expect(calls.signs).toHaveLength(0);
+
+    await h.approve.click();
+    await expect.poll(() => calls.signs.length).toBe(1);
+    expect(calls.signs[0]!.passkeyAssertion).toMatchObject({ challengeToken: `token-${calls.previews}` });
+  } finally {
+    preview.resolve();
+  }
 });
 
 test.describe('dashboard key page', () => {
