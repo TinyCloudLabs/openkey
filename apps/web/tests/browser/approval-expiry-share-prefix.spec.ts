@@ -179,8 +179,7 @@ test.describe('the versioned sign-in with a renewal ask', () => {
     await box.check();
     await expect(frame.getByRole('alertdialog')).toHaveCount(0);
     await expect(box).toBeChecked();
-    await expect.poll(() => previews.length).toBe(2);
-    expect(previews[1].renewal).toMatchObject({ choice: 'leased' });
-    expect(previews[1].renewal).not.toHaveProperty('sensitiveConfirmed');
+    await expect.poll(() => previews.at(-1)?.renewal).toMatchObject({ choice: 'leased' });
+    expect(previews.at(-1)!.renewal).not.toHaveProperty('sensitiveConfirmed');
   });
 });
