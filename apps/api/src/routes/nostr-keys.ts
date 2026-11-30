@@ -161,7 +161,7 @@ nostrKeysRouter.get('/', async (c) => {
 });
 
 type GrantRequest = { clientOrigin: string; kinds: number[]; relayUrl: string | null; ttlSeconds: number };
-type GrantBody = { clientOrigin?: string; kinds?: number[]; relayUrl?: string; ttlSeconds?: number; passkeyAssertion?: unknown; passkeyUnsupported?: boolean };
+type GrantBody = { clientOrigin?: string; kinds?: number[]; relayUrl?: string; ttlSeconds?: number; passkeyAssertion?: unknown };
 
 function parseGrantRequest(body: GrantBody): { ok: true; grant: GrantRequest } | { ok: false; error: string } {
   const clientOrigin = parseClientOrigin(body.clientOrigin);
@@ -231,7 +231,7 @@ nostrKeysRouter.post('/:keyId/grants', async (c) => {
   // TC-3442: the account's passkey setting, before the grant exists.
   const passkeyRefusal = await checkApprovalPasskey(
     prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, grantPasskeyBinding(key.id, parsed.grant), 'sensitive',
-    body.passkeyAssertion, undefined, undefined, { passkeyUnsupported: body.passkeyUnsupported === true },
+    body.passkeyAssertion,
   );
   if (passkeyRefusal) return c.json(passkeyRefusal, 403);
 

@@ -533,8 +533,6 @@ keysRouter.post('/:keyId/sign-typed-data', async (c) => {
     message: any;
     /** TC-3442: `{ challengeToken, response }` for the challenge from `/sign-typed-data/passkey`. */
     passkeyAssertion?: unknown;
-    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
-    passkeyUnsupported?: boolean;
     /** Verified origin of the requesting site, as for `/sign`. */
     requestOrigin?: string;
   }>();
@@ -560,7 +558,7 @@ keysRouter.post('/:keyId/sign-typed-data', async (c) => {
   // TC-3442: the account's passkey setting, before the key is unsealed.
   const passkeyRefusal = await checkApprovalPasskey(
     prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, signTypedDataPasskeyBinding(keyId, checked.typedData),
-    TYPED_DATA_SENSITIVITY, body.passkeyAssertion, undefined, undefined, { passkeyUnsupported: body.passkeyUnsupported === true },
+    TYPED_DATA_SENSITIVITY, body.passkeyAssertion,
   );
   if (passkeyRefusal) return c.json(passkeyRefusal, 403);
 
