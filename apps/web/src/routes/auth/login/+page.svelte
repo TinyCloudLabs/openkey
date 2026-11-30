@@ -44,6 +44,8 @@
     ceremonyAfterAutofill,
     enrolmentDecision,
     isNoPasskeyError,
+    isPasskeyEnrolmentDismissed,
+    markPasskeyEnrolmentDismissed,
     startPasskeyAutofill,
     supersedePasskeyAutofill,
   } from '$lib/passkey-sign-in';
@@ -93,6 +95,8 @@
   let passkeyFallback = $state(false);
   // The email step was reached from that fallback, so the passkey offer follows the email-code sign-in.
   let afterNoPasskey = false;
+  // User id of the account that signed in by email code, used to remember passkey-offer dismissal on this device.
+  let signedInUserId: string | null = null;
   // A passkey sign-in completed; the autofill request must not start again while the page leaves.
   let passkeySignedIn = $state(false);
   // Bumped when a modal passkey attempt ends without signing in, so the autofill request starts again.
@@ -175,6 +179,7 @@
     termsCheckFailed = false;
     afterTerms = null;
     termsSettled = false;
+    signedInUserId = null;
     otp = '';
     error = '';
     step = 'email';
@@ -398,6 +403,14 @@
     oauthRedirectUrl = holdOAuthRedirect(context.data) ?? oauthRedirectUrl;
   }
 
+  function responseUserId(data: unknown): string | null {
+    if (!data || typeof data !== 'object' || !('user' in data)) return null;
+    const user = (data as { user?: unknown }).user;
+    if (!user || typeof user !== 'object' || !('id' in user)) return null;
+    const id = (user as { id?: unknown }).id;
+    return typeof id === 'string' && id.trim() ? id.trim() : null;
+  }
+
   async function verifyOTP() {
     // One verification at a time, however it was triggered (sixth digit, Enter, Continue).
     if (native && (verifying || loading || otp.length !== 6)) return;
@@ -430,6 +443,7 @@
         }
         return;
       }
+      signedInUserId = responseUserId(result.data);
       await continueAfterEmailSignIn();
     } catch (e: any) {
       error = e.message || 'Invalid code';
@@ -454,6 +468,7 @@
         step = 'email';
         return;
       }
+      signedInUserId = responseUserId(result.data);
       await continueAfterEmailSignIn();
     } catch (e: any) {
       error = e.message || 'Could not create your account';
@@ -509,7 +524,18 @@
     // Clients without WebAuthn skip the prompt entirely.
     // Native mode skips it unless the sheet reached the email step because the passkey step found
     // no passkey: that path always offers one, whatever other passkeys the account has.
-    const enrolment = enrolmentDecision({ passkeysSupported, native: Boolean(native), afterNoPasskey });
+    // Once dismissed for an account on this device, subsequent sign-ins go straight through.
+    const baseEnrolment = enrolmentDecision({ passkeysSupported, native: Boolean(native), afterNoPasskey });
+    if (baseEnrolment !== 'skip' && !signedInUserId) {
+      const session = await authClient.getSession().catch(() => null);
+      signedInUserId = session?.data?.user?.id ?? session?.data?.session?.userId ?? null;
+    }
+    const enrolment = enrolmentDecision({
+      passkeysSupported,
+      native: Boolean(native),
+      afterNoPasskey,
+      dismissedOnDevice: isPasskeyEnrolmentDismissed(signedInUserId),
+    });
     if (enrolment === 'offer') {
       step = 'passkey';
       return;
@@ -525,6 +551,11 @@
       }
     }
     handlePostSignIn();
+  }
+
+  function skipPasskeyEnrolment() {
+    markPasskeyEnrolmentDismissed(signedInUserId);
+    void handlePostSignIn();
   }
 
   // One passkey per interaction: a passkey sign-in opened from a native request names it, so Approve for that
@@ -658,6 +689,7 @@
     otp = '';
     error = '';
     signupToken = null;
+    signedInUserId = null;
     if (native) email = '';
   }
 
@@ -835,7 +867,7 @@
         </button>
       </div>
       <div class="nb-center">
-        <button type="button" class="nb-link" onclick={handlePostSignIn} disabled={loading}>Skip for now</button>
+        <button type="button" class="nb-link" onclick={skipPasskeyEnrolment} disabled={loading}>Skip for now</button>
       </div>
     {:else if step === 'social'}
       <p class="nb-lede" role="status">
@@ -1074,7 +1106,7 @@
           <Button onclick={registerPasskey} disabled={loading} class="w-full">
             {loading ? 'Creating passkey…' : 'Create a passkey'}
           </Button>
-          <Button variant="ghost" onclick={handlePostSignIn} disabled={loading} class="w-full">
+          <Button variant="ghost" onclick={skipPasskeyEnrolment} disabled={loading} class="w-full">
             Skip for now
           </Button>
         </div>
