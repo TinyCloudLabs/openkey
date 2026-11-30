@@ -88,7 +88,7 @@ describe('the owner choice carries the sensitive-access confirm', () => {
   });
 });
 
-describe('a lease the app asked for, on a grant that reaches secrets, without the owner confirm', () => {
+describe('a lease on a grant that reaches secrets succeeds without sensitiveConfirmed when within 7 days', () => {
   for (const [name, abilities] of [
     ['decrypt on one secret', SECRET_DECRYPT],
     ['decrypt on a secrets scope prefix', SCOPE_DECRYPT],
@@ -96,13 +96,17 @@ describe('a lease the app asked for, on a grant that reaches secrets, without th
     ['decrypt on the whole network', NETWORK_DECRYPT],
     ['every ability on the whole network', NETWORK_ALL],
   ] as const) {
-    test(`${name}: refused before the node is asked`, async () => {
+    test(`${name}: accepted within 7 days and refused past 7 days`, async () => {
       for (const confirmed of [undefined, false]) {
-        const result = await lease(grant(abilities, DAY), confirmed);
-        expect(result.error).toBeInstanceOf(RenewalLeaseError);
-        expect(result.error).toMatchObject({ code: 'renewal_refused', status: 400 });
-        expect(result.error!.message).toContain('needs your confirmation');
-        expect(result.asked).toEqual([]);
+        const ok = await lease(grant(abilities, DAY), confirmed);
+        expect(ok.error).toBeNull();
+        expect(ok.stage!.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
+
+        const over = await lease(grant(abilities, 7 * DAY + 1), confirmed);
+        expect(over.error).toBeInstanceOf(RenewalLeaseError);
+        expect(over.error).toMatchObject({ code: 'renewal_refused', status: 400 });
+        expect(over.error!.message).toContain('at most 7 days');
+        expect(over.asked).toEqual([]);
       }
     });
   }

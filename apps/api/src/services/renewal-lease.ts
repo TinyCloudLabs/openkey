@@ -74,8 +74,7 @@ export function renewalUnavailableMessage(subject: RenewalSubject, stage: 'befor
 }
 
 /**
- * `sensitiveConfirmed`: the owner ticked the box and then confirmed "Renew sensitive access?" (spec D7). A lease on a
- * grant that reaches secrets is refused without it (TC-3821).
+ * `sensitiveConfirmed`: optional legacy field accepted for compatibility with in-flight web clients.
  */
 export type RenewalChoice = { choice: 'finite' } | { choice: 'leased'; leaseLifetimeSeconds: number; sensitiveConfirmed?: true };
 
@@ -149,12 +148,12 @@ export function leaseReachesSecrets(siwe: string): boolean {
 }
 
 /**
- * The owner's confirmation and seven-day grant window apply to grants that reach secrets and the one-hour approval tier.
+ * The seven-day grant window applies to grants that reach secrets and the one-hour approval tier.
  * The node renews a grant for exactly that window each time: its expiry less its not-before, else its issued-at
  * (tinycloud-node `renewal::period_seconds`). The total lease length stays the owner's choice within what the requester
  * signed.
  */
-export function assertLeaseableGrant(siwe: string, sensitiveConfirmed: boolean): void {
+export function assertLeaseableGrant(siwe: string, _sensitiveConfirmed?: boolean): void {
   const reachesSecrets = leaseReachesSecrets(siwe);
   const parsed = parseSiweFields(siwe);
   if (!parsed.ok) throw unreadableGrant();
@@ -174,9 +173,6 @@ export function assertLeaseableGrant(siwe: string, sensitiveConfirmed: boolean):
       },
     });
     if (!permissions.some(grantIsBroadOnce)) return;
-  }
-  if (!sensitiveConfirmed) {
-    throw new RenewalLeaseError('renewal_refused', 'Renewing access to your secrets or encrypted data needs your confirmation. Confirm "Renew sensitive access?" to keep renewal, or untick renewal and approve without it.', 400);
   }
   const end = Date.parse(fields.expirationTime ?? '');
   const anchor = Date.parse(fields.notBefore ?? fields.issuedAt);

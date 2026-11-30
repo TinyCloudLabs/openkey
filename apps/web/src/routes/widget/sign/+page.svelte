@@ -28,7 +28,7 @@
   import { serverActionId } from '$lib/delegate-review-selection';
   import { expiryAt, renewalWindowExpiryAt } from '$lib/approval-expiry';
   import { MAX_LEASE_MS, defaultLeaseMs } from '$lib/approval-expiry';
-  import { isOnceTier, renewalStartsTicked } from '$lib/renewal-default';
+  import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
   import { PREVIEW_EXPIRED_MESSAGE, signingPreviewDeadline, type SigningPreview } from '$lib/signing-preview';
   import {
     parseCapabilityReview,
@@ -140,14 +140,12 @@
   let renewalLeaseMs = $state<number | null>(null);
   // The app asked for renewal and the prepare answer has not arrived: the face holds its access line until it does.
   let renewalAnswerPending = $state(false);
-  // TC-3821: the owner confirmed "Renew sensitive access?" for the ticked lease; cleared when the box is unticked.
-  let renewalConfirmed = $state(false);
   let renewalDefaulted = false;
   // The owner's choice as the preview seals it; null when the box is not offered.
   function renewalChoiceBody() {
     if (renewalMaxLeaseMs === null) return null;
     if (renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000), ...(renewalConfirmed ? { sensitiveConfirmed: true } : {}) };
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
   }
   // Adopt the prepare answer's offer. The first offer sets the default tick (spec D11/D12, never the Once tier).
   function adoptRenewalOffer(offer: unknown) {
@@ -167,11 +165,10 @@
     renewalDefaulted = true;
     if (reviewModel && renewalStartsTicked(renewalAsk?.purpose, reviewModel.permissions)) renewalLeaseMs = defaultLeaseMs(maxLeaseMs);
   }
-  // A changed lease (and, from the sensitive-access step, the window) is a new preview carrying both.
-  function changeRenewal(leaseMs: number | null, windowMs?: number | null, sensitiveConfirmed?: true) {
+  // A changed lease (and, for sensitive grants, the 7-day window) is a new preview carrying both.
+  function changeRenewal(leaseMs: number | null, windowMs?: number | null) {
     renewalTurnedOff = leaseMs === null;
     renewalLeaseMs = leaseMs;
-    renewalConfirmed = leaseMs !== null && (sensitiveConfirmed === true || renewalConfirmed);
     if (windowMs !== undefined) expiryChoiceMs = windowMs;
     invalidatePreviewForSelectionEdit();
   }
@@ -361,7 +358,6 @@
     renewalTurnedOff = false;
     renewalMaxLeaseMs = null;
     renewalLeaseMs = null;
-    renewalConfirmed = false;
     renewalDefaulted = false;
     renewalAnswerPending = renewalAsk !== null;
     // Capture the caller-supplied presentation envelope. It has already
@@ -1028,10 +1024,11 @@
       if (!isCurrent()) return;
       // Resolve the renewal offer before narrowing the selection for this preview.
       const selectedIds = requestedActionIds(reviewModel, reviewSelection, renewalLeaseMs !== null);
-      // TC-3821: a confirmed sensitive renewal counts the window from the message's own start, as the node renews it.
+      // Sensitive renewals count the 7-day window from the message's own start, as the node renews it.
+      const sensitiveRenewal = reviewModel !== null && renewalNeedsSensitiveConfirm(reviewModel.permissions);
       const requestedExpiry = expiryChoiceMs === null
         ? null
-        : renewalConfirmed && renewalLeaseMs !== null ? renewalWindowExpiryAt(expiryChoiceMs, message) : expiryAt(expiryChoiceMs);
+        : sensitiveRenewal && renewalLeaseMs !== null ? renewalWindowExpiryAt(expiryChoiceMs, message) : expiryAt(expiryChoiceMs);
       const previewStarted = performance.now();
       const previewRes = await fetch(
         `${(import.meta.env.VITE_API_URL || '')}/api/delegate/authorize-sign-preview`,
