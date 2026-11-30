@@ -30,7 +30,7 @@ import { prepareDelegationSession, actionKey } from './delegate-session';
 import { approvalPasskeyOfferInFlow, approvalRequestDigest, checkApprovalPasskeyInFlow, clearFlowPasskey, messageApprovalSensitivity, type ApprovalBinding, type ApprovalPasskeyMethod } from '../services/approval-passkey';
 
 import { log, logError, logSignInLeaseSigned } from '../log';
-import { assertLeaseableGrant, leaseReachesSecrets, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled } from '../services/renewal-lease';
+import { assertLeaseableGrant, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled } from '../services/renewal-lease';
 import { signInRenewalFailure } from '../services/signin-renewal';
 import { nativeRenewalHostAllowed, NATIVE_LEASED_WINDOW_SECONDS, recordNativeRenewal, type NativeRenewalAsk } from '../services/native-delegation/standing-renewal';
 export class NativeConsentError extends Error {
@@ -246,7 +246,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       const base = prepareSiwe(row, requested, key, ceiling, nonce, ttlSeconds, preparedAt);
       const permissions = selectedPermissions(requested, body.actionKeys, base.spaceId);
       const prepared = prepareSiwe(row, permissions, key, ceiling, nonce, ttlSeconds, preparedAt);
-      const renewalSensitiveConfirmationRequired = renewalAvailable && leaseReachesSecrets(prepared.prepared.siwe);
+      const renewalSensitiveConfirmationRequired = false;
       if (renewalChoice?.choice === 'leased') assertLeaseableGrant(prepared.prepared.siwe, renewalChoice.sensitiveConfirmed === true);
       const existing = await tx.tinyCloudBootstrapState.findFirst({ where: { keyId: key.id, chainId: 1, tinycloudHost: ceiling.tinycloudHost, status: 'complete' } });
       if (reviewer && (!existing || prepared.spaceId !== reviewer.binding.spaceId || ceiling.tinycloudHost !== reviewer.binding.nodeHost)) fail(403, 'reviewer_host_required');

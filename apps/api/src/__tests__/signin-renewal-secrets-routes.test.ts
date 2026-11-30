@@ -151,16 +151,20 @@ const NETWORK_DECRYPT = { [network]: ['tinycloud.encryption/decrypt'] };
 
 describe('an app-asked lease on a grant that reaches secrets', () => {
   for (const [name, abilities] of [['a secrets/ key', SECRET_DECRYPT], ['the whole network', NETWORK_DECRYPT]] as const) {
-    test(`decrypt on ${name}: a bare leased choice is refused at the preview; nothing is signed or asked`, async () => {
+    test(`decrypt on ${name}: a bare leased choice is accepted within the 7-day window and refused past 7 days`, async () => {
       const asked = await prepare(abilities);
-      for (const window of [undefined, 7 * DAY]) {
-        const shown = await preview(asked, LEASED, window);
-        expect(shown).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
-        expect(shown.body).not.toHaveProperty('previewApprovalToken');
-      }
-      expect(signManagedMessage).not.toHaveBeenCalled();
-      expect(reserveRenewalLease).not.toHaveBeenCalled();
-      expect(nodeCalls).toEqual([]);
+      const overCap = await preview(asked, LEASED);
+      expect(overCap).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
+      expect(overCap.body).not.toHaveProperty('previewApprovalToken');
+
+      const shown = await preview(asked, LEASED, 7 * DAY);
+      expect(shown.status).toBe(200);
+      expect(shown.body.renewal).toEqual(LEASED);
+      const signed = await sign(asked, shown.body);
+      expect(signed.status).toBe(200);
+      const message = new SiweMessage(signed.body.signedMessage);
+      expect(Date.parse(message.expirationTime!) - Date.parse(message.issuedAt!)).toBe(7 * DAY * 1000);
+      expect(signed.body.renewal.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
     });
   }
 
@@ -175,8 +179,8 @@ describe('an app-asked lease on a grant that reaches secrets', () => {
   });
 });
 
-describe('the owner confirmed renewing sensitive access', () => {
-  test('a 7-day window is sealed with the confirm and signed with an owner lease of the chosen length', async () => {
+describe('legacy sensitiveConfirmed remains accepted for in-flight clients', () => {
+  test('a 7-day window with sensitiveConfirmed is sealed and signed with an owner lease of the chosen length', async () => {
     const asked = await prepare(SECRET_DECRYPT);
     const shown = await preview(asked, CONFIRMED, 7 * DAY);
     expect(shown.status).toBe(200);
@@ -192,8 +196,10 @@ describe('the owner confirmed renewing sensitive access', () => {
 
   test("a window over 7 days is refused, the app's own 30 days included", async () => {
     const asked = await prepare(NETWORK_DECRYPT);
-    for (const window of [undefined, 7 * DAY + 1, 8 * DAY]) {
-      expect(await preview(asked, CONFIRMED, window)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
+    for (const choice of [LEASED, CONFIRMED]) {
+      for (const window of [undefined, 7 * DAY + 1, 8 * DAY]) {
+        expect(await preview(asked, choice, window)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
+      }
     }
     expect(signManagedMessage).not.toHaveBeenCalled();
   });
