@@ -25,6 +25,7 @@
     approvalPasskeyGate,
     isPasskeyApprovalRefusal,
     passkeyApprovalCopy,
+    resolveApprovalPasskey,
     type ApprovalPasskeyAssertion,
     type ApprovalPasskeyNeed,
     type PasskeyOfferFetch,
@@ -40,7 +41,7 @@
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { termsGate } from '$lib/terms-gate';
   import { SIGN_IN_AGAIN_TO_AGREE, isTermsRequired } from '$lib/terms';
-  import { passkeysSupportedFromParams } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import Button from '$lib/components/ui/button.svelte';
 
   type NostrErrorCode = 'USER_CANCELLED' | 'TIMEOUT' | 'INTERACTION_REQUIRED' | 'UNAUTHORIZED' | 'UNKNOWN';
@@ -58,7 +59,7 @@
     ? parseCanonicalOrigin(new URL(window.location.href).searchParams.get('origin'))
     : null;
   const passkeysSupported = typeof window === 'undefined'
-    || passkeysSupportedFromParams(new URL(window.location.href).searchParams);
+    || passkeysSupportedInRuntime(new URL(window.location.href).searchParams);
 
   // A stored token is a credential, not yet a signed-in account: the Terms check reads it first (and drops it if it
   // no longer signs anyone in).
@@ -99,6 +100,7 @@
   let passkeyOffer = $state<{ input: string; need: ApprovalPasskeyNeed } | null>(null);
   let passkeyOfferFetch = $state<PasskeyOfferFetch>('idle');
   const grantInput = $derived.by(() => {
+    if (!passkeysSupported) return null;
     const grant = pendingGrant();
     return grant ? JSON.stringify(grant) : null;
   });
@@ -233,6 +235,11 @@
   // Approve sends nothing until the offer for the current grant has landed; a failed fetch shows `offerFailure` and the
   // next tap fetches again.
   function loadGrantPasskey() {
+    if (!passkeysSupported) {
+      passkeyOffer = null;
+      passkeyOfferFetch = 'idle';
+      return;
+    }
     const grant = pendingGrant();
     const request = ++passkeyOfferRequest;
     passkeyOffer = null;
@@ -262,9 +269,14 @@
     if (gate.action === 'retry') loadGrantPasskey();
     if (gate.action !== 'send') return false;
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
+    let passkeyUnsupported: true | undefined;
     try {
       // First, before any other await: the passkey prompt needs the tap's user gesture.
-      passkeyAssertion = await answerApprovalPasskey(gate.need);
+      // Intentional behavior: skip the passkey prompt in runtimes that do not support passkeys.
+      ({ passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(gate.need, {
+        passkeysSupported,
+        answer: answerApprovalPasskey,
+      }));
     } catch (e) {
       approvalError = (e as Error).message;
       return false;
@@ -274,7 +286,7 @@
     step = 'working';
     if (!grant) return true;
     try {
-      await api.nostr.createGrant(grant.keyId, grant.input, passkeyAssertion);
+      await api.nostr.createGrant(grant.keyId, grant.input, passkeyAssertion, passkeyUnsupported);
       return true;
     } catch (e: any) {
       if (isPasskeyApprovalRefusal(e)) {

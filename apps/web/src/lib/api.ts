@@ -214,10 +214,11 @@ export const api = {
       keyId: string,
       input: { clientOrigin: string; kinds: number[]; relayUrl?: string; ttlSeconds?: number },
       passkeyAssertion?: ApprovalPasskeyAssertion,
+      passkeyUnsupported?: boolean,
     ): Promise<{ grant: NostrGrant }> {
       return fetchAPI(`/api/keys/nostr/${encodeURIComponent(keyId)}/grants`, {
         method: 'POST',
-        body: JSON.stringify({ ...input, passkeyAssertion }),
+        body: JSON.stringify({ ...input, passkeyAssertion, ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}) }),
       });
     },
 
@@ -337,12 +338,15 @@ export const api = {
     passkeyAssertion?: ApprovalPasskeyAssertion,
     /** The sign page's own flow id; see `signMessagePasskey`. */
     webFlowId?: string,
+    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
+    passkeyUnsupported?: boolean,
   ): Promise<{ signature: string; address: string }> {
     return fetchAPI(`/api/keys/${keyId}/sign`, {
       method: 'POST',
       headers: webFlowId ? webSignFlowHeaders(webFlowId) : undefined,
       body: JSON.stringify({
         message, requestOrigin, ...(elevatedAcknowledged ? { elevatedAcknowledged: true } : {}), passkeyAssertion,
+        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
       }),
     });
   },
@@ -364,10 +368,11 @@ export const api = {
     data: { domain: any; types: any; primaryType: string; message: any },
     passkeyAssertion?: ApprovalPasskeyAssertion,
     requestOrigin?: string,
+    passkeyUnsupported?: boolean,
   ): Promise<{ signature: string; address: string }> {
     return fetchAPI(`/api/keys/${keyId}/sign-typed-data`, {
       method: 'POST',
-      body: JSON.stringify({ ...data, passkeyAssertion, requestOrigin }),
+      body: JSON.stringify({ ...data, passkeyAssertion, requestOrigin, ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}) }),
     });
   },
 

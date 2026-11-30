@@ -5,7 +5,7 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy,
+    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
     type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
   import { ARCHIVED_KEY_MESSAGE, autoSelectKey, signingKeyChoices } from '$lib/delegate-key-selection';
@@ -14,7 +14,7 @@
   import SigningKeyRefusal from '$lib/components/signing/signing-key-refusal.svelte';
   import Button from '$lib/components/ui/button.svelte';
   import Card from '$lib/components/ui/card.svelte';
-  import { passkeysSupportedFromParams, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
   import {
     carryPopupSignFlow, forgetPopupSignFlow, popupSignFlowId, releaseWebSignFlow, webSignFlowHeaders,
   } from '$lib/web-sign-flow';
@@ -248,7 +248,7 @@
   }
   const requester = originAuthority(origin);
   const reconnectHint = `Go back to ${requester || 'the requesting app'} and connect again to choose a key.`;
-  const passkeysSupported = passkeysSupportedFromParams($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
 
   // Use $effect instead of onMount for Svelte 5 compatibility with SSR disabled
   // onMount doesn't fire when ssr=false in SvelteKit, but $effect does
@@ -833,7 +833,7 @@
   // Approve sends nothing until the offer for the current input has landed: it waits while the fetch is in flight and
   // fetches again after a failure.
   const exactBytePasskeyInput = $derived.by(() =>
-    key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
+    passkeysSupported && key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
       ? JSON.stringify([key.id, message, origin === '*' ? null : origin])
       : null,
   );
@@ -1124,17 +1124,22 @@
     }
     // A covered offer counts only while Approve has been in plain view. Before that, this tap is answered with the
     // passkey: the page stops naming the flow, fetches the offer again and goes on once it lands.
-    if (coverNotHonoured(passkeyNeed, approveVisibility)) {
+    if (passkeysSupported && coverNotHonoured(passkeyNeed, approveVisibility)) {
       withdrawCover(approved);
       return;
     }
     signing = true;
     error = '';
     // TC-3442: the passkey prompt comes first, straight from the tap. A dismissed prompt reached nothing: the same
-    // offer (and preview) stays for the next tap.
+    // offer (and preview) stays for the next tap. Intentional behavior: when passkeys are unsupported in this runtime,
+    // skip the prompt and signal `passkeyUnsupported: true` so approval proceeds with the authenticated session.
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
+    let passkeyUnsupported: true | undefined;
     try {
-      passkeyAssertion = await answerApprovalPasskey(passkeyNeed);
+      ({ passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
+        passkeysSupported,
+        answer: answerApprovalPasskey,
+      }));
     } catch (e: unknown) {
       error = (e as Error).message;
       signing = false;
@@ -1176,6 +1181,7 @@
               selectedActionIds,
               protocolVersion: 1,
               passkeyAssertion,
+              ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
             }),
           },
         );
@@ -1212,6 +1218,7 @@
       // narrowing happened server-side).
       const result = await api.signMessage(
         key.id, message, origin === '*' ? undefined : origin, elevatedAllowed.length > 0, passkeyAssertion, coverFlowId,
+        ...(passkeyUnsupported ? [true] as const : []),
       );
       const effectivePermissions = reviewModel
         ? reviewModel.permissions.map((grant) => ({
