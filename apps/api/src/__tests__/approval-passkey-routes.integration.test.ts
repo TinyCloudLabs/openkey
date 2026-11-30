@@ -180,6 +180,19 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       await expectRefusal(await post(path, auth, { message: 'hello', passkeyAssertion: assertion }), 'passkey_approval_invalid');
     });
 
+    test('intentional unsupported-runtime fallback allows authenticated message signing without a passkey assertion', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      const auth = { cookie: owner.cookie };
+      const path = `/api/keys/${owner.keyId}/sign`;
+
+      await expectRefusal(await post(path, auth, { message: 'hello' }), 'passkey_approval_required');
+      const signed = await post(path, auth, { message: 'hello', passkeyUnsupported: true });
+      expect(signed.status, await signed.clone().text()).toBe(200);
+      expect(await signed.json()).toMatchObject({ address: owner.address });
+    });
+
     test('SENSITIVE signs a plain sign-in without asking; ALWAYS asks for it too', async () => {
       const owner = await account();
       const passkey = await createSoftPasskey(prisma, owner.userId, true, web);
@@ -252,6 +265,18 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
         expect(await signed.json()).toMatchObject({ address: owner.address });
       }
     });
+
+    test('intentional unsupported-runtime fallback allows authenticated typed-data signing without a passkey assertion', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      const auth = { cookie: owner.cookie };
+      const path = `/api/keys/${owner.keyId}/sign-typed-data`;
+
+      await expectRefusal(await post(path, auth, typedData), 'passkey_approval_required');
+      const signed = await post(path, auth, { ...typedData, passkeyUnsupported: true });
+      expect(signed.status, await signed.clone().text()).toBe(200);
+      expect(await signed.json()).toMatchObject({ address: owner.address });
+    });
   });
 
   describe('grants that let a site or app sign later without a button', () => {
@@ -276,6 +301,10 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       const created = await post(path, auth, { ...grant, passkeyAssertion: assertion });
       expect(created.status, await created.clone().text()).toBe(201);
       expect(await prisma.nostrSigningGrant.count({ where: { userId: owner.userId } })).toBe(1);
+
+      const fallbackGrant = await post(path, auth, { ...grant, ttlSeconds: 900, passkeyUnsupported: true });
+      expect(fallbackGrant.status, await fallbackGrant.clone().text()).toBe(201);
+      expect(await prisma.nostrSigningGrant.count({ where: { userId: owner.userId } })).toBe(2);
     });
 
     test('TinyCloud signing: turning it on asks, turning it off never does', async () => {
@@ -360,6 +389,20 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       const approved = await post('/api/delegate', { cookie: owner.cookie }, approval);
       expect(approved.status, await approved.clone().text()).toBe(200);
     });
+
+    test('intentional unsupported-runtime fallback approves delegation without a passkey assertion', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      const auth = { cookie: owner.cookie };
+      const prepared = await prepare(owner, delegateBody(owner));
+      expect(prepared.passkey.required).toBe(true);
+
+      await expectRefusal(await post('/api/delegate', auth, prepared.approval), 'passkey_approval_required');
+      const approved = await post('/api/delegate', auth, { ...prepared.approval, passkeyUnsupported: true });
+      expect(approved.status, await approved.clone().text()).toBe(200);
+      expect(await approved.json()).toMatchObject({ siwe: prepared.approval.prepared.siwe });
+    });
   });
 
   describe('POST /api/delegate/authorize-sign', () => {
@@ -442,6 +485,20 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       expect(passkey).toEqual({ required: false });
       const signed = await post('/api/delegate/authorize-sign', { cookie: owner.cookie }, approval);
       expect(signed.status, await signed.clone().text()).toBe(200);
+    });
+
+    test('intentional unsupported-runtime fallback signs without a passkey assertion', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      const auth = { cookie: owner.cookie };
+      const { passkey, approval, signedMessage } = await preview(owner);
+      expect(passkey.required).toBe(true);
+
+      await expectRefusal(await post('/api/delegate/authorize-sign', auth, approval), 'passkey_approval_required');
+      const signed = await post('/api/delegate/authorize-sign', auth, { ...approval, passkeyUnsupported: true });
+      expect(signed.status, await signed.clone().text()).toBe(200);
+      expect(await signed.json()).toMatchObject({ signedMessage });
     });
   });
 
@@ -714,6 +771,33 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       expect(await removal.json()).toMatchObject({ code: 'PASSKEY_STEP_UP_REQUIRED' });
       expect(await prisma.passkey.count({ where: { id: passkey.id } })).toBe(1);
       expect((await prisma.user.findUniqueOrThrow({ where: { id: owner.userId } })).passkeyApprovalMode).toBe('SENSITIVE');
+    });
+
+    test('intentional unsupported-runtime fallback approves native consent with UNSUPPORTED_RUNTIME audit method while account-security routes stay gated', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      const auth = { cookie: owner.cookie };
+      const path = await nativeRequest(owner);
+      const { passkey: offered, approval } = await preview(owner, path);
+      expect(offered.required).toBe(true);
+
+      await expectRefusal(await post(`${path}/approve`, auth, approval), 'passkey_approval_required');
+      const approved = await post(`${path}/approve`, auth, { ...approval, passkeyUnsupported: true });
+      expect(approved.status, await approved.clone().text()).toBe(200);
+      expect(await approved.json()).toMatchObject({ status: 'APPROVED', hosting: 'existing' });
+      expect((await prisma.tinyCloudNativeRequest.findUniqueOrThrow({ where: { id: requestIdOf(path) } })).approvalPasskeyMethod)
+        .toBe('UNSUPPORTED_RUNTIME');
+
+      // Account-management endpoints stay strictly passkey-gated even if passkeyUnsupported is passed.
+      const epoch = Number((await prisma.user.findUniqueOrThrow({ where: { id: owner.userId } })).tinyCloudManageKeyPolicyEpoch);
+      await expectRefusal(await post('/api/account/passkey-approval', auth,
+        { mode: 'NEVER', passkeyUnsupported: true }, 'PATCH'), 'passkey_approval_required');
+      await expectRefusal(await post('/api/account/tinycloud-manage-key', auth,
+        { mode: 'USER_CONTROLLED_SHARED', expectedEpoch: epoch, confirmation: 'TAKE CONTROL', passkeyUnsupported: true }, 'PATCH'), 'passkey_approval_required');
+      await expectRefusal(await post('/api/account/tinycloud-apps/some-app', auth,
+        { enabled: true, expectedEpoch: epoch, confirmation: 'TAKE CONTROL', passkeyUnsupported: true }, 'PATCH'), 'passkey_approval_required');
+      expect((await prisma.user.findUniqueOrThrow({ where: { id: owner.userId } })).passkeyApprovalMode).toBe('ALWAYS');
     });
   });
 }

@@ -71,6 +71,62 @@ export async function answerApprovalPasskey(
 }
 
 /**
+ * True when WebAuthn failed because the runtime does not support passkeys
+ * (`NotSupportedError` or SimpleWebAuthn's unsupported-browser error), distinct
+ * from user cancellation (`NotAllowedError` / `AbortError`).
+ */
+export function isPasskeyNotSupportedError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (typeof current === 'object' && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const { name, message, cause } = current as { name?: unknown; message?: unknown; cause?: unknown };
+    if (name === 'NotSupportedError') return true;
+    if (typeof message === 'string' && message === 'WebAuthn is not supported in this browser') return true;
+    current = cause;
+  }
+  return false;
+}
+
+export interface ApprovalPasskeyResolution {
+  passkeyAssertion?: ApprovalPasskeyAssertion;
+  /**
+   * Intentional behavior: true when the client runtime does not support WebAuthn
+   * passkeys (such as Electron or embedded desktop webviews), so authorization
+   * approvals proceed using the authenticated session without an extra passkey prompt.
+   */
+  passkeyUnsupported?: true;
+}
+
+/**
+ * Resolves the passkey fields an authorization approval sends.
+ *
+ * Intentional behavior: when the client runtime does not support WebAuthn passkeys
+ * (`passkeysSupported === false`, or `startAuthentication` fails with `NotSupportedError`),
+ * skips the passkey prompt and returns `{ passkeyUnsupported: true }` so the API can
+ * approve the request using the authenticated session. User cancellations
+ * (`NotAllowedError` / `AbortError`) still throw `PasskeyPromptError` as before.
+ */
+export async function resolveApprovalPasskey(
+  need: ApprovalPasskeyNeed | null | undefined,
+  options: { passkeysSupported: boolean; answer?: typeof answerApprovalPasskey },
+): Promise<ApprovalPasskeyResolution> {
+  if (!options.passkeysSupported) {
+    return { passkeyUnsupported: true };
+  }
+  const answer = options.answer ?? answerApprovalPasskey;
+  try {
+    const passkeyAssertion = await answer(need);
+    return passkeyAssertion ? { passkeyAssertion } : {};
+  } catch (error) {
+    if (isPasskeyNotSupportedError(error)) {
+      return { passkeyUnsupported: true };
+    }
+    throw error instanceof PasskeyPromptError ? error : new PasskeyPromptError(error);
+  }
+}
+
+/**
  * Did the API refuse this approval over the passkey? Its message says to tap Approve again; the challenge is spent,
  * so the screen fetches a new offer before the next tap.
  */
