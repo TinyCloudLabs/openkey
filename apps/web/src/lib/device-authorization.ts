@@ -234,7 +234,7 @@ export function decodeDelegatePermissionsParam(value: string): { permissions: De
 
 /**
  * Read `/delegate`'s `permissions` parameter by presence: null only when it is
- * absent (the ordinary default abilities apply). A present parameter, even
+ * absent (the API then refuses the request as `permissions_required`). A present parameter, even
  * `?permissions=` or a bare `?permissions`, must decode to a non-empty list
  * or the request is refused.
  */

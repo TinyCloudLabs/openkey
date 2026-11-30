@@ -1,5 +1,6 @@
 export type DelegateErrorCode =
   | 'invalid_permissions'
+  | 'permissions_required'
   | 'invalid_expiry'
   | 'expiry_exceeds_link'
   | 'delegation_prepare_failed';

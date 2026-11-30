@@ -84,6 +84,7 @@ const CODE_MESSAGES: Record<string, MappedMessage> = {
   key_delete_not_grantable: "Apps and commands can't be given permission to delete keys. Nothing was approved. Ask the app or command to send a new request without that permission.",
   invalid_siwe_recap: "This request's permission list can't be read. Nothing was approved. Ask the app or command to send a new request.",
   invalid_permissions: REQUEST_NOT_APPROVABLE_MESSAGE,
+  permissions_required: REQUEST_NOT_APPROVABLE_MESSAGE,
   delegation_prepare_failed: REQUEST_NOT_APPROVABLE_MESSAGE,
   signed_exceeds_request: REQUEST_NOT_APPROVABLE_MESSAGE,
   rate_limited: RATE_LIMITED_MESSAGE,
@@ -131,6 +132,7 @@ const TERMINAL_APPROVAL_CODES: Record<string, true> = {
   missing_authorization_context_token: true,
   missing_prepared: true,
   authorization_context_missing_original_siwe: true,
+  permissions_required: true,
 };
 
 export function isTerminalApprovalFailure(status: number, code: unknown): boolean {
@@ -217,6 +219,7 @@ const KEY_INDEPENDENT_REFUSAL_CODES: Record<string, true> = {
   'user-mismatch': true,
   request_binding: true,
   key_delete_not_grantable: true,
+  permissions_required: true,
   invalid_siwe_recap: true,
 };
 

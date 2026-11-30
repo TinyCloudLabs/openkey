@@ -42,9 +42,9 @@ import {
   signedSiweExpirationTime,
 } from './delegate-validation';
 import {
-  defaultSessionAbilities,
   SIWE_DOMAIN,
   sessionAbilitiesFromPermissions,
+  requirePermissions,
   validatePermissions,
   actionKey as computeActionKey,
   assertBaselineSubset,
@@ -70,7 +70,6 @@ import { log, logError, logMetric, logSessionJwk, recordAccountOriginRefused } f
 export {
   prepareDelegationSession,
   assertBaselineSubset,
-  DEFAULT_ABILITIES,
 } from './delegate-session';
 import {
   evaluateAutoSignPolicy,
@@ -1523,13 +1522,11 @@ delegateRouter.post('/', async (c) => {
   const prefix = body.prefix || 'default';
   const host = body.host;
   const reason = normalizeDelegateReason(body.reason);
-  let permissions: PermissionEntry[] | undefined;
-  if (body.permissions !== undefined) {
-    try {
-      permissions = validatePermissions(body.permissions);
-    } catch (err) {
-      return c.json(delegateErrorResponse(err, 'Invalid permissions', 'invalid_permissions'), 400);
-    }
+  let permissions: PermissionEntry[];
+  try {
+    permissions = requirePermissions(body.permissions);
+  } catch (err) {
+    return c.json(delegateErrorResponse(err, 'Invalid permissions', 'invalid_permissions'), 400);
   }
   let expiryMs: number;
   try {
@@ -1654,9 +1651,7 @@ delegateRouter.post('/', async (c) => {
     }
     let baseline: SessionAbilities;
     try {
-      baseline = permissions
-        ? sessionAbilitiesFromPermissions(permissions, { address, chainId }, { deviceTransaction: body.deviceTransactionId !== undefined })
-        : defaultSessionAbilities(bound.spaceId);
+      baseline = sessionAbilitiesFromPermissions(permissions, { address, chainId }, { deviceTransaction: body.deviceTransactionId !== undefined });
       assertBaselineSubset(preparedEntries, baseline);
       assertRequiredActions(preparedEntries, baseline);
     } catch (e) {
@@ -2057,13 +2052,11 @@ delegateRouter.post('/prepare', async (c) => {
   const prefix = body.prefix || 'default';
   const host = body.host;
   const reason = normalizeDelegateReason(body.reason);
-  let permissions: PermissionEntry[] | undefined;
-  if (body.permissions !== undefined) {
-    try {
-      permissions = validatePermissions(body.permissions);
-    } catch (err) {
-      return c.json(delegateErrorResponse(err, 'Invalid permissions', 'invalid_permissions'), 400);
-    }
+  let permissions: PermissionEntry[];
+  try {
+    permissions = requirePermissions(body.permissions);
+  } catch (err) {
+    return c.json(delegateErrorResponse(err, 'Invalid permissions', 'invalid_permissions'), 400);
   }
   let expiryMs: number;
   try {
@@ -2231,10 +2224,9 @@ delegateRouter.post('/complete', async (c) => {
     /** Optional; may only repeat the renewal choice the preview bound (TC-2933). */
     renewal?: unknown;
     /**
-     * The CLI-supplied permissions that were the baseline for /prepare.
-     * When present, this is used instead of DEFAULT_ABILITIES for the
-     * subset check that guards against a compromised frontend crafting a
-     * broader SIWE. Optional; falls back to DEFAULT_ABILITIES when absent.
+     * The requested permissions that were the baseline for /prepare. Required
+     * (TC-3443): the subset check that guards against a compromised frontend
+     * crafting a broader SIWE runs against them.
      * Raw encryption entries must name a network owned by the SIWE signer.
      */
     permissions?: unknown;
@@ -2300,13 +2292,11 @@ delegateRouter.post('/complete', async (c) => {
     );
   }
 
-  let baselinePermissions: PermissionEntry[] | undefined;
-  if (body.permissions !== undefined) {
-    try {
-      baselinePermissions = validatePermissions(body.permissions);
-    } catch (err) {
-      return c.json(delegateErrorResponse(err, 'Invalid permissions', 'invalid_permissions'), 400);
-    }
+  let baselinePermissions: PermissionEntry[];
+  try {
+    baselinePermissions = requirePermissions(body.permissions);
+  } catch (err) {
+    return c.json(delegateErrorResponse(err, 'Invalid permissions', 'invalid_permissions'), 400);
   }
 
   if (typeof body.prepared.siwe !== 'string') {
@@ -2333,15 +2323,10 @@ delegateRouter.post('/complete', async (c) => {
   let baseline: SessionAbilities;
   try {
     const entries = parsePreparedRecap(body.prepared.siwe);
-    const preview = typeof body.authorizationContextToken === 'string'
-      ? peekAuthorizationContext(body.authorizationContextToken) : undefined;
-    const defaultSpaceId = preview?.ok ? preview.value.spaceId : preparedSpaceId;
-    baseline = baselinePermissions
-      ? sessionAbilitiesFromPermissions(baselinePermissions, {
-          address: signedFields.address,
-          chainId: signedFields.chainId,
-        }, { deviceTransaction: body.deviceTransactionId !== undefined })
-      : defaultSessionAbilities(defaultSpaceId);
+    baseline = sessionAbilitiesFromPermissions(baselinePermissions, {
+      address: signedFields.address,
+      chainId: signedFields.chainId,
+    }, { deviceTransaction: body.deviceTransactionId !== undefined });
     assertBaselineSubset(entries, baseline);
     assertRequiredActions(entries, baseline);
   } catch (e) {

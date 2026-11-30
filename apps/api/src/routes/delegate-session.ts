@@ -12,7 +12,7 @@ import {
   makeSpaceId,
   parseRecapFromSiwe,
 } from '@tinycloud/node-sdk-wasm';
-import { CAPABILITIES, ENCRYPTION, KV, SQL } from '@tinycloud/bootstrap';
+import { CAPABILITIES, ENCRYPTION } from '@tinycloud/bootstrap';
 import { getAddress } from 'viem';
 import { parseEncryptionResource } from '@openkey/capability-review';
 import {
@@ -93,27 +93,6 @@ export interface DelegationPermissionEntry {
 
 // Default requester for CLI links that do not supply an explicit origin.
 export const SIWE_DOMAIN = 'cli.tinycloud.xyz';
-
-// Capability URNs come from the TC-112 registry constants published by
-// @tinycloud/bootstrap. Note: tinycloud.sql/export is deliberately absent —
-// it was never a node-dispatched ability (SQL export ops are authorized as
-// sql/read) and js-sdk 2.6.0's exportDb mints sql/read, so granting it was
-// a dead no-op (TC-114).
-export const DEFAULT_ABILITIES: AbilitiesMap = {
-  kv: {
-    '': [KV.PUT, KV.GET, KV.DEL, KV.LIST, KV.METADATA],
-  },
-  sql: {
-    '': [SQL.READ, SQL.WRITE, SQL.ADMIN],
-  },
-  capabilities: {
-    '': [CAPABILITIES.READ],
-  },
-};
-
-export function defaultSessionAbilities(spaceId: string): SessionAbilities {
-  return { spaceAbilities: { [spaceId]: DEFAULT_ABILITIES }, rawAbilities: Object.create(null) };
-}
 
 const SERVICE_LABELS: Record<string, string> = {
   kv: 'Key-Value Storage',
@@ -352,6 +331,17 @@ const PERMISSION_ENTRY_REFUSAL = {
   expiryMs: (index: number) =>
     `permissions[${index}] sets its own expiry (expiryMs). Set one expiry for the whole request instead. Nothing was approved.`,
 };
+
+/**
+ * A delegation request's `permissions`, which every request must carry (TC-3443): there is no
+ * implicit default. Absent is refused as `permissions_required`; anything present is validated.
+ */
+export function requirePermissions(permissions: unknown): DelegationPermissionEntry[] {
+  if (permissions === undefined) {
+    throw new DelegateRequestError('permissions_required', 'permissions is required: list each capability this delegation needs');
+  }
+  return validatePermissions(permissions);
+}
 
 /**
  * Validates the CLI `permissions[]` array. Narrowing fields this approval cannot carry (`caveats`
@@ -612,12 +602,13 @@ export interface PrepareDelegationSessionInput {
   actionKeys?: string[];
   permissionKeys?: string[];
   /**
-   * CLI-driven explicit capability request. Every logical space resolves to
-   * the signing account and becomes a separate per-space ability baseline.
-   * Raw encryption entries remain top-level ReCap resources. Users can trim
-   * the baseline through the same actionKeys/permissionKeys consent controls.
+   * The requested capabilities; there is no implicit default (TC-3443). Every
+   * logical space resolves to the signing account and becomes a separate
+   * per-space ability baseline. Raw encryption entries remain top-level ReCap
+   * resources. Users can trim the baseline through the same
+   * actionKeys/permissionKeys consent controls.
    */
-  permissions?: DelegationPermissionEntry[];
+  permissions: DelegationPermissionEntry[];
   /**
    * Device authorization context. Then any encryption entry is refused.
    */
@@ -654,11 +645,8 @@ export function prepareDelegationSession({
   nonce,
   issuedAt,
 }: PrepareDelegationSessionInput): PrepareDelegationSessionResult {
-  const isCliBaseline = permissions !== undefined;
   const fallbackSpaceId = makeSpaceId(address, chainId, prefix);
-  const baselineAbilities = isCliBaseline
-    ? sessionAbilitiesFromPermissions(permissions!, { address, chainId }, { deviceTransaction })
-    : defaultSessionAbilities(fallbackSpaceId);
+  const baselineAbilities = sessionAbilitiesFromPermissions(permissions, { address, chainId }, { deviceTransaction });
   const spaceId = primaryRoutingSpace(Object.keys(baselineAbilities.spaceAbilities), fallbackSpaceId);
 
   const now = issuedAt ?? new Date();

@@ -505,8 +505,8 @@
   let requestedPermissions = $state<RequestedPermission[]>([]);
   let requestReason = $state(normalizeReason(reasonParam));
   // Set when a `permissions` parameter is present (even empty) but
-  // unreadable: the request is refused rather than falling back to the
-  // default abilities, which apply only when the parameter is absent.
+  // unreadable: the request is refused here. An absent parameter is refused
+  // by the API (`permissions_required`); there are no default abilities.
   let permissionsParamError = '';
   try {
     // UTF-8 JSON: `atob` alone would mangle non-ASCII reasons.
@@ -827,8 +827,8 @@
   }
 
   async function prepareDelegation(key: EthereumKey, actionKeys?: string[]) {
-    // Every signing path starts here: never prepare the default abilities
-    // for a request whose permissions could not be read.
+    // Every signing path starts here: never prepare a request whose
+    // permissions could not be read.
     if (permissionsParamError) throw new OwnerMessageError(permissionsParamError);
     if (approvalRequestMode && !approvalRequestLoaded) throw new OwnerMessageError('Open the approval link again.');
     if (linkPolicyError) throw new OwnerMessageError(linkPolicyError);
@@ -844,9 +844,9 @@
     if (actionKeys) {
       body.actionKeys = actionKeys;
     }
-    // CLI-driven flow (e.g. tc auth request): forward the requested caps
-    // verbatim. The API uses these instead of the default abilities, so the
-    // baseline-edit UI surface is bypassed for CLI requests.
+    // Forward the requested caps verbatim. The API requires them and refuses
+    // a request without any, so the baseline-edit UI surface is bypassed for
+    // CLI requests.
     if (requestedPermissions.length > 0) {
       body.permissions = requestedPermissions;
     }
@@ -1468,8 +1468,8 @@
           jwk,
           edited,
           reason: requestReason || undefined,
-          // Forward the CLI-supplied baseline so the server can validate the
-          // signed SIWE against the CLI request instead of DEFAULT_ABILITIES.
+          // Forward the requested baseline so the server can validate the
+          // signed SIWE against it; the server refuses a request without one.
           ...(requestedPermissions.length > 0
             ? { permissions: requestedPermissions }
             : {}),
