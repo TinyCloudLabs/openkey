@@ -180,6 +180,37 @@ for (const surface of ['popup', 'iframe'] as const) {
   }
 }
 
+test('a browser passkey failure records a safe diagnostic before sending an approval', async ({ page }) => {
+  const calls = await mockApi(page, { required: true, refuseFirst: false });
+  await page.context().addInitScript(() => {
+    Object.defineProperty(navigator.credentials, 'get', {
+      value: async () => { throw new DOMException('private test challenge', 'NotAllowedError'); },
+    });
+  });
+  const h = await openSigning(page, 'iframe', recapSiwe);
+  await h.ready();
+
+  const [warning] = await Promise.all([
+    page.waitForEvent('console', {
+      predicate: (message) => message.type() === 'warning' && message.text().startsWith('[OpenKey] Approval passkey failed'),
+      timeout: 5000,
+    }),
+    h.approve.click(),
+  ]);
+  expect(await warning.args()[1]!.jsonValue()).toEqual({
+    errorName: 'NotAllowedError',
+    webAuthnCode: 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY',
+    embedded: true,
+    secureContext: true,
+    userActivation: true,
+    focused: expect.any(Boolean),
+    credentialsGetAllowed: true,
+  });
+  expect(warning.text()).not.toContain('private test challenge');
+  await expect(h.view.getByText("Your passkey didn't confirm this. Try again.", { exact: true })).toBeVisible();
+  expect(calls.signs).toHaveLength(0);
+});
+
 test.describe('dashboard key page', () => {
   async function openKeyPage(page: Page, opts: { required: boolean; refuseFirst: boolean }) {
     await page.context().addCookies([{ name: 'better-auth.session_token', value: 'cookie-session', url: ORIGIN }]);
