@@ -25,7 +25,6 @@
     approvalPasskeyGate,
     isPasskeyApprovalRefusal,
     passkeyApprovalCopy,
-    resolveApprovalPasskey,
     type ApprovalPasskeyAssertion,
     type ApprovalPasskeyNeed,
     type PasskeyOfferFetch,
@@ -100,7 +99,6 @@
   let passkeyOffer = $state<{ input: string; need: ApprovalPasskeyNeed } | null>(null);
   let passkeyOfferFetch = $state<PasskeyOfferFetch>('idle');
   const grantInput = $derived.by(() => {
-    if (!passkeysSupported) return null;
     const grant = pendingGrant();
     return grant ? JSON.stringify(grant) : null;
   });
@@ -235,11 +233,6 @@
   // Approve sends nothing until the offer for the current grant has landed; a failed fetch shows `offerFailure` and the
   // next tap fetches again.
   function loadGrantPasskey() {
-    if (!passkeysSupported) {
-      passkeyOffer = null;
-      passkeyOfferFetch = 'idle';
-      return;
-    }
     const grant = pendingGrant();
     const request = ++passkeyOfferRequest;
     passkeyOffer = null;
@@ -269,14 +262,9 @@
     if (gate.action === 'retry') loadGrantPasskey();
     if (gate.action !== 'send') return false;
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
-    let passkeyUnsupported: true | undefined;
     try {
       // First, before any other await: the passkey prompt needs the tap's user gesture.
-      // Intentional behavior: skip the passkey prompt in runtimes that do not support passkeys.
-      ({ passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(gate.need, {
-        passkeysSupported,
-        answer: answerApprovalPasskey,
-      }));
+      passkeyAssertion = await answerApprovalPasskey(gate.need);
     } catch (e) {
       approvalError = (e as Error).message;
       return false;
@@ -286,7 +274,7 @@
     step = 'working';
     if (!grant) return true;
     try {
-      await api.nostr.createGrant(grant.keyId, grant.input, passkeyAssertion, passkeyUnsupported);
+      await api.nostr.createGrant(grant.keyId, grant.input, passkeyAssertion);
       return true;
     } catch (e: any) {
       if (isPasskeyApprovalRefusal(e)) {

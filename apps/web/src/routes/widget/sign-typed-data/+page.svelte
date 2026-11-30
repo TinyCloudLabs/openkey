@@ -4,7 +4,7 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
+    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy,
     type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
   import { activeKeys, ARCHIVED_KEY_MESSAGE } from '$lib/delegate-key-selection';
@@ -129,7 +129,7 @@
   // nothing until the offer for the current request has landed: it waits while the fetch is in flight and fetches
   // again after a failure.
   const passkeyOfferInput = $derived(
-    passkeysSupported && key && key.keyType === 'MANAGED' && key.archivedAt == null && !archivedKey && typedData && !registryRefusal ? `${requestVersion}:${key.id}` : null,
+    key && key.keyType === 'MANAGED' && key.archivedAt == null && !archivedKey && typedData && !registryRefusal ? `${requestVersion}:${key.id}` : null,
   );
   let passkeyOffer = $state<{ input: string; need: ApprovalPasskeyNeed } | null>(null);
   let passkeyOfferRevision = $state(0);
@@ -188,14 +188,10 @@
     error = '';
 
     // TC-3442: the passkey prompt comes first, straight from the tap. A dismissed prompt reached nothing: the same offer
-    // stays for the next tap. Intentional behavior: skip the passkey prompt in runtimes that do not support passkeys.
+    // stays for the next tap.
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
-    let passkeyUnsupported: true | undefined;
     try {
-      ({ passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
-        passkeysSupported,
-        answer: answerApprovalPasskey,
-      }));
+      passkeyAssertion = await answerApprovalPasskey(passkeyNeed);
     } catch (e: unknown) {
       if (version === requestVersion) {
         error = (e as Error).message;
@@ -205,7 +201,7 @@
     }
 
     try {
-      const result = await api.signTypedData(key.id, typedData, passkeyAssertion, origin ?? undefined, passkeyUnsupported);
+      const result = await api.signTypedData(key.id, typedData, passkeyAssertion, origin ?? undefined);
       if (version !== requestVersion) return;
       sendResponse({
         type: 'openkey:signTypedData:response',

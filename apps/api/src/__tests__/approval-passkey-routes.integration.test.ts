@@ -266,16 +266,14 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       }
     });
 
-    test('intentional unsupported-runtime fallback allows authenticated typed-data signing without a passkey assertion', async () => {
+    test('typed-data signing remains passkey-gated even when passkeyUnsupported is set', async () => {
       const owner = await account();
       await createSoftPasskey(prisma, owner.userId, true, web);
       const auth = { cookie: owner.cookie };
       const path = `/api/keys/${owner.keyId}/sign-typed-data`;
 
       await expectRefusal(await post(path, auth, typedData), 'passkey_approval_required');
-      const signed = await post(path, auth, { ...typedData, passkeyUnsupported: true });
-      expect(signed.status, await signed.clone().text()).toBe(200);
-      expect(await signed.json()).toMatchObject({ address: owner.address });
+      await expectRefusal(await post(path, auth, { ...typedData, passkeyUnsupported: true }), 'passkey_approval_required');
     });
   });
 
@@ -302,9 +300,8 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       expect(created.status, await created.clone().text()).toBe(201);
       expect(await prisma.nostrSigningGrant.count({ where: { userId: owner.userId } })).toBe(1);
 
-      const fallbackGrant = await post(path, auth, { ...grant, ttlSeconds: 900, passkeyUnsupported: true });
-      expect(fallbackGrant.status, await fallbackGrant.clone().text()).toBe(201);
-      expect(await prisma.nostrSigningGrant.count({ where: { userId: owner.userId } })).toBe(2);
+      await expectRefusal(await post(path, auth, { ...grant, ttlSeconds: 900, passkeyUnsupported: true }), 'passkey_approval_required');
+      expect(await prisma.nostrSigningGrant.count({ where: { userId: owner.userId } })).toBe(1);
     });
 
     test('TinyCloud signing: turning it on asks, turning it off never does', async () => {
