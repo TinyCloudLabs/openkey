@@ -30,6 +30,7 @@ test('Auto-Sign is neutral while loading, then shows loaded OFF', async ({ page 
     return json(route, {});
   });
   await page.goto('/dashboard/settings');
+  await page.locator('#advanced-settings summary').click();
   const toggle = page.getByRole('switch', { name: 'Toggle Auto-Sign' });
   await expect(toggle).not.toHaveAttribute('aria-checked', 'true');
   await expect(toggle).toBeDisabled();
@@ -49,6 +50,7 @@ test('failed Auto-Sign load stays neutral and can retry', async ({ page }) => {
     return json(route, {});
   });
   await page.goto('/dashboard/settings');
+  await page.locator('#advanced-settings summary').click();
   const toggle = page.getByRole('switch', { name: 'Toggle Auto-Sign' });
   await expect(toggle).not.toHaveAttribute('aria-checked', 'true');
   await expect(toggle).toBeDisabled();
@@ -63,6 +65,9 @@ test('failed Auto-Sign load stays neutral and can retry', async ({ page }) => {
 test('loaded Auto-Sign can still toggle with mocked PATCH', async ({ page }) => {
   await setup(page);
   await page.goto('/dashboard/settings');
+  await expect(page.locator('#advanced-settings')).toHaveJSProperty('open', false);
+  await page.locator('#advanced-settings summary').click();
+  await expect(page.getByText('Sign routine account setup automatically')).toBeVisible();
   const toggle = page.getByRole('switch', { name: 'Toggle Auto-Sign' });
   await expect(toggle).toHaveAttribute('aria-checked', 'true');
   await toggle.click();
@@ -77,6 +82,7 @@ test('a failed Auto-Sign load can still be retried after the page error is dismi
     return json(route, {});
   });
   await page.goto('/dashboard/settings');
+  await page.locator('#advanced-settings summary').click();
   const toggle = page.getByRole('switch', { name: 'Toggle Auto-Sign' });
   await expect(page.getByText('load failed')).toBeVisible();
   // Dismissing the shared page message (or any other action that clears it) must not strand the switch.
