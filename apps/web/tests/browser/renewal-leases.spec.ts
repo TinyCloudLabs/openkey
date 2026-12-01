@@ -74,7 +74,7 @@ test('a node that does not confirm leaves the permission listed, with the reason
   await setup(page, [lease('bafkr4ifirst')], (route) => json(route, { error: 'refused', code: 'node_unavailable' }, 503));
   await page.goto('/dashboard/settings');
   const card = page.locator('#renewing-permissions');
-  await card.getByRole('button').click();
+  await card.getByRole('button', { name: 'Stop renewal' }).click();
   await expect(card.getByRole('alert')).toBeVisible();
   await expect(card.getByTestId('renewal-lease')).toHaveCount(1);
   await shot(page, 'renewal-not-confirmed');
@@ -100,7 +100,7 @@ test('a wallet-signed permission is stopped with the wallet signing the exact me
       : json(route, { stopped: true });
   });
   await page.goto('/dashboard/settings');
-  await page.locator('#renewing-permissions').getByRole('button').click();
+  await page.locator('#renewing-permissions').getByRole('button', { name: 'Stop renewal' }).click();
   await expect(page.locator('#renewing-permissions').getByRole('status')).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { signed: unknown[] }).signed)).toEqual([[message, OWNER]]);
   expect(bodies).toEqual([{}, { siwe: message, signature: `0x${'ab'.repeat(65)}` }]);
