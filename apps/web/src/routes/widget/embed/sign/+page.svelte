@@ -5,7 +5,7 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy,
+    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
     type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
   import { ARCHIVED_KEY_MESSAGE, autoSelectKey, signingKeyChoices } from '$lib/delegate-key-selection';
@@ -17,7 +17,7 @@
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { termsGate } from '$lib/terms-gate';
   import { SIGN_IN_AGAIN_TO_AGREE, isTermsRequired } from '$lib/terms';
-  import { passkeysSupportedFromParams } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import { newWebSignFlowId, releaseWebSignFlow, webSignFlowHeaders } from '$lib/web-sign-flow';
   import {
     coverNotHonoured, createApproveVisibility, offersCover, reviewSnapshot, sameReview, type ReviewSnapshot,
@@ -299,7 +299,7 @@
   });
   const phaseRequestId = v2 ? $page.url.searchParams.get('requestId') : null;
   const phaseKeyId = v2 ? $page.url.searchParams.get('keyId') : null;
-  const passkeysSupported = passkeysSupportedFromParams($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
 
   function applyPendingLayout() {
     const ack = pendingLayoutAck;
@@ -981,7 +981,7 @@
   // Approve sends nothing until the offer for the current input has landed: it waits while the fetch is in flight and
   // fetches again after a failure.
   const exactBytePasskeyInput = $derived.by(() =>
-    key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
+    passkeysSupported && key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
       ? JSON.stringify([key.id, message, origin === '*' ? null : origin])
       : null,
   );
@@ -1273,17 +1273,22 @@
     }
     // A covered offer counts only while Approve has been in plain view. Before that, this tap is answered with the
     // passkey: the page stops naming the flow, fetches the offer again and goes on once it lands.
-    if (coverNotHonoured(passkeyNeed, approveVisibility)) {
+    if (passkeysSupported && coverNotHonoured(passkeyNeed, approveVisibility)) {
       withdrawCover(approved);
       return;
     }
     signing = true;
     error = '';
     // TC-3442: the passkey prompt comes first, straight from the tap. A dismissed prompt reached nothing: the same
-    // offer (and preview) stays for the next tap.
+    // offer (and preview) stays for the next tap. Intentional behavior: when passkeys are unsupported in this runtime,
+    // skip the prompt and signal `passkeyUnsupported: true` so approval proceeds with the authenticated session.
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
+    let passkeyUnsupported: true | undefined;
     try {
-      passkeyAssertion = await answerApprovalPasskey(passkeyNeed);
+      ({ passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
+        passkeysSupported,
+        answer: answerApprovalPasskey,
+      }));
     } catch (e: unknown) {
       error = (e as Error).message;
       signing = false;
@@ -1324,6 +1329,7 @@
               selectedActionIds,
               protocolVersion: 1,
               passkeyAssertion,
+              ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
             }),
           }),
         );
@@ -1354,6 +1360,7 @@
       // action and report the full set rather than a UI-only selection.
       const result = await api.signMessage(
         key.id, message, origin === '*' ? undefined : origin, elevatedAllowed.length > 0, passkeyAssertion, coverFlowId,
+        ...(passkeyUnsupported ? [true] as const : []),
       );
       const effectivePermissions = reviewModel
         ? reviewModel.permissions.map((grant) => ({

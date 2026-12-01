@@ -14,7 +14,8 @@
   } from '@openkey/capability-review';
   import { reviewSelectionToActionKeys, preparedMatchesSelection, type ServerPermissionOption } from '$lib/delegate-review-selection';
   import { renewalNeedsSensitiveConfirm } from '$lib/renewal-default';
-  import { answerApprovalPasskey, isPasskeyApprovalRefusal, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import NativeStepUpConsent from './NativeStepUpConsent.svelte';
   import { isStepUpPreview, stepUpAppName, type StepUpSpace } from '$lib/native-stepup';
 
@@ -182,10 +183,16 @@
       if (!approved) {
         if (!current) throw new Error('Preparation missing');
         // TC-3442: the passkey prompt comes first, while the tap still counts as the user's gesture.
-        const passkeyAssertion = await answerApprovalPasskey(current.passkey);
+        // Intentional behavior: when passkeys are unsupported in this runtime, skip the prompt and signal
+        // `passkeyUnsupported: true` so approval proceeds with the authenticated session.
+        const { passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(current.passkey, {
+          passkeysSupported: passkeysSupportedInRuntime(),
+          answer: answerApprovalPasskey,
+        });
         await route('approve', { revision: current.revision, digest: current.digest,
           sessionSiwe: current.sessionSiwe, ...(current.hostPlan ? { hostSiwe: current.hostPlan.hostSiwe } : {}),
-          ...(current.renewal && { renewal: current.renewal }), ...(passkeyAssertion ? { passkeyAssertion } : {}) });
+          ...(current.renewal && { renewal: current.renewal }), ...(passkeyAssertion ? { passkeyAssertion } : {}),
+          ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}) });
         approved = true;
       }
       await providerConsent(true);

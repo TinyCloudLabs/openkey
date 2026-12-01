@@ -308,6 +308,8 @@ type SignBody = {
   elevatedAcknowledged?: boolean;
   /** TC-3442: `{ challengeToken, response }` for the challenge from `/sign/passkey`, when Approve needs the passkey. */
   passkeyAssertion?: unknown;
+  /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
+  passkeyUnsupported?: boolean;
 };
 
 // Hardening: registry record signing. Refused for any origin but TinyCloud One / Home, before a passkey is offered or a key is unsealed.
@@ -476,6 +478,7 @@ keysRouter.post('/:keyId/sign', async (c) => {
   const gate = await checkApprovalPasskeySpendingFlow(
     prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, signPasskeyBinding(keyId, body),
     messageApprovalSensitivity(body.message, key.address), body.passkeyAssertion, webFlow,
+    undefined, undefined, { passkeyUnsupported: body.passkeyUnsupported === true },
   );
   if (gate.refusal) return c.json(gate.refusal, 403);
   await clearFlowPasskey(prisma, webFlow);
