@@ -485,7 +485,7 @@ describe('keysRouter managed signing', () => {
     });
 
     test('a ucan: URI SIWE signs when the domain matches and is refused when it does not', async () => {
-      const message = siwe('account.tinycloud.xyz', 'ucan:bafyreib2rxk3rybk3aobmv5cjuql3bm2twh4jo5uxgf5kpqcsgzz7nazxe');
+      const message = `${siwe('account.tinycloud.xyz', 'ucan:bafyreib2rxk3rybk3aobmv5cjuql3bm2twh4jo5uxgf5kpqcsgzz7nazxe')}\nExpiration Time: 2026-10-19T00:10:00.000Z`;
       const ok = await sign({ message, requestOrigin: 'https://account.tinycloud.xyz' });
       expect(ok.status).toBe(200);
       calls.length = 0;

@@ -25,7 +25,9 @@ import {
   makeSpaceId,
   siweToDelegationHeaders,
 } from '@tinycloud/node-sdk-wasm';
-import { buildOwnerRevocationSiwe, parseSiweFields, siweExpirationTime } from '@openkey/capability-review';
+import {
+  OWNER_REVOCATION_REFUSED, buildOwnerRevocationSiwe, ownerRevocationWindowRefusal, parseSiweFields, siweExpirationTime,
+} from '@openkey/capability-review';
 import {
   canonicalizeServiceName,
   entriesForSelectedActions,
@@ -128,6 +130,7 @@ import { elevatedActionsOf } from '@openkey/capability-review';
 import { admitAppKeys, appIdForOrigin, appKeyAdmissionRefusal, type ManifestKeys } from '../services/app-key-gate';
 import { fetchAndBindWellKnownManifest } from '../services/manifest-origin-fetch';
 import { signManagedKey, unsealManagedKey } from '../services/managed-key-signing';
+import { OwnerRevocationRefusedError } from '../services/owner-revocation-refusal';
 import {
   canonicalizeCoordinationosOrigin,
   evaluateCoordinationosSessionRequest,
@@ -554,6 +557,7 @@ delegateRouter.onError((error, c) => {
   if (error instanceof HTTPException) return error.getResponse();
   if (error instanceof PreparedHandoffError) return c.json({ code: error.code, error: error.message }, error.status);
   if (error instanceof ApprovalResultError) return c.json({ code: error.code, error: error.message }, error.status);
+  if (error instanceof OwnerRevocationRefusedError) return c.json({ code: error.code, error: error.message }, 403);
   throw error;
 });
 
@@ -1246,6 +1250,7 @@ delegateRouter.post('/sign', async (c) => {
       return c.json({ approved: true, signature: result.value.signature, canonicalIdentity: result.value.identity });
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
+      if (error instanceof OwnerRevocationRefusedError) return c.json({ approved: false, code: error.code, reason: error.message }, 403);
       if (message === 'canonical_key_unavailable') return c.json({ approved: false, code: 'canonical_key_unavailable', reason: 'The canonical TinyCloud key is unavailable.' }, 403);
       if (message === HOST_SIGNING_FIRST_PARTY_ONLY) return c.json({ approved: false, code: HOST_SIGNING_FIRST_PARTY_ONLY, reason: HOST_SIGNING_FIRST_PARTY_ONLY_MESSAGE }, 403);
       if (message.startsWith('message_rejected:')) return c.json({ approved: false, code: 'message_rejected', reason: message.slice('message_rejected:'.length) }, 400);
@@ -1324,10 +1329,12 @@ delegateRouter.post('/sign', async (c) => {
       },
     });
     if (!policy.allowed) return auditDenial(policy.code, policy.evidence);
-    // A message that names an app key or key.delete, or asks for more than 7 days on secret keys, is outside
-    // the approved storage records: it is denied and recorded like every other denial.
+    // A message that names an app key or key.delete, asks for more than 7 days on secret keys, or is shaped like a
+    // revoke (a ucan: URI with resources or a missing or far end, as text or 0x hex; this path signs requester text
+    // without signManagedKey) is outside the approved storage records: it is denied and recorded like every other denial.
     if (typeof candidate.message === 'string' &&
-      (appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now()))) {
+      (appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now())
+        || ownerRevocationWindowRefusal(candidate.message))) {
       return auditDenial('wrong_capability', policy.evidence);
     }
     if (!key || !key.sealedBlob || !policy.evidence.nonceDigest) {
@@ -1440,6 +1447,10 @@ delegateRouter.post('/sign', async (c) => {
   }
   const invalidSignSiwe = invalidSiweMessage(body.message);
   if (invalidSignSiwe) return c.json({ approved: false, code: invalidSignSiwe.code, reason: invalidSignSiwe.error }, 400);
+  // A revoke (a ucan: URI) with no end time, or one more than ten minutes after it was made, is never signed.
+  if (ownerRevocationWindowRefusal(body.message)) {
+    return c.json({ approved: false, code: OWNER_REVOCATION_REFUSED.code, reason: OWNER_REVOCATION_REFUSED.apiMessage }, 403);
+  }
 
   const signAppKeyRefusal = appKeyRefusalForSiwe(body.message);
   if (signAppKeyRefusal) {
@@ -4104,6 +4115,7 @@ delegateRouter.post('/authorize-sign', async (c) => {
       signature = await signManagedKey(key, key.sealedBlob!, signedMessage);
     } catch (e) {
       if (ticket) await activePreparedHandoffService.releaseSigning(ticket, user.id, body.authorizationContextToken, key.id);
+      if (e instanceof OwnerRevocationRefusedError) return c.json({ error: e.message, code: e.code }, 403);
       return c.json(
         { error: e instanceof Error ? e.message : 'Signing failed', code: 'sign_failed' },
         500,

@@ -1,6 +1,9 @@
 // Key management routes
 import { Hono } from 'hono';
-import { REGISTRY_RECORD_SIGN_REFUSED, registryRecordSignRefusal, registryTypedDataSignRefusal } from '@openkey/capability-review';
+import {
+  OWNER_REVOCATION_REFUSED, REGISTRY_RECORD_SIGN_REFUSED, ownerRevocationWindowRefusal, registryRecordSignRefusal,
+  registryTypedDataSignRefusal,
+} from '@openkey/capability-review';
 import { createPrismaClient } from '@openkey/db';
 import { createTeeClient, seal, unseal, generatePrivateKey, getAddressFromPrivateKey, type TeeQuote } from '@openkey/tee';
 import { requireSession, type SessionContext } from '../middleware/session';
@@ -318,6 +321,13 @@ function registryRecordRefusalResponse(body: SignBody) {
   return { error: REGISTRY_RECORD_SIGN_REFUSED.apiMessage, code: REGISTRY_RECORD_SIGN_REFUSED.code };
 }
 
+// A revoke (a SIWE whose URI is ucan:<CID>) with no end time, or one more than ten minutes after it was made, is
+// refused before a passkey is offered or a key is unsealed: the node checks only the expiry, so it could be held.
+function ownerRevocationRefusalResponse(body: SignBody) {
+  if (!ownerRevocationWindowRefusal(body.message)) return null;
+  return { error: OWNER_REVOCATION_REFUSED.apiMessage, code: OWNER_REVOCATION_REFUSED.code };
+}
+
 // Hardening: typed-data signing. The registry's node-location struct gets the same refusal as a registry record.
 function registryTypedDataRefusalResponse(body: { domain?: unknown; types?: unknown; primaryType?: unknown; requestOrigin?: unknown }) {
   if (!registryTypedDataSignRefusal(body, body.requestOrigin)) return null;
@@ -362,7 +372,7 @@ keysRouter.post('/:keyId/sign/passkey', async (c) => {
   const keyId = c.req.param('keyId');
   const body = await c.req.json<SignBody>();
   if (typeof body.message !== 'string') return c.json({ error: 'message must be a string' }, 400);
-  const registryRefusal = registryRecordRefusalResponse(body);
+  const registryRefusal = registryRecordRefusalResponse(body) ?? ownerRevocationRefusalResponse(body);
   if (registryRefusal) return c.json(registryRefusal, 403);
   const key = await prisma.ethereumKey.findFirst({ where: { id: keyId, userId: user.id, archivedAt: null }, select: { keyType: true, address: true } });
   if (!key) return c.json({ error: 'Key not found' }, 404);
@@ -415,7 +425,7 @@ keysRouter.post('/:keyId/sign', async (c) => {
   if (body.format === 'raw' && !/^0x(?:[0-9a-fA-F]{2})*$/.test(body.message)) {
     return c.json({ error: 'raw message must be even-length 0x hex' }, 400);
   }
-  const registryRefusal = registryRecordRefusalResponse(body);
+  const registryRefusal = registryRecordRefusalResponse(body) ?? ownerRevocationRefusalResponse(body);
   if (registryRefusal) return c.json(registryRefusal, 403);
   const invalidSiwe = invalidSiweMessage(body.message);
   if (invalidSiwe) return c.json(invalidSiwe, 400);
