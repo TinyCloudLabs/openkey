@@ -6,7 +6,8 @@
 
 export const PASSKEYS_UNSUPPORTED_PARAM = 'passkeys';
 
-const ELECTRON_UA_RE = /\bElectron\/\d/i;
+// Electron and the desktop app (`ExoDesktop/<digits>`) put these tokens in the user agent of their webview.
+const DESKTOP_RUNTIME_UA_RE = /\b(?:Electron|ExoDesktop)\/\d/i;
 
 export interface PasskeyRuntimeEnv {
   userAgent?: string;
@@ -21,15 +22,17 @@ export function passkeysSupportedFromParams(params: URLSearchParams): boolean {
 
 /**
  * Whether this runtime can use WebAuthn passkeys, from what the runtime itself reports: the user agent,
- * `process.versions.electron` and the WebAuthn APIs. The page URL plays no part, so this is the check for the
- * approval decision (whether to ask for a passkey, send `passkeyUnsupported`, or hold a cover to its visibility
+ * `process.versions.electron` and the WebAuthn APIs. The desktop app sets its own token (`ExoDesktop/<digits>`) in
+ * the user agent of its webview, and a page cannot change the user agent of the viewer's webview. The page URL plays
+ * no part, so this is the check for the approval decision (whether to ask for a passkey, send `passkeyUnsupported`,
+ * or hold a cover to its visibility
  * check). During SSR, with no window and no explicit environment, it reports support.
  */
 export function passkeysSupportedInRuntime(env?: PasskeyRuntimeEnv): boolean {
   if (!env && typeof window === 'undefined') return true;
 
   const userAgent = env?.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '');
-  if (ELECTRON_UA_RE.test(userAgent)) return false;
+  if (DESKTOP_RUNTIME_UA_RE.test(userAgent)) return false;
 
   const electronVersion = env?.electronVersion
     ?? (globalThis as { process?: { versions?: { electron?: string } } }).process?.versions?.electron;

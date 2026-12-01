@@ -51,6 +51,21 @@ describe('passkeysSupportedInRuntime', () => {
     })).toBe(false);
   });
 
+  test('returns false for the ExoDesktop user-agent token with a version, and true for the bare text', () => {
+    expect(passkeysSupportedInRuntime({
+      ...supportedBrowser,
+      userAgent: `${supportedBrowser.userAgent} ExoDesktop/1.2.3`,
+    })).toBe(false);
+    expect(passkeysSupportedInRuntime({
+      ...supportedBrowser,
+      userAgent: `${supportedBrowser.userAgent} ExoDesktop`,
+    })).toBe(true);
+    expect(passkeysSupportedInRuntime({
+      ...supportedBrowser,
+      userAgent: `${supportedBrowser.userAgent} ExoDesktop/beta`,
+    })).toBe(true);
+  });
+
   test('returns false when WebAuthn APIs are missing', () => {
     expect(passkeysSupportedInRuntime({
       ...supportedBrowser,

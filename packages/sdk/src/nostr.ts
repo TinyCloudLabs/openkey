@@ -192,6 +192,12 @@ class NostrFrame {
  * instance from `OpenKey#nostr` rather than constructing this directly.
  */
 export class OpenKeyNostr {
+  /**
+   * @param passkeysSupported Default: true. With `false` the widget URLs carry
+   * `passkeys=false`, which hides the passkey sign-in offer on sign-in pages.
+   * Approval pages detect the runtime from the browser (user agent, Electron,
+   * WebAuthn APIs, or a desktop app user-agent token the app's own webview sets) and ignore it.
+   */
   constructor(
     private host: string,
     private passkeysSupported: boolean = true,
