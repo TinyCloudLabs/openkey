@@ -121,6 +121,32 @@ describe('the /a/ preview', () => {
   });
 });
 
+// TC-3821: grants subject to the 7-day renewed-window cap on the approval screen follow the same cap in the API.
+const SECRETS_SPACE = `tinycloud:pkh:eip155:1:${owner.address}:secrets`;
+const CAPPED_GRANTS: ReadonlyArray<readonly [string, Record<string, string[]>]> = [
+  ['reading one secret', { [`${SECRETS_SPACE}/kv/vault/secrets/DEPLOY_KEY`]: ['tinycloud.kv/get'] }],
+  ['writing one secret', { [`${SECRETS_SPACE}/kv/vault/secrets/DEPLOY_KEY`]: ['tinycloud.kv/put'] }],
+  ['decrypt on an app prefix', { [`${network}/apps/xyz.tinycloud.notes/`]: ['tinycloud.encryption/decrypt'] }],
+  ['decrypt on a share key', { [`${network}/share/x`]: ['tinycloud.encryption/decrypt'] }],
+  ['decrypt on a key outside secrets/', { [`${network}/notes/a`]: ['tinycloud.encryption/decrypt'] }],
+];
+
+describe('the /a/ preview 7-day cap parity across sensitive grants', () => {
+  for (const [name, abilities] of CAPPED_GRANTS) {
+    test(`${name}: leased window is capped at 7 days and accepted up to 7 days without extra confirmation`, () => {
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY + 1), LEASED)).toThrow('at most 7 days');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY + 1), CONFIRMED)).toThrow('at most 7 days');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY), LEASED)).not.toThrow();
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY), CONFIRMED)).not.toThrow();
+    });
+  }
+
+  test("decrypt on the owner's own default/share/ folder keeps its 30-day window", () => {
+    const ownShare = { [`${network}/share/`]: ['tinycloud.encryption/decrypt'] };
+    expect(() => route.checkApprovalLeaseGrant(grantSiwe(ownShare, 30 * DAY), LEASED)).not.toThrow();
+  });
+});
+
 describe('saving an /a/ approval on a grant that reaches secrets', () => {
   for (const [name, abilities] of [['secrets/', SECRET_DECRYPT], ['network decrypt', NETWORK_DECRYPT]] as const) {
     test(`${name}: a leased choice within 7 days succeeds without extra confirmation`, async () => {

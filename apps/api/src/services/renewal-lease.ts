@@ -11,7 +11,7 @@
 // returned: nothing is saved, and the app has the node admit it.
 import { randomBytes } from 'node:crypto';
 import { completeSessionSetup, ensureEip55, parseRecapFromSiwe, prepareSession } from '@tinycloud/node-sdk-wasm';
-import { grantIsBroadOnce, parseCapabilityReview, parseSiweFields, renewalEntryVerdict } from '@openkey/capability-review';
+import { parseCapabilityReview, parseSiweFields, renewalEntryVerdict, renewalNeedsSensitiveConfirm, type CapabilityGrant } from '@openkey/capability-review';
 import {
   admitOwnerRenewalLease,
   assertRenewalNodeIdentity,
@@ -148,20 +148,21 @@ export function leaseReachesSecrets(siwe: string): boolean {
 }
 
 /**
- * The seven-day grant window applies to grants that reach secrets and the one-hour approval tier.
- * The node renews a grant for exactly that window each time: its expiry less its not-before, else its issued-at
- * (tinycloud-node `renewal::period_seconds`). The total lease length stays the owner's choice within what the requester
- * signed.
+ * Whether a lease on this grant carries the 7-day renewed-window cap (spec D6/D7): the encryption rule above, or
+ * `renewalNeedsSensitiveConfirm` over the approval screen's review model of the exact message, so single-secret KV
+ * access, decrypt on an app prefix, share key, or key outside the signer's own `default/share/` folder, and the
+ * one-hour tier all follow the same rule. Fails closed as `leaseReachesSecrets` does.
  */
-export function assertLeaseableGrant(siwe: string, _sensitiveConfirmed?: boolean): void {
+export function leaseNeedsSensitiveConfirm(siwe: string): boolean {
   const reachesSecrets = leaseReachesSecrets(siwe);
   const parsed = parseSiweFields(siwe);
   if (!parsed.ok) throw unreadableGrant();
+  if (reachesSecrets) return true;
   const { fields } = parsed;
-
-  if (!reachesSecrets) {
+  let permissions: CapabilityGrant[];
+  try {
     // Use the approval screen's grant model, including resource service and signer ownership.
-    const { permissions } = parseCapabilityReview({
+    ({ permissions } = parseCapabilityReview({
       message: siwe,
       signer: { label: 'OpenKey', address: fields.address, chainId: Number(fields.chainId), provenance: 'managed' },
       editable: false,
@@ -171,9 +172,24 @@ export function assertLeaseableGrant(siwe: string, _sensitiveConfirmed?: boolean
         displayName: '', verifiedOrigin: null, appId: null, manifestName: null, manifestNameProvenance: 'none',
         manifestId: null, manifestIdProvenance: 'none', manifestDigest: null, domainWarning: false, originWarning: false,
       },
-    });
-    if (!permissions.some(grantIsBroadOnce)) return;
+    }));
+  } catch {
+    throw unreadableGrant();
   }
+  return renewalNeedsSensitiveConfirm(permissions);
+}
+
+/**
+ * The seven-day grant window applies wherever `leaseNeedsSensitiveConfirm` holds.
+ * The node renews a grant for exactly that window each time: its expiry less its not-before, else its issued-at
+ * (tinycloud-node `renewal::period_seconds`). The total lease length stays the owner's choice within what the requester
+ * signed.
+ */
+export function assertLeaseableGrant(siwe: string, _sensitiveConfirmed?: boolean): void {
+  if (!leaseNeedsSensitiveConfirm(siwe)) return;
+  const parsed = parseSiweFields(siwe);
+  if (!parsed.ok) throw unreadableGrant();
+  const { fields } = parsed;
   const end = Date.parse(fields.expirationTime ?? '');
   const anchor = Date.parse(fields.notBefore ?? fields.issuedAt);
   if (!Number.isFinite(end) || !Number.isFinite(anchor) || end <= anchor) throw unreadableGrant();
