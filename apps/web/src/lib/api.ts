@@ -9,7 +9,7 @@ import type { RenewalLease } from './renewal-leases';
 import type {
   ApprovalPasskeyAssertion, ApprovalPasskeyNeed, ApprovalPasskeyOffer, PasskeyApprovalMode, PasskeyApprovalSetting,
 } from './approval-passkey';
-import type { AccountSetupPrepared, AccountSetupState, AccountSetupStepUp } from './account-setup';
+import type { AccountSetupApprovalProof, AccountSetupPrepared, AccountSetupState, AccountSetupStepUp } from './account-setup';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
@@ -250,12 +250,13 @@ export const api = {
     },
   },
 
-  // OpenKey's own account setup page (/widget/account-setup). The cookie session, or the bearer token the embed that
-  // opened the page handed over (held in memory, `setup-bearer.ts`): the API accepts a bearer on these routes alone.
+  // OpenKey's account setup routes (/widget/account-setup and inline setup inside sign widgets).
+  // Uses the held setup bearer when opened via hand-off, the embedded session token when running inside an
+  // embedded widget frame, or the cookie session in a top-level window.
   accountSetup: {
     /** The accounts' keys the page picks from, by the same session as the setup calls. */
     async keys(): Promise<{ keys: EthereumKey[] }> {
-      return fetchAPI('/api/keys', {}, true, heldSetupBearer());
+      return fetchAPI('/api/keys', {}, false, heldSetupBearer());
     },
 
     /** `nodeUrl`: a node the owner typed in the page's own field, never one an app sent. Absent: TinyCloud hosting. */
@@ -264,25 +265,25 @@ export const api = {
       return fetchAPI('/api/account-setup/prepare', {
         method: 'POST',
         body: JSON.stringify({ keyId, ...placement, ...(requestOrigin ? { requestOrigin } : {}) }),
-      }, true, heldSetupBearer());
+      }, false, heldSetupBearer());
     },
 
     async stepUp(id: string): Promise<AccountSetupStepUp> {
-      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/passkey`, { method: 'POST', body: '{}' }, true, heldSetupBearer());
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/passkey`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
     },
 
     async sendEmailCode(id: string): Promise<{ sent: boolean; email: string }> {
-      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/email-code`, { method: 'POST', body: '{}' }, true, heldSetupBearer());
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/email-code`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
     },
 
     async approve(
-      id: string, proof: { passkeyAssertion: ApprovalPasskeyAssertion } | { emailCode: string },
+      id: string, proof: AccountSetupApprovalProof,
     ): Promise<AccountSetupState> {
-      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify(proof) }, true, heldSetupBearer());
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify(proof) }, false, heldSetupBearer());
     },
 
     async finish(id: string): Promise<AccountSetupState> {
-      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/finish`, { method: 'POST', body: '{}' }, true, heldSetupBearer());
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/finish`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
     },
   },
 
