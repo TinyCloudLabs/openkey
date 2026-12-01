@@ -24,7 +24,10 @@ import {
   appKeyRefusalForMessage,
   appKeyRefusalStatus,
   exactShareKeyRefusalForMessage,
+  messageCarriesRenewalLease,
   messageHasElevatedPermissions,
+  RENEWAL_LEASE_NOT_SIGNABLE_CODE,
+  RENEWAL_LEASE_NOT_SIGNABLE_MESSAGE,
 } from '../services/app-key-refusal';
 import { messageExceedsSecretLifetime, secretLifetimeBody } from '../services/secret-lifetime';
 import { ELEVATED_NOT_DECIDED_CODE, elevatedNotDecidedBody } from '../services/elevated-decision';
@@ -437,6 +440,12 @@ keysRouter.post('/:keyId/sign', async (c) => {
   const shareRefusal = exactShareKeyRefusalForMessage(body.message);
   if (shareRefusal) {
     return c.json(appKeyRefusalBody(shareRefusal, 'browser'), appKeyRefusalStatus(shareRefusal));
+  }
+  // TC-3821: an owner's renewal lease (`tinycloud.delegation/renew`) is signed only by OpenKey itself after the owner
+  // turns on renewal on an approval screen. A caller-built lease is refused here (text and `0x` hex are both checked)
+  // before unseal.
+  if (messageCarriesRenewalLease(body.message)) {
+    return c.json({ error: RENEWAL_LEASE_NOT_SIGNABLE_MESSAGE, code: RENEWAL_LEASE_NOT_SIGNABLE_CODE }, 403);
   }
   // These bytes cannot be shortened, so more than 7 days of `decrypt` or `key.create` on secret keys (or, with
   // `OPENKEY_NETWORK_DECRYPT_CAP=enabled`, of a whole network's `decrypt`) is refused. Checked before unseal.

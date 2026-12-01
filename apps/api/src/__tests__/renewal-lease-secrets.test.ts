@@ -182,11 +182,11 @@ describe('the owner confirmed renewing sensitive access', () => {
 });
 
 describe('leases on other grants are unchanged', () => {
-  test('a KV grant, key creation on a whole network, and keys outside secrets/ need no confirm and keep long windows', async () => {
+  test("a KV grant, key creation on a whole network, and decrypt on the owner's own share/ folder keep long windows", async () => {
     for (const abilities of [
       {},
       { [network]: ['tinycloud.encryption/key.create'] },
-      { [`${network}/share/inbox`]: ['tinycloud.encryption/decrypt'] },
+      { [`${network}/share/inbox/`]: ['tinycloud.encryption/decrypt'] },
     ]) {
       const result = await lease(grant(abilities, 30 * DAY));
       expect(result.error).toBeNull();
