@@ -1714,6 +1714,8 @@
           approving: signing,
           approveVisibility: coverOffered ? approveVisibility : undefined,
           passkeyPending: exactByteGate.action === 'wait',
+          passkeyRequired: currentPreview()?.passkey?.required === true
+            || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
           host: messageHost,
           error: error || offerFailure,
           approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview

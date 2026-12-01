@@ -142,6 +142,7 @@
     refused?: boolean;
     /** Disable only Approve while the route prepares the current preview. */
     previewPending?: boolean;
+    passkeyRequired?: boolean;
     approveText?: string;
     cancelText?: string;
     /**
@@ -244,6 +245,7 @@
     stickyActions = false,
     refused = false,
     previewPending = false,
+    passkeyRequired = false,
     approveText = "Approve",
     cancelText = "Cancel",
     onDecline,
@@ -913,8 +915,7 @@
       for (const group of rejectedGroups) for (const id of group.actionIds) next.delete(id);
       onSelectionChange(next);
     }
-    // The allowed ids go into the next preview (or the exact-byte sign); Approve then continues on its own, once that
-    // preview is ready, so the owner's one tap on Approve is still the only approval.
+    // The allowed ids go into the next preview (or the exact-byte sign). Complete the approval when it is ready.
     elevated?.onDecide([...nextAllowed]);
     warningOpen = false;
     await tick();
@@ -935,6 +936,11 @@
   $effect(() => {
     if (!awaitingApprove || warningOpen || previewPending || approving || approveButtonDisabled) return;
     awaitingApprove = false;
+    // The preview can take longer than the gesture that started it. A passkey prompt needs a fresh tap in that case.
+    if (passkeyRequired && !navigator.userActivation?.isActive) {
+      approveButton?.focus();
+      return;
+    }
     handleApproveClick();
   });
 
