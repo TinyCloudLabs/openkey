@@ -12,6 +12,7 @@
 
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
 // Relative, not `$lib/`: the mounted widget-page tests stub `$lib/widget-transport` with the transport alone.
+import { isPasskeyNotSupportedError, type ApprovalPasskeyAssertion } from './approval-passkey';
 import { resolveWidgetOrigin } from './widget-transport';
 import { getSessionToken, isEmbedContext } from './embed-passkey';
 
@@ -166,7 +167,7 @@ export function accountSetupSuccess(request: AccountSetupRequest, outcome: 'publ
 
 export function accountSetupFailure(
   request: AccountSetupRequest, code: AccountSetupErrorCode, message: string,
-): AccountSetupResponse {
+): Extract<AccountSetupResponse, { success: false }> {
   return {
     type: ACCOUNT_SETUP_RESPONSE,
     requestId: request.requestId,
@@ -198,10 +199,84 @@ export type AccountSetupState =
   | { state: 'published' | 'present' | 'working' }
   | { state: 'failed'; code: string; error: string; retry: boolean };
 
+/** Lifecycle phase of the account setup UI. */
+export type AccountSetupPhase =
+  | 'waiting' | 'ready' | 'preparing' | 'confirm' | 'approving' | 'working'
+  | 'failed' | 'done' | 'unavailable';
+
+/** Proof sent to `POST /api/account-setup/:id/approve`. */
+export type AccountSetupApprovalProof =
+  | { passkeyAssertion: ApprovalPasskeyAssertion }
+  | { emailCode: string }
+  | { passkeyUnsupported: true };
+
 /** How the owner confirms this request: the passkey offer, or the masked email a code goes to. */
 export type AccountSetupStepUp =
   | { stepUp: 'passkey'; challengeToken: string; options: PublicKeyCredentialRequestOptionsJSON }
   | { stepUp: 'email'; email: string };
+
+export interface PasskeyTopLevelContext {
+  /** True when running inside an iframe (`window.top !== window`). */
+  embedded: boolean;
+  /** Result of `document.permissionsPolicy?.allowsFeature('publickey-credentials-get')`, if available. */
+  credentialsGetAllowed?: boolean | null;
+}
+
+const TOP_LEVEL_CONTEXT_MESSAGE_RE =
+  /publickey-credentials-get|permissions?\s*policy|feature\s*policy|cross-origin|same-origin|top-level|not enabled in this document|not allowed in this document|origin is not allowed/i;
+
+const TOP_LEVEL_WEBAUTHN_CODES = new Set([
+  'ERROR_INVALID_DOMAIN',
+  'ERROR_INVALID_RP_ID',
+]);
+
+/**
+ * True when passkey confirmation in an embedded frame cannot run in-place and
+ * needs OpenKey's top-level account setup window instead. Always returns false
+ * outside an embedded frame and for unsupported-runtime errors (which use the
+ * `passkeyUnsupported` fallback instead of a popup).
+ */
+export function passkeyNeedsTopLevelContext(
+  error: unknown,
+  context: PasskeyTopLevelContext,
+): boolean {
+  if (!context.embedded) return false;
+  if (isPasskeyNotSupportedError(error)) return false;
+  if (context.credentialsGetAllowed === false) return true;
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (typeof current === 'object' && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const { name, code, message, cause } = current as {
+      name?: unknown; code?: unknown; message?: unknown; cause?: unknown;
+    };
+    if (name === 'SecurityError') return true;
+    if (typeof code === 'string' && TOP_LEVEL_WEBAUTHN_CODES.has(code)) return true;
+    if (name === 'NotAllowedError' && typeof message === 'string' && TOP_LEVEL_CONTEXT_MESSAGE_RE.test(message)) {
+      return true;
+    }
+    current = cause;
+  }
+  return false;
+}
+
+/** Reads whether this document is framed and whether Permissions Policy allows `publickey-credentials-get`. */
+export function readPasskeyTopLevelContext(): PasskeyTopLevelContext {
+  const embedded = isEmbedContext();
+  if (typeof document === 'undefined') return { embedded, credentialsGetAllowed: null };
+  const page = document as Document & {
+    permissionsPolicy?: { allowsFeature(feature: string): boolean };
+    featurePolicy?: { allowsFeature(feature: string): boolean };
+  };
+  const policy = page.permissionsPolicy ?? page.featurePolicy;
+  let credentialsGetAllowed: boolean | null = null;
+  try {
+    credentialsGetAllowed = policy?.allowsFeature('publickey-credentials-get') ?? null;
+  } catch {
+    credentialsGetAllowed = null;
+  }
+  return { embedded, credentialsGetAllowed };
+}
 
 export type AccountSetupHandoffResult =
   | { success: true; outcome: 'published' | 'present' }
