@@ -122,7 +122,8 @@
   async function loadRenewalLeases() {
     renewalLeasesError = '';
     try {
-      renewalLeases = (await api.listRenewalLeases()).leases;
+      const result = await api.listRenewalLeases();
+      renewalLeases = Array.isArray(result?.leases) ? result.leases : [];
     } catch {
       renewalLeasesError = renewalLeaseCopy.loadFailed;
     }
@@ -153,7 +154,7 @@
     error = '';
     try {
       const result = await api.listKeys({ includeArchived: true });
-      archivedKeys = result.keys.filter((key) => key.archivedAt);
+      archivedKeys = Array.isArray(result?.keys) ? result.keys.filter((key) => key.archivedAt) : [];
     } catch (e: any) {
       error = e.message || 'Failed to load archived keys';
     } finally {
@@ -330,13 +331,17 @@
     tinyCloudAppsError = '';
     try {
       const result = await api.listTinyCloudManageKeyApps();
-      tinyCloudApps = result.apps;
-      mcpApps = result.mcpApps ?? [];
-      identityApps = result.identityApps ?? [];
-      tinyCloudActivity = result.activity;
-      tinyCloudManageKeyMode = result.mode;
-      tinyCloudManageKeyPolicyEpoch = result.policyEpoch;
-      tinyCloudManageKeyEnabled = result.mode !== 'USER_CONTROLLED_EXCLUSIVE';
+      tinyCloudApps = Array.isArray(result?.apps) ? result.apps : [];
+      mcpApps = Array.isArray(result?.mcpApps) ? result.mcpApps : [];
+      identityApps = Array.isArray(result?.identityApps) ? result.identityApps : [];
+      tinyCloudActivity = Array.isArray(result?.activity) ? result.activity : [];
+      if (result?.mode) {
+        tinyCloudManageKeyMode = result.mode;
+        tinyCloudManageKeyEnabled = result.mode !== 'USER_CONTROLLED_EXCLUSIVE';
+      }
+      if (typeof result?.policyEpoch === 'number') {
+        tinyCloudManageKeyPolicyEpoch = result.policyEpoch;
+      }
     } catch (e: any) {
       tinyCloudAppsError = e.message || 'Failed to load TinyCloud app permissions';
     } finally {
