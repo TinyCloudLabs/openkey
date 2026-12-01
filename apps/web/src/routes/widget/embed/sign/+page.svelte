@@ -506,7 +506,7 @@
         layoutGate?.measure(
           height,
           (!!review && review.getClientRects().length > 0 && getComputedStyle(review).visibility === 'visible') ||
-          ((personStep || !!keyError) && content.getClientRects().length > 0),
+          ((personStep || !!keyError || accountSetupNeeded) && content.getClientRects().length > 0),
         );
         return;
       }
@@ -572,9 +572,9 @@
   // binds its request ID. Measure the current step after that binding so
   // the hidden host frame always exposes Sign In or Cancel.
   $effect(() => {
-    if (!v2 || !requestSealed || !(personStep || keyError)) return;
+    if (!v2 || !requestSealed || !(personStep || keyError || accountSetupNeeded)) return;
     void tick().then(() => {
-      if (!(personStep || keyError) || !contentEl) return;
+      if (!(personStep || keyError || accountSetupNeeded) || !contentEl) return;
       layoutGate?.measure(
         Math.max(contentEl.scrollHeight, Math.ceil(contentEl.getBoundingClientRect().height)),
         true,
@@ -1657,7 +1657,14 @@
     {:else if replyFailureStatus !== null}
       <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
     {:else if accountSetupNeeded && key}
-      <AccountSetupCard keyId={key.id} requestOrigin={origin} ondone={accountSetupFinished} oncancel={cancel} />
+      <AccountSetupCard
+        {key}
+        requestOrigin={origin}
+        {passkeysSupported}
+        allowPopupFallback={inIframe}
+        ondone={accountSetupFinished}
+        oncancel={cancel}
+      />
     {:else if !signedIn}
       <EmbeddedSignIn
         prompt="Sign in to review and sign this message"
