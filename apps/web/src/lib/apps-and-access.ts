@@ -126,8 +126,9 @@ function matchLeaseToGroup(lease: RenewalLease, groups: readonly AppAccessGroup[
   return null;
 }
 
-export function collapseRenewalLeases(leases: readonly RenewalLease[], appKey?: string): RenewalLeaseBucket[] {
-  const sorted = [...leases].sort((a, b) => {
+export function collapseRenewalLeases(leases: readonly RenewalLease[] | null | undefined, appKey?: string): RenewalLeaseBucket[] {
+  const list = Array.isArray(leases) ? leases : [];
+  const sorted = [...list].sort((a, b) => {
     const approvedDiff = Date.parse(b.approvedAt) - Date.parse(a.approvedAt);
     if (!Number.isNaN(approvedDiff) && approvedDiff !== 0) return approvedDiff;
     const expiresDiff = Date.parse(b.leaseExpiresAt) - Date.parse(a.leaseExpiresAt);
@@ -151,11 +152,15 @@ export function collapseRenewalLeases(leases: readonly RenewalLease[], appKey?: 
 }
 
 export function buildAppsAndAccessView(input: {
-  tinyCloudApps: readonly TinyCloudManageKeyApp[];
-  mcpApps: readonly ConnectedMcpApp[];
-  identityApps: readonly ConnectedIdentityApp[];
-  renewalLeases: readonly RenewalLease[];
+  tinyCloudApps?: readonly TinyCloudManageKeyApp[] | null;
+  mcpApps?: readonly ConnectedMcpApp[] | null;
+  identityApps?: readonly ConnectedIdentityApp[] | null;
+  renewalLeases?: readonly RenewalLease[] | null;
 }): AppsAndAccessView {
+  const tinyCloudApps = Array.isArray(input.tinyCloudApps) ? input.tinyCloudApps : [];
+  const mcpApps = Array.isArray(input.mcpApps) ? input.mcpApps : [];
+  const identityApps = Array.isArray(input.identityApps) ? input.identityApps : [];
+  const renewalLeases = Array.isArray(input.renewalLeases) ? input.renewalLeases : [];
   const groups: AppAccessGroup[] = [];
 
   function findOrCreateGroup(entry: {
@@ -194,20 +199,20 @@ export function buildAppsAndAccessView(input: {
     return created;
   }
 
-  for (const app of input.tinyCloudApps) {
+  for (const app of tinyCloudApps) {
     findOrCreateGroup({ clientId: app.clientId, name: app.name, uri: app.uri, icon: app.icon }).tinyCloudApps.push(app);
   }
-  for (const app of input.mcpApps) {
+  for (const app of mcpApps) {
     findOrCreateGroup({ clientId: app.clientId, name: app.name, uri: app.uri, host: app.host, icon: app.icon }).mcpApps.push(app);
   }
-  for (const app of input.identityApps) {
+  for (const app of identityApps) {
     findOrCreateGroup({ clientId: app.clientId, name: app.name, uri: app.uri, host: app.host, icon: app.icon }).identityApps.push(app);
   }
 
   const matchedLeases = new Map<string, RenewalLease[]>();
   const unmatchedLeases: RenewalLease[] = [];
 
-  for (const lease of input.renewalLeases) {
+  for (const lease of renewalLeases) {
     const matched = matchLeaseToGroup(lease, groups);
     if (matched) {
       const bucket = matchedLeases.get(matched.id) ?? [];

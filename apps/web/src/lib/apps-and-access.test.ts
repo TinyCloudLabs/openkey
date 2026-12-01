@@ -141,4 +141,16 @@ describe('buildAppsAndAccessView', () => {
     expect(buckets[2]!.latest.leaseCid).toBe('other-node');
     expect(buckets[2]!.older).toEqual([]);
   });
+
+  test('treats missing or non-array collections as empty without throwing', () => {
+    const view = buildAppsAndAccessView({
+      tinyCloudApps: undefined,
+      mcpApps: null,
+      identityApps: undefined,
+      renewalLeases: undefined,
+    });
+    expect(view).toEqual({ groups: [], otherLeaseBuckets: [] });
+    expect(collapseRenewalLeases(undefined)).toEqual([]);
+    expect(collapseRenewalLeases(null)).toEqual([]);
+  });
 });

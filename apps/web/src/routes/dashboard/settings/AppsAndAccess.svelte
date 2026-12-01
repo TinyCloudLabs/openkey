@@ -26,10 +26,10 @@
   } from '$lib/renewal-leases';
 
   let {
-    tinyCloudApps,
-    mcpApps,
-    identityApps,
-    renewalLeases,
+    tinyCloudApps = [],
+    mcpApps = [],
+    identityApps = [],
+    renewalLeases = [],
     loadingApps = false,
     appsError = '',
     appSaveError = '',
