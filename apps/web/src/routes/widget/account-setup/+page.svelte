@@ -12,7 +12,7 @@
   import Card from '$lib/components/ui/card.svelte';
   import Button from '$lib/components/ui/button.svelte';
   import AccountSetupFlow from '$lib/components/signing/account-setup-flow.svelte';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeySignInSupported, passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
   import { isFromWidgetCounterparty, resolveWidgetOrigin } from '$lib/widget-transport';
   import {
     accountSetupFailure,
@@ -27,7 +27,9 @@
 
   const session = authClient.useSession();
   const relayed = $page.url.searchParams.get('via') === 'embed';
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  // The approval decision reads the runtime only; the sign-in link also honours a `passkeys=false` URL parameter.
+  const passkeysSupported = passkeysSupportedInRuntime();
+  const signInPasskeysOffered = passkeySignInSupported($page.url.searchParams);
   // The one window this page talks to and its exact origin: the app's window, or the OpenKey window that relays.
   const origin = relayed
     ? resolveWidgetOrigin(typeof window === 'undefined' ? null : window.location.origin)
@@ -49,7 +51,7 @@
   const loginHref = $derived(
     withPasskeysFlag(
       `/auth/login?redirect=${encodeURIComponent(`${$page.url.pathname}${$page.url.search}`)}`,
-      passkeysSupported,
+      signInPasskeysOffered,
     ),
   );
 
