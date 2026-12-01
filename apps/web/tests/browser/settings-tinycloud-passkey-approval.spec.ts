@@ -93,11 +93,18 @@ async function confirm(page: Page, calls: { offers: unknown[] }, offers: number,
   await expect(dialog).toBeHidden();
 }
 
+async function openAdvanced(page: Page) {
+  await expect(page.getByText('owner@example.test')).toBeVisible();
+  const advanced = page.locator('#advanced-settings');
+  await advanced.locator('summary').click();
+  await expect(advanced).toHaveJSProperty('open', true);
+}
+
 test('taking shared control sends the passkey assertion for its offer; blocking every app never asks', async ({ page }) => {
   await virtualAuthenticator(page);
   const calls = await setup(page, { mode: 'APP_MANAGED', appEnabled: false });
   await page.goto('/dashboard/settings');
-  await page.locator('#advanced-settings summary').click();
+  await openAdvanced(page);
   const card = page.locator('#tinycloud-signing');
 
   await card.getByRole('button', { name: 'Take shared control' }).click();
@@ -144,7 +151,7 @@ test('a passkey refusal shows the Settings line and the next confirm answers a f
   await virtualAuthenticator(page);
   const calls = await setup(page, { mode: 'APP_MANAGED', appEnabled: false }, true);
   await page.goto('/dashboard/settings');
-  await page.locator('#advanced-settings summary').click();
+  await openAdvanced(page);
   const card = page.locator('#tinycloud-signing');
 
   await card.getByRole('button', { name: 'Take shared control' }).click();
