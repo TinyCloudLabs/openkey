@@ -27,13 +27,16 @@ describe("elevatedKindOf", () => {
     ["decrypt on the whole network", urn(""), `${E}decrypt`, "encryption-network"],
     ["key.create on the whole network", urn(""), `${E}key.create`, "encryption-network"],
     ["decrypt on the share/ prefix", urn("/share/"), `${E}decrypt`, "encryption-keys"],
+    ["decrypt on the secrets/ prefix", urn("/secrets/"), `${E}decrypt`, "encryption-keys"],
+    ["decrypt on bare default/secrets", urn("/secrets"), `${E}decrypt`, "encryption-keys"],
     ["key.create on a folder", urn("/qa/"), `${E}key.create`, "encryption-keys"],
-    ["decrypt on an exact key outside apps/", urn("/secrets/k"), `${E}decrypt`, "encryption-keys"],
+    ["decrypt on an unparseable wildcard path", urn("/qa/*"), `${E}decrypt`, "encryption-keys"],
+    ["decrypt on an uppercase secrets path", urn("/Secrets/"), `${E}decrypt`, "encryption-keys"],
     ["the short service and ability names", urn("/qa/"), "encryption/decrypt", "encryption-keys"],
     ["an upper-case verb", urn("/qa/"), `${E}Decrypt`, "encryption-keys"],
     ["key.block on the whole network", urn(""), `${E}key.block`, "encryption-network"],
     ["key.unblock on a folder", urn("/qa/"), `${E}key.unblock`, "encryption-keys"],
-    ["key.block on an exact key outside apps/", urn("/share/abc"), `${E}key.block`, "encryption-keys"],
+    ["key.block on a folder outside apps/", urn("/share/"), `${E}key.block`, "encryption-keys"],
   ])("%s", (_name, resource, ability, kind) => {
     expect(elevatedKindOf(parserForm(resource), ability)).toBe(kind as never);
     expect(elevatedKindOf(reportedForm(resource), ability)).toBe(kind as never);
@@ -47,8 +50,15 @@ describe("elevatedKindOf", () => {
     ["an app's own key", urn("/apps/xyz.tinycloud.listen/k"), `${E}key.create`],
     ["an app's own key being blocked", urn("/apps/xyz.tinycloud.listen/k"), `${E}key.block`],
     ["an app's own keys in any case", urn("/Apps/xyz.tinycloud.listen/"), `${E}decrypt`],
+    ["an exact single named secret key", urn("/secrets/fireflies_api_key"), `${E}decrypt`],
+    ["an exact single named key at network root", urn("/bot_history"), `${E}decrypt`],
+    ["an exact single named key under a folder", urn("/qa/k"), `${E}decrypt`],
+    ["key.create on an exact single named key", urn("/secrets/fireflies_api_key"), `${E}key.create`],
+    ["key.block on an exact single named key", urn("/share/abc"), `${E}key.block`],
+    ["key.unblock on an exact single named key", urn("/qa/k"), `${E}key.unblock`],
   ])("%s needs no extra warning", (_name, resource, ability) => {
     expect(elevatedKindOf(parserForm(resource), ability)).toBeNull();
+    expect(elevatedKindOf(reportedForm(resource), ability)).toBeNull();
   });
 
   test("a non-encryption service or resource is never elevated", () => {
@@ -63,6 +73,7 @@ describe("elevatedActionsOf", () => {
     const entries = [
       { ...parserForm(urn("")), actions: [`${E}decrypt`, `${E}network.create`] },
       { ...parserForm(urn("/qa/")), actions: [`${E}key.create`, `${E}decrypt`] },
+      { ...parserForm(urn("/secrets/fireflies_api_key")), actions: [`${E}decrypt`] },
       { ...parserForm(urn("/apps/a.b/")), actions: [`${E}decrypt`] },
       { service: "kv", space: "s", path: "p", actions: ["tinycloud.kv/get"] },
     ];

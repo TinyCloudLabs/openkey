@@ -110,7 +110,6 @@ const hex = (text: string) => `0x${Buffer.from(text, 'utf8').toString('hex')}`;
 
 describe('POST /api/keys/:keyId/sign with key.block or key.unblock outside apps/', () => {
   const outside = [
-    ['a key', urn('/secrets/k')],
     ['a prefix', urn('/secrets/')],
     ['the default network', urn('')],
   ] as const;
@@ -135,8 +134,8 @@ describe('POST /api/keys/:keyId/sign with key.block or key.unblock outside apps/
     expect(calls).toEqual(['bootstrap', 'sign']);
   });
 
-  test.each(['raw', 'personal_sign'])('refuses the same message as hex with format %s until the owner decided', async (format) => {
-    const response = await sign({ message: hex(siweWith({ [urn('/secrets/k')]: BLOCK })), format });
+  test.each(['raw', 'personal_sign'])('refuses the same prefix message as hex with format %s until the owner decided', async (format) => {
+    const response = await sign({ message: hex(siweWith({ [urn('/secrets/')]: BLOCK })), format });
     expect(response.status).toBe(403);
     await expect(response.json()).resolves.toMatchObject({ code: 'elevated_not_decided' });
     expect(calls).toEqual([]);
@@ -144,27 +143,30 @@ describe('POST /api/keys/:keyId/sign with key.block or key.unblock outside apps/
 
   test('an acknowledgement that is not exactly true does not count', async () => {
     for (const elevatedAcknowledged of [false, 'true', 1, null]) {
-      const response = await sign({ message: siweWith({ [urn('/secrets/k')]: BLOCK }), elevatedAcknowledged });
+      const response = await sign({ message: siweWith({ [urn('/secrets/')]: BLOCK }), elevatedAcknowledged });
       expect(response.status).toBe(403);
     }
     expect(calls).toEqual([]);
   });
 
-  test('refuses it from an OpenKey web origin too: the route does not know whose key it is', async () => {
-    const response = await sign({ message: siweWith({ [urn('/secrets/k')]: BLOCK }), requestOrigin: ORIGIN });
+  test('refuses a broad prefix from an OpenKey web origin too until decided', async () => {
+    const response = await sign({ message: siweWith({ [urn('/secrets/')]: BLOCK }), requestOrigin: ORIGIN });
     expect(response.status).toBe(403);
     expect(calls).toEqual([]);
   });
 
-  test('refuses it beside other abilities on the same resource', async () => {
-    const response = await sign({ message: siweWith({ [urn('/secrets/k')]: ['tinycloud.encryption/decrypt', ...BLOCK] }) });
+  test('refuses a broad prefix beside other abilities on the same resource until decided', async () => {
+    const response = await sign({ message: siweWith({ [urn('/secrets/')]: ['tinycloud.encryption/decrypt', ...BLOCK] }) });
     expect(response.status).toBe(403);
     expect(calls).toEqual([]);
   });
 
-  test('still signs decrypt on the same key once the owner decided on it', async () => {
-    const response = await sign({ message: siweWith({ [urn('/secrets/k')]: ['tinycloud.encryption/decrypt'] }), elevatedAcknowledged: true });
-    expect(response.status).toBe(200);
-    expect(calls).toEqual(['bootstrap', 'sign']);
+  test('signs exact single named keys without an extra elevated acknowledgement', async () => {
+    for (const abilities of [BLOCK, UNBLOCK, ['tinycloud.encryption/decrypt']]) {
+      calls = [];
+      const response = await sign({ message: siweWith({ [urn('/secrets/k')]: [...abilities] }) });
+      expect(response.status).toBe(200);
+      expect(calls).toEqual(['bootstrap', 'sign']);
+    }
   });
 });

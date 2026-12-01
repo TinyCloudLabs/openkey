@@ -35,6 +35,8 @@
     initialSelection: Set<string>;
     /** Transport for CLI-specific completion. */
     transport: CliSigningTransport;
+    /** Optional banner rendered at the top of the approval card (e.g. device code tiles). */
+    topContext?: Snippet;
     /** CLI facts (node, return target, acknowledgements) for the shared context slot. */
     context?: Snippet;
     /** True when the user chose one of several keys. */
@@ -51,7 +53,7 @@
     signInApp?: string | null;
   }
 
-  let { model, initialSelection, transport, context, showSigner = false, onEditingStateChange, oneSecret = null, unverifiedRequester = null, recipientKey = null, signInApp = null }: Props = $props();
+  let { model, initialSelection, transport, topContext, context, showSigner = false, onEditingStateChange, oneSecret = null, unverifiedRequester = null, recipientKey = null, signInApp = null }: Props = $props();
 
   // Internal review state. The adapter owns this because it is per-surface
   // presentational state — the route no longer touches it. We intentionally
@@ -102,6 +104,7 @@
   errorDetail={transport.errorDetail ?? null}
   approveBlockedReason={transport.approveBlockedReason ?? null}
   approveBlockedByFailure={transport.approveBlockedByFailure ?? false}
+  {topContext}
   {context}
   expiryMs={transport.expiry?.chosenMs ?? null}
   onExpiryChange={transport.expiry?.onChange}
@@ -117,8 +120,10 @@
   {signInApp}
   {onApprove}
   {onCancel}
+  approveText={transport.approveText}
   cancelText={transport.decline ? "Back" : undefined}
   onDecline={transport.decline ? onDecline : undefined}
+  declineText={transport.declineText}
   declining={transport.declining ?? false}
   {onSelectionChange}
   {onEditingChange}

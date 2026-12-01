@@ -248,9 +248,9 @@ export function exactShareKeyRefusalForMessage(message: string): AppKeyRefusal |
 
 /**
  * Does this message ask for anything the extra warning screen covers: `decrypt`, `key.create`, `key.block` or
- * `key.unblock` on a whole encryption network, or on a key or prefix outside `apps/` (`elevatedKindOf`, shared with
- * the screen)? Text and `0x` hex are both read. A ReCap that cannot be read is not elevated here: the refusal checks
- * report it.
+ * `key.unblock` on a whole encryption network, or on a broad/prefix path outside `apps/` (`elevatedKindOf`, shared
+ * with the screen)? Text and `0x` hex are both read. A ReCap that cannot be read is not elevated here: the refusal
+ * checks report it.
  */
 export function messageHasElevatedPermissions(message: string): boolean {
   const hasElevated = (siwe: string): boolean =>
