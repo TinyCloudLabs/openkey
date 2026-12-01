@@ -153,6 +153,8 @@
     declineText?: string;
     /** A decline is being sent: Decline, Approve and the dismiss control are off, so it cannot go twice. */
     declining?: boolean;
+    /** Optional top banner rendered above the header (e.g. device code tiles on a merged device review). */
+    topContext?: Snippet;
     /** Surface-specific context rendered in a fixed slot under the header. */
     context?: Snippet;
     /** Show which key signs; for users who chose one of several keys. */
@@ -251,6 +253,7 @@
     onDecline,
     declineText = "Decline",
     declining = false,
+    topContext,
     context,
     showSigner = false,
     peerRecognition = null,
@@ -992,6 +995,9 @@
   aria-describedby="signing-approval-hint"
   tabindex="-1"
 >
+  {#if topContext}
+    <div class="top-context">{@render topContext()}</div>
+  {/if}
   <header class="header">
     {#if identity}
       <!-- The app's name, then its id; the name never appears without the id. -->

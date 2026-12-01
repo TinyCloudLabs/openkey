@@ -29,11 +29,12 @@
   } from '@openkey/capability-review';
   import { DEVICE } from '@openkey/sdk/approval-copy';
   import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import Delegate from '../delegate/+page.svelte';
 
   const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
 
   const session = authClient.useSession();
-  let userCode = $state($page.url.searchParams.get('user_code') ?? '');
+  let userCode = $state($page.url.searchParams.get('user_code') ?? $page.url.searchParams.get('code') ?? '');
   // TC-660: a complete code from the link is shown read-only, leaving the confirm question as the only choice.
   // The editable code returns if that code fails; a typed code that is found is shown read-only too.
   // svelte-ignore state_referenced_locally
@@ -49,6 +50,14 @@
   let lifetimeSeconds = $state(0);
   const requestReason = $derived(request ? deviceRequestReason(request) : '');
   const displayReason = $derived(request?.reason ? cleanConsentText(request.reason) : '');
+  const mergedSignedIn = $derived(
+    codeKnown &&
+      request !== null &&
+      Array.isArray(request.permissions) &&
+      !$session.isPending &&
+      Boolean($session.data) &&
+      !saidNo,
+  );
   const summaryRows = $derived.by(() => {
     if (!request) return [];
     const grants: CapabilityGrant[] = request.permissions.map((permission) => {
@@ -150,6 +159,11 @@
   </div>
 {/snippet}
 
+{#if mergedSignedIn && request}
+  {#key request.id}
+    <Delegate deviceRecord={request} onDeviceCodeMismatch={() => { saidNo = true; }} />
+  {/key}
+{:else}
 <Slip at={$session.data ? 2 : 1} last="terminal" center email={$session.data?.user.email ?? null} onSignOut={() => { void authClient.signOut(); }}>
   {#if saidNo}
     <div class="mt-1 mb-[18px] grid h-[52px] w-[52px] place-items-center rounded-full border border-red-line bg-red-wash text-[#b42318]" aria-hidden="true">
@@ -186,12 +200,12 @@
       </form>
     {/if}
 
-    {#if loading}
+    {#if loading || (codeKnown && request && $session.isPending)}
       <p class="m-0 mt-4 text-[13px] text-surface-500" role="status">{DEVICE.lookingUp}</p>
     {/if}
 
     <svelte:boundary>
-      {#if codeKnown && request}
+      {#if codeKnown && request && !$session.isPending}
         <section class="mt-4 w-full text-left">
           <p class="m-0 mb-[9px] text-[11px] font-semibold tracking-[0.09em] text-surface-500 uppercase">{DEVICE.asksLabel}</p>
           {#if displayReason}
@@ -247,3 +261,4 @@
     </svelte:boundary>
   {/if}
 </Slip>
+{/if}

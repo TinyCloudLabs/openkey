@@ -114,14 +114,14 @@ async function fieldOf(res: Response, name: string): Promise<unknown> {
 const SHARE_REFUSED = { error: "This site isn't allowed to request that access.", code: 'app_key_grant_refused' };
 const NOT_DECIDED = 'elevated_not_decided';
 
-// The shapes a site may now ask for with the warning screen.
+// The broad/prefix and whole-network shapes a site may ask for with the warning screen.
 const SHAPES: Array<[string, Record<string, string[]>]> = [
   ['decrypt on the bare network', { [urn('')]: [`${E}decrypt`] }],
   ['decrypt and network.create on the bare network (the SDK default)', { [urn('')]: [`${E}decrypt`, `${E}network.create`] }],
   ['key.create on the bare network', { [urn('')]: [`${E}key.create`] }],
   ['decrypt on share/', { [urn('/share/')]: [`${E}decrypt`] }],
+  ['decrypt on secrets/', { [urn('/secrets/')]: [`${E}decrypt`] }],
   ['decrypt and key.create on a folder', { [urn('/qa/')]: [`${E}key.create`, `${E}decrypt`] }],
-  ['decrypt on an exact key outside apps/ and outside share/', { [urn('/secrets/k')]: [`${E}decrypt`] }],
 ];
 const ORIGINS = [THIRD_PARTY, 'https://share.tinycloud.xyz', 'https://tinycloud.one', 'https://gk.gbafa.com'];
 
@@ -162,8 +162,14 @@ describe('a message that asks for extra permissions', () => {
     expect(unseal).not.toHaveBeenCalled();
   });
 
-  test('a sign-in with no extra permission needs no decision: network.create alone, no encryption row, and a message that is not a sign-in', async () => {
-    for (const raw of [{}, { [urn('')]: [`${E}network.create`] }]) {
+  test('a sign-in with no extra permission needs no decision: network.create alone, exact single named keys outside share/, no encryption row, and a message that is not a sign-in', async () => {
+    for (const raw of [
+      {},
+      { [urn('')]: [`${E}network.create`] },
+      { [urn('/secrets/fireflies_api_key')]: [`${E}decrypt`] },
+      { [urn('/bot_history')]: [`${E}decrypt`] },
+      { [urn('/qa/k')]: [`${E}decrypt`] },
+    ]) {
       const res = await sign({ message: siweWith(THIRD_PARTY, raw), requestOrigin: THIRD_PARTY });
       expect(res.status, JSON.stringify(raw)).toBe(200);
     }
@@ -258,6 +264,9 @@ describe('the shared checks', () => {
   test('messageHasElevatedPermissions names exactly the shapes that need a decision', () => {
     expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('')]: [`${E}decrypt`] }))).toBe(true);
     expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/share/')]: [`${E}key.create`] }))).toBe(true);
+    expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/secrets/')]: [`${E}decrypt`] }))).toBe(true);
+    expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/secrets/fireflies_api_key')]: [`${E}decrypt`] }))).toBe(false);
+    expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/qa/k')]: [`${E}decrypt`] }))).toBe(false);
     expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('')]: [`${E}network.create`] }))).toBe(false);
     expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/apps/a.b/')]: [`${E}decrypt`] }))).toBe(false);
     expect(messageHasElevatedPermissions('hello world')).toBe(false);
