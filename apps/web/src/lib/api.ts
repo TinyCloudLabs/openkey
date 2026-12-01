@@ -508,6 +508,21 @@ export const api = {
     if (res.status === 409 && body?.code === 'wallet_required' && typeof body.siwe === 'string') return { walletMessage: body.siwe };
     throw Object.assign(new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`), { code: body?.code, status: res.status });
   },
+  /**
+   * Stop every named lease that OpenKey's key signed, in one call. Wallet-signed ones come back `wallet_required`:
+   * stop each with `stopRenewalLease` and its wallet's signature. A lease no longer renewing is in neither list.
+   */
+  async stopRenewalLeases(leaseCids: string[]): Promise<{ stopped: string[]; notStopped: Array<{ leaseCid: string; reason: 'wallet_required' | 'node_unavailable' }> }> {
+    const res = await fetch(`${API_URL}/api/account/renewal-leases/stop`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leaseCids }),
+    });
+    const body = await res.json().catch(() => null) as { stopped?: string[]; notStopped?: Array<{ leaseCid: string; reason: 'wallet_required' | 'node_unavailable' }>; error?: string; code?: string } | null;
+    if (res.ok && Array.isArray(body?.stopped) && Array.isArray(body?.notStopped)) return { stopped: body.stopped, notStopped: body.notStopped };
+    throw Object.assign(new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`), { code: body?.code, status: res.status });
+  },
 
   async getLinkChallenge(): Promise<{ message: string; nonce: string }> {
     return fetchAPI('/api/keys/link/challenge', {

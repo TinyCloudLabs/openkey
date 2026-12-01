@@ -55,10 +55,11 @@
     onLeasesChanged: () => void | Promise<void>;
   } = $props();
 
-  type DisconnectTarget =
+  type ConfirmTarget =
     | { kind: 'tinycloud'; app: TinyCloudManageKeyApp }
     | { kind: 'mcp'; app: ConnectedMcpApp }
-    | { kind: 'identity'; app: ConnectedIdentityApp };
+    | { kind: 'identity'; app: ConnectedIdentityApp }
+    | { kind: 'renewals'; bucket: RenewalLeaseBucket; name: string };
 
   const view = $derived(buildAppsAndAccessView({
     tinyCloudApps,
@@ -68,7 +69,7 @@
   }));
 
   let expandedBuckets = $state<Record<string, boolean>>({});
-  let confirming = $state<DisconnectTarget | null>(null);
+  let confirming = $state<ConfirmTarget | null>(null);
   let busyDisconnectKey = $state<string | null>(null);
   let busyLeaseCid = $state<string | null>(null);
   let notice = $state('');
@@ -92,7 +93,7 @@
     return 'Allowed to request new signatures';
   }
 
-  function requestDisconnect(target: DisconnectTarget) {
+  function requestDisconnect(target: ConfirmTarget) {
     if (busyDisconnectKey) return;
     returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     notice = '';
@@ -110,6 +111,10 @@
     const target = confirming;
     if (!target || busyDisconnectKey) return;
     confirming = null;
+    if (target.kind === 'renewals') {
+      await stopAll(target.bucket);
+      return;
+    }
     busyDisconnectKey = target.kind === 'tinycloud'
       ? `tinycloud:${target.app.clientId}`
       : `${target.kind}:${target.app.consentId}`;
@@ -139,18 +144,23 @@
     }
   }
 
+  /** Stops one lease; a wallet-signed one asks its wallet to sign the stop first. */
+  async function stopOne(lease: RenewalLease, walletPrompt: string) {
+    const result = await api.stopRenewalLease(lease.leaseCid);
+    if ('walletMessage' in result) {
+      notice = walletPrompt;
+      const signature = await signLeaseRevocationWithWallet(result.walletMessage);
+      await api.stopRenewalLease(lease.leaseCid, { siwe: result.walletMessage, signature });
+    }
+  }
+
   async function stopLease(lease: RenewalLease) {
     if (busyLeaseCid) return;
     busyLeaseCid = lease.leaseCid;
     notice = '';
     actionError = '';
     try {
-      let result = await api.stopRenewalLease(lease.leaseCid);
-      if ('walletMessage' in result) {
-        notice = renewalLeaseCopy.walletPrompt;
-        const signature = await signLeaseRevocationWithWallet(result.walletMessage);
-        result = await api.stopRenewalLease(lease.leaseCid, { siwe: result.walletMessage, signature });
-      }
+      await stopOne(lease, renewalLeaseCopy.walletPrompt);
       notice = renewalLeaseCopy.stopped(lease.grantExpiresAt);
       await onLeasesChanged();
     } catch (cause) {
@@ -163,30 +173,85 @@
     }
   }
 
+  /**
+   * Stops every lease in the bucket: the OpenKey-signed ones in one call, then each wallet-signed one in turn with
+   * its wallet's signature. Says they stopped only once every one has; otherwise how many still renew, with the
+   * bucket opened so each of them stays in view.
+   */
+  async function stopAll(bucket: RenewalLeaseBucket) {
+    if (busyLeaseCid) return;
+    const leases = [bucket.latest, ...bucket.older];
+    busyLeaseCid = bucket.latest.leaseCid;
+    notice = '';
+    actionError = '';
+    let left = leases.length;
+    let walletError = '';
+    try {
+      const report = await api.stopRenewalLeases(leases.map((lease) => lease.leaseCid));
+      left = report.notStopped.length;
+      const walletRequired = new Set(report.notStopped.filter((row) => row.reason === 'wallet_required').map((row) => row.leaseCid));
+      const walletLeases = leases.filter((lease) => walletRequired.has(lease.leaseCid));
+      for (const [index, lease] of walletLeases.entries()) {
+        try {
+          await stopOne(lease, renewalLeaseCopy.walletPromptProgress(index + 1, walletLeases.length));
+          left--;
+        } catch (cause) {
+          // The owner declined or the wallet is missing: asking for the rest would fail the same way.
+          walletError = cause instanceof Error && !('status' in cause) ? cause.message : '';
+          break;
+        }
+      }
+    } catch {
+      // Nothing was confirmed stopped, so every one counts as still renewing.
+    }
+    if (left === 0) {
+      notice = renewalLeaseCopy.stoppedAll(leases.length);
+    } else {
+      notice = '';
+      actionError = [walletError, renewalLeaseCopy.stillRenewing(left, leases.length)].filter(Boolean).join(' ');
+      expandedBuckets = { ...expandedBuckets, [bucket.key]: true };
+    }
+    busyLeaseCid = null;
+    await onLeasesChanged();
+  }
+
+  /** Stop on a bucket's newest row stops the whole bucket, older leases included, once the owner confirms how many. */
+  function stopBucket(bucket: RenewalLeaseBucket, appName: string | null) {
+    if (bucket.older.length === 0) {
+      void stopLease(bucket.latest);
+      return;
+    }
+    const name = appName ?? (bucket.latest.reason || renewalLeaseCopy.untitled(nodeHost(bucket.latest.nodeOrigin)));
+    requestDisconnect({ kind: 'renewals', bucket, name });
+  }
+
   function toggleBucket(bucketKey: string) {
     expandedBuckets = { ...expandedBuckets, [bucketKey]: !expandedBuckets[bucketKey] };
   }
 
-  function dialogTitle(target: DisconnectTarget): string {
+  function dialogTitle(target: ConfirmTarget): string {
+    if (target.kind === 'renewals') return renewalLeaseCopy.confirmStopAll(1 + target.bucket.older.length, target.name);
     if (target.kind === 'tinycloud') return tinyCloudDisconnectCopy.title(target.app.name);
     if (target.kind === 'mcp') return mcpAppCopy.confirmTitle(target.app.name);
     return identityAppCopy.confirmTitle(target.app.name);
   }
 
-  function dialogBody(target: DisconnectTarget): string {
+  function dialogBody(target: ConfirmTarget): string {
+    if (target.kind === 'renewals') return renewalLeaseCopy.confirmStopAllBody;
     if (target.kind === 'tinycloud') return tinyCloudDisconnectCopy.body;
     if (target.kind === 'mcp') return mcpAppCopy.confirmBody;
     return identityAppCopy.confirmBody;
   }
 
-  function dialogAction(target: DisconnectTarget): string {
+  function dialogAction(target: ConfirmTarget): string {
+    if (target.kind === 'renewals') return renewalLeaseCopy.confirmStopAllAction(1 + target.bucket.older.length);
     if (target.kind === 'tinycloud') return tinyCloudDisconnectCopy.action;
     if (target.kind === 'mcp') return mcpAppCopy.confirmAction;
     return identityAppCopy.confirmAction;
   }
 </script>
 
-{#snippet leaseRow(lease: RenewalLease, older: boolean)}
+{#snippet leaseRow(lease: RenewalLease, older: boolean, stop: () => void)}
   <li
     class="flex flex-col gap-3 rounded-lg border border-surface-200 {older ? 'bg-surface-50/70' : 'bg-white'} p-3 sm:flex-row sm:items-center sm:justify-between"
     data-testid="renewal-lease"
@@ -207,7 +272,7 @@
     <button
       type="button"
       disabled={busyLeaseCid !== null}
-      onclick={() => stopLease(lease)}
+      onclick={stop}
       class="shrink-0 rounded-lg border border-surface-300 bg-white px-3 py-1.5 text-sm font-medium text-surface-700 hover:border-surface-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-surface-900 disabled:cursor-not-allowed disabled:opacity-60"
     >
       {busyLeaseCid === lease.leaseCid ? renewalLeaseCopy.stopping : renewalLeaseCopy.stop}
@@ -215,15 +280,15 @@
   </li>
 {/snippet}
 
-{#snippet leaseBucketList(buckets: RenewalLeaseBucket[])}
+{#snippet leaseBucketList(buckets: RenewalLeaseBucket[], appName: string | null)}
   <div class="flex flex-col gap-2.5">
     {#each buckets as bucket (bucket.key)}
       <div class="flex flex-col gap-2" data-testid="renewal-lease-bucket">
         <ul class="flex flex-col gap-2">
-          {@render leaseRow(bucket.latest, false)}
+          {@render leaseRow(bucket.latest, false, () => stopBucket(bucket, appName))}
           {#if expandedBuckets[bucket.key]}
             {#each bucket.older as olderLease (olderLease.leaseCid)}
-              {@render leaseRow(olderLease, true)}
+              {@render leaseRow(olderLease, true, () => stopLease(olderLease))}
             {/each}
           {/if}
         </ul>
@@ -383,7 +448,7 @@
                 <p class="mb-2 text-xs font-semibold uppercase tracking-wide text-surface-500">
                   {copy.renewingHeading}
                 </p>
-                {@render leaseBucketList(group.leaseBuckets)}
+                {@render leaseBucketList(group.leaseBuckets, group.name)}
               </div>
             {/if}
           </div>
@@ -398,7 +463,7 @@
           <h3 class="font-semibold text-surface-900">{copy.otherRenewingHeading}</h3>
           <p class="mt-1 text-sm text-surface-500">{copy.otherRenewingIntro}</p>
           <div class="mt-3">
-            {@render leaseBucketList(view.otherLeaseBuckets)}
+            {@render leaseBucketList(view.otherLeaseBuckets, null)}
           </div>
         </section>
       {/if}
