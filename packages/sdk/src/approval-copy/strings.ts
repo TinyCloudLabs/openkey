@@ -260,6 +260,7 @@ export const DEVICE = {
   sensitive: 'Sensitive',
   yesSignedOut: 'Yes, it matches. Sign in to review',
   yesSignedIn: 'Yes, it matches. Review the request',
+  approveMerged: 'Code matches — Approve',
   no: 'No, it’s different',
   advanced: 'Advanced details',
   /** Inside the fold. */

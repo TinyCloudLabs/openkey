@@ -24,7 +24,7 @@ const renewalFailures = [
   { status: 400, code: 'renewal_disabled', error: "Renewal isn't available for this sign-in. You can approve it without renewal." },
 ] as const;
 type Choice = { choice: 'finite' | 'leased'; leaseLifetimeSeconds?: number; sensitiveConfirmed?: true };
-const approve = (page: Page) => page.getByRole('button', { name: 'Approve', exact: true });
+const approve = (page: Page) => page.getByRole('button', { name: 'Code matches — Approve', exact: true });
 const renewalBox = (page: Page) => page.locator('input.renewal-box');
 
 function relayPayload(relay: { ephemeralPublicJwk: JsonWebKey; nonce: string; ciphertext: string }, privateKey: KeyObject) {
@@ -106,7 +106,7 @@ async function openDevice(page: Page, options: { ask?: boolean; sensitive?: bool
   });
   await page.route('**/api/account/terms', (route) => route.fulfill({ json: TERMS_ACCEPTED }));
   await page.goto('/device?user_code=ABCD-EFGH');
-  await page.getByRole('link', { name: 'Yes, it matches. Review the request' }).click();
+  await expect(page.getByRole('img', { name: 'Code A B C D, E F G H' })).toBeVisible();
   await expect(approve(page)).toBeEnabled();
   return { choices, grantWindows, payload: () => relayApproval ? relayPayload(relayApproval.relay, privateKey) : null, approval: () => relayApproval };
 }

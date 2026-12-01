@@ -30,6 +30,17 @@ async function mockApi(page: Page) {
       calls.signs += 1;
       return json(route, { error: 'Only TinyCloud can create your TinyCloud spaces.', code: 'host_signing_first_party_only', accountSetup: 'required' }, 403);
     }
+    if (path === '/api/account-setup/prepare') {
+      return json(route, {
+        state: 'ready', id: 'setup-1', record: '{}', nodeUrl: 'https://node.tinycloud.xyz',
+        expiresAt: new Date(Date.now() + 300_000).toISOString(), stepUp: 'passkey',
+      });
+    }
+    if (path === '/api/account-setup/setup-1/passkey') {
+      return json(route, { stepUp: 'passkey', challengeToken: 'token-1', options: {
+        challenge: 'abc', rpId: 'localhost', userVerification: 'required', timeout: 60000, allowCredentials: [],
+      } });
+    }
     if (path.startsWith('/api/delegate/authorize-sign')) calls.authorizeSign += 1;
     return json(route, {});
   });
@@ -90,7 +101,8 @@ for (const surface of ['popup', 'iframe'] as const) {
 
     await expect.poll(() => calls.signs).toBe(1);
     await expect(view.getByTestId('account-setup-card')).toBeVisible();
-    await expect(view.getByText('Finish setting up your TinyCloud account')).toBeVisible();
+    await expect(view.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
+    await expect(view.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
     expect(calls.authorizeSign).toBe(0);
   });
 }

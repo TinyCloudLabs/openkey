@@ -223,4 +223,25 @@ describe('the setup calls with a held token', () => {
     expect(dropped).toEqual([1]);
     expect(touched.filter((entry) => !entry.endsWith('getItem(openkey_session_token)'))).toEqual([]);
   });
+
+  test.each(setupCalls)('%s from an embedded frame sends the frame session token as a bearer and no cookie', async (_name: string, call: () => Promise<unknown>) => {
+    (globalThis as { window?: unknown }).window = { self: {}, top: {} };
+    installStorage(TOKEN);
+    await call();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.authorization).toBe(`Bearer ${TOKEN}`);
+    expect(calls[0]!.credentials).toBe('omit');
+  });
+
+  test('approve forwards { passkeyUnsupported: true } when the runtime lacks passkey support', async () => {
+    const bodies: unknown[] = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(init?.body ? JSON.parse(String(init.body)) : null);
+      return new Response(JSON.stringify({ state: 'published' }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    await api.accountSetup.approve('row_1', { passkeyUnsupported: true });
+    expect(bodies).toEqual([{ passkeyUnsupported: true }]);
+  });
 });
