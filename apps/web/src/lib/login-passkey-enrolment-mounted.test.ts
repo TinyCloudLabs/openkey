@@ -13,9 +13,11 @@ import { compile } from 'svelte/compiler';
 import { PASSKEY_ENROL_DISMISSED_KEY_PREFIX } from './passkey-sign-in';
 
 const win = new Window({ url: 'https://openkey.test/auth/login' });
+Object.defineProperty(win.navigator, 'credentials', { value: { get: async () => null }, configurable: true });
 Object.assign(globalThis, {
   window: win,
   document: win.document,
+  PublicKeyCredential: class {},
   HTMLElement: win.HTMLElement,
   HTMLInputElement: win.HTMLInputElement,
   HTMLFormElement: win.HTMLFormElement,
