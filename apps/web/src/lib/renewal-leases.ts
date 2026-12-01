@@ -33,6 +33,13 @@ export const renewalLeaseCopy = {
       : `Renewal stopped. This permission ends on ${end.toLocaleDateString(undefined, { dateStyle: 'medium' })}.`;
   },
   walletPrompt: 'Sign with your wallet to stop renewal.',
+  walletPromptProgress: (current: number, total: number) => `Sign with your wallet to stop renewal (${current} of ${total}).`,
+  /** Stopping every permission Settings shows together for one app. */
+  confirmStopAll: (count: number, name: string) => `Stop ${count} renewing permissions for ${name}?`,
+  confirmStopAllBody: "Each one stops renewing and ends on the date it had when you approved it, or right away if that date has passed. This can't be undone.",
+  confirmStopAllAction: (count: number) => `Stop ${count}`,
+  stoppedAll: (count: number) => `Renewal stopped for all ${count} permissions.`,
+  stillRenewing: (left: number, total: number) => `${left} of ${total} permissions are still renewing. Try again.`,
   walletUnavailable: "Your wallet isn't available here. Open this page where your wallet is installed.",
   walletDeclined: "You didn't sign, so renewal is still on.",
   failed: "Couldn't stop renewal, so it's still on. Try again.",
