@@ -32,7 +32,7 @@
   import NativeShell from '$lib/components/auth/native-shell.svelte';
   import { api } from '$lib/api';
   import SocialButtons from '$lib/components/auth/social-buttons.svelte';
-  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { passkeySignInSupported } from '$lib/passkey-support';
   import { newAccountSignupToken } from '$lib/email-signup';
   import NewAccountConfirmation from '$lib/components/auth/new-account-confirmation.svelte';
   import PasskeyStepUpDialog from '$lib/components/auth/passkey-step-up-dialog.svelte';
@@ -66,7 +66,7 @@
   // Where this sign-in is headed, for the Terms step: an approval link or device sign-in it declines too.
   const termsReturnTo = normalizeAuthReturnTo($page.url.searchParams.get('redirect'), $page.url.origin, undefined, { consoleOrigin: consoleOrigin() || undefined });
   // `passkeys=false` or an unsupported runtime (e.g. Electron / missing WebAuthn) disables passkey prompts.
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeySignInSupported($page.url.searchParams);
 
   function initialStep(): Step {
     if (!native) return 'email';

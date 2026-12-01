@@ -193,6 +193,17 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       expect(await signed.json()).toMatchObject({ address: owner.address });
     });
 
+    test('message signing needs the passkey assertion when the session has a passkey record, even with the unsupported-runtime flag', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      await prisma.session.update({ where: { id: owner.sessionId }, data: { lastPasskeyAt: new Date() } });
+      const auth = { cookie: owner.cookie };
+      const path = `/api/keys/${owner.keyId}/sign`;
+
+      await expectRefusal(await post(path, auth, { message: 'hello', passkeyUnsupported: true }), 'passkey_approval_required');
+    });
+
     test('SENSITIVE signs a plain sign-in without asking; ALWAYS asks for it too', async () => {
       const owner = await account();
       const passkey = await createSoftPasskey(prisma, owner.userId, true, web);
@@ -400,6 +411,18 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       expect(approved.status, await approved.clone().text()).toBe(200);
       expect(await approved.json()).toMatchObject({ siwe: prepared.approval.prepared.siwe });
     });
+
+    test('delegation needs the passkey assertion when the session has a passkey record, even with the unsupported-runtime flag', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      await prisma.session.update({ where: { id: owner.sessionId }, data: { lastPasskeyAt: new Date() } });
+      const auth = { cookie: owner.cookie };
+      const prepared = await prepare(owner, delegateBody(owner));
+      expect(prepared.passkey.required).toBe(true);
+
+      await expectRefusal(await post('/api/delegate', auth, { ...prepared.approval, passkeyUnsupported: true }), 'passkey_approval_required');
+    });
   });
 
   describe('POST /api/delegate/authorize-sign', () => {
@@ -496,6 +519,18 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       const signed = await post('/api/delegate/authorize-sign', auth, { ...approval, passkeyUnsupported: true });
       expect(signed.status, await signed.clone().text()).toBe(200);
       expect(await signed.json()).toMatchObject({ signedMessage });
+    });
+
+    test('authorize-sign needs the passkey assertion when the session has a passkey record, even with the unsupported-runtime flag', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      await prisma.session.update({ where: { id: owner.sessionId }, data: { lastPasskeyAt: new Date() } });
+      const auth = { cookie: owner.cookie };
+      const { passkey, approval } = await preview(owner);
+      expect(passkey.required).toBe(true);
+
+      await expectRefusal(await post('/api/delegate/authorize-sign', auth, { ...approval, passkeyUnsupported: true }), 'passkey_approval_required');
     });
   });
 
@@ -795,6 +830,37 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       await expectRefusal(await post('/api/account/tinycloud-apps/some-app', auth,
         { enabled: true, expectedEpoch: epoch, confirmation: 'TAKE CONTROL', passkeyUnsupported: true }, 'PATCH'), 'passkey_approval_required');
       expect((await prisma.user.findUniqueOrThrow({ where: { id: owner.userId } })).passkeyApprovalMode).toBe('ALWAYS');
+    });
+
+    test('native consent needs the passkey assertion when the session has a passkey record, even with the unsupported-runtime flag', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      await prisma.session.update({ where: { id: owner.sessionId }, data: { lastPasskeyAt: new Date() } });
+      const auth = { cookie: owner.cookie };
+      const path = await nativeRequest(owner);
+      const { passkey: offered, approval } = await preview(owner, path);
+      expect(offered.required).toBe(true);
+
+      await expectRefusal(await post(`${path}/approve`, auth, { ...approval, passkeyUnsupported: true }), 'passkey_approval_required');
+      expect((await prisma.tinyCloudNativeRequest.findUniqueOrThrow({ where: { id: requestIdOf(path) } })).status).not.toBe('APPROVED');
+    });
+
+    test('a passkey sign-in without a flow header marks its session, and the unsupported-runtime flag is refused for that session', async () => {
+      const owner = await account();
+      const passkey = await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      const path = await nativeRequest(owner);
+
+      const signedIn = await passkeySignIn(passkey, null);
+      expect(signedIn.response.status, await signedIn.response.clone().text()).toBe(200);
+      const session = await prisma.session.findFirstOrThrow({ where: { userId: owner.userId, id: { not: owner.sessionId } } });
+      expect(session.lastPasskeyAt).not.toBeNull();
+      expect(session.lastPasskeyId).toBeNull();
+
+      const { approval } = await preview(owner, path, signedIn.cookie);
+      await expectRefusal(await post(`${path}/approve`, { cookie: signedIn.cookie }, { ...approval, passkeyUnsupported: true }), 'passkey_approval_required');
+      expect((await prisma.tinyCloudNativeRequest.findUniqueOrThrow({ where: { id: requestIdOf(path) } })).status).not.toBe('APPROVED');
     });
   });
 }

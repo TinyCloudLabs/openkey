@@ -5,6 +5,7 @@ import {
   issuePasskeyCeremony,
   pendingPasskeyCeremonyCount,
   recordPasskeyFreshnessAfterHook,
+  recordPasskeySignInAfterHook,
   recordVerifiedPasskeySession,
   requireFreshPasskey,
 } from '../services/passkey-freshness';
@@ -113,4 +114,68 @@ test('requireFreshPasskey answers the typed 403 unless the passkey counts', asyn
   expect(refused?.status).toBe(403);
   expect(await refused?.json()).toMatchObject({ code: 'passkey_step_up_required' });
   expect(await requireFreshPasskey(c(null), 300_000, stepUpDb(session, ['p2']), now)).toBeNull();
+});
+
+type SessionRow = { id: string; userId: string; lastPasskeyAt: Date | null; lastPasskeyId: string | null };
+
+/** A one-row session table that honours the `lastPasskeyAt: null` condition the hook writes with. */
+function sessionTable(row: SessionRow) {
+  let writes = 0;
+  const db = {
+    session: {
+      updateMany: async ({ where, data }: { where: { id: string; userId: string; lastPasskeyAt?: null }; data: Partial<SessionRow> }) => {
+        writes += 1;
+        const matches = row.id === where.id && row.userId === where.userId
+          && (where.lastPasskeyAt !== null || row.lastPasskeyAt === null);
+        if (matches) Object.assign(row, data);
+        return { count: matches ? 1 : 0 };
+      },
+      findFirst: async () => ({ lastPasskeyAt: row.lastPasskeyAt, lastPasskeyId: row.lastPasskeyId }),
+    },
+    passkey: { findFirst: async () => ({ id: 'p1' }) },
+  } as unknown as Db;
+  return { db, row, writes: () => writes };
+}
+
+const signedInAt = new Date('2026-12-01T12:00:00.000Z');
+const issued = { session: { id: 's', userId: 'u' } };
+
+test('a passkey sign-in without a ceremony marker records lastPasskeyAt only, and grants no step-up', async () => {
+  const table = sessionTable({ id: 's', userId: 'u', lastPasskeyAt: null, lastPasskeyId: null });
+  expect(await recordPasskeySignInAfterHook(table.db, issued, signedInAt)).toEqual({});
+  expect(table.row.lastPasskeyAt).toEqual(signedInAt);
+  expect(table.row.lastPasskeyId).toBeNull();
+  expect(await freshStepUpPasskey(table.db, 's', 'u', 300_000, signedInAt)).toBeNull();
+});
+
+test('a session recorded by a ceremony marker keeps its lastPasskeyAt and lastPasskeyId', async () => {
+  const recorded = new Date('2026-12-01T11:59:00.000Z');
+  const table = sessionTable({ id: 's', userId: 'u', lastPasskeyAt: recorded, lastPasskeyId: 'p1' });
+  expect(await recordPasskeySignInAfterHook(table.db, issued, signedInAt)).toEqual({});
+  expect(table.row.lastPasskeyAt).toEqual(recorded);
+  expect(table.row.lastPasskeyId).toBe('p1');
+  expect(await freshStepUpPasskey(table.db, 's', 'u', 300_000, signedInAt)).toEqual({ id: 'p1', verifiedAt: recorded });
+});
+
+test('a successful verification response records the session it issued, and only that session', async () => {
+  const table = sessionTable({ id: 's', userId: 'u', lastPasskeyAt: null, lastPasskeyId: null });
+  await recordPasskeySignInAfterHook(table.db, Response.json(issued, { status: 200 }), signedInAt);
+  expect(table.row.lastPasskeyAt).toEqual(signedInAt);
+
+  const other = sessionTable({ id: 's', userId: 'u', lastPasskeyAt: null, lastPasskeyId: null });
+  await recordPasskeySignInAfterHook(other.db, { session: { id: 's', userId: 'someone-else' } }, signedInAt);
+  expect(other.row.lastPasskeyAt).toBeNull();
+});
+
+test('a failed verification, a missing session or a failed write records nothing and returns a hook result', async () => {
+  const table = sessionTable({ id: 's', userId: 'u', lastPasskeyAt: null, lastPasskeyId: null });
+  expect(await recordPasskeySignInAfterHook(table.db, Response.json(issued, { status: 401 }), signedInAt)).toEqual({});
+  expect(await recordPasskeySignInAfterHook(table.db, Response.json({ error: 'failed' }, { status: 200 }), signedInAt)).toEqual({});
+  expect(await recordPasskeySignInAfterHook(table.db, undefined, signedInAt)).toEqual({});
+  expect(await recordPasskeySignInAfterHook(table.db, { session: { id: 's' } }, signedInAt)).toEqual({});
+  expect(table.writes()).toBe(0);
+  expect(table.row.lastPasskeyAt).toBeNull();
+
+  const failing = { session: { updateMany: async () => { throw new Error('database unavailable'); } } } as unknown as Pick<PrismaClient, 'session'>;
+  expect(await recordPasskeySignInAfterHook(failing, issued, signedInAt)).toEqual({});
 });

@@ -30,7 +30,7 @@
   import { DEVICE } from '@openkey/sdk/approval-copy';
   import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
 
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime();
 
   const session = authClient.useSession();
   let userCode = $state($page.url.searchParams.get('user_code') ?? '');

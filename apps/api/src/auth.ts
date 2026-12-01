@@ -36,6 +36,7 @@ import { primaryKeyWhere } from './services/primary-key';
 import {
   assertFreshPasskeyUserVerification,
   recordPasskeyFreshnessAfterHook,
+  recordPasskeySignInAfterHook,
 } from './services/passkey-freshness';
 import { FLOW_PASSKEY_HEADER, recordFlowPasskeyAfterHook } from './services/approval-passkey';
 import { passkeyEnrolmentPlugin, type ResolvedSession } from './services/passkey-enrolment';
@@ -216,6 +217,12 @@ const passkeyFreshnessPlugin = {
       matcher: (ctx) => ctx.path === '/passkey/verify-authentication',
       handler: (async (ctx: { headers?: Headers; body?: unknown; context: { returned?: unknown } }) => {
         return recordFlowPasskeyAfterHook(prisma, ctx.context.returned, ctx.headers?.get(FLOW_PASSKEY_HEADER), ctx.body);
+      }) as AuthMiddleware,
+    }, {
+      // Every passkey sign-in marks its session, so the approval fallback for unsupported runtimes skips it.
+      matcher: (ctx) => ctx.path === '/passkey/verify-authentication',
+      handler: (async (ctx: { context: { returned?: unknown } }) => {
+        return recordPasskeySignInAfterHook(prisma, ctx.context.returned);
       }) as AuthMiddleware,
     }],
   },

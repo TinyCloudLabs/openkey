@@ -17,7 +17,7 @@
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { termsGate } from '$lib/terms-gate';
   import { SIGN_IN_AGAIN_TO_AGREE, isTermsRequired } from '$lib/terms';
-  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { passkeySignInSupported, passkeysSupportedInRuntime } from '$lib/passkey-support';
   import { newWebSignFlowId, releaseWebSignFlow, webSignFlowHeaders } from '$lib/web-sign-flow';
   import {
     coverNotHonoured, createApproveVisibility, offersCover, reviewSnapshot, sameReview, type ReviewSnapshot,
@@ -299,7 +299,9 @@
   });
   const phaseRequestId = v2 ? $page.url.searchParams.get('requestId') : null;
   const phaseKeyId = v2 ? $page.url.searchParams.get('keyId') : null;
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  // The approval decision reads the runtime only; the sign-in offer also honours a `passkeys=false` URL parameter.
+  const passkeysSupported = passkeysSupportedInRuntime();
+  const signInPasskeysOffered = passkeySignInSupported($page.url.searchParams);
 
   function applyPendingLayout() {
     const ack = pendingLayoutAck;
@@ -1663,7 +1665,7 @@
         prompt="Sign in to review and sign this message"
         note={signInNote}
         onauthenticated={() => { signInNote = null; embedAuthenticated = true; }}
-        {passkeysSupported}
+        passkeysSupported={signInPasskeysOffered}
         flowId={webFlowId}
       />
     {:else if !isAuthenticated}

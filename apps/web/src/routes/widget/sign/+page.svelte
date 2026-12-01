@@ -14,7 +14,7 @@
   import SigningKeyRefusal from '$lib/components/signing/signing-key-refusal.svelte';
   import Button from '$lib/components/ui/button.svelte';
   import Card from '$lib/components/ui/card.svelte';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeySignInSupported, passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
   import {
     carryPopupSignFlow, forgetPopupSignFlow, popupSignFlowId, releaseWebSignFlow, webSignFlowHeaders,
   } from '$lib/web-sign-flow';
@@ -248,7 +248,9 @@
   }
   const requester = originAuthority(origin);
   const reconnectHint = `Go back to ${requester || 'the requesting app'} and connect again to choose a key.`;
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  // The approval decision reads the runtime only; the sign-in link also honours a `passkeys=false` URL parameter.
+  const passkeysSupported = passkeysSupportedInRuntime();
+  const signInPasskeysOffered = passkeySignInSupported($page.url.searchParams);
 
   // Use $effect instead of onMount for Svelte 5 compatibility with SSR disabled
   // onMount doesn't fire when ssr=false in SvelteKit, but $effect does
@@ -1535,7 +1537,7 @@
     <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
       <p class="mb-4">Sign in to sign messages</p>
       <Button
-        href={withPasskeysFlag(`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`, passkeysSupported)}
+        href={withPasskeysFlag(`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`, signInPasskeysOffered)}
         onclick={() => carryPopupSignFlow(webFlowId)}
       >Sign In</Button>
     </div>

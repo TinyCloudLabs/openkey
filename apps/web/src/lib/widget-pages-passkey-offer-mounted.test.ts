@@ -382,29 +382,33 @@ for (const { name } of PAGES) {
       });
     });
 
-    test('when passkeys=false is in the URL, Approve skips the passkey offer and prompt and sends passkeyUnsupported: true', async () => {
+    // Mounts the page at `${page.url}${urlSuffix}` (with `userAgent` when given), taps Approve on a plain sign request and
+    // returns what the page asked and sent.
+    async function approveOnce(label: string, urlSuffix: string, userAgent?: string) {
       const page = PAGES.find((entry) => entry.name === name)!;
       const stubs: Record<string, string> = {
-        ...baseStubs(`${page.url}&passkeys=false`),
+        ...baseStubs(`${page.url}${urlSuffix}`),
         '$lib/components/auth/embedded-sign-in.svelte': `export { default } from '${emptyUrl}';`,
         ...termsAcceptedStubs(emptyUrl),
       };
-      const realAdapterUrl = compileComponent(page.adapterFile, `${name}-unsupported`, stubs);
-      stubs[page.adapter] = `export { default } from '${compileSource(wrapperSource(realAdapterUrl), `${name}-unsupported-wrapper`)}';`;
-      const UnsupportedPage = (await import(compileComponent(page.file, `${name}-unsupported`, stubs))).default;
+      const realAdapterUrl = compileComponent(page.adapterFile, `${name}-${label}`, stubs);
+      stubs[page.adapter] = `export { default } from '${compileSource(wrapperSource(realAdapterUrl), `${name}-${label}-wrapper`)}';`;
+      const RuntimePage = (await import(compileComponent(page.file, `${name}-${label}`, stubs))).default;
 
       reset(async () => REQUIRED);
       const realConsole = { error: console.error, log: console.log, warn: console.warn };
       console.error = () => {};
       console.log = () => {};
       console.warn = () => {};
+      const realUserAgent = Object.getOwnPropertyDescriptor(win.navigator, 'userAgent');
+      if (userAgent) Object.defineProperty(win.navigator, 'userAgent', { value: userAgent, configurable: true });
       const target = document.createElement('div');
       document.body.appendChild(target);
-      const app = mount(UnsupportedPage, { target, props: {} });
+      const app = mount(RuntimePage, { target, props: {} });
       try {
         await until(() => shared().options !== null, 'the transport');
         shared().options!.onRequest({
-          requestId: 'req-unsupported',
+          requestId: `req-${label}`,
           protocolVersion: 1,
           data: { message: plainSiwe(), keyId: KEY.id },
         });
@@ -412,18 +416,47 @@ for (const { name } of PAGES) {
         await until(() => approve() !== null && !approve().disabled, 'Approve to be ready');
         approve().click();
         await until(() => shared().signCalls.length === 1, 'the sign request');
-
-        expect(shared().offerCalls).toEqual([]);
-        expect(shared().prompts).toEqual([]);
         const [keyId, , , , assertion, , passkeyUnsupported] = shared().signCalls[0]!;
-        expect(keyId).toBe(KEY.id);
-        expect(assertion).toBeUndefined();
-        expect(passkeyUnsupported).toBe(true);
+        return {
+          keyId,
+          assertion,
+          passkeyUnsupported,
+          offerCalls: [...shared().offerCalls],
+          prompts: [...shared().prompts],
+        };
       } finally {
         unmount(app);
         target.remove();
+        if (userAgent) {
+          if (realUserAgent) Object.defineProperty(win.navigator, 'userAgent', realUserAgent);
+          else delete (win.navigator as { userAgent?: string }).userAgent;
+        }
         Object.assign(console, realConsole);
       }
+    }
+
+    test('passkeys=false in the URL is ignored: Approve fetches the passkey offer, prompts and sends the assertion', async () => {
+      const result = await approveOnce('url-flag', '&passkeys=false');
+
+      expect(result.offerCalls.length).toBeGreaterThan(0);
+      expect(result.prompts).toEqual([REQUIRED]);
+      expect(result.keyId).toBe(KEY.id);
+      expect(result.assertion).toEqual(ASSERTION);
+      expect(result.passkeyUnsupported).not.toBe(true);
+    });
+
+    test('in an Electron runtime, Approve skips the passkey offer and prompt and sends passkeyUnsupported: true', async () => {
+      const result = await approveOnce(
+        'electron',
+        '',
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Electron/33.2.0 Safari/537.36',
+      );
+
+      expect(result.offerCalls).toEqual([]);
+      expect(result.prompts).toEqual([]);
+      expect(result.keyId).toBe(KEY.id);
+      expect(result.assertion).toBeUndefined();
+      expect(result.passkeyUnsupported).toBe(true);
     });
   });
 }

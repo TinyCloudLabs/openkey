@@ -8,7 +8,7 @@
   import { activeKeys } from '$lib/delegate-key-selection';
   import { isFromWidgetCounterparty, resolveWidgetOrigin } from '$lib/widget-transport';
   import { connectAuthResponse } from '$lib/connect-widget';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeySignInSupported, withPasskeysFlag } from '$lib/passkey-support';
   import { termsGate } from '$lib/terms-gate';
 
   const session = authClient.useSession();
@@ -31,7 +31,7 @@
     ? null
     : window.opener ?? (window.parent !== window ? window.parent : null);
   const hasEoa = $page.url.searchParams.get('hasEoa') === 'true';
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeySignInSupported($page.url.searchParams);
 
   // Use $effect instead of onMount for Svelte 5 compatibility with SSR disabled
   // onMount doesn't fire when ssr=false in SvelteKit, but $effect does

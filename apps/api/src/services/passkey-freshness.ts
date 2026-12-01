@@ -159,6 +159,34 @@ export async function recordPasskeyFreshnessAfterHook(
   return {};
 }
 
+/**
+ * Called from Better Auth's after hook for every successful passkey verification,
+ * with or without a ceremony marker. `lastPasskeyAt` is also the record that a
+ * session was created with a passkey, so it is set here when the ceremony-marker
+ * hook did not set it. `lastPasskeyId` is never written here: step-up
+ * (`freshStepUpPasskey`) reads `lastPasskeyAt` together with `lastPasskeyId`, so a
+ * sign-in without a ceremony marker grants no step-up. A failed verification or a
+ * response without a session writes nothing. The hook never throws into the response.
+ */
+export async function recordPasskeySignInAfterHook(
+  db: Pick<PrismaClient, 'session'>,
+  returned: unknown,
+  signedInAt = new Date(),
+): Promise<Record<string, never>> {
+  try {
+    const issued = await issuedSession(returned);
+    if (issued) {
+      await db.session.updateMany({
+        where: { id: issued.sessionId, userId: issued.userId, lastPasskeyAt: null },
+        data: { lastPasskeyAt: signedInAt },
+      });
+    }
+  } catch {
+    // The sign-in response is built before this hook runs; a failed write does not change it.
+  }
+  return {};
+}
+
 export const PASSKEY_STEP_UP_MAX_AGE_MS = 5 * 60 * 1000;
 
 type StepUpDatabase = Pick<PrismaClient, 'session' | 'passkey'>;

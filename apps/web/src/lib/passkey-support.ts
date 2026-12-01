@@ -1,7 +1,8 @@
 // Clients that cannot use WebAuthn (for example an ad-hoc-signed desktop
 // webview or Electron runtime) open OpenKey with `passkeys=false` or run in an
-// environment without WebAuthn passkey support. Any other value, or no
-// parameter, means URL-level support is enabled and runtime detection applies.
+// environment without WebAuthn passkey support. Sign-in pages read the URL
+// parameter to hide the passkey sign-in offer. Approval decisions read only the
+// runtime.
 
 export const PASSKEYS_UNSUPPORTED_PARAM = 'passkeys';
 
@@ -19,22 +20,12 @@ export function passkeysSupportedFromParams(params: URLSearchParams): boolean {
 }
 
 /**
- * Intentional behavior: returns `false` when the client runtime does not support
- * WebAuthn passkeys (explicit `passkeys=false` URL parameter, Electron runtime,
- * or missing WebAuthn APIs). Authorization approval screens use this so approvals
- * in unsupported runtimes proceed using the authenticated session without an
- * extra passkey prompt.
+ * Whether this runtime can use WebAuthn passkeys, from what the runtime itself reports: the user agent,
+ * `process.versions.electron` and the WebAuthn APIs. The page URL plays no part, so this is the check for the
+ * approval decision (whether to ask for a passkey, send `passkeyUnsupported`, or hold a cover to its visibility
+ * check). During SSR, with no window and no explicit environment, it reports support.
  */
-export function passkeysSupportedInRuntime(
-  params?: URLSearchParams | null,
-  env?: PasskeyRuntimeEnv,
-): boolean {
-  const searchParams = params ?? (typeof window !== 'undefined' && window.location?.search
-    ? new URLSearchParams(window.location.search)
-    : null);
-  if (searchParams && !passkeysSupportedFromParams(searchParams)) return false;
-
-  // During SSR (no window and no explicit test environment), rely on the URL flag alone.
+export function passkeysSupportedInRuntime(env?: PasskeyRuntimeEnv): boolean {
   if (!env && typeof window === 'undefined') return true;
 
   const userAgent = env?.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '');
@@ -53,6 +44,14 @@ export function passkeysSupportedInRuntime(
   if (!hasCredentialsGet) return false;
 
   return true;
+}
+
+/**
+ * Whether a page offers passkey sign-in: the runtime supports passkeys and the URL does not carry `passkeys=false`.
+ * Sign-in offers use this to hide the passkey option; approval decisions use `passkeysSupportedInRuntime`.
+ */
+export function passkeySignInSupported(params: URLSearchParams, env?: PasskeyRuntimeEnv): boolean {
+  return passkeysSupportedFromParams(params) && passkeysSupportedInRuntime(env);
 }
 
 /** Appends `passkeys=false` to an OpenKey-relative URL when passkeys are unsupported. */
