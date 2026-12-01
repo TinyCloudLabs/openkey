@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@openkey/db';
+import { log } from '../log';
 
 const CEREMONY_TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING_CEREMONIES = 10_000;
@@ -160,6 +161,28 @@ export async function recordPasskeyFreshnessAfterHook(
 }
 
 /**
+ * Records on a session that a passkey was used in it: sets `lastPasskeyAt` when it is null. `lastPasskeyId` is never
+ * written here, and a row that step-up wrote keeps both values. Step-up (`freshStepUpPasskey`) reads
+ * `lastPasskeyAt` together with `lastPasskeyId`, so this record alone grants no step-up. It is best effort: a failed
+ * write is logged by event name only and never changes the outcome of the caller.
+ */
+export async function markSessionPasskeyUse(
+  db: Pick<PrismaClient, 'session'>,
+  sessionId: string,
+  userId: string,
+  at = new Date(),
+): Promise<void> {
+  try {
+    await db.session.updateMany({
+      where: { id: sessionId, userId, lastPasskeyAt: null },
+      data: { lastPasskeyAt: at },
+    });
+  } catch {
+    log('warn', 'passkey_session_mark_failed');
+  }
+}
+
+/**
  * Called from Better Auth's after hook for every successful passkey verification,
  * with or without a ceremony marker. `lastPasskeyAt` is also the record that a
  * session was created with a passkey, so it is set here when the ceremony-marker
@@ -175,14 +198,10 @@ export async function recordPasskeySignInAfterHook(
 ): Promise<Record<string, never>> {
   try {
     const issued = await issuedSession(returned);
-    if (issued) {
-      await db.session.updateMany({
-        where: { id: issued.sessionId, userId: issued.userId, lastPasskeyAt: null },
-        data: { lastPasskeyAt: signedInAt },
-      });
-    }
+    if (issued) await markSessionPasskeyUse(db, issued.sessionId, issued.userId, signedInAt);
   } catch {
-    // The sign-in response is built before this hook runs; a failed write does not change it.
+    // The sign-in response is built before this hook runs; a failed read does not change it.
+    log('warn', 'passkey_session_mark_failed');
   }
   return {};
 }

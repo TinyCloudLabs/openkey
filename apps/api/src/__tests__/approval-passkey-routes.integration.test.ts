@@ -3,13 +3,14 @@
 // reads its relying party, origins and database when loaded.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGlite } from '@electric-sql/pglite';
-import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { serializeSignedCookie } from 'better-call';
 import type { PrismaClient } from '@openkey/db';
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/server';
+import { isoCBOR } from '@simplewebauthn/server/helpers';
 import { createSoftPasskey, type SoftPasskey } from './soft-passkey';
 
 const root = resolve(import.meta.dir, '../../../..');
@@ -249,12 +250,94 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_ROUTES_CHILD !== '1') {
       expect((await post(path, auth, { message: 'hello', passkeyAssertion: assertion })).status).toBe(200);
 
       const session = await prisma.session.findUniqueOrThrow({ where: { id: owner.sessionId } });
-      expect(session.lastPasskeyAt).toBeNull();
+      expect(session.lastPasskeyAt).not.toBeNull();
       expect(session.lastPasskeyId).toBeNull();
       const removal = await post('/api/auth/passkey/delete-passkey', auth, { id: passkey.id });
       expect(removal.status, await removal.clone().text()).toBe(403);
       expect(await removal.json()).toMatchObject({ code: 'PASSKEY_STEP_UP_REQUIRED' });
       expect(await prisma.passkey.count({ where: { id: passkey.id } })).toBe(1);
+    });
+  });
+
+  describe('a passkey used in the session', () => {
+    test('a verified approval assertion records lastPasskeyAt without lastPasskeyId, and the unsupported-runtime flag is then refused', async () => {
+      const owner = await account();
+      const passkey = await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      const auth = { cookie: owner.cookie };
+      const path = `/api/keys/${owner.keyId}/sign`;
+      expect((await prisma.session.findUniqueOrThrow({ where: { id: owner.sessionId } })).lastPasskeyAt).toBeNull();
+
+      const assertion = await assertionFor(passkey, `${path}/passkey`, auth, { message: 'hello' });
+      expect((await post(path, auth, { message: 'hello', passkeyAssertion: assertion })).status).toBe(200);
+
+      const session = await prisma.session.findUniqueOrThrow({ where: { id: owner.sessionId } });
+      expect(session.lastPasskeyAt).not.toBeNull();
+      expect(session.lastPasskeyId).toBeNull();
+      await expectRefusal(await post(path, auth, { message: 'hello', passkeyUnsupported: true }), 'passkey_approval_required');
+    });
+
+    test('enrolling a passkey in the session records lastPasskeyAt, the flag is then refused and no step-up is granted', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      const auth = { cookie: owner.cookie };
+      const path = `/api/keys/${owner.keyId}/sign`;
+      // The marker a verified passkey_register email code leaves on the session.
+      await prisma.verification.create({ data: {
+        id: randomUUID(), identifier: `openkey-passkey-register-step-up:${owner.sessionId}`, value: 'email_step_up',
+        expiresAt: new Date(Date.now() + 300_000),
+      } });
+
+      const asked = await app.fetch(new Request(`${api}/api/auth/passkey/generate-register-options`, { headers: { origin: web, ...auth } }));
+      expect(asked.status, await asked.clone().text()).toBe(200);
+      const options = await asked.json() as { challenge: string };
+      const cookies = [owner.cookie, ...asked.headers.getSetCookie().map((cookie) => cookie.split(';')[0])].join('; ');
+
+      const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+      const jwk = publicKey.export({ format: 'jwk' });
+      const credentialId = randomBytes(16);
+      const cose = isoCBOR.encode(new Map<number, number | Uint8Array>([
+        [1, 2], [3, -7], [-1, 1],
+        [-2, new Uint8Array(Buffer.from(jwk.x!, 'base64url'))],
+        [-3, new Uint8Array(Buffer.from(jwk.y!, 'base64url'))],
+      ]));
+      const idLength = Buffer.alloc(2);
+      idLength.writeUInt16BE(credentialId.length);
+      const authenticatorData = Buffer.concat([
+        createHash('sha256').update('openkey.test').digest(), Buffer.from([0x45]), Buffer.alloc(4), Buffer.alloc(16),
+        idLength, credentialId, Buffer.from(cose),
+      ]);
+      const attestationObject = isoCBOR.encode(new Map<string, string | Uint8Array | Map<string, never>>([
+        ['fmt', 'none'], ['attStmt', new Map<string, never>()], ['authData', new Uint8Array(authenticatorData)],
+      ]));
+      const clientDataJSON = Buffer.from(JSON.stringify({ type: 'webauthn.create', challenge: options.challenge, origin: web, crossOrigin: false }));
+      const enrolled = await app.fetch(new Request(`${api}/api/auth/passkey/verify-registration`, {
+        method: 'POST',
+        headers: { origin: web, 'content-type': 'application/json', cookie: cookies },
+        body: JSON.stringify({
+          name: 'enrolled in session',
+          response: {
+            id: credentialId.toString('base64url'),
+            rawId: credentialId.toString('base64url'),
+            type: 'public-key',
+            response: {
+              clientDataJSON: clientDataJSON.toString('base64url'),
+              attestationObject: Buffer.from(attestationObject).toString('base64url'),
+              transports: ['internal'],
+            },
+            clientExtensionResults: {},
+          },
+        }),
+      }));
+      expect(enrolled.status, await enrolled.clone().text()).toBe(200);
+
+      const session = await prisma.session.findUniqueOrThrow({ where: { id: owner.sessionId } });
+      expect(session.lastPasskeyAt).not.toBeNull();
+      expect(session.lastPasskeyId).toBeNull();
+      const { freshStepUpPasskey } = await import('../services/passkey-freshness');
+      expect(await freshStepUpPasskey(prisma, owner.sessionId, owner.userId)).toBeNull();
+      await expectRefusal(await post(path, auth, { message: 'hello', passkeyUnsupported: true }), 'passkey_approval_required');
     });
   });
 

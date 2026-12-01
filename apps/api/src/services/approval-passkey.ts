@@ -7,8 +7,9 @@
 //
 // Binding: the WebAuthn challenge is a hash over the route's purpose, the user, the session, the digest of the exact
 // request and a random nonce. The challenge is stored in `verification`, lives five minutes, and is spent before the
-// assertion is checked, so it can confirm one request once. The assertion does not stamp the session: it approves
-// this request only.
+// assertion is checked, so it can confirm one request once. The assertion approves this request only. A verified
+// assertion also records on the session that a passkey was used (`lastPasskeyAt` only, see `markSessionPasskeyUse`),
+// which grants no step-up.
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -21,7 +22,7 @@ import {
 import { decodeHexUtf8, parseCapabilityReview, parseSiweChainId } from '@openkey/capability-review';
 import type { PrismaClient } from '@openkey/db';
 import { log } from '../log';
-import { issuedSession } from './passkey-freshness';
+import { issuedSession, markSessionPasskeyUse } from './passkey-freshness';
 
 export const PASSKEY_APPROVAL_MODES = ['ALWAYS', 'SENSITIVE', 'NEVER'] as const;
 export type PasskeyApprovalMode = (typeof PASSKEY_APPROVAL_MODES)[number];
@@ -290,6 +291,7 @@ export async function checkApprovalPasskey(
   }
   const result = await verifyApprovalPasskey(db, subject, binding, assertion, rp, now);
   if (result === 'verified') {
+    if (subject.sessionId !== null) await markSessionPasskeyUse(db, subject.sessionId, subject.userId, now);
     log('info', 'approval_passkey_verified');
     return null;
   }

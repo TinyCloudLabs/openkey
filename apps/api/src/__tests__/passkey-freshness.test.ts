@@ -6,6 +6,7 @@ import {
   pendingPasskeyCeremonyCount,
   recordPasskeyFreshnessAfterHook,
   recordPasskeySignInAfterHook,
+  markSessionPasskeyUse,
   recordVerifiedPasskeySession,
   requireFreshPasskey,
 } from '../services/passkey-freshness';
@@ -178,4 +179,45 @@ test('a failed verification, a missing session or a failed write records nothing
 
   const failing = { session: { updateMany: async () => { throw new Error('database unavailable'); } } } as unknown as Pick<PrismaClient, 'session'>;
   expect(await recordPasskeySignInAfterHook(failing, issued, signedInAt)).toEqual({});
+});
+
+test('markSessionPasskeyUse sets lastPasskeyAt when it is null and never writes lastPasskeyId', async () => {
+  const table = sessionTable({ id: 's', userId: 'u', lastPasskeyAt: null, lastPasskeyId: null });
+  await markSessionPasskeyUse(table.db, 's', 'u', signedInAt);
+  expect(table.row.lastPasskeyAt).toEqual(signedInAt);
+  expect(table.row.lastPasskeyId).toBeNull();
+  expect(await freshStepUpPasskey(table.db, 's', 'u', 300_000, signedInAt)).toBeNull();
+});
+
+test('markSessionPasskeyUse keeps both columns of a row that step-up wrote', async () => {
+  const recorded = new Date('2026-12-01T11:59:00.000Z');
+  const table = sessionTable({ id: 's', userId: 'u', lastPasskeyAt: recorded, lastPasskeyId: 'p1' });
+  await markSessionPasskeyUse(table.db, 's', 'u', signedInAt);
+  expect(table.row.lastPasskeyAt).toEqual(recorded);
+  expect(table.row.lastPasskeyId).toBe('p1');
+});
+
+test('markSessionPasskeyUse writes nothing for a session or user that does not match a row', async () => {
+  const table = sessionTable({ id: 's', userId: 'u', lastPasskeyAt: null, lastPasskeyId: null });
+  await markSessionPasskeyUse(table.db, 'missing', 'u', signedInAt);
+  await markSessionPasskeyUse(table.db, 's', 'someone-else', signedInAt);
+  expect(table.row.lastPasskeyAt).toBeNull();
+});
+
+test('markSessionPasskeyUse logs passkey_session_mark_failed by event name only when the write throws, and does not throw', async () => {
+  const failing = { session: { updateMany: async () => { throw new Error('database unavailable for session s'); } } } as unknown as Pick<PrismaClient, 'session'>;
+  const lines: string[] = [];
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = ((chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; }) as typeof process.stdout.write;
+  try {
+    await markSessionPasskeyUse(failing, 's', 'u', signedInAt);
+    await recordPasskeySignInAfterHook(failing, issued, signedInAt);
+  } finally {
+    process.stdout.write = write;
+  }
+  const events = lines.map((line) => JSON.parse(line) as { event?: string; level?: string });
+  expect(events.map((entry) => entry.event)).toEqual(['passkey_session_mark_failed', 'passkey_session_mark_failed']);
+  expect(events.every((entry) => entry.level === 'warn')).toBe(true);
+  expect(lines.join('')).not.toContain('database unavailable');
+  expect(lines.join('')).not.toContain('session s');
 });
