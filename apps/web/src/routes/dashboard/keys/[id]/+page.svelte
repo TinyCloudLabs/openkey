@@ -27,7 +27,7 @@
   // pauses; a passkey refusal spends the challenge, so the revision fetches a new one. Sign sends nothing until the
   // offer for the current key and message has landed: it waits while the fetch is in flight and fetches again after a
   // failure.
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime();
   const passkeyOfferInput = $derived(
     passkeysSupported && key && !key.archivedAt && key.keyType === 'MANAGED' && message.trim() ? JSON.stringify([key.id, message]) : null,
   );

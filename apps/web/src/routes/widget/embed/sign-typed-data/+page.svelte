@@ -14,7 +14,7 @@
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { termsGate } from '$lib/terms-gate';
   import { SIGN_IN_AGAIN_TO_AGREE } from '$lib/terms';
-  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { passkeySignInSupported } from '$lib/passkey-support';
   import Button from '$lib/components/ui/button.svelte';
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import SigningKeyRefusal from '$lib/components/signing/signing-key-refusal.svelte';
@@ -64,7 +64,7 @@
 
   // Exact embedding origin; never '*' (TC-690).
   const origin = resolveWidgetOrigin($page.url.searchParams.get('origin'));
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeySignInSupported($page.url.searchParams);
   const requester = originAuthority(origin ?? '');
   const reconnectHint = `Go back to ${requester || 'the requesting app'} and connect again to choose a key.`;
   const refusalMessage = $derived(archivedKey ? ARCHIVED_KEY_MESSAGE :

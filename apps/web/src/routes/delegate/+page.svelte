@@ -1448,7 +1448,7 @@
       // Intentional behavior: when passkeys are unsupported in this runtime, skip the passkey
       // prompt and signal `passkeyUnsupported: true` so approval proceeds with the session.
       const { passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
-        passkeysSupported: passkeysSupportedInRuntime($page.url.searchParams),
+        passkeysSupported: passkeysSupportedInRuntime(),
         answer: answerApprovalPasskey,
       });
       const body: Record<string, unknown> = {
