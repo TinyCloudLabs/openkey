@@ -1,8 +1,9 @@
 // `/api/keys/:keyId/sign` (TC-2927): exact-byte signing. A message that asks to `decrypt` or `key.create` on the
 // encryption network, or on keys outside `apps/`, may be signed from any site, ours or not, once the owner decided
 // on it on the warning screen (`elevatedAcknowledged`): these exact bytes cannot be narrowed, so the choice is all or
-// nothing. An exact share key (`share/<id>`) is never signed from any site. Everything is checked before the key is
-// unsealed, for the SIWE text and for the same text as `0x` hex.
+// nothing. An exact share key (`share/<id>`) is never signed from any site, and neither is an owner's renewal lease
+// (`tinycloud.delegation/renew`, TC-3821). Everything is checked before the key is unsealed, for the SIWE text and for
+// the same text as `0x` hex.
 
 import './tc1777-test-env';
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
@@ -10,7 +11,7 @@ import { createMiddleware } from 'hono/factory';
 import { privateKeyToAccount } from 'viem/accounts';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
 import { mockModules, replaceModules } from './mock-module';
-import { exactShareKeyRefusal, exactShareKeyRefusalForMessage, messageHasElevatedPermissions } from '../services/app-key-refusal';
+import { exactShareKeyRefusal, exactShareKeyRefusalForMessage, messageHasElevatedPermissions, RENEWAL_LEASE_NOT_SIGNABLE_MESSAGE } from '../services/app-key-refusal';
 
 const privateKey = '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const address = privateKeyToAccount(privateKey).address;
@@ -215,6 +216,35 @@ describe('the earlier answers are unchanged', () => {
     const del = await sign({ message: siweWith(THIRD_PARTY, { [urn('/qa/k')]: [`${E}key.delete`] }), requestOrigin: THIRD_PARTY, elevatedAcknowledged: true });
     expect(del.status).toBe(403);
     expect(unseal).not.toHaveBeenCalled();
+  });
+});
+
+describe('a renewal lease built by the caller (TC-3821)', () => {
+  /** An owner renewal lease as `renewal-lease.ts` shapes it: `tinycloud.delegation/renew` on the grant's CID. */
+  function leaseFor(origin: string): string {
+    const now = new Date();
+    return prepareSession({
+      address, chainId: 1, domain: domainOf(origin), spaceId: SPACE,
+      delegateUri: 'did:key:z6MkgWpiYdQV8pAr3dtHLdQsoZR3wF5wsS7fpkzAuX6q1PZj',
+      issuedAt: now.toISOString(), expirationTime: new Date(now.getTime() + 365 * 86_400_000).toISOString(),
+      abilities: {},
+      rawAbilities: { 'urn:cid:bafyreigdmqpykrgxyaxtlafqpqhzrb7qy2rh75nldvfd4tucqmqqme5yje': ['tinycloud.delegation/renew'] },
+    } as never).siwe;
+  }
+
+  test.each([
+    [THIRD_PARTY, 'text'], [THIRD_PARTY, 'hex'], ['https://tinycloud.one', 'text'], ['https://tinycloud.one', 'hex'],
+  ] as const)('from %s (%s) is refused with or without the warning decision, and the key is not unsealed', async (origin, form) => {
+    const siwe = leaseFor(origin);
+    for (const elevatedAcknowledged of [false, true]) {
+      const res = await sign({
+        message: form === 'hex' ? hex(siwe) : siwe, format: form === 'hex' ? 'raw' : 'personal_sign', requestOrigin: origin, elevatedAcknowledged,
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: RENEWAL_LEASE_NOT_SIGNABLE_MESSAGE, code: 'renewal_lease_not_signable' });
+    }
+    expect(unseal).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
   });
 });
 

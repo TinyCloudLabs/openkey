@@ -205,6 +205,26 @@ describe('legacy sensitiveConfirmed remains accepted for in-flight clients', () 
   });
 });
 
+describe('decrypt on a key outside secrets/ (TC-3821: 7-day cap parity)', () => {
+  const NOTES_DECRYPT = { [`${network}/notes/a`]: ['tinycloud.encryption/decrypt'] };
+
+  test('a leased window over 7 days is refused at preview; a 7-day window signs with the lease without extra confirmation', async () => {
+    const asked = await prepare(NOTES_DECRYPT);
+    expect(await preview(asked, LEASED, 7 * DAY + 1)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
+    expect(await preview(asked, CONFIRMED, 7 * DAY + 1)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
+    expect(signManagedMessage).not.toHaveBeenCalled();
+    expect(reserveRenewalLease).not.toHaveBeenCalled();
+
+    const shown = await preview(asked, LEASED, 7 * DAY);
+    expect(shown.status).toBe(200);
+    const signed = await sign(asked, shown.body);
+    expect(signed.status).toBe(200);
+    const message = new SiweMessage(signed.body.signedMessage);
+    expect(Date.parse(message.expirationTime!) - Date.parse(message.issuedAt!)).toBe(7 * DAY * 1000);
+    expect(signed.body.renewal.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
+  });
+});
+
 describe('approving cannot add the confirm the preview did not seal', () => {
   test('an approve body naming the confirm over a bare sealed lease is refused before signing', async () => {
     const asked = await prepare({});
