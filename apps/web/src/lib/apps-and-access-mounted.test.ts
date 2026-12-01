@@ -33,7 +33,8 @@ type Hooks = {
   __disconnectTinyCloudApp?: (clientId: string) => Promise<void>;
   __disconnectMcpApp?: (consentId: string) => Promise<void>;
   __disconnectIdentityApp?: (consentId: string) => Promise<void>;
-  __stopRenewalLease?: (leaseCid: string) => Promise<{ stopped: true }>;
+  __stopRenewalLease?: (leaseCid: string, signed?: { siwe: string; signature: string }) => Promise<{ stopped: true } | { walletMessage: string }>;
+  __stopRenewalLeases?: (leaseCids: string[]) => Promise<{ stopped: string[]; notStopped: Array<{ leaseCid: string; reason: 'wallet_required' | 'node_unavailable' }> }>;
 };
 const hooks = globalThis as typeof globalThis & Hooks;
 
@@ -45,7 +46,8 @@ writeFileSync(
     disconnectTinyCloudApp: (id) => globalThis.__disconnectTinyCloudApp(id),
     disconnectMcpApp: (id) => globalThis.__disconnectMcpApp(id),
     disconnectIdentityApp: (id) => globalThis.__disconnectIdentityApp(id),
-    stopRenewalLease: (cid) => globalThis.__stopRenewalLease(cid),
+    stopRenewalLease: (cid, signed) => globalThis.__stopRenewalLease(cid, signed),
+    stopRenewalLeases: (cids) => globalThis.__stopRenewalLeases(cids),
   };`,
 );
 
@@ -238,4 +240,118 @@ test('Settings page places low-frequency controls in a closed Advanced details f
   expect(detailsBlock).toContain('TinyCloud signing activity');
   expect(detailsBlock).toContain('Archived Keys');
   expect(detailsEnd).toBeLessThan(settingsSource.indexOf('<DeleteAccountEntry />'));
+});
+
+const OWNER = '0x1111111111111111111111111111111111111111';
+const courierApp = {
+  clientId: 'courier', name: 'Courier', uri: 'https://courier.example.test', icon: null, disabled: false,
+  enabled: true, nativeDelegation: true, activeNativeGrants: 1, status: 'ENABLED',
+};
+/** One of three live leases Courier was approved for on the same node with the same reason: newest first. */
+const courierLease = (leaseCid: string, day: number, signer: 'openkey' | 'wallet' = 'openkey') => ({
+  leaseCid, originalCid: `orig-${leaseCid}`, nodeOrigin: 'https://node.tinycloud.xyz',
+  approvedAt: `2026-11-${String(day).padStart(2, '0')}T12:00:00.000Z`, leaseExpiresAt: '2027-02-20T12:00:00.000Z',
+  grantExpiresAt: '2026-12-20T12:00:00.000Z', signer, reason: 'Courier inbox sync', grantSiwe: '',
+});
+const rows = (target: HTMLElement) => [...target.querySelectorAll('[data-testid="renewal-lease"]')].map((row) => row.getAttribute('data-lease-cid'));
+const stopButton = (target: HTMLElement, leaseCid: string) => target.querySelector(`[data-lease-cid="${leaseCid}"] button`) as HTMLButtonElement;
+
+test('Stop on an app\'s newest renewal confirms the count and stops every live lease in its group', async () => {
+  const groupStops: string[][] = [];
+  const singleStops: string[] = [];
+  let changed = 0;
+  hooks.__stopRenewalLeases = async (leaseCids) => { groupStops.push(leaseCids); return { stopped: leaseCids, notStopped: [] }; };
+  hooks.__stopRenewalLease = async (leaseCid) => { singleStops.push(leaseCid); return { stopped: true }; };
+  const { target, done } = render({
+    tinyCloudApps: [courierApp],
+    renewalLeases: [courierLease('lease-3', 20), courierLease('lease-1', 10), courierLease('lease-2', 15)],
+    onLeasesChanged: () => { changed++; },
+  });
+  try {
+    flushSync();
+    expect(rows(target)).toEqual(['lease-3']);
+    stopButton(target, 'lease-3').click();
+    await until(() => !!target.querySelector('[role="dialog"]'), 'stop-all dialog');
+    const dialog = target.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog.textContent).toContain('Stop 3 renewing permissions for Courier?');
+    expect(groupStops).toEqual([]);
+    button(dialog, 'Stop 3')!.click();
+    await until(() => !!target.querySelector('[role="status"]'), 'stopped notice');
+    expect(groupStops).toEqual([['lease-3', 'lease-2', 'lease-1']]);
+    expect(singleStops).toEqual([]);
+    expect(target.querySelector('[role="status"]')!.textContent).toBe('Renewal stopped for all 3 permissions.');
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(changed).toBe(1);
+  } finally {
+    done();
+  }
+});
+
+test('a group stop that leaves some on says how many still renew and keeps every row in view; wallet leases sign one at a time', async () => {
+  const walletCalls: Array<[string, boolean]> = [];
+  const prompts: string[] = [];
+  let signs = 0;
+  hooks.__stopRenewalLeases = async () => ({
+    stopped: ['lease-4'],
+    notStopped: [
+      { leaseCid: 'lease-3', reason: 'node_unavailable' },
+      { leaseCid: 'lease-2', reason: 'wallet_required' },
+      { leaseCid: 'lease-1', reason: 'wallet_required' },
+    ],
+  });
+  hooks.__stopRenewalLease = async (leaseCid, signed) => {
+    walletCalls.push([leaseCid, Boolean(signed)]);
+    return signed ? { stopped: true } : { walletMessage: `node.tinycloud.xyz wants you to sign in with your Ethereum account:\n${OWNER}\n\nURI: ucan:${leaseCid}` };
+  };
+  // The owner signs the first wallet lease's stop and declines the second.
+  (win as unknown as { ethereum?: unknown }).ethereum = {
+    request: async ({ method }: { method: string }) => {
+      if (method === 'eth_requestAccounts') return [OWNER];
+      prompts.push(target.querySelector('[role="status"]')?.textContent ?? '');
+      if (++signs === 1) return `0x${'ab'.repeat(65)}`;
+      throw new Error('User rejected');
+    },
+  };
+  const { target, done } = render({
+    tinyCloudApps: [courierApp],
+    renewalLeases: [courierLease('lease-4', 20), courierLease('lease-3', 15), courierLease('lease-2', 10, 'wallet'), courierLease('lease-1', 5, 'wallet')],
+  });
+  try {
+    flushSync();
+    stopButton(target, 'lease-4').click();
+    await until(() => !!target.querySelector('[role="dialog"]'), 'stop-all dialog');
+    button(target.querySelector('[role="dialog"]') as HTMLElement, 'Stop 4')!.click();
+    await until(() => !!target.querySelector('[role="alert"]'), 'still-renewing alert');
+    expect(prompts).toEqual(['Sign with your wallet to stop renewal (1 of 2).', 'Sign with your wallet to stop renewal (2 of 2).']);
+    expect(walletCalls).toEqual([['lease-2', false], ['lease-2', true], ['lease-1', false]]);
+    expect(target.querySelector('[role="alert"]')!.textContent).toBe("You didn't sign, so renewal is still on. 2 of 4 permissions are still renewing. Try again.");
+    expect(target.querySelector('[role="status"]')).toBeNull();
+    expect(rows(target)).toEqual(['lease-4', 'lease-3', 'lease-2', 'lease-1']);
+  } finally {
+    delete (win as unknown as { ethereum?: unknown }).ethereum;
+    done();
+  }
+});
+
+test('Stop on an older lease under Show older stops only that lease, without asking', async () => {
+  const groupStops: string[][] = [];
+  const singleStops: string[] = [];
+  hooks.__stopRenewalLeases = async (leaseCids) => { groupStops.push(leaseCids); return { stopped: leaseCids, notStopped: [] }; };
+  hooks.__stopRenewalLease = async (leaseCid) => { singleStops.push(leaseCid); return { stopped: true }; };
+  const { target, done } = render({
+    tinyCloudApps: [courierApp],
+    renewalLeases: [courierLease('lease-3', 20), courierLease('lease-2', 15), courierLease('lease-1', 10)],
+  });
+  try {
+    flushSync();
+    button(target, 'Show older (2)')!.click();
+    flushSync();
+    stopButton(target, 'lease-2').click();
+    await until(() => !!target.querySelector('[role="status"]'), 'stopped notice');
+    expect(target.querySelector('[role="dialog"]')).toBeNull();
+    expect(singleStops).toEqual(['lease-2']);
+    expect(groupStops).toEqual([]);
+  } finally {
+    done();
+  }
 });
