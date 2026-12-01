@@ -1532,7 +1532,14 @@
   {:else if replyFailureStatus !== null}
     <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
   {:else if accountSetupNeeded && key}
-    <AccountSetupCard keyId={key.id} requestOrigin={origin} ondone={accountSetupFinished} oncancel={cancel} />
+    <AccountSetupCard
+      {key}
+      requestOrigin={origin}
+      {passkeysSupported}
+      allowPopupFallback={false}
+      ondone={accountSetupFinished}
+      oncancel={cancel}
+    />
   {:else if !$session.data}
     <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
       <p class="mb-4">Sign in to sign messages</p>

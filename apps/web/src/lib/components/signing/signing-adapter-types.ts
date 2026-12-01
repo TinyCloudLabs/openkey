@@ -62,11 +62,17 @@ export interface CliSigningTransport {
   /** Back (the review's dismiss control): the CLI's "go back to key selection" navigation. It sends nothing. */
   goBack: () => void;
 
+  /** Optional custom label for the primary Approve button (e.g. merged device verification). */
+  approveText?: string;
+
   /**
-   * Decline the approval request (TC-2459). Set only on an approval-request review; the card then offers a Decline
-   * button left of Approve. Unset on every other `/delegate` review.
+   * Decline the approval request (TC-2459), or report a device-code mismatch. When set, the card offers a Decline
+   * button left of Approve. Unset on ordinary `/delegate` reviews.
    */
   decline?: () => void | Promise<void>;
+
+  /** Optional custom label for the Decline button (defaults to "Decline"). */
+  declineText?: string;
 
   /** True while a decline is being sent. */
   declining?: boolean;

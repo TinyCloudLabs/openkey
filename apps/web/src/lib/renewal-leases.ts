@@ -67,3 +67,20 @@ export function leaseStatements(grantSiwe: string): string[] {
 export function nodeHost(origin: string): string {
   try { return new URL(origin).host; } catch { return origin; }
 }
+
+type Eip1193Provider = { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> };
+
+/** The owner wallet signs the exact revocation message the API prepared for this lease. */
+export async function signLeaseRevocationWithWallet(message: string): Promise<string> {
+  const provider = (window as Window & { ethereum?: Eip1193Provider }).ethereum;
+  if (!provider) throw new Error(renewalLeaseCopy.walletUnavailable);
+  const owner = /^0x[0-9a-fA-F]{40}$/m.exec(message)?.[0]?.toLowerCase();
+  const accounts = await provider.request({ method: 'eth_requestAccounts' }) as string[];
+  const account = accounts.find((candidate) => candidate.toLowerCase() === owner);
+  if (!account) throw new Error(renewalLeaseCopy.walletUnavailable);
+  try {
+    return await provider.request({ method: 'personal_sign', params: [message, account] }) as string;
+  } catch {
+    throw new Error(renewalLeaseCopy.walletDeclined);
+  }
+}
