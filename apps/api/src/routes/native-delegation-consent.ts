@@ -282,7 +282,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     return revokeOwnerDelegation(artifact, domain, (message) => createWalletFromPrivateKey(privateKey).signMessage({ message }), hostOps);
   }
   router.post('/:id/approve', async c => {
-    const body = await c.req.json().catch(() => null) as { revision?: number; digest?: string; sessionSiwe?: string; hostSiwe?: string; passkeyAssertion?: unknown; renewal?: unknown } | null;
+    const body = await c.req.json().catch(() => null) as { revision?: number; digest?: string; sessionSiwe?: string; hostSiwe?: string; passkeyAssertion?: unknown; passkeyUnsupported?: boolean; renewal?: unknown } | null;
     const userId = c.get('user').id;
     const pending = await db.tinyCloudNativeRequest.findUnique({ where: { id: c.req.param('id') } });
     if (!pending) fail(404, 'request_not_found');
@@ -306,7 +306,8 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     if (pending.status !== 'APPROVED') {
       const gate = await checkApprovalPasskeyInFlow(db, { userId, sessionId: c.get('session')?.id ?? null },
         nativePasskeyBinding(pending.id, preRevision.revision, preRevision.digest),
-        messageApprovalSensitivity(preRevision.sessionSiwe, preRevision.address), body.passkeyAssertion, pending.id);
+        messageApprovalSensitivity(preRevision.sessionSiwe, preRevision.address), body.passkeyAssertion, pending.id,
+        undefined, undefined, { passkeyUnsupported: body.passkeyUnsupported === true });
       if (gate.refusal) return c.json(gate.refusal, 403);
       passkeyMethod = gate.method;
     }

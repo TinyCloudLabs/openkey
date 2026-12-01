@@ -23,7 +23,8 @@
     OwnerMessageError,
   } from '$lib/delegate-failure-text';
   import { apiBusyOrEndedMessage } from '$lib/api-busy-or-ended';
-  import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import SiweMessage from '$lib/components/ui/siwe-message.svelte';
   import CliSigningAdapter from '$lib/components/signing/cli-signing-adapter.svelte';
@@ -1444,7 +1445,12 @@
       }
 
       const API_URL = import.meta.env.VITE_API_URL || '';
-      const passkeyAssertion = await answerApprovalPasskey(passkeyNeed);
+      // Intentional behavior: when passkeys are unsupported in this runtime, skip the passkey
+      // prompt and signal `passkeyUnsupported: true` so approval proceeds with the session.
+      const { passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
+        passkeysSupported: passkeysSupportedInRuntime($page.url.searchParams),
+        answer: answerApprovalPasskey,
+      });
       const body: Record<string, unknown> = {
         keyId: selectedKey!.id,
         jwk,
@@ -1458,6 +1464,7 @@
         selectedActionIds: selectedActionKeys,
         protocolVersion: 1,
         ...(passkeyAssertion ? { passkeyAssertion } : {}),
+        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
       };
       if (approvalRequestMode) body.approvalRequestId = approvalRequestId;
       if (permissionsEdited) {

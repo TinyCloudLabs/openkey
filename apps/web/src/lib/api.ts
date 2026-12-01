@@ -337,12 +337,15 @@ export const api = {
     passkeyAssertion?: ApprovalPasskeyAssertion,
     /** The sign page's own flow id; see `signMessagePasskey`. */
     webFlowId?: string,
+    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
+    passkeyUnsupported?: boolean,
   ): Promise<{ signature: string; address: string }> {
     return fetchAPI(`/api/keys/${keyId}/sign`, {
       method: 'POST',
       headers: webFlowId ? webSignFlowHeaders(webFlowId) : undefined,
       body: JSON.stringify({
         message, requestOrigin, ...(elevatedAcknowledged ? { elevatedAcknowledged: true } : {}), passkeyAssertion,
+        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
       }),
     });
   },
