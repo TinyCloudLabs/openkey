@@ -97,12 +97,27 @@
   // The end shown is the Expiration Time of the message that will be signed (`compact.endsAt`); only a screen that has
   // none counts it from when the screen opened.
   const openedAt = Date.now();
+  const ticked = $derived(renewal !== null && renewal.leaseMs !== null);
   const compactOn = $derived(compact !== null && shownMs !== null);
   const cautionParts = $derived(compact ? splitAroundName(compact.caution, compact.name) : null);
   // Only when the length shown is one of the two the toggle offers: a length picked under "How long it lasts" shows as the line.
+  // When this control owns the inline chooser and renewal is ticked, yield to the chooser fold so the window and lease stay in one control.
   const compactToggle = $derived(
-    compactOn && compact!.longer !== null && (shownMs === ONCE_DEFAULT_EXPIRY_MS || shownMs === compact!.longer.ms) ? compact!.longer : null,
+    compactOn &&
+      compact!.longer !== null &&
+      !(chooser && ticked) &&
+      (shownMs === ONCE_DEFAULT_EXPIRY_MS || shownMs === compact!.longer.ms)
+      ? compact!.longer
+      : null,
   );
+  const showOnceChoice = $derived(
+    !compactOn &&
+      onceChoice !== null &&
+      onceChoice.longer !== null &&
+      renewal?.leaseMs == null &&
+      (shownMs === ONCE_DEFAULT_EXPIRY_MS || shownMs === onceChoice.longer.ms),
+  );
+  const showChooserFold = $derived(chooser && !showOnceChoice && compactToggle === null);
   const compactChoices = $derived(
     compactToggle === null
       ? []
@@ -124,7 +139,6 @@
   const accessLine = $derived(shownMs === null ? "" : accessLastsLine(renewal?.deviceSignIn ? "device" : holder, shownMs));
   const leaseMaxMs = $derived(renewal ? Math.min(renewal.maxLeaseMs, MAX_LEASE_MS) : MAX_LEASE_MS);
   const proposedLeaseMs = $derived(renewal ? defaultLeaseMs(leaseMaxMs) : 0);
-  const ticked = $derived(renewal !== null && renewal.leaseMs !== null);
   // Spec D6 rule 4: a lease no longer than the window never renews, so the line says it expires.
   const renews = $derived(ticked && shownMs !== null && renewal!.leaseMs! > shownMs);
   const showWarning = $derived(shownMs !== null && shownMs > LONG_EXPIRY_MS);
@@ -236,7 +250,7 @@
       {/if}
     </div>
     {#if !compactOn && onceChoice !== null}
-      {#if onceChoice.longer !== null && renewal?.leaseMs == null && (shownMs === ONCE_DEFAULT_EXPIRY_MS || shownMs === onceChoice.longer.ms)}
+      {#if showOnceChoice && onceChoice.longer !== null}
         <fieldset class="once-choice" bind:this={onceGroup} data-testid="approval-expiry-once-choice" aria-describedby="{uid}-once-caution">
           <legend>How long</legend>
           <label class="once-option">
@@ -266,7 +280,7 @@
     {#if lengthNote !== null && !compactOn}
       <p class="expiry-once-note" data-testid="approval-expiry-length-note">{lengthNote}</p>
     {/if}
-    {#if chooser}
+    {#if showChooserFold}
       <details class="expiry-fold">
         <summary><span>How long it lasts</span> <span class="fold-current" data-testid="approval-expiry-fold-current">{formatDuration(shownMs!)}</span></summary>
         <ApprovalExpiryChooser {requestedMs} {chosenMs} {maxMs} {disabled} {onChange} {renewal} {endsAt} />
