@@ -7,8 +7,9 @@
 //
 // Binding: the WebAuthn challenge is a hash over the route's purpose, the user, the session, the digest of the exact
 // request and a random nonce. The challenge is stored in `verification`, lives five minutes, and is spent before the
-// assertion is checked, so it can confirm one request once. The assertion does not stamp the session: it approves
-// this request only.
+// assertion is checked, so it can confirm one request once. The assertion approves this request only. A verified
+// assertion also records on the session that a passkey was used (`lastPasskeyAt` only, see `markSessionPasskeyUse`),
+// which grants no step-up.
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -21,7 +22,7 @@ import {
 import { decodeHexUtf8, parseCapabilityReview, parseSiweChainId } from '@openkey/capability-review';
 import type { PrismaClient } from '@openkey/db';
 import { log } from '../log';
-import { issuedSession } from './passkey-freshness';
+import { issuedSession, markSessionPasskeyUse } from './passkey-freshness';
 
 export const PASSKEY_APPROVAL_MODES = ['ALWAYS', 'SENSITIVE', 'NEVER'] as const;
 export type PasskeyApprovalMode = (typeof PASSKEY_APPROVAL_MODES)[number];
@@ -44,7 +45,7 @@ export function passkeyApprovalRequired(mode: PasskeyApprovalMode, sensitivity: 
   return mode === 'ALWAYS' || (mode === 'SENSITIVE' && sensitivity === 'sensitive');
 }
 
-type ApprovalDatabase = Pick<PrismaClient, 'user' | 'passkey' | 'verification' | '$transaction'>;
+type ApprovalDatabase = Pick<PrismaClient, 'user' | 'passkey' | 'verification' | 'session' | '$transaction'>;
 
 /** The stored mode, and the mode in force: NEVER while the account has no passkey that counts for step-up. */
 export async function passkeyApprovalModes(
@@ -244,13 +245,30 @@ export async function approvalNeedsPasskey(
 
 export type ApprovalPasskeyOptions = {
   /**
-   * Intentional behavior: when the client runtime does not support WebAuthn passkeys
-   * (such as Electron or embedded desktop webviews), authorization approvals proceed
-   * using the authenticated session without an extra passkey prompt. Only authorization
-   * and signing routes pass this option; account-management routes omit it.
+   * The client reports that its runtime does not support WebAuthn passkeys, such as Electron. The report is honoured
+   * only for a session that was not created with a passkey (see `unsupportedRuntimeFallbackApplies`). Only
+   * authorization and signing routes pass this option; account-management routes omit it.
    */
   passkeyUnsupported?: boolean;
 };
+
+/**
+ * Whether an approval may go ahead on the authenticated session alone. This holds when the route passed
+ * `passkeyUnsupported`, the request carries no assertion, and the current session row has no `lastPasskeyAt`.
+ * `lastPasskeyAt` is the record that a session was created with a passkey (step-up reads it together with
+ * `lastPasskeyId`). A session created with a passkey, or a session row that cannot be read, needs the assertion.
+ */
+export async function unsupportedRuntimeFallbackApplies(
+  db: ApprovalDatabase, subject: ApprovalSubject, options: ApprovalPasskeyOptions | undefined, assertion: unknown,
+): Promise<boolean> {
+  if (options?.passkeyUnsupported !== true || subject.sessionId === null) return false;
+  if (assertion !== undefined && assertion !== null) return false;
+  const session = await db.session.findFirst({
+    where: { id: subject.sessionId, userId: subject.userId },
+    select: { lastPasskeyAt: true },
+  });
+  return session !== null && session.lastPasskeyAt === null;
+}
 
 /**
  * The gate a route runs before it unseals a key: null when the approval may go ahead, else the refusal body (403).
@@ -261,9 +279,9 @@ export async function checkApprovalPasskey(
   assertion: unknown, rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
 ): Promise<ApprovalPasskeyRefusal | null> {
   if (!await approvalNeedsPasskey(db, subject.userId, sensitivity)) return null;
-  if (options?.passkeyUnsupported === true && subject.sessionId !== null && (assertion === undefined || assertion === null)) {
-    // Intentional behavior: when the client runtime does not support WebAuthn passkeys,
-    // authorization approvals proceed using the authenticated session without a passkey prompt.
+  if (await unsupportedRuntimeFallbackApplies(db, subject, options, assertion)) {
+    // The runtime has no WebAuthn support and the session was not created with a passkey,
+    // so the authenticated session stands in for the passkey prompt.
     log('info', 'approval_passkey_unsupported_runtime');
     return null;
   }
@@ -273,6 +291,7 @@ export async function checkApprovalPasskey(
   }
   const result = await verifyApprovalPasskey(db, subject, binding, assertion, rp, now);
   if (result === 'verified') {
+    if (subject.sessionId !== null) await markSessionPasskeyUse(db, subject.sessionId, subject.userId, now);
     log('info', 'approval_passkey_verified');
     return null;
   }
@@ -323,8 +342,8 @@ export function webFlowIdFromHeader(value: string | null | undefined): string | 
 
 /**
  * Which gate let an approval through, recorded on the approval for audit.
- * `UNSUPPORTED_RUNTIME` is intentional: when the client runtime does not support WebAuthn passkeys,
- * authorization approvals proceed using the authenticated session without an extra passkey prompt.
+ * `UNSUPPORTED_RUNTIME` means the client reported that its runtime does not support WebAuthn passkeys and the
+ * session was not created with a passkey, so the authenticated session stood in for the passkey prompt.
  */
 export type ApprovalPasskeyMethod = 'NOT_REQUIRED' | 'FLOW_PASSKEY' | 'REQUEST_PASSKEY' | 'UNSUPPORTED_RUNTIME';
 
@@ -438,9 +457,9 @@ export async function checkApprovalPasskeyInFlow(
     log('info', 'approval_passkey_flow_covered');
     return { refusal: null, method: 'FLOW_PASSKEY' };
   }
-  if (options?.passkeyUnsupported === true && subject.sessionId !== null && (assertion === undefined || assertion === null)) {
-    // Intentional behavior: when the client runtime does not support WebAuthn passkeys,
-    // authorization approvals proceed using the authenticated session without a passkey prompt.
+  if (await unsupportedRuntimeFallbackApplies(db, subject, options, assertion)) {
+    // The runtime has no WebAuthn support and the session was not created with a passkey,
+    // so the authenticated session stands in for the passkey prompt.
     log('info', 'approval_passkey_unsupported_runtime');
     return { refusal: null, method: 'UNSUPPORTED_RUNTIME' };
   }
@@ -468,9 +487,9 @@ export async function checkApprovalPasskeySpendingFlow(
       return { refusal: null, method: 'FLOW_PASSKEY' };
     }
   }
-  if (options?.passkeyUnsupported === true && subject.sessionId !== null && (assertion === undefined || assertion === null)) {
-    // Intentional behavior: when the client runtime does not support WebAuthn passkeys,
-    // authorization approvals proceed using the authenticated session without a passkey prompt.
+  if (await unsupportedRuntimeFallbackApplies(db, subject, options, assertion)) {
+    // The runtime has no WebAuthn support and the session was not created with a passkey,
+    // so the authenticated session stands in for the passkey prompt.
     log('info', 'approval_passkey_unsupported_runtime');
     return { refusal: null, method: 'UNSUPPORTED_RUNTIME' };
   }

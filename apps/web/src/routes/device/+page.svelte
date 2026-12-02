@@ -31,7 +31,7 @@
   import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
   import Delegate from '../delegate/+page.svelte';
 
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime();
 
   const session = authClient.useSession();
   let userCode = $state($page.url.searchParams.get('user_code') ?? $page.url.searchParams.get('code') ?? '');

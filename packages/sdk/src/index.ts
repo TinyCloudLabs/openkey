@@ -48,17 +48,18 @@ export interface OpenKeyConfig {
   /** App-provided wallet provider for external key signing */
   externalProvider?: EIP1193Provider;
   /**
-   * Whether the client can use passkeys (WebAuthn). Default: true. Pass
-   * false from clients where WebAuthn does not work (for example an
-   * ad-hoc-signed desktop webview); the OpenKey UI then offers only email
-   * and social sign-in.
+   * Default: true. With `false` the SDK adds `passkeys=false` to OpenKey URLs,
+   * which hides the passkey sign-in offer on sign-in pages. Approval pages
+   * detect the runtime from the browser (user agent, Electron, WebAuthn APIs,
+   * or a desktop app user-agent token the app's own webview sets) and ignore this option.
    */
   passkeysSupported?: boolean;
 }
 
 /**
- * Query suffix telling the OpenKey widget that passkeys are unavailable.
- * Empty when passkeys are supported, so default URLs are unchanged.
+ * Query suffix that hides the passkey sign-in offer on OpenKey sign-in pages.
+ * Empty when `passkeysSupported` is true, so default URLs have no added
+ * parameter. Approval pages ignore the suffix.
  */
 export function passkeysQueryFlag(passkeysSupported: boolean): string {
   return passkeysSupported ? '' : '&passkeys=false';

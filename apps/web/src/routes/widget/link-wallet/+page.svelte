@@ -4,7 +4,7 @@
   import { api } from '$lib/api';
   import Button from '$lib/components/ui/button.svelte';
   import Card from '$lib/components/ui/card.svelte';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeySignInSupported, withPasskeysFlag } from '$lib/passkey-support';
 
   interface EIP6963ProviderInfo {
     uuid: string;
@@ -30,7 +30,7 @@
   let selectedWallet = $state<EIP6963ProviderDetail | null>(null);
 
   const origin = $page.url.searchParams.get('origin') || '*';
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeySignInSupported($page.url.searchParams);
 
   // Use $effect instead of onMount for Svelte 5 compatibility with SSR disabled
   // onMount doesn't fire when ssr=false in SvelteKit, but $effect does

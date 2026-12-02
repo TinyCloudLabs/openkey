@@ -15,7 +15,7 @@
   import { registryTypedDataSignRefusal } from '@openkey/capability-review';
   import RegistryRecordRefusal from '$lib/components/signing/registry-record-refusal.svelte';
   import Card from '$lib/components/ui/card.svelte';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeySignInSupported, withPasskeysFlag } from '$lib/passkey-support';
   import { isFromWidgetCounterparty, resolveWidgetOrigin } from '$lib/widget-transport';
 
   const session = authClient.useSession();
@@ -37,7 +37,7 @@
 
   // Exact requesting origin; never '*' (TC-690).
   const origin = resolveWidgetOrigin($page.url.searchParams.get('origin'));
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeySignInSupported($page.url.searchParams);
   const requester = originAuthority(origin ?? '');
   const reconnectHint = `Go back to ${requester || 'the requesting app'} and connect again to choose a key.`;
   const refusalMessage = $derived(archivedKey ? ARCHIVED_KEY_MESSAGE :

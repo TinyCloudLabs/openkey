@@ -440,20 +440,20 @@ for (const { name } of SIGN_PAGES) {
       });
     });
 
-    test('honors passkeys=false by skipping WebAuthn and sending passkeyUnsupported: true inline', async () => {
+    test('ignores passkeys=false in the page URL: inline setup prompts for the passkey and sends the assertion', async () => {
       await withSignPage(name, { passkeysFalse: true }, async ({ target, signPrepareCalls }) => {
         const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
-        await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'unsupported-runtime set-up button');
+        await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline passkey button');
 
-        expect(setUpButton()!.textContent?.trim()).toBe('Set up your account');
-        expect(shared().stepUpCalls).toEqual([]);
+        expect(setUpButton()!.textContent?.trim()).toBe('Set up with your passkey');
+        expect(shared().stepUpCalls).toEqual(['setup-1']);
 
         setUpButton()!.click();
-        await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after passkeyUnsupported');
+        await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after the passkey assertion');
 
-        expect(shared().passkeyPrompts).toEqual([]);
+        expect(shared().passkeyPrompts).toHaveLength(1);
         expect(shared().popupCalls).toEqual([]);
-        expect(shared().approveCalls).toEqual([{ id: 'setup-1', proof: { passkeyUnsupported: true } }]);
+        expect(shared().approveCalls).toEqual([{ id: 'setup-1', proof: { passkeyAssertion: ASSERTION } }]);
       });
     });
 
@@ -631,6 +631,37 @@ describe('standalone /widget/account-setup route with shared flow', () => {
     } finally {
       unmount(app);
       target.remove();
+    }
+  });
+
+  test('a desktop app user agent skips the passkey prompt and sends passkeyUnsupported: true', async () => {
+    resetShared({ embedded: false });
+    const realUserAgent = Object.getOwnPropertyDescriptor(win.navigator, 'userAgent');
+    Object.defineProperty(win.navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ExoDesktop/1',
+      configurable: true,
+    });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const app = mount(StandaloneSetupPage, { target, props: {} });
+    try {
+      const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
+      await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'desktop app set-up button');
+      expect(setUpButton()!.textContent?.trim()).toBe('Set up your account');
+      expect(shared().stepUpCalls).toEqual([]);
+
+      setUpButton()!.click();
+      await until(
+        () => target.querySelector('[data-testid="account-setup-card"]')?.getAttribute('data-phase') === 'done',
+        'desktop app done phase',
+      );
+      expect(shared().passkeyPrompts).toEqual([]);
+      expect(shared().approveCalls).toEqual([{ id: 'setup-1', proof: { passkeyUnsupported: true } }]);
+    } finally {
+      unmount(app);
+      target.remove();
+      if (realUserAgent) Object.defineProperty(win.navigator, 'userAgent', realUserAgent);
+      else delete (win.navigator as unknown as { userAgent?: string }).userAgent;
     }
   });
 });

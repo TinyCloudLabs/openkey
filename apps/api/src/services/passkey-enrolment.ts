@@ -15,7 +15,7 @@ import {
   writeStepUpMarker,
   type PasskeyRegisterGrant,
 } from './email-otp-step-up';
-import { PASSKEY_STEP_UP_MAX_AGE_MS, freshStepUpPasskey } from './passkey-freshness';
+import { PASSKEY_STEP_UP_MAX_AGE_MS, freshStepUpPasskey, markSessionPasskeyUse } from './passkey-freshness';
 import { appleRelayEmailUndeliverable } from './apple-notifications';
 import { logError } from '../log';
 
@@ -181,7 +181,11 @@ export function passkeyEnrolmentPlugin(db: Database, resolveSession: SessionReso
               throw new APIError('INTERNAL_SERVER_ERROR', { message: "Couldn't add the passkey. Try again." });
             }
           }
-          if (via) return;
+          if (via) {
+            // The session just enrolled a passkey: record that a passkey was used in it (best effort).
+            await markSessionPasskeyUse(db, current!.session.id, userId);
+            return;
+          }
           // The proof was spent or never existed (a concurrent enrolment won,
           // or it expired mid-ceremony): the credential must not survive.
           await remove();
