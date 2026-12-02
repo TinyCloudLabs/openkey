@@ -348,7 +348,7 @@ describe("buildStatement — happy-path friendly copy preserved", () => {
       severity: "standard",
     });
     expect(buildStatement(grant).primaryText).toBe(
-      "Manage your TinyCloud account",
+      "See your TinyCloud account, but not change it",
     );
   });
 
@@ -362,7 +362,7 @@ describe("buildStatement — happy-path friendly copy preserved", () => {
       severity: "standard",
     });
     expect(buildStatement(grant).primaryText).toBe(
-      "Manage your TinyCloud account",
+      "See your TinyCloud account, but not change it",
     );
   });
 
