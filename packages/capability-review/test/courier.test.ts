@@ -18,6 +18,19 @@ describe("Courier capability review", () => {
       expect(grant.actions.map(action => action.ability).sort()).toEqual(verbs.map(verb => `${service}/${verb}`).sort());
     }
   });
+  test("recognizes a read of the whole Courier mailbox, and nothing wider (TC-4469, draft wording)", () => {
+    const root = "xyz.tinycloud.courier/";
+    const model = parseCapabilityReview(courierContext(courierMessage([["tinycloud.kv", root, ["get", "list"]]])));
+    expect(model.permissions).toHaveLength(1);
+    expect(model.permissions[0]).toMatchObject({ family: "courier", severity: "sensitive", displayLabel: "See all your Courier messages, requests and approvals" });
+    expect(buildSummaryStatements(model.permissions).map(row => row.primaryText)).toEqual(["See all your Courier messages, requests and approvals"]);
+    for (const actions of [["get", "list", "put"], ["get", "list", "del"], ["*"]]) {
+      const wider = parseCapabilityReview(courierContext(courierMessage([["tinycloud.kv", root, actions]])));
+      expect(wider.permissions[0]).toMatchObject({ family: "unknown", severity: "sensitive" });
+    }
+    const foreign = courierSpace.replace("0x1111111111111111111111111111111111111111", "0x2222222222222222222222222222222222222222");
+    expect(parseCapabilityReview(courierContext(courierMessage([["tinycloud.kv", root, ["get", "list"]]], foreign))).permissions[0]).toMatchObject({ family: "unknown", severity: "sensitive" });
+  });
   test("recognizes subsets without claiming omitted abilities", () => {
     for (const [service, path, verbs] of courierTuples) for (const verb of verbs) {
       const model = parseCapabilityReview(courierContext(courierMessage([[service, path, [verb]]])));
