@@ -203,10 +203,18 @@ export function tinycloudMcpRequesters(dids: Readonly<Partial<Record<TinycloudMc
 }
 
 /**
- * The hosted MCP's request-signing DIDs, one per address: the `label did` lines of
- * `tinycloud-mcp-http --print-requester-dids` run with the production `TC_MCP_STATE_SECRET`.
+ * The hosted MCP's request-signing DIDs, one per address: the `label did` lines the js-sdk `mcp-image.yml`
+ * `print_requester_dids` mode printed from the production `TC_MCP_STATE_SECRET` (run 47121470565, master 5cdb828d).
+ * They change only if that secret or a label in `packages/mcp/src/requester-keys.ts` changes; the server logs the same
+ * five at start (`requester dids:`) to compare against.
  */
-export const TINYCLOUD_MCP_REQUESTER_DIDS: Readonly<Partial<Record<TinycloudMcpAddress, string>>> = {};
+export const TINYCLOUD_MCP_REQUESTER_DIDS: Readonly<Record<TinycloudMcpAddress, string>> = {
+  hosted: 'did:key:z6Mknt1jSFc5eFRnLTVTABHwb4UDkSiZhjDXYGzebpgmx5mV',
+  chatgpt: 'did:key:z6Mkugd97WNmyY1cBzm3rdvCXof9a8c65aC6KSjjSmorDGyb',
+  claude: 'did:key:z6Mkrmakacx63nvWQYgAp3wxoiME93KTWJjsEU8nmLMQkmmi',
+  grok: 'did:key:z6MkiE75zVgH9u3da9qRZK6X8b6DF5BhRLF1HrdDiViUTL15',
+  muse: 'did:key:z6MkqGPswYuq3fT76vZDduXeHLF4Xxc8XFjFC9guA5mHjYY9',
+};
 
 /** Add verified request signers here, one entry per line. */
 export const VERIFIED_REQUESTERS: readonly VerifiedRequesterEntry[] = tinycloudMcpRequesters(TINYCLOUD_MCP_REQUESTER_DIDS);
