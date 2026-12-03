@@ -160,14 +160,14 @@ describe('account connected MCP apps', () => {
     expect((await disconnectMcp('no-such-consent')).status).toBe(404);
   });
 
-  test('disconnect needs the typed confirmation and a same-site browser request', async () => {
+  test('disconnect requires a same-site browser request and accepts requests without typed confirmation', async () => {
     await consent('c-a1', 'user-a', 'client-mcp', [MCP]);
-    expect((await disconnectMcp('c-a1', {})).status).toBe(400);
-    expect((await disconnectMcp('c-a1', { confirmation: 'yes' })).status).toBe(400);
-    expect((await call('DELETE', '/tinycloud-apps/mcp/c-a1', { confirmation: 'DISCONNECT' }, {})).status).toBe(403);
-    expect((await call('DELETE', '/tinycloud-apps/mcp/c-a1', { confirmation: 'DISCONNECT' }, { origin: 'https://openkey.test', authorization: 'Bearer token' })).status).toBe(403);
-    expect((await call('DELETE', '/tinycloud-apps/mcp/c-a1', { confirmation: 'DISCONNECT' }, { origin: 'https://evil.example' })).status).toBe(403);
+    expect((await call('DELETE', '/tinycloud-apps/mcp/c-a1', undefined, {})).status).toBe(403);
+    expect((await call('DELETE', '/tinycloud-apps/mcp/c-a1', undefined, { origin: 'https://openkey.test', authorization: 'Bearer token' })).status).toBe(403);
+    expect((await call('DELETE', '/tinycloud-apps/mcp/c-a1', undefined, { origin: 'https://evil.example' })).status).toBe(403);
     expect(await prisma.oauthConsent.count({ where: { id: 'c-a1' } })).toBe(1);
+    expect((await call('DELETE', '/tinycloud-apps/mcp/c-a1')).status).toBe(200);
+    expect(await prisma.oauthConsent.count({ where: { id: 'c-a1' } })).toBe(0);
   });
 
   test('an MCP-only consent with plain provider tokens ends with no token rows; other clients and users keep theirs', async () => {
@@ -289,16 +289,18 @@ describe('account connected MCP apps', () => {
     expect(await tokenRows('user-a', 'client-manage')).toEqual({ refresh: 1, access: 1 });
   });
 
-  test('identity disconnect refuses unowned, non-identity, and unconfirmed requests', async () => {
+  test('identity disconnect refuses unowned and non-identity requests and succeeds without typed confirmation', async () => {
     await consent('c-identity-other', 'user-b', 'client-plain', [IDENTITY]);
-    await consent('c-plain', 'user-a', 'client-plain', ['openid']);
+    await consent('c-identity-a', 'user-a', 'client-plain', [IDENTITY]);
+    await consent('c-plain', 'user-a', 'client-manage', ['openid']);
     await plainTokens('user-b', 'client-plain', 'identity-other');
-    await plainTokens('user-a', 'client-plain', 'plain');
+    await plainTokens('user-a', 'client-manage', 'plain');
 
     expect((await disconnectIdentity('c-identity-other')).status).toBe(404);
     expect((await disconnectIdentity('c-plain')).status).toBe(404);
-    expect((await disconnectIdentity('c-plain', {})).status).toBe(400);
+    expect((await call('DELETE', '/tinycloud-apps/identity/c-identity-a')).status).toBe(200);
+    expect(await prisma.oauthConsent.count({ where: { id: 'c-identity-a' } })).toBe(0);
     expect(await tokenRows('user-b', 'client-plain')).toEqual({ refresh: 1, access: 1 });
-    expect(await tokenRows('user-a', 'client-plain')).toEqual({ refresh: 1, access: 1 });
+    expect(await tokenRows('user-a', 'client-manage')).toEqual({ refresh: 1, access: 1 });
   });
 });

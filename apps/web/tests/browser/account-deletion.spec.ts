@@ -6,6 +6,7 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { ORIGIN } from './e2e-port';
+import { TERMS_ACCEPTED } from './terms-fixtures';
 
 const SHOTS = process.env.DELETE_ACCOUNT_SHOTS_DIR;
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
@@ -53,6 +54,7 @@ async function setup(page: Page, account: Account, overrides: Record<string, (ro
     if (path.includes('tinycloud')) return json(route, { tinyCloudManageKeyEnabled: true, mode: 'APP_MANAGED', policyEpoch: 0, apps: [], activity: [] });
     return json(route, {});
   });
+  await page.route('**/api/account/terms', (route) => route.fulfill({ json: TERMS_ACCEPTED }));
   return calls;
 }
 
@@ -69,7 +71,7 @@ test('the Settings entry stays hidden while the API has no deletion step-up', as
   const probed = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/account');
   await page.goto('/dashboard/settings');
   await probed;
-  await expect(page.getByRole('heading', { name: 'Archived Keys' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Apps & Access' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'Delete account' })).toHaveCount(0);
   await page.goto('/dashboard/settings/delete-account');
   await expect(page.getByText("Account deletion isn't available yet.")).toBeVisible();
