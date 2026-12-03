@@ -14,6 +14,7 @@ function makeLease(overrides: Partial<RenewalLease> & { leaseCid: string }): Ren
     signer: 'openkey',
     reason: null,
     grantSiwe: '',
+    endsOnSignOut: false,
     ...overrides,
   };
 }
