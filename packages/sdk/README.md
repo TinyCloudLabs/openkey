@@ -64,7 +64,15 @@ await openkey.connect({ mode: 'popup' });
 
 ### Auto-fallback
 
-When using `'iframe'` mode, the SDK automatically falls back to `'popup'` if the iframe is blocked by the app's CSP. A brief toast notification ("Opening in new window...") is shown. To avoid the fallback, add to your CSP:
+When using `'iframe'` mode, the SDK falls back to `'popup'` by itself only when the page reports that its Content Security Policy blocked the OpenKey frame (a `securitypolicyviolation` for `frame-src`, `child-src` or `default-src`). It then falls back at once, shows a brief toast ("Opening in new window..."), and logs a console warning that names the CSP.
+
+A frame that is silent or slow never falls back by itself, because the popup holds a different OpenKey session than the frame. If it is not ready after 15 seconds, the card offers "Open in a new window" ("You may need to sign in again there."), and the user chooses. A block the page does not report, such as one from a browser extension, also gets this offer.
+
+The embedded page posts `{ type: 'openkey:loading' }` to the app as soon as it starts loading, before `openkey:ready`. A host that talks to OpenKey's embed frames without this SDK must ignore message types it does not know.
+
+One mode per `OpenKey` instance: once a flow on an instance has run in a popup (a fallback, the user's choice, or `mode: 'popup'`), the `'iframe'` flows after it on that instance open a popup directly, inside the app's call. `setupAccount()` is the exception: it is a popup by design and does not switch the instance. A page reload creates a new instance, which starts embedded.
+
+To avoid the CSP fallback, add to your CSP:
 
 ```
 frame-src https://openkey.so;
