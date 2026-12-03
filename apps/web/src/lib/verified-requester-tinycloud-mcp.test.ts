@@ -193,4 +193,24 @@ describe('the hosted MCP requester entries', () => {
     const listed = Object.values(TINYCLOUD_MCP_REQUESTER_DIDS);
     for (const did of Object.values(DIDS)) expect(listed).not.toContain(did);
   });
+
+  test('the registry names the five production addresses, each by its own key and name', () => {
+    expect(VERIFIED_REQUESTERS.map((entry) => [entry.displayName, entry.did])).toEqual([
+      ['TinyCloud MCP', 'did:key:z6Mknt1jSFc5eFRnLTVTABHwb4UDkSiZhjDXYGzebpgmx5mV'],
+      ['ChatGPT via TinyCloud', 'did:key:z6Mkugd97WNmyY1cBzm3rdvCXof9a8c65aC6KSjjSmorDGyb'],
+      ['Claude via TinyCloud', 'did:key:z6Mkrmakacx63nvWQYgAp3wxoiME93KTWJjsEU8nmLMQkmmi'],
+      ['Grok via TinyCloud', 'did:key:z6MkiE75zVgH9u3da9qRZK6X8b6DF5BhRLF1HrdDiViUTL15'],
+      ['Muse via TinyCloud', 'did:key:z6MkqGPswYuq3fT76vZDduXeHLF4Xxc8XFjFC9guA5mHjYY9'],
+    ]);
+    expect(new Set(VERIFIED_REQUESTERS.map((entry) => entry.did)).size).toBe(5);
+  });
+
+  test('a production-listed key is named for the bootstrap request and not for a wider one', () => {
+    const production = VERIFIED_REQUESTERS.find((entry) => entry.displayName === 'TinyCloud MCP')!;
+    const request = bootstrapRequest(production.did);
+    const named = verifiedApprovalRequester(production.did, [], VERIFIED_REQUESTERS, request, signedOf(request));
+    expect(named).toEqual({ displayName: 'TinyCloud MCP', returnTo: 'your MCP client' });
+    const wider = { ...request, grantLifetimeSeconds: 31 * DAY };
+    expect(verifiedApprovalRequester(production.did, [], VERIFIED_REQUESTERS, wider, signedOf(wider))).toBeNull();
+  });
 });
