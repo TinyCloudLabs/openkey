@@ -15,6 +15,9 @@ import {
 
 export type RenewalLeaseRouteDatabase = Pick<PrismaClient, 'renewalLease' | 'ethereumKey' | 'approvalRequest' | '$transaction'>;
 
+/** The most leases one group stop names. */
+const MAX_GROUP_STOP = 100;
+
 /** The approved request's reason, which the approval screen showed; the permissions come from the signed grant itself. */
 function requestReason(request: unknown): string | null {
   return request && typeof request === 'object' && 'reason' in request && typeof request.reason === 'string' ? request.reason : null;
@@ -56,6 +59,25 @@ export function createRenewalLeaseRouter(db: RenewalLeaseRouteDatabase, deps?: L
         };
       }),
     });
+  });
+
+  // Stop several leases at once: the rows Settings shows together for one app, node and reason. Each named lease of
+  // this account that OpenKey's key signed is revoked; a wallet-signed one is reported `wallet_required` and is then
+  // stopped one by one through `/:leaseCid/stop` with that wallet's signature. A lease not listed is untouched, and
+  // one not found, already stopped or ended is in neither list.
+  router.post('/stop', async (c) => {
+    const rejected = rejectNonBrowserControlRequest(c);
+    if (rejected) return rejected;
+    const userId = c.get('user').id;
+    c.header('Cache-Control', 'no-store');
+    const body = await c.req.json().catch(() => null) as { leaseCids?: unknown } | null;
+    const leaseCids = body?.leaseCids;
+    if (!Array.isArray(leaseCids) || leaseCids.length === 0 || leaseCids.length > MAX_GROUP_STOP ||
+      !leaseCids.every((leaseCid): leaseCid is string => typeof leaseCid === 'string')) {
+      return c.json({ error: 'Invalid lease list', code: 'invalid_request' }, 400);
+    }
+    const report = await revokeRenewalLeases(db, userId, { kind: 'leases', leaseCids }, deps);
+    return c.json(report);
   });
 
   // Stop one lease: revoke exactly this lease at its node. A lease OpenKey's key signed is revoked at once.

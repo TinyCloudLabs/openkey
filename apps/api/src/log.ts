@@ -57,12 +57,14 @@ const EVENTS = {
   oauth_client_scopes_update_failed: true, api_starting: true, request: true, api_error: true,
   delegate_session_activation_warning: true, delegate_session_activation_failed: true, delegate_session_revoke_failed: true,
   delegate_authorization_context_issue_failed: true, owner_revocation_sign_failed: true, delegate_space_setup_notice_failed: true, delegate_session_jwk: true,
-  delegate_origin_bind_failed: true, tinycloud_bootstrap_failed: true, primary_key_changed: true, key_quote_failed: true,
+  delegate_origin_bind_failed: true, delegate_own_page_authority_unconfirmed: true, tinycloud_bootstrap_failed: true, primary_key_changed: true, key_quote_failed: true,
   approval_code_allocation_failed: true, approval_code_cleanup_failed: true, approval_renewal_failed: true, signin_renewal_failed: true,
   signin_renewal_lease_signed: true,
   native_consent_peer_lookup_failed: true, native_consent_key_unseal_failed: true,
   native_consent_activation_after_host_setup_failed: true, native_consent_host_delegation_rejected: true,
   native_consent_activation_did_not_host_space: true, native_consent_host_activation_failed: true, native_consent_stale_session_revoke_failed: true,
+  native_stepup_renew_failed: true, native_stepup_revoke_pending_refused: true,
+  native_stepup_revoke_pending: true, native_stepup_revoke_pending_failed: true, native_stepup_revoke_pending_sweep_failed: true,
   oauth_client_create_failed: true, oauth_client_delete_failed: true, oauth_client_update_failed: true,
   oauth_client_secret_rotated: true,
   session_cap_unapplied: true,
@@ -76,14 +78,15 @@ const EVENTS = {
   tinycloud_bootstrap_sweep_failed: true,
   renewal_lease_sweep_stopped: true, renewal_lease_sweep_wallet_required: true,
   renewal_lease_sweep_not_stopped: true, renewal_lease_sweep_failed: true,
-  tinycloud_bootstrap_space_registry_completed: true, native_par_valid_request_volume_threshold_reached: true,
+  tinycloud_bootstrap_space_registry_completed: true, tinycloud_bootstrap_skipped_own_node: true,
+  native_par_valid_request_volume_threshold_reached: true,
   native_par_request_cleanup_failed: true, native_session_proof_cleanup_failed: true,
   scoreboard_protocol_users_call: true, app_sign_in_record_failed: true, permission_entry_unknown_field: true,
   third_party_console: true, uncaught_exception: true, unhandled_rejection: true, config_invalid: true,
   account_origin_refused: true,
   legacy_reseal_done: true, legacy_reseal_failed: true, legacy_reseal_progress: true, legacy_reseal_quarantined: true,
   sign_origin_refused: true,
-  approval_passkey_verified: true, approval_passkey_refused: true,
+  approval_passkey_verified: true, approval_passkey_refused: true, approval_passkey_flow_covered: true, approval_passkey_flow_record_failed: true, approval_passkey_unsupported_runtime: true,
   unlisted_event: true,
 } as const satisfies Record<string, true>;
 type EventName = keyof typeof EVENTS;
@@ -92,6 +95,7 @@ const ERROR_CODES: Record<string, true> = {
   P2002: true, P2025: true, P2010: true, P2034: true, tinycloud_bootstrap_failed: true,
   tinycloud_bootstrap_crashed: true, tinycloud_bootstrap_in_progress: true,
   tinycloud_bootstrap_node_timeout: true, tinycloud_bootstrap_space_not_hosted: true,
+  tinycloud_bootstrap_node_redirect: true, tinycloud_bootstrap_node_response_too_large: true,
   tinycloud_bootstrap_deadline: true, tinycloud_bootstrap_lease_expired: true, tinycloud_bootstrap_reclaim_failed: true,
   tinycloud_bootstrap_expired_request: true, BETTER_AUTH_URL: true, signup_token_invalid: true,
   signup_account_exists: true, quote_report_data_mismatch: true, quote_key_custody_mismatch: true,
@@ -144,6 +148,14 @@ function emit(level: LogLevel, event: EventName, fields: Record<string, string |
 export function log(level: LogLevel, event: EventName, errorCode?: string): void {
   const safeCode = typeof errorCode === 'string' && Object.hasOwn(ERROR_CODES, errorCode) ? errorCode : undefined;
   emit(level, event, { error_code: safeCode });
+}
+
+export function logManifestOriginBindFailed(reason: string): void {
+  // A placeholder error may carry a manifest-supplied field name.
+  const detail = reason.startsWith('{owner} placeholder is not allowed in ')
+    ? '{owner} placeholder is not allowed in this field'
+    : reason;
+  emit('warn', 'delegate_origin_bind_failed', { reason: detail });
 }
 
 /** TC-3554: the one-time re-seal at boot. Counts only; never ids, addresses, paths or keys. */

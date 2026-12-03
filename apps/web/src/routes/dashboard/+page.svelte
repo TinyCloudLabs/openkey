@@ -196,7 +196,7 @@
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
-        <Button href="/dashboard/settings#connected-tinycloud-apps">Manage app access</Button>
+        <Button href="/dashboard/settings#apps-and-access">Manage app access</Button>
       </div>
     </div>
   </Card>
