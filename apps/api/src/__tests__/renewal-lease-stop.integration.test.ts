@@ -368,6 +368,55 @@ if (process.env.OPENKEY_RENEWAL_STOP_CI_CHILD !== '1') {
     expect(await stopped(otherLease)).toBe(false);
   });
 
+  test('a group stop stops every named live lease of the account, and nothing else', async () => {
+    const owner = await account();
+    const { cookie } = await owner.session();
+    const group = [await lease(owner, null), await lease(owner, null), await lease(owner, null)];
+    const unnamed = await lease(owner, null);
+    const stranger = await account();
+    const strangerLease = await lease(stranger, null);
+
+    const response = await call(cookie, '/api/account/renewal-leases/stop', 'POST', { leaseCids: [...group, strangerLease] });
+    expect(response.status).toBe(200);
+    const report = await response.json() as { stopped: string[]; notStopped: unknown[] };
+    expect(report.stopped.sort()).toEqual([...group].sort());
+    expect(report.notStopped).toEqual([]);
+    for (const leaseCid of group) expect(await stopped(leaseCid)).toBe(true);
+    expect(await stopped(unnamed)).toBe(false);
+    expect(await stopped(strangerLease)).toBe(false);
+    const listed = await (await call(cookie, '/api/account/renewal-leases', 'GET')).json() as { leases: Array<{ leaseCid: string }> };
+    expect(listed.leases.map((row) => row.leaseCid)).toEqual([unnamed]);
+  });
+
+  test('a group stop the node only partly confirms reports each lease still on; wallet-signed ones wait for their wallet', async () => {
+    const owner = await account();
+    const { cookie } = await owner.session();
+    const confirmed = [await lease(owner, null), await lease(owner, null)];
+    const unconfirmed = await lease(owner, null, 'down');
+    const partial = await (await call(cookie, '/api/account/renewal-leases/stop', 'POST', { leaseCids: [...confirmed, unconfirmed] })).json() as { stopped: string[]; notStopped: unknown[] };
+    expect(partial.stopped.sort()).toEqual([...confirmed].sort());
+    expect(partial.notStopped).toEqual([{ leaseCid: unconfirmed, reason: 'node_unavailable' }]);
+    expect(await stopped(unconfirmed)).toBe(false);
+    const listed = await (await call(cookie, '/api/account/renewal-leases', 'GET')).json() as { leases: Array<{ leaseCid: string }> };
+    expect(listed.leases.map((row) => row.leaseCid)).toEqual([unconfirmed]);
+
+    const walletOwner = await account('EXTERNAL');
+    const walletSession = await walletOwner.session();
+    const walletLeases = [await lease(walletOwner, null), await lease(walletOwner, null)];
+    const walletReport = await (await call(walletSession.cookie, '/api/account/renewal-leases/stop', 'POST', { leaseCids: walletLeases })).json() as { stopped: string[]; notStopped: Array<{ leaseCid: string; reason: string }> };
+    expect(walletReport.stopped).toEqual([]);
+    expect(walletReport.notStopped.map((row) => row.reason)).toEqual(['wallet_required', 'wallet_required']);
+    for (const leaseCid of walletLeases) expect(await stopped(leaseCid)).toBe(false);
+  });
+
+  test('a group stop needs a list of lease CIDs', async () => {
+    const owner = await account();
+    const { cookie } = await owner.session();
+    for (const body of [{}, { leaseCids: [] }, { leaseCids: 'one' }, { leaseCids: [1] }, { leaseCids: Array.from({ length: 101 }, (_, index) => `cid-${index}`) }]) {
+      expect((await call(cookie, '/api/account/renewal-leases/stop', 'POST', body)).status).toBe(400);
+    }
+  });
+
   test('no way of signing out stops an approved permission\'s lease: this session, a named one, other sessions or everywhere; each answers as before', async () => {
     const owner = await account();
     const [here, there, elsewhere] = [await owner.session(), await owner.session(), await owner.session()];

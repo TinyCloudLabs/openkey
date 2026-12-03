@@ -558,8 +558,8 @@ accountRouter.patch('/tinycloud-apps/:clientId', async (c) => {
   }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json({ error: 'Request body must be an object' }, 400);
   const patch = body as { enabled?: unknown; expectedEpoch?: unknown; confirmation?: unknown; passkeyAssertion?: unknown };
-  if (typeof patch.enabled !== 'boolean' || !Number.isSafeInteger(patch.expectedEpoch) || (patch.expectedEpoch as number) < 0 || patch.confirmation !== 'TAKE CONTROL') {
-    return c.json({ error: 'enabled, expectedEpoch, and typed confirmation "TAKE CONTROL" are required' }, 400);
+  if (typeof patch.enabled !== 'boolean' || !Number.isSafeInteger(patch.expectedEpoch) || (patch.expectedEpoch as number) < 0) {
+    return c.json({ error: 'enabled and expectedEpoch are required' }, 400);
   }
   const clientId = c.req.param('clientId');
   // TC-3442: enabling an app lets it sign later without a button, so the passkey setting treats it as sensitive.
@@ -571,7 +571,7 @@ accountRouter.patch('/tinycloud-apps/:clientId', async (c) => {
     );
     if (passkeyRefusal) return c.json(passkeyRefusal, 403);
   }
-  const { passkeyAssertion: _assertion, ...request } = patch;
+  const { passkeyAssertion: _assertion, confirmation: _confirmation, ...request } = patch;
   const result = await changeTinyCloudManageKeyGrant(prisma, user.id, clientId, {
     enabled: patch.enabled, expectedEpoch: patch.expectedEpoch as number, request,
   });
@@ -587,8 +587,6 @@ accountRouter.patch('/tinycloud-apps/:clientId', async (c) => {
 accountRouter.delete('/tinycloud-apps/:clientId', async (c) => {
   const rejected = rejectNonBrowserControlRequest(c);
   if (rejected) return rejected;
-  const body = await c.req.json().catch(() => null) as { confirmation?: unknown } | null;
-  if (body?.confirmation !== 'DISCONNECT') return c.json({ error: 'Type DISCONNECT to confirm' }, 400);
   const userId = c.get('user').id;
   const clientId = c.req.param('clientId');
   const removed = await prisma.oauthConsent.deleteMany({ where: {
@@ -608,8 +606,6 @@ accountRouter.delete('/tinycloud-apps/:clientId', async (c) => {
 accountRouter.delete('/tinycloud-apps/mcp/:consentId', async (c) => {
   const rejected = rejectNonBrowserControlRequest(c);
   if (rejected) return rejected;
-  const body = await c.req.json().catch(() => null) as { confirmation?: unknown } | null;
-  if (body?.confirmation !== 'DISCONNECT') return c.json({ error: 'Type DISCONNECT to confirm' }, 400);
   const userId = c.get('user').id;
   const consentId = c.req.param('consentId');
   const mine = { id: consentId, userId, scopes: { has: TINYCLOUD_MCP_SCOPE } };
@@ -630,8 +626,6 @@ accountRouter.delete('/tinycloud-apps/mcp/:consentId', async (c) => {
 accountRouter.delete('/tinycloud-apps/identity/:consentId', async (c) => {
   const rejected = rejectNonBrowserControlRequest(c);
   if (rejected) return rejected;
-  const body = await c.req.json().catch(() => null) as { confirmation?: unknown } | null;
-  if (body?.confirmation !== 'DISCONNECT') return c.json({ error: 'Type DISCONNECT to confirm' }, 400);
   const userId = c.get('user').id;
   const consentId = c.req.param('consentId');
   const mine = { id: consentId, userId, scopes: { has: TINYCLOUD_IDENTITY_SCOPE } };
@@ -708,7 +702,7 @@ accountRouter.post('/delete', async (c) => {
   // Stop every renewal lease before the keys go (TC-2946): once they are deleted nobody can revoke a lease
   // OpenKey signed, and the node would keep renewing its grant. A lease counts as stopped only when its node
   // confirmed; any other outcome deletes nothing, and a retry sends the ones still open again.
-  const leases = await revokeRenewalLeases(prisma, user.id, { kind: 'all' });
+  const leases = await revokeRenewalLeases(prisma, user.id, { kind: 'all', includeNativeStops: true });
   if (leases.notStopped.length > 0) return renewalLeasesNotStopped(c, leases.notStopped);
 
   // Count and delete every user key. TC-488 removed tenant-managed keys.
@@ -721,7 +715,7 @@ accountRouter.post('/delete', async (c) => {
   try { appleTokens = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${user.id} FOR UPDATE`;
     // A lease approved since the revocations above would outlive the keys; a retry stops it first.
-    if (await tx.renewalLease.count({ where: liveLeaseWhere(user.id, { kind: 'all' }, new Date()) }) > 0) return 'LEASES';
+    if (await tx.renewalLease.count({ where: liveLeaseWhere(user.id, { kind: 'all', includeNativeStops: true }, new Date()) }) > 0) return 'LEASES';
     if (!passkeyStepUp) {
       // A passkey that counts, enrolled since the check, needs the passkey
       // step-up instead; the deletion code is spent only by a deletion that commits.

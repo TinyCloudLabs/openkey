@@ -4,19 +4,25 @@
 // screen for those permissions with "Reject this permission", and the rest of the request is still approved. These
 // are the permissions that screen covers:
 //
-//   - `decrypt` or `key.create` on a whole encryption network (`urn:tinycloud:encryption:<owner>:<network>`), or on a
-//     key or prefix outside `apps/` (for example `share/`). An app's own `apps/<id>/` keys go through the manifest
-//     admission instead and are not listed here.
+//   - `decrypt`, `key.create`, `key.block` or `key.unblock` on a whole encryption network
+//     (`urn:tinycloud:encryption:<owner>:<network>`), or on a broad/prefix path outside `apps/` (for example `share/`,
+//     `secrets/`, bare `default/secrets`, or unparseable/wildcard paths). Exact single named keys (such as
+//     `secrets/fireflies_api_key`, `bot_history`, or `qa/k`) are shown on the main approval screen with a Sensitive
+//     badge without opening a second warning screen. An app's own `apps/<id>/` keys go through manifest admission
+//     instead and are not listed here.
 //
 // The web screen and the API guard both call `elevatedKindOf`, so the screen can never decide on a different set of
-// permissions than the server later checks. This file has no imports beyond the key-resource helpers.
+// permissions than the server later checks. This file has no imports beyond the encryption/key-resource helpers.
 
-import { isAppsKeyResource, keyPathOfResource, KEY_RESOURCE_PREFIX } from "./key-resource.js";
+import { parseEncryptionResource } from "./encryption-resource.js";
+import { isAppsKeyResource, keyPathOfAnyResource, keyPathOfResource, KEY_RESOURCE_PREFIX } from "./key-resource.js";
 
-/** A whole encryption network, or keys and prefixes outside `apps/`. */
+/** A whole encryption network, or broad/prefix encryption paths outside `apps/`. */
 export type ElevatedKind = "encryption-network" | "encryption-keys";
 
-const ELEVATED_VERBS: ReadonlySet<string> = new Set(["decrypt", "key.create"]);
+const ELEVATED_VERBS: ReadonlySet<string> = new Set(["decrypt", "key.create", "key.block", "key.unblock"]);
+// The verbs an exact share key is refused for, whoever asks.
+const SHARE_KEY_VERBS: ReadonlySet<string> = new Set(["decrypt", "key.create"]);
 
 /** The part of a ReCap entry the check reads: the parser's form (`space: "encryption"`, `path: <urn>`) or the reported one. */
 export interface ElevatedEntryLike {
@@ -42,6 +48,8 @@ export function elevatedAbilityVerb(ability: string): string {
 
 /**
  * `encryption-network` or `encryption-keys` when this entry's ability needs the extra warning, otherwise null.
+ * Whole encryption networks, broad/prefix grants outside `apps/`, bare `default/secrets`, and unparseable/wildcard
+ * paths outside `apps/` trigger the extra warning; exact single named keys return null.
  * `network.create` alone is not listed: every sign-in carries it and it reads nothing.
  */
 export function elevatedKindOf(entry: ElevatedEntryLike, ability: string): ElevatedKind | null {
@@ -49,7 +57,15 @@ export function elevatedKindOf(entry: ElevatedEntryLike, ability: string): Eleva
   if (!ELEVATED_VERBS.has(elevatedAbilityVerb(ability))) return null;
   const resource = encryptionResourceOfEntry(entry);
   if (resource === null || isAppsKeyResource(resource)) return null;
-  return keyPathOfResource(resource) === null ? "encryption-network" : "encryption-keys";
+  const parsed = parseEncryptionResource(resource);
+  if (parsed === null) {
+    return keyPathOfResource(resource) === null ? "encryption-network" : "encryption-keys";
+  }
+  if (parsed.kind === "network") return "encryption-network";
+  if (parsed.kind === "prefix") return "encryption-keys";
+  // Bare `default/secrets` (no trailing `/`) is treated alongside `secrets/` prefixes as all secrets.
+  if (parsed.network === "default" && parsed.keyPath === "secrets") return "encryption-keys";
+  return null;
 }
 
 /**
@@ -65,7 +81,7 @@ export function elevatedWhere(entry: ElevatedEntryLike): string | null {
 }
 
 /** An exact share key: `share/<id>`, one segment under `share/`. */
-const EXACT_SHARE_KEY = /^share\/[^/]+$/;
+const EXACT_SHARE_KEY = /^share\/[^/]+$/i;
 
 /**
  * Is this ability on this entry a `decrypt` or `key.create` on an exact share key (`share/<id>`)? The id of a share is
@@ -73,10 +89,11 @@ const EXACT_SHARE_KEY = /^share\/[^/]+$/;
  * (TC-2927, for every app). The prefix `share/` and the whole network are not exact keys.
  */
 export function isExactShareKeyGrant(entry: ElevatedEntryLike, ability: string): boolean {
-  if (!isEncryptionService(entry.service)) return false;
-  if (!ELEVATED_VERBS.has(elevatedAbilityVerb(ability))) return false;
-  const resource = encryptionResourceOfEntry(entry);
-  const path = resource === null ? null : keyPathOfResource(resource);
+  if (!isEncryptionService(entry.service?.toLowerCase())) return false;
+  if (!SHARE_KEY_VERBS.has(elevatedAbilityVerb(ability))) return false;
+  const resource = encryptionResourceOfEntry(entry) ?? (entry.path || entry.space);
+  const path = keyPathOfAnyResource(resource)
+    ?? keyPathOfAnyResource(`${entry.space}/${entry.service}/${entry.path}`);
   return path !== null && EXACT_SHARE_KEY.test(path);
 }
 
