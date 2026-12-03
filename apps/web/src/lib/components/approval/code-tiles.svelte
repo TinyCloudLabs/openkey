@@ -10,6 +10,8 @@
     code: string;
     /** Draw an input instead of a read-only code. */
     editable?: boolean;
+    /** Slightly narrower tiles for embedding inside the approval card at 390px viewports. */
+    compact?: boolean;
     /** The input's name comes from this element (editable only). */
     labelledby?: string;
     describedby?: string;
@@ -17,7 +19,7 @@
     oninput?: (code: string) => void;
   }
 
-  let { code, editable = false, labelledby, describedby, oninput }: Props = $props();
+  let { code, editable = false, compact = false, labelledby, describedby, oninput }: Props = $props();
 
   let focused = $state(false);
   const chars = $derived(normalizeDeviceUserCode(code));
@@ -39,10 +41,12 @@
 
 {#snippet tiles()}
   {#each groups as group, half (half)}
-    {#if half === 1}<i class="mx-0.5 h-0.5 w-2.5 flex-none bg-surface-300"></i>{/if}
+    {#if half === 1}<i class="mx-0.5 h-0.5 {compact ? 'w-2' : 'w-2.5'} flex-none bg-surface-300"></i>{/if}
     {#each group as index (index)}
       <span
-        class="grid h-[46px] w-[34px] flex-none place-items-center rounded-[9px] border font-mono text-[23px] font-semibold text-surface-950 min-[600px]:h-[52px] min-[600px]:w-10 min-[600px]:text-[26px] {tileClass(index)}"
+        class="grid flex-none place-items-center rounded-[9px] border font-mono font-semibold text-surface-950 {compact
+          ? 'h-[40px] w-[30px] text-[20px] min-[600px]:h-[46px] min-[600px]:w-[34px] min-[600px]:text-[22px]'
+          : 'h-[46px] w-[34px] text-[23px] min-[600px]:h-[52px] min-[600px]:w-10 min-[600px]:text-[26px]'} {tileClass(index)}"
       >{chars[index] ?? ''}</span>
     {/each}
   {/each}
@@ -69,7 +73,7 @@
 {:else}
   <div
     role="img"
-    class="mt-2.5 mb-1.5 flex items-center justify-center gap-[5px]"
+    class="mt-2.5 mb-1.5 flex items-center justify-center {compact ? 'gap-[4px]' : 'gap-[5px]'}"
     aria-label={fill(DEVICE.codeLabel, { first: [...chars.slice(0, 4)].join(' '), second: [...chars.slice(4)].join(' ') })}
   >{@render tiles()}</div>
 {/if}

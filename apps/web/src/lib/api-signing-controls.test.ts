@@ -48,9 +48,10 @@ afterEach(() => {
 const controls: Array<[string, () => Promise<unknown>, string, string]> = [
   ['turning Auto-Sign off', () => api.updateAutoSignPreference(false), 'PATCH', '/api/account/auto-sign'],
   ['changing the TinyCloud manage-key mode', () => api.updateTinyCloudManageKeyPreference('OWNER_APPROVED' as never, 1, 'CONFIRM'), 'PATCH', '/api/account/tinycloud-manage-key'],
-  ['changing one app\'s grant', () => api.updateTinyCloudManageKeyApp('client-1', false, 1, 'CONFIRM'), 'PATCH', '/api/account/tinycloud-apps/client-1'],
+  ['changing one app\'s grant', () => api.updateTinyCloudManageKeyApp('client-1', false, 1), 'PATCH', '/api/account/tinycloud-apps/client-1'],
   ['disconnecting an app', () => api.disconnectTinyCloudApp('client-1'), 'DELETE', '/api/account/tinycloud-apps/client-1'],
   ['disconnecting an MCP app', () => api.disconnectMcpApp('consent-1'), 'DELETE', '/api/account/tinycloud-apps/mcp/consent-1'],
+  ['disconnecting an identity app', () => api.disconnectIdentityApp('consent-2'), 'DELETE', '/api/account/tinycloud-apps/identity/consent-2'],
   ['making a key the primary key', () => api.setPrimaryKey('key-1'), 'POST', '/api/keys/key-1/primary'],
 ];
 
