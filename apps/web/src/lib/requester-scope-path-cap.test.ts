@@ -8,7 +8,7 @@ const PREFIX = 'vault/secrets/';
 
 // A pattern the shape check admits (two unbounded and four quantified atoms) that backtracks the worst on a miss.
 const WORST = '^A[A-Z]*[A-Z]*[A-Z]{0,64}[A-Z]{0,64}$';
-const ruleOf = (pattern: string): RequesterScopeRule => ({ kind: 'path', service: KV, spaces: ['secrets'], actions: [GET], pathPrefixes: [PREFIX], segmentPatterns: [pattern] });
+const ruleOf = (pattern: string): Extract<RequesterScopeRule, { kind: 'path' }> => ({ kind: 'path', service: KV, spaces: ['secrets'], actions: [GET], pathPrefixes: [PREFIX], segmentPatterns: [pattern] });
 const policyOf = (pattern: string): RequesterScopePolicy => ({ maxLifetimeSeconds: 3600, rules: [ruleOf(pattern)] });
 const readOf = (path: string) => ({ permissions: [{ service: KV, space: 'secrets', path, actions: [GET] }], grantLifetimeSeconds: 3600 });
 const reasonOf = (policy: RequesterScopePolicy, path: string) => {
