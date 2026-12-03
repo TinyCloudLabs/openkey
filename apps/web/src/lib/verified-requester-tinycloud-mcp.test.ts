@@ -1,6 +1,7 @@
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { describe, expect, test } from 'bun:test';
 import {
+  TINYCLOUD_MCP_REQUESTER_DIDS,
   TINYCLOUD_MCP_REQUESTER_POLICY,
   VERIFIED_REQUESTERS,
   isVerifiedRequesterEntry,
@@ -186,5 +187,10 @@ describe('the hosted MCP requester entries', () => {
 
   test('the registry lists no key that is not a reviewed Ed25519 did:key', () => {
     for (const entry of VERIFIED_REQUESTERS) expect(isVerifiedRequesterEntry(entry)).toBe(true);
+  });
+
+  test('the production list holds none of the DIDs of the MCP test secret used above', () => {
+    const listed = Object.values(TINYCLOUD_MCP_REQUESTER_DIDS);
+    for (const did of Object.values(DIDS)) expect(listed).not.toContain(did);
   });
 });
