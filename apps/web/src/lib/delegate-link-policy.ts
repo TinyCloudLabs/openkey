@@ -168,8 +168,48 @@ export function delegateRequester(approvedCallback: string | null): DelegateRequ
 /** The name and return line for a one-tap request signed by TinyCloud One's own key. */
 export const TINYCLOUD_ONE_REQUESTER: DelegateRequester = { displayName: 'TinyCloud One', returnTo: 'TinyCloud One' };
 
+/** The hosted TinyCloud MCP's addresses, each with its own request-signing key and the name its approvals carry. */
+export type TinycloudMcpAddress = 'hosted' | 'chatgpt' | 'claude' | 'grok' | 'muse';
+
+const TINYCLOUD_MCP_REQUESTER_NAMES: Record<TinycloudMcpAddress, DelegateRequester> = {
+  hosted: { displayName: 'TinyCloud MCP', returnTo: 'your MCP client' },
+  chatgpt: { displayName: 'ChatGPT via TinyCloud', returnTo: 'ChatGPT' },
+  claude: { displayName: 'Claude via TinyCloud', returnTo: 'Claude' },
+  grok: { displayName: 'Grok via TinyCloud', returnTo: 'Grok' },
+  muse: { displayName: 'Muse via TinyCloud', returnTo: 'Muse' },
+};
+
+/**
+ * What the hosted MCP's connection request may ask for: read and list of the account's two index listings, a grant
+ * of at most 30 days (`TC_MCP_BOOTSTRAP_DELEGATION_EXPIRY`) and a renewal lease of at most 90 days
+ * (`BOOTSTRAP_LEASE_SECONDS`). Its scoped task requests are chosen by an assistant and are outside this policy,
+ * so they are shown as not verified.
+ */
+export const TINYCLOUD_MCP_REQUESTER_POLICY: RequesterScopePolicy = {
+  maxLifetimeSeconds: 30 * 86_400,
+  renewal: { maxLeaseSeconds: 90 * 86_400 },
+  rules: [{
+    kind: 'exact-path', service: 'tinycloud.kv', spaces: ['account'],
+    actions: ['tinycloud.kv/get', 'tinycloud.kv/list'], paths: ['spaces/', 'applications/'],
+  }],
+};
+
+/** The hosted MCP's entries for the DIDs it signs with; an address with no DID is not listed. */
+export function tinycloudMcpRequesters(dids: Readonly<Partial<Record<TinycloudMcpAddress, string>>>): VerifiedRequesterEntry[] {
+  return (Object.keys(TINYCLOUD_MCP_REQUESTER_NAMES) as TinycloudMcpAddress[]).flatMap((address) => {
+    const did = dids[address];
+    return did === undefined ? [] : [{ did, ...TINYCLOUD_MCP_REQUESTER_NAMES[address], policy: TINYCLOUD_MCP_REQUESTER_POLICY }];
+  });
+}
+
+/**
+ * The hosted MCP's request-signing DIDs, one per address: the `label did` lines of
+ * `tinycloud-mcp-http --print-requester-dids` run with the production `TC_MCP_STATE_SECRET`.
+ */
+export const TINYCLOUD_MCP_REQUESTER_DIDS: Readonly<Partial<Record<TinycloudMcpAddress, string>>> = {};
+
 /** Add verified request signers here, one entry per line. */
-export const VERIFIED_REQUESTERS: readonly VerifiedRequesterEntry[] = [];
+export const VERIFIED_REQUESTERS: readonly VerifiedRequesterEntry[] = tinycloudMcpRequesters(TINYCLOUD_MCP_REQUESTER_DIDS);
 
 /** An Ed25519 `did:key` (`did:key:z6Mk…`). */
 export function isEd25519DidKey(entry: string): boolean {
