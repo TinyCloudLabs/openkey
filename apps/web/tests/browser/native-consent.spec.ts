@@ -138,6 +138,7 @@ test.describe('compact native consent', () => {
       }
       return json(route, { error: `unmocked ${path}` }, 404);
     });
+    await page.route('**/api/account/terms', (route) => route.fulfill({ json: TERMS_ACCEPTED }));
     await page.route('https://tinycloud.chat/**', route => route.fulfill({ status: 200, contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>' }));
     await page.goto('/oauth/consent?client_id=exo-native&tinycloud_request=native-1&sig=test');
 
