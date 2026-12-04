@@ -464,13 +464,14 @@ export const auth = betterAuth({
           use: [sensitiveSessionMiddleware],
         }, async (ctx) => {
           const session = ctx.context.session;
-          // Ending the other sign-ins also ends the MCP connections they approved (this device's stay)
-          // and ends every skip of repeat approval checks, this session's included.
+          // Ending the other sign-ins also ends every MCP connection except the ones this sign-in approved (including
+          // connections whose approving session already signed out) and ends every skip of repeat approval checks,
+          // this session's included.
           await prisma.$transaction(async (tx) => {
-            const ended = await tx.session.findMany({ where: { userId: session.user.id, token: { not: session.session.token } }, select: { id: true } });
+            await endMcpConnections(tx, session.user.id, { exceptSessionId: session.session.id });
             await tx.session.deleteMany({ where: { userId: session.user.id, token: { not: session.session.token } } });
             await tx.user.update({ where: { id: session.user.id }, data: { credentialEpoch: { increment: 1 } } });
-            await endMcpConnections(tx, session.user.id, { sessionIds: ended.map((row) => row.id) });
+          });
           });
           return ctx.json({ status: true });
         }),
