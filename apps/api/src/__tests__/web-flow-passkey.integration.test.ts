@@ -95,7 +95,8 @@ if (process.env.OPENKEY_WEB_FLOW_PASSKEY_CHILD !== '1') {
     const userId = randomUUID();
     const sessionId = randomUUID();
     const token = randomBytes(32).toString('base64url');
-    await prisma.user.create({ data: { id: userId, email: `${userId}@example.test`, name: userId, emailVerified: true } });
+    // New accounts start at NEVER (the column default); these flow tests exercise SENSITIVE, so they start there.
+    await prisma.user.create({ data: { id: userId, email: `${userId}@example.test`, name: userId, emailVerified: true, passkeyApprovalMode: 'SENSITIVE' } });
     await prisma.session.create({ data: { id: sessionId, userId, token, expiresAt: new Date(Date.now() + 86_400_000) } });
     const cookie = (await serializeSignedCookie(cookieName, token, secret)).split(';')[0]!;
     const privateKey = tee.generatePrivateKey();
