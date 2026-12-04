@@ -83,6 +83,8 @@ async function compileSvelte(libRel: string): Promise<string> {
     let target = spec;
     if (spec === '@openkey/capability-review') {
       target = pathToFileURL(join(WEB_ROOT, '..', '..', 'packages', 'capability-review', 'src', 'index.ts')).href;
+    } else if (spec === '@openkey/sdk/approval-copy') {
+      target = pathToFileURL(join(WEB_ROOT, '..', '..', 'packages', 'sdk', 'src', 'approval-copy', 'index.ts')).href;
     } else if (spec.startsWith('$lib/')) {
       const rel = spec.slice('$lib/'.length);
       target = rel.endsWith('.svelte')
@@ -137,7 +139,6 @@ function render(extra: Record<string, unknown>) {
 }
 
 const text = (node: Element | null | undefined) => node?.textContent?.replace(/\s+/g, ' ').trim() ?? null;
-const headerLines = (target: HTMLElement) => [...target.querySelectorAll('.header .requester-line')].map((node) => text(node));
 
 const SIGNER = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
 
