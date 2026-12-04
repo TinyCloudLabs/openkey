@@ -39,6 +39,8 @@ let consents: Map<string, { scopes: string[]; createdAt: Date }>;
 /** When the consent rows were given: long before the tokens below, which are issued seconds before NOW. */
 const CONSENT_AT = new Date(NOW_MS - 3_600_000);
 let sessions: Map<string, { id: string; userId: string; expiresAt: Date }>;
+/** The `mcp_connection` rows; none by default, so a token stands on its session as before. */
+let connections: Array<{ sessionId: string; clientId: string; userId: string; expiresAt: Date; locked: boolean }> = [];
 let failDatabase: boolean;
 /** The keys of revoked tokens (see accessTokenKey), and a failure of that lookup alone. */
 let revoked: Set<string>;
@@ -74,6 +76,13 @@ const prisma = {
         (where.userId === undefined || candidate.userId === where.userId) &&
         candidate.expiresAt > where.expiresAt.gt);
       return session ? { id: session.id } : null;
+    },
+  },
+  mcpConnection: {
+    findFirst: async ({ where }: { where: { sessionId: string | undefined; clientId: string | undefined; userId: string | undefined } }) => {
+      if (failDatabase) throw new Error('database down');
+      const row = connections.find((candidate) => candidate.sessionId === where.sessionId && candidate.clientId === where.clientId && candidate.userId === where.userId);
+      return row ? { expiresAt: row.expiresAt, user: { lockedAt: row.locked ? new Date(NOW_MS - 1000) : null, reviewerHoldAt: null, reviewerBinding: null } } : null;
     },
   },
   revokedAccessToken: {
@@ -118,6 +127,7 @@ beforeEach(() => {
   ]);
   consents = new Map([['user_1:app_1', { scopes: ['tinycloud:mcp'], createdAt: CONSENT_AT }]]);
   sessions = new Map([['sess_1', { id: 'sess_1', userId: 'user_1', expiresAt: new Date(NOW_MS + 3_600_000) }]]);
+  connections = [];
   revoked = new Set();
   failRevokedLookup = false;
   router = makeRouter();
@@ -246,6 +256,38 @@ describe('a token whose standing has ended is inactive', () => {
   test('a token without a session id or subject is inactive', async () => {
     for (const claims of [{ sid: undefined }, { sub: undefined }, { azp: undefined }, { scope: undefined }]) {
       expect(await json(await call(await mint(claims)))).toEqual(INACTIVE);
+    }
+  });
+});
+
+describe('a recorded connection stands without the approving session', () => {
+  const record = (change: Partial<(typeof connections)[number]> = {}) => {
+    connections.push({ sessionId: 'sess_1', clientId: 'app_1', userId: 'user_1', expiresAt: new Date(NOW_MS + 86_400_000), locked: false, ...change });
+  };
+
+  test('the token stays active after the session is deleted or expired', async () => {
+    record();
+    const token = await mint();
+    sessions.delete('sess_1');
+    expect((await json(await call(token))).active).toBe(true);
+    sessions.set('sess_1', { id: 'sess_1', userId: 'user_1', expiresAt: new Date(NOW_MS - 1) });
+    expect((await json(await call(token))).active).toBe(true);
+  });
+
+  test.each([
+    ['the connection\'s end has passed, though the session is live', { expiresAt: new Date(NOW_MS - 1) }],
+    ['the account is locked, though the session is live', { locked: true }],
+  ] as Array<[string, Partial<(typeof connections)[number]>]>)('%s', async (_name, change) => {
+    record(change);
+    expect(await json(await call(await mint()))).toEqual(INACTIVE);
+  });
+
+  test('a row for another session, client or user is not this token\'s standing', async () => {
+    for (const other of [{ sessionId: 'sess_2' }, { clientId: 'app_2' }, { userId: 'user_2' }]) {
+      connections.length = 0;
+      record(other);
+      sessions.delete('sess_1');
+      expect(await json(await call(await mint()))).toEqual(INACTIVE);
     }
   });
 });

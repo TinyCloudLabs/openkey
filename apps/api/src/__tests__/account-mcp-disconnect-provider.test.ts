@@ -148,6 +148,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       await prisma.oauthAccessToken.create({ data: { id: `at-${n}`, token: `access-${n}`, clientId: other, userId, refreshId: `rt-${n}`, scopes: [], expiresAt: new Date(Date.now() + 3_600_000) } });
     }
     expect(await rows('mcp-owner', clientId)).toMatchObject({ consent: 1 });
+    expect(await prisma.mcpConnection.count({ where: { userId: 'mcp-owner', clientId } })).toBe(1);
 
     const listed = await (await account('/tinycloud-apps')).json() as { mcpApps: { consentId: string; clientId: string }[] };
     const consentId = listed.mcpApps.find((entry) => entry.clientId === clientId)!.consentId;
@@ -155,6 +156,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
     expect(disconnected.status, await disconnected.clone().text()).toBe(200);
 
     expect(await rows('mcp-owner', clientId)).toEqual({ consent: 0, refresh: 0, access: 0 });
+    expect(await prisma.mcpConnection.count({ where: { userId: 'mcp-owner', clientId } })).toBe(0);
     for (const withResource of [false, true]) {
       const denied = await refresh(clientId, live.refresh_token, withResource);
       expect(denied.status).toBe(400);

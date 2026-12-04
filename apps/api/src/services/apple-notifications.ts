@@ -14,6 +14,7 @@ import type { PrismaClient } from '@openkey/db';
 import { configuredSocialProviderIds } from '../social-providers';
 import { log, logError } from '../log';
 import { stopRenewalLeasesBestEffort, type LeaseRevocationDatabase } from './renewal-lease-revocation';
+import { endMcpConnections } from './mcp-connection';
 
 export const APPLE_NOTIFICATION_ISSUER = 'https://appleid.apple.com';
 const APPLE_KEYS_URL = new URL('https://appleid.apple.com/auth/keys');
@@ -150,6 +151,8 @@ export async function revokeUserAccess(tx: Transaction, userId: string, reason: 
   await tx.oauthAccessToken.deleteMany({ where: { userId } });
   await tx.oauthRefreshToken.deleteMany({ where: { userId } });
   await tx.session.deleteMany({ where: { userId } });
+  // A connection no longer ends with its sign-in, so a revocation of access ends them by name.
+  await endMcpConnections(tx, userId);
 }
 
 /**

@@ -44,6 +44,7 @@ model User {
   oauthAccessTokens              OauthAccessToken[]
   oauthRefreshTokens             OauthRefreshToken[]
   oauthConsents                  OauthConsent[]
+  mcpConnections                 McpConnection[]
   appSignInDays                  AppSignInDay[]
   tinyCloudManageKeyAppPreferences TinyCloudManageKeyAppPreference[]
   tinyCloudManageKeyControlEvents  TinyCloudManageKeyControlEvent[]
@@ -779,6 +780,28 @@ model OauthConsent {
 
   @@unique([userId, clientId])
   @@map("oauth_consent")
+}
+
+// The standing of one MCP app's connection (tinycloud:mcp), recorded when the authorization code is exchanged.
+// Every token of the connection carries the approving web session's id (`sid`); this row is what that id means
+// once the web session is gone, so signing out of OpenKey does not end the connection. `sessionId` is not a foreign
+// key: the session row may be deleted. `expiresAt` is the approving session's createdAt plus
+// WEB_SESSION_ABSOLUTE_CAP_SECONDS, fixed when the row is written and never moved. Disconnect, the cap, a locked
+// or deleted account and an explicit session revocation end it; a plain sign-out does not.
+model McpConnection {
+  id         String   @id @default(cuid())
+  userId     String
+  clientId   String
+  sessionId  String
+  approvedAt DateTime
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, clientId])
+  @@index([userId, clientId])
+  @@map("mcp_connection")
 }
 
 // TC-773 native TinyCloud delegation. A pushed authorization request from a

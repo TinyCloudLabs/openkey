@@ -49,6 +49,7 @@ if (process.env.OPENKEY_RESOURCE_INTROSPECT_TEST_CHILD !== '1') {
   }, 180_000);
 } else {
   const { hashClientSecret, resourceServerMetadata } = await import('../services/resource-server');
+  const { revokeUserAccess } = await import('../services/apple-notifications');
   const issuer = 'https://api.openkey.test/api/auth';
   const route = 'https://api.openkey.test/api/oauth/resource/introspect';
   const resource = 'https://mcp.tinycloud.xyz/mcp';
@@ -245,22 +246,6 @@ if (process.env.OPENKEY_RESOURCE_INTROSPECT_TEST_CHILD !== '1') {
       }
     });
 
-    test('user signs out', async () => {
-      const { session, accessToken } = await mcpToken('signout');
-      expect((await check(accessToken)).body.active).toBe(true);
-      const out = await call('/sign-out', { method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://openkey.test' }, body: '{}' }, session.cookie);
-      expect(out.status).toBe(200);
-      expect(await prisma.session.count({ where: { id: session.id } })).toBe(0);
-      expect((await check(accessToken)).body).toEqual(INACTIVE);
-    });
-
-    test('every session of the user is deleted', async () => {
-      const { accessToken } = await mcpToken('sessions');
-      expect((await check(accessToken)).body.active).toBe(true);
-      await prisma.session.deleteMany({ where: { userId: 'u1' } });
-      expect((await check(accessToken)).body).toEqual(INACTIVE);
-    });
-
     test('the issuing client is disabled', async () => {
       const { clientId, accessToken } = await mcpToken('disabled');
       expect((await check(accessToken)).body.active).toBe(true);
@@ -272,6 +257,205 @@ if (process.env.OPENKEY_RESOURCE_INTROSPECT_TEST_CHILD !== '1') {
       const { clientId, accessToken } = await mcpToken('deleted');
       await prisma.oauthConsent.deleteMany({ where: { clientId } });
       await prisma.oauthClient.delete({ where: { clientId } });
+      expect((await check(accessToken)).body).toEqual(INACTIVE);
+    });
+  });
+
+  // A connection stands on its own `mcp_connection` row, written at the code exchange, not on the web session that
+  // approved it. Everything below goes through the real provider and the real routes.
+  describe('a connection outlives the web sign-in that approved it', () => {
+    const DAY = 86_400_000;
+    let extraUsers = 0;
+
+    /** An account of its own, so a lock, a deletion or a revocation touches nothing else. */
+    async function accountWithSession(label: string, createdAt = new Date()) {
+      const n = ++extraUsers;
+      const userId = `conn-user-${label}`;
+      await prisma.user.create({ data: { id: userId, email: `${userId}@example.test`, name: userId, emailVerified: true } });
+      await prisma.ethereumKey.create({ data: { id: `conn-key-${n}`, userId, address: `0x${(1000 + n).toString(16).padStart(40, '0')}`, publicKey: '0x1', keyType: 'EXTERNAL' } });
+      return { userId, session: await sessionOf(userId, `conn-session-${label}`, createdAt) };
+    }
+    async function sessionOf(userId: string, id: string, createdAt = new Date()) {
+      const token = randomUUID();
+      await prisma.session.create({ data: { id, userId, token, createdAt, expiresAt: new Date(Date.now() + 3_600_000) } });
+      const context = await authModule.auth.$context;
+      const cookie = (await serializeSignedCookie(context.authCookies.sessionToken.name, token, context.secret)).split(';')[0]!;
+      return { id, cookie };
+    }
+    const connect = async (session: { cookie: string }) => {
+      const clientId = await registerPublicClient();
+      const tokens = await issue(clientId, session);
+      return { clientId, accessToken: tokens.access_token };
+    };
+    const post = (path: string, cookie: string, base = issuer) => app.fetch(new Request(`${base}${path}`, {
+      method: 'POST', headers: { cookie, origin: 'https://openkey.test', 'content-type': 'application/json' }, body: '{}',
+    }));
+    const signOut = (session: { cookie: string }) => post('/sign-out', session.cookie);
+    const connectionOf = (clientId: string) => prisma.mcpConnection.findFirstOrThrow({ where: { clientId } });
+
+    test('the connection row records the approving sign-in and its 30-day end, and signing out leaves the token active', async () => {
+      const { clientId, session, accessToken } = await mcpToken('conn-signout');
+      const signedInAt = (await prisma.session.findUniqueOrThrow({ where: { id: session.id } })).createdAt;
+      const row = await connectionOf(clientId);
+      expect(row).toMatchObject({ userId: 'u1', sessionId: session.id, approvedAt: signedInAt });
+      expect(row.expiresAt.getTime()).toBe(signedInAt.getTime() + 30 * DAY);
+      expect((await check(accessToken)).body.active).toBe(true);
+
+      const out = await signOut(session);
+      expect(out.status).toBe(200);
+      expect(await prisma.session.count({ where: { id: session.id } })).toBe(0);
+      expect((await check(accessToken)).body).toMatchObject({ active: true, client_id: clientId, sub: 'u1' });
+      expect(await prisma.mcpConnection.count({ where: { clientId } })).toBe(1);
+    });
+
+    test('every session of the user deleted, or expired, leaves the token active', async () => {
+      const { clientId, accessToken } = await mcpToken('conn-sessions');
+      await prisma.session.updateMany({ where: { userId: 'u1' }, data: { expiresAt: new Date(Date.now() - 1000) } });
+      expect((await check(accessToken)).body.active).toBe(true);
+      await prisma.session.deleteMany({ where: { userId: 'u1' } });
+      expect((await check(accessToken)).body.active).toBe(true);
+      expect(await prisma.mcpConnection.count({ where: { clientId } })).toBe(1);
+    });
+
+    test('Disconnect in Settings ends it, also from a later sign-in after the approving one signed out', async () => {
+      const { clientId, session, accessToken } = await mcpToken('conn-disconnect');
+      await signOut(session);
+      expect((await check(accessToken)).body.active).toBe(true);
+      const later = await newSession('conn-disconnect-later');
+      const consent = await prisma.oauthConsent.findFirstOrThrow({ where: { userId: 'u1', clientId } });
+      const disconnected = await app.fetch(new Request(`https://api.openkey.test/api/account/tinycloud-apps/mcp/${consent.id}`, {
+        method: 'DELETE', headers: { cookie: later.cookie, origin: 'https://openkey.test', 'content-type': 'application/json' }, body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      }));
+      expect(disconnected.status, await disconnected.clone().text()).toBe(200);
+      expect((await check(accessToken)).body).toEqual(INACTIVE);
+      expect(await prisma.mcpConnection.count({ where: { clientId } })).toBe(0);
+    });
+
+    test('30 days after the approving sign-in it ends, however long the token or the sign-out was before', async () => {
+      const { clientId, session, accessToken } = await mcpToken('conn-cap');
+      await signOut(session);
+      const row = await connectionOf(clientId);
+      await prisma.mcpConnection.update({ where: { id: row.id }, data: { expiresAt: new Date(Date.now() + 60_000) } });
+      expect((await check(accessToken)).body.active).toBe(true);
+      await prisma.mcpConnection.update({ where: { id: row.id }, data: { expiresAt: new Date(Date.now() - 1) } });
+      expect((await check(accessToken)).body).toEqual(INACTIVE);
+    });
+
+    test('the end is counted from the approving sign-in, not from the connection: a 20-day-old sign-in leaves 10 days', async () => {
+      const { session } = await accountWithSession('old-signin', new Date(Date.now() - 20 * DAY));
+      const { clientId, accessToken } = await connect(session);
+      const row = await connectionOf(clientId);
+      expect(row.expiresAt.getTime()).toBe(row.approvedAt.getTime() + 30 * DAY);
+      expect(row.expiresAt.getTime() - Date.now()).toBeLessThan(10 * DAY + 60_000);
+      expect(row.expiresAt.getTime() - Date.now()).toBeGreaterThan(10 * DAY - 60_000);
+      expect((await check(accessToken)).body.active).toBe(true);
+    });
+
+    test('a locked account ends it, and a deleted account removes it', async () => {
+      const locked = await accountWithSession('locked');
+      const first = await connect(locked.session);
+      await signOut(locked.session);
+      expect((await check(first.accessToken)).body.active).toBe(true);
+      await prisma.user.update({ where: { id: locked.userId }, data: { lockedAt: new Date() } });
+      expect((await check(first.accessToken)).body).toEqual(INACTIVE);
+
+      const held = await accountWithSession('held');
+      const second = await connect(held.session);
+      await prisma.user.update({ where: { id: held.userId }, data: { reviewerHoldAt: new Date() } });
+      expect((await check(second.accessToken)).body).toEqual(INACTIVE);
+
+      const deleted = await accountWithSession('deleted');
+      const third = await connect(deleted.session);
+      await signOut(deleted.session);
+      expect((await check(third.accessToken)).body.active).toBe(true);
+      await prisma.user.delete({ where: { id: deleted.userId } });
+      expect((await check(third.accessToken)).body).toEqual(INACTIVE);
+      expect(await prisma.mcpConnection.count({ where: { clientId: third.clientId } })).toBe(0);
+    });
+
+    test('the revoke of access after an Apple revocation ends it', async () => {
+      const { userId, session } = await accountWithSession('apple');
+      const connected = await connect(session);
+      await signOut(session);
+      expect((await check(connected.accessToken)).body.active).toBe(true);
+      await prisma.$transaction((tx) => revokeUserAccess(tx, userId, 'apple_consent_revoked'));
+      expect((await check(connected.accessToken)).body).toEqual(INACTIVE);
+      expect(await prisma.mcpConnection.count({ where: { userId } })).toBe(0);
+    });
+
+    test('"sign out other devices" ends what the other devices approved and keeps what this one did', async () => {
+      const { userId, session: current } = await accountWithSession('others');
+      const other = await sessionOf(userId, 'conn-session-others-2');
+      const here = await connect(current);
+      const there = await connect(other);
+      expect((await post('/revoke-other-sessions', current.cookie)).status).toBe(200);
+      expect((await check(there.accessToken)).body).toEqual(INACTIVE);
+      expect((await check(here.accessToken)).body.active).toBe(true);
+      expect(await prisma.mcpConnection.count({ where: { userId } })).toBe(1);
+    });
+
+    test('"sign out other devices" also ends a connection whose approving session had already signed out, and still keeps this device\'s', async () => {
+      const { userId, session: approving } = await accountWithSession('others-signed-out');
+      const gone = await connect(approving);
+      await signOut(approving);
+      expect((await check(gone.accessToken)).body.active).toBe(true);
+      const current = await sessionOf(userId, 'conn-session-others-signed-out-2');
+      const here = await connect(current);
+      expect((await post('/revoke-other-sessions', current.cookie)).status).toBe(200);
+      expect((await check(gone.accessToken)).body).toEqual(INACTIVE);
+      expect((await check(here.accessToken)).body.active).toBe(true);
+      expect(await prisma.mcpConnection.count({ where: { userId } })).toBe(1);
+    });
+
+    test('"/revoke-sessions" ends every connection its sessions approved, and "/revoke-session" only that session\'s', async () => {
+      const { userId, session: first } = await accountWithSession('revoke-all');
+      const second = await sessionOf(userId, 'conn-session-revoke-all-2');
+      const third = await sessionOf(userId, 'conn-session-revoke-all-3');
+      const a = await connect(first);
+      const b = await connect(second);
+      const c = await connect(third);
+      const tokenOf = async (id: string) => (await prisma.session.findUniqueOrThrow({ where: { id } })).token;
+      const one = await app.fetch(new Request(`${issuer}/revoke-session`, {
+        method: 'POST', headers: { cookie: first.cookie, origin: 'https://openkey.test', 'content-type': 'application/json' },
+        body: JSON.stringify({ token: await tokenOf(second.id) }),
+      }));
+      expect(one.status, await one.clone().text()).toBe(200);
+      expect((await check(b.accessToken)).body).toEqual(INACTIVE);
+      expect((await check(a.accessToken)).body.active).toBe(true);
+      expect((await check(c.accessToken)).body.active).toBe(true);
+
+      expect((await post('/revoke-sessions', first.cookie)).status).toBe(200);
+      expect((await check(a.accessToken)).body).toEqual(INACTIVE);
+      expect((await check(c.accessToken)).body).toEqual(INACTIVE);
+      expect(await prisma.mcpConnection.count({ where: { userId } })).toBe(0);
+    });
+
+    test('"/revoke-sessions" also ends a connection whose approving session had already signed out', async () => {
+      const { userId, session: approving } = await accountWithSession('revoke-all-signed-out');
+      const connected = await connect(approving);
+      await signOut(approving);
+      expect((await check(connected.accessToken)).body.active).toBe(true);
+      const later = await sessionOf(userId, 'conn-session-revoke-all-signed-out-2');
+      expect((await post('/revoke-sessions', later.cookie)).status).toBe(200);
+      expect((await check(connected.accessToken)).body).toEqual(INACTIVE);
+      expect(await prisma.mcpConnection.count({ where: { userId } })).toBe(0);
+    });
+
+    test('a connection with no row (made before the row existed) still ends with its sign-in', async () => {
+      const { clientId, session, accessToken } = await mcpToken('conn-legacy');
+      await prisma.mcpConnection.deleteMany({ where: { clientId } });
+      expect((await check(accessToken)).body.active).toBe(true);
+      await signOut(session);
+      expect((await check(accessToken)).body).toEqual(INACTIVE);
+    });
+
+    test('a row of another user, or for another client, does not stand in', async () => {
+      const { clientId, session, accessToken } = await mcpToken('conn-borrowed');
+      const row = await connectionOf(clientId);
+      await signOut(session);
+      await prisma.mcpConnection.update({ where: { id: row.id }, data: { userId: (await accountWithSession('bystander')).userId } });
+      expect((await check(accessToken)).body).toEqual(INACTIVE);
+      await prisma.mcpConnection.update({ where: { id: row.id }, data: { userId: 'u1', clientId: 'someone-else' } });
       expect((await check(accessToken)).body).toEqual(INACTIVE);
     });
   });
