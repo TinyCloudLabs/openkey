@@ -13,7 +13,7 @@ import type { PrismaClient } from '@openkey/db';
 // test does.
 const root = resolve(import.meta.dir, '../../../..');
 if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
-  test('an MCP refresh is refused, unrotated, once its authorizing session has ended', async () => {
+  test('an MCP refresh is refused, unrotated, once its connection has ended, and not when only the web sign-in has', async () => {
     const child = Bun.spawn([process.execPath, 'test', import.meta.path], {
       cwd: root,
       env: {
@@ -145,7 +145,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
     return response;
   }
 
-  describe('MCP refresh and the authorizing session', () => {
+  describe('MCP refresh and the connection\'s standing', () => {
     test('a live session refreshes and rotates as before', async () => {
       const { cookie } = await signedIn();
       const { clientId, tokens } = await connectMcp(cookie);
@@ -156,25 +156,27 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       expect((await refreshRows(clientId)).map((row) => row.revoked !== null).sort()).toEqual([false, true]);
     });
 
-    test('an expired session is refused with invalid_grant and the refresh token stays unrotated and usable once the session is live', async () => {
+    test('an expired web session does not end the connection: the refresh rotates, and the session row is left alone', async () => {
       const { cookie, sessionId } = await signedIn();
       const { clientId, tokens } = await connectMcp(cookie);
-      await prisma.session.update({ where: { id: sessionId }, data: { expiresAt: new Date(Date.now() - 1000) } });
-      expect((await expectRefused(clientId, tokens.refresh_token)).headers.get('cache-control')).toBe('no-store');
-      await expectRefused(clientId, tokens.refresh_token, {});
-      expect(await refreshRows(clientId)).toEqual([{ revoked: null }]);
-      await prisma.session.update({ where: { id: sessionId }, data: { expiresAt: new Date(Date.now() + 3_600_000) } });
-      expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
+      const expiredAt = new Date(Date.now() - 1000);
+      await prisma.session.update({ where: { id: sessionId }, data: { expiresAt: expiredAt } });
+      const response = await refresh(clientId, tokens.refresh_token);
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect((await refreshRows(clientId)).map((row) => row.revoked !== null).sort()).toEqual([false, true]);
+      expect((await prisma.session.findUniqueOrThrow({ where: { id: sessionId } })).expiresAt.getTime()).toBe(expiredAt.getTime());
     });
 
-    test('after sign-out the refresh is invalid_grant and nothing is rotated', async () => {
+    test('after sign-out the refresh still succeeds and rotates, and the web session stays gone', async () => {
       const { cookie, sessionId } = await signedIn();
       const { clientId, tokens } = await connectMcp(cookie);
       const out = await call('/sign-out', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, cookie);
       expect(out.status).toBe(200);
       expect(await prisma.session.count({ where: { id: sessionId } })).toBe(0);
-      await expectRefused(clientId, tokens.refresh_token);
-      expect(await refreshRows(clientId)).toEqual([{ revoked: null }]);
+      const response = await refresh(clientId, tokens.refresh_token);
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect((await refreshRows(clientId)).map((row) => row.revoked !== null).sort()).toEqual([false, true]);
+      expect(await prisma.session.count({ where: { id: sessionId } })).toBe(0);
     });
 
     test('after Disconnect (consent and token rows removed) the refresh is invalid_grant', async () => {
@@ -196,12 +198,17 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       await expectRefused(clientId, tokens.refresh_token);
     });
 
-    test('another user\'s live session does not keep this token alive', async () => {
-      const mine = await signedIn();
-      const { clientId, tokens } = await connectMcp(mine.cookie);
+    test('a connection without a recorded row (made before the row existed) still needs its live session; one with the row does not', async () => {
+      const { cookie, sessionId, userId } = await signedIn();
+      const { clientId, tokens } = await connectMcp(cookie);
+      expect(await prisma.mcpConnection.count({ where: { sessionId, clientId, userId } })).toBe(1);
+      await prisma.mcpConnection.deleteMany({ where: { userId, clientId } });
       await signedIn();
-      await prisma.session.delete({ where: { id: mine.sessionId } });
+      await prisma.session.delete({ where: { id: sessionId } });
       await expectRefused(clientId, tokens.refresh_token);
+      expect(await refreshRows(clientId)).toEqual([{ revoked: null }]);
+      await prisma.session.create({ data: { id: sessionId, userId, token: randomUUID(), expiresAt: new Date(Date.now() + 3_600_000) } });
+      expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
     });
 
     test('a token presented by another client is the provider\'s call, not the guard\'s', async () => {
@@ -274,7 +281,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       const { clientId: appA, tokens } = await connectMcp(mine.cookie);
       const other = await signedIn();
       const { clientId: appB } = await connectMcp(other.cookie);
-      await prisma.session.delete({ where: { id: mine.sessionId } });
+      await prisma.oauthConsent.deleteMany({ where: { userId: mine.userId, clientId: appA } });
       const basic = (client: string) => `Basic ${Buffer.from(`${client}:unused`).toString('base64')}`;
       const request = (header: string, bodyClient: string) => call('/oauth2/token', {
         method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: header },

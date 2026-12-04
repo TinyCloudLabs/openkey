@@ -69,6 +69,7 @@ import { hasAcceptedTerms, termsRequired } from './services/terms';
 import { capSessionRefresh } from './services/session-cap';
 import { SESSION_EXPIRES_IN_SECONDS, SESSION_UPDATE_AGE_SECONDS } from './services/session-lifetime';
 import { signInLeaseSignOutPlugin } from './services/signin-lease-sign-out';
+import { endMcpConnections, mcpConnectionRevocationPlugin, recordMcpConnection } from './services/mcp-connection';
 
 export const prisma: PrismaClient = createPrismaClient();
 const tee = createTeeClient();
@@ -399,13 +400,20 @@ export const auth = betterAuth({
           use: [sensitiveSessionMiddleware],
         }, async (ctx) => {
           const session = ctx.context.session;
-          await prisma.session.deleteMany({ where: { userId: session.user.id, token: { not: session.session.token } } });
+          // Ending the other sign-ins also ends the MCP connections they approved; this device's stay.
+          await prisma.$transaction(async (tx) => {
+            const ended = await tx.session.findMany({ where: { userId: session.user.id, token: { not: session.session.token } }, select: { id: true } });
+            await tx.session.deleteMany({ where: { userId: session.user.id, token: { not: session.session.token } } });
+            await endMcpConnections(tx, session.user.id, { sessionIds: ended.map((row) => row.id) });
+          });
           return ctx.json({ status: true });
         }),
       },
     },
     // An app signing out of its OpenKey session stops that sign-in's own renewal lease, and nothing else.
     signInLeaseSignOutPlugin(prisma),
+    // `/revoke-session` and `/revoke-sessions` end the MCP connections of the sessions they revoke; `/sign-out` does not.
+    mcpConnectionRevocationPlugin(prisma),
     passkeyFreshnessPlugin,
     // TC-1198: passkey enrolment and removal need a fresh step-up.
     passkeyEnrolmentPlugin(prisma, (headers): Promise<ResolvedSession | null> => auth.api.getSession({ headers })),
@@ -538,6 +546,21 @@ export const auth = betterAuth({
             error: 'invalid_grant',
             error_description: `${TINYCLOUD_DELEGATION_SCOPE} is not issued by this grant`,
           });
+        }
+        // The hosted MCP's connection outlives the sign-in that approved it: record the approving session's id,
+        // user, client and 30-day end now, while the session is live, so the tokens issued below stay active after
+        // a sign-out (mcp-connection.ts). A write that fails leaves the connection bound to the web session, as
+        // before, and never fails the exchange.
+        if (grantType === 'authorization_code' && user && scopes.includes(TINYCLOUD_MCP_SCOPE)) {
+          const approvedSession = verificationValue?.sessionId;
+          const approvedClient = verificationValue?.query?.client_id;
+          if (typeof approvedSession === 'string' && typeof approvedClient === 'string') {
+            try {
+              await recordMcpConnection(prisma, { userId: user.id, clientId: approvedClient, sessionId: approvedSession });
+            } catch (error) {
+              logError('error', 'mcp_connection_record_failed', error);
+            }
+          }
         }
         // Runs after the provider authenticates the client, before either
         // opaque/JWT access tokens or the ID token are created. Refresh has no
