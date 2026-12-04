@@ -1,5 +1,13 @@
 # @openkey/sdk
 
+## 0.13.0-beta.7
+
+### Patch Changes
+
+- a1a9dd8: Add `REQUESTER_KEY` to `@openkey/sdk/approval-copy`: the label of the line that names the key that signed an approval request.
+
+  Details: TC-4535
+
 ## 0.13.0-beta.6
 
 ### Patch Changes
