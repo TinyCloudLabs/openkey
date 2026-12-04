@@ -25,7 +25,9 @@ ALTER TABLE "mcp_connection" ADD CONSTRAINT "mcp_connection_userId_fkey" FOREIGN
 -- carries tinycloud:mcp, whose approving session is still live, inside its 30 days, on an account that is not
 -- locked, held or an app-review account, becomes a connection anchored to that session's createdAt. A connection
 -- whose session is already gone is not recreated: it ended at its sign-out and stays ended until the user connects
--- again. The id is the MD5 of the pair, a unique string with no extension needed.
+-- again. The id is the MD5 of the pair, a unique string with no extension needed. The columns are timestamps without a
+-- time zone that hold UTC (as Prisma writes them), so "now" is taken in UTC and the filters do not drift with the
+-- database's time zone.
 INSERT INTO "mcp_connection" ("id", "userId", "clientId", "sessionId", "approvedAt", "expiresAt", "createdAt")
 SELECT DISTINCT ON (r."sessionId", r."clientId")
     md5(r."sessionId" || ':' || r."clientId"),
@@ -34,16 +36,16 @@ SELECT DISTINCT ON (r."sessionId", r."clientId")
     r."sessionId",
     s."createdAt",
     s."createdAt" + make_interval(secs => 2592000),
-    CURRENT_TIMESTAMP
+    timezone('UTC', now())
 FROM "oauth_refresh_token" r
 JOIN "session" s ON s."id" = r."sessionId" AND s."userId" = r."userId"
 JOIN "user" u ON u."id" = r."userId"
 WHERE r."sessionId" IS NOT NULL
   AND r."revoked" IS NULL
-  AND r."expiresAt" > CURRENT_TIMESTAMP
+  AND r."expiresAt" > timezone('UTC', now())
   AND 'tinycloud:mcp' = ANY (r."scopes")
-  AND s."expiresAt" > CURRENT_TIMESTAMP
-  AND s."createdAt" + make_interval(secs => 2592000) > CURRENT_TIMESTAMP
+  AND s."expiresAt" > timezone('UTC', now())
+  AND s."createdAt" + make_interval(secs => 2592000) > timezone('UTC', now())
   AND s."reviewerEpoch" IS NULL
   AND u."lockedAt" IS NULL
   AND u."reviewerHoldAt" IS NULL
