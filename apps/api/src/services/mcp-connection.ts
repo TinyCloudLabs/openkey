@@ -23,8 +23,8 @@ export type McpConnectionEndDatabase = Pick<PrismaClient, 'mcpConnection'>;
 
 /**
  * Records the connection that `sessionId` approved for `clientId`, from the live session's own `createdAt`.
- * Idempotent: an existing row is left exactly as it is, so repeating it (a second code exchange, a refresh of a
- * connection that predates the table) can never move `expiresAt`. Returns whether a row now exists for the pair
+ * Idempotent: an existing row is left exactly as it is, so repeating it (a second code exchange for the same
+ * sign-in and app) can never move `expiresAt`. Only the code exchange calls it. Returns whether a row now exists for the pair
  * as far as this call could tell: false when the session is missing, expired, past its 30 days, belongs to a
  * locked, held or app-review account, or is not the user's.
  */
@@ -71,16 +71,20 @@ export async function endMcpConnections(
   return count;
 }
 
-/** The session-ending requests that also end the connections their sessions approved. `/sign-out` is not one of them. */
-const REVOKING_PATHS: Record<string, true> = { '/revoke-session': true, '/revoke-sessions': true };
+/**
+ * The session-ending requests that also end connections. `/revoke-session` ends the connections the revoked session
+ * approved; `/revoke-sessions` ends all of the user's, including those whose approving session is already signed
+ * out (a signed-out session has no row left to name). `/sign-out` is not one of them.
+ */
+const REVOKING_PATHS: Record<string, 'session' | 'all'> = { '/revoke-session': 'session', '/revoke-sessions': 'all' };
 
 /**
  * Better Auth's own `/revoke-session` and `/revoke-sessions` delete sessions one by one through the database
- * hooks. They are the owner asking to end those sessions' access, so the connections those sessions approved end
- * with them. Only these two paths do: `/sign-out`, and Better Auth removing an expired session row on whatever
- * request found it, do not. (`/revoke-other-sessions` is OpenKey's own endpoint in `auth.ts` and calls
- * `endMcpConnections` itself.) A failure to end the connections is thrown: a revocation that left a connection
- * standing must not look done.
+ * hooks. They are the owner asking to end access, so connections end with them. Only these two paths do:
+ * `/sign-out`, and Better Auth removing an expired session row on whatever request found it, do not.
+ * (`/revoke-other-sessions` is OpenKey's own endpoint in `auth.ts` and calls `endMcpConnections` itself.)
+ * The connections end in the `before` hook, ahead of the session row: if ending them fails the session is still
+ * there, the request fails and can be repeated, and a revocation that left a connection standing never looks done.
  */
 export function mcpConnectionRevocationPlugin(database: McpConnectionEndDatabase) {
   return {
@@ -90,10 +94,10 @@ export function mcpConnectionRevocationPlugin(database: McpConnectionEndDatabase
         databaseHooks: {
           session: {
             delete: {
-              after: async (session: { id: string; userId: string }, context: { path?: string } | null) => {
+              before: async (session: { id: string; userId: string }, context: { path?: string } | null) => {
                 if (!context?.path || !Object.hasOwn(REVOKING_PATHS, context.path)) return;
                 try {
-                  await endMcpConnections(database, session.userId, { sessionIds: [session.id] });
+                  await endMcpConnections(database, session.userId, REVOKING_PATHS[context.path] === 'all' ? {} : { sessionIds: [session.id] });
                 } catch (error) {
                   logError('error', 'mcp_connection_revoke_failed', error);
                   throw error;

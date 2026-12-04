@@ -394,6 +394,19 @@ if (process.env.OPENKEY_RESOURCE_INTROSPECT_TEST_CHILD !== '1') {
       expect(await prisma.mcpConnection.count({ where: { userId } })).toBe(1);
     });
 
+    test('"sign out other devices" also ends a connection whose approving session had already signed out, and still keeps this device\'s', async () => {
+      const { userId, session: approving } = await accountWithSession('others-signed-out');
+      const gone = await connect(approving);
+      await signOut(approving);
+      expect((await check(gone.accessToken)).body.active).toBe(true);
+      const current = await sessionOf(userId, 'conn-session-others-signed-out-2');
+      const here = await connect(current);
+      expect((await post('/revoke-other-sessions', current.cookie)).status).toBe(200);
+      expect((await check(gone.accessToken)).body).toEqual(INACTIVE);
+      expect((await check(here.accessToken)).body.active).toBe(true);
+      expect(await prisma.mcpConnection.count({ where: { userId } })).toBe(1);
+    });
+
     test('"/revoke-sessions" ends every connection its sessions approved, and "/revoke-session" only that session\'s', async () => {
       const { userId, session: first } = await accountWithSession('revoke-all');
       const second = await sessionOf(userId, 'conn-session-revoke-all-2');
@@ -414,6 +427,17 @@ if (process.env.OPENKEY_RESOURCE_INTROSPECT_TEST_CHILD !== '1') {
       expect((await post('/revoke-sessions', first.cookie)).status).toBe(200);
       expect((await check(a.accessToken)).body).toEqual(INACTIVE);
       expect((await check(c.accessToken)).body).toEqual(INACTIVE);
+      expect(await prisma.mcpConnection.count({ where: { userId } })).toBe(0);
+    });
+
+    test('"/revoke-sessions" also ends a connection whose approving session had already signed out', async () => {
+      const { userId, session: approving } = await accountWithSession('revoke-all-signed-out');
+      const connected = await connect(approving);
+      await signOut(approving);
+      expect((await check(connected.accessToken)).body.active).toBe(true);
+      const later = await sessionOf(userId, 'conn-session-revoke-all-signed-out-2');
+      expect((await post('/revoke-sessions', later.cookie)).status).toBe(200);
+      expect((await check(connected.accessToken)).body).toEqual(INACTIVE);
       expect(await prisma.mcpConnection.count({ where: { userId } })).toBe(0);
     });
 

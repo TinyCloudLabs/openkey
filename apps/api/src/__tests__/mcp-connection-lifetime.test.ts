@@ -246,10 +246,23 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
 
       const revoking = await signedIn();
       const revokedApp = await connectMcp(revoking.cookie);
-      const revoked = await call('/revoke-sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, revoking.cookie);
+      await signOut(revoking.cookie);
+      const revoked = await call('/revoke-sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, await anotherSignIn(revoking.userId));
       expect(revoked.status, await revoked.clone().text()).toBe(200);
       expect(await prisma.mcpConnection.count({ where: { userId: revoking.userId } })).toBe(0);
       await expectRefused(revokedApp.clientId, revokedApp.tokens.refresh_token);
+    });
+
+    test('"sign out other devices" ends a connection whose approving session had already signed out, and keeps this device\'s', async () => {
+      const first = await signedIn();
+      const gone = await connectMcp(first.cookie);
+      await signOut(first.cookie);
+      const current = await anotherSignIn(first.userId);
+      const here = await connectMcp(current);
+      const revoked = await call('/revoke-other-sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, current);
+      expect(revoked.status, await revoked.clone().text()).toBe(200);
+      await expectRefused(gone.clientId, gone.tokens.refresh_token);
+      expect((await refresh(here.clientId, here.tokens.refresh_token)).status).toBe(200);
     });
 
     test('a deleted account takes its connections with it', async () => {
