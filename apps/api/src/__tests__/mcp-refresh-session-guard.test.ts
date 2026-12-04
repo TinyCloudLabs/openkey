@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { generateCodeChallenge } from 'better-auth/oauth2';
 import { serializeSignedCookie } from 'better-call';
 import type { PrismaClient } from '@openkey/db';
+import { hashClientSecret } from '../services/resource-server';
 
 // API unit tests replace modules process-wide. Exercise the real provider and
 // tracked database migrations in a separate process, as the MCP registration
@@ -85,11 +86,11 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
   const call = (path: string, init: RequestInit = {}, cookie?: string) => app.fetch(new Request(`${issuer}${path}`, {
     ...init, headers: { ...(cookie ? { cookie, origin: 'https://openkey.test' } : {}), ...init.headers },
   }));
-  const form = (path: string, values: Record<string, string>) => call(path, {
-    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(values),
+  const form = (path: string, values: Record<string, string>, headers: Record<string, string> = {}) => call(path, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers }, body: new URLSearchParams(values),
   });
-  const refresh = (clientId: string, token: string, extra: Record<string, string> = { resource }) =>
-    form('/oauth2/token', { client_id: clientId, grant_type: 'refresh_token', refresh_token: token, ...extra });
+  const refresh = (clientId: string, token: string, extra: Record<string, string> = { resource }, headers: Record<string, string> = {}) =>
+    form('/oauth2/token', { client_id: clientId, grant_type: 'refresh_token', refresh_token: token, ...extra }, headers);
 
   /** A user with one signed-in session, and the cookie that carries it. */
   async function signedIn() {
@@ -105,16 +106,19 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
   }
 
   /** Registers an app and walks authorize, consent and code exchange for the signed-in user. */
-  async function connect(cookie: string, scope: string, withResource: boolean) {
-    const registered = await call('/oauth2/register', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        client_name: 'Session guard regression', redirect_uris: [callback], token_endpoint_auth_method: 'none',
-        grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], scope,
-      }),
-    });
-    expect(registered.status, await registered.clone().text()).toBe(200);
-    const clientId = (await registered.json() as { client_id: string }).client_id;
+  async function connect(cookie: string, scope: string, withResource: boolean, existing?: { clientId: string; headers: Record<string, string> }) {
+    let clientId = existing?.clientId;
+    if (!clientId) {
+      const registered = await call('/oauth2/register', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'Session guard regression', redirect_uris: [callback], token_endpoint_auth_method: 'none',
+          grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], scope,
+        }),
+      });
+      expect(registered.status, await registered.clone().text()).toBe(200);
+      clientId = (await registered.json() as { client_id: string }).client_id;
+    }
     const query = new URLSearchParams({
       client_id: clientId, response_type: 'code', redirect_uri: callback, scope, ...(withResource ? { resource } : {}),
       state: 'state', code_challenge: await generateCodeChallenge(verifier), code_challenge_method: 'S256',
@@ -131,11 +135,23 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
     const exchanged = await form('/oauth2/token', {
       client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: verifier,
       ...(withResource ? { resource } : {}),
-    });
+    }, existing?.headers);
     expect(exchanged.status, await exchanged.clone().text()).toBe(200);
     return { clientId, tokens: await exchanged.json() as { access_token: string; refresh_token: string } };
   }
   const connectMcp = (cookie: string) => connect(cookie, 'openid email offline_access tinycloud:mcp', true);
+
+  const basic = (clientId: string, clientSecret: string) => ({ authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}` });
+  /** A confidential MCP client with a stored (hashed) secret, connected under the signed-in session. */
+  async function connectConfidential(cookie: string, clientSecret: string) {
+    const clientId = `guard-confidential-${++counter}`;
+    await prisma.oauthClient.create({ data: {
+      id: `row-${clientId}`, clientId, clientSecret: hashClientSecret(clientSecret), name: 'Confidential MCP app',
+      redirectUris: [callback], scopes: ['openid', 'email', 'offline_access', 'tinycloud:mcp'], public: false, type: 'web',
+      tokenEndpointAuthMethod: 'client_secret_basic', grantTypes: ['authorization_code', 'refresh_token'], responseTypes: ['code'],
+    } });
+    return connect(cookie, 'openid email offline_access tinycloud:mcp', true, { clientId, headers: basic(clientId, clientSecret) });
+  }
 
   const refreshRows = (clientId: string) => prisma.oauthRefreshToken.findMany({ where: { clientId }, select: { revoked: true } });
   async function expectRefused(clientId: string, token: string, extra?: Record<string, string>) {
@@ -209,6 +225,27 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       expect(await refreshRows(clientId)).toEqual([{ revoked: null }]);
       await prisma.session.create({ data: { id: sessionId, userId, token: randomUUID(), expiresAt: new Date(Date.now() + 3_600_000) } });
       expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
+    });
+
+    test('a confidential client\'s refresh needs its secret, also after the user signed out; the token stays unrotated until then', async () => {
+      const { cookie, sessionId } = await signedIn();
+      const { clientId, tokens } = await connectConfidential(cookie, 'the-right-secret');
+      expect((await call('/sign-out', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, cookie)).status).toBe(200);
+      expect(await prisma.session.count({ where: { id: sessionId } })).toBe(0);
+
+      const wrong = await refresh(clientId, tokens.refresh_token, { resource }, basic(clientId, 'a-wrong-secret'));
+      expect(wrong.status).toBe(401);
+      expect(await wrong.json()).toMatchObject({ error: 'invalid_client' });
+      const none = await refresh(clientId, tokens.refresh_token);
+      expect(none.status).toBe(400);
+      expect(await none.json()).toMatchObject({ error: 'invalid_client' });
+      expect(await refreshRows(clientId)).toEqual([{ revoked: null }]);
+
+      const right = await refresh(clientId, tokens.refresh_token, { resource }, basic(clientId, 'the-right-secret'));
+      expect(right.status, await right.clone().text()).toBe(200);
+      const next = (await right.json() as { refresh_token: string }).refresh_token;
+      const viaBody = await refresh(clientId, next, { resource, client_secret: 'the-right-secret' });
+      expect(viaBody.status, await viaBody.clone().text()).toBe(200);
     });
 
     test('a token presented by another client is the provider\'s call, not the guard\'s', async () => {
