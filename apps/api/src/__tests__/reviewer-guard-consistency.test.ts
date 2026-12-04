@@ -45,7 +45,7 @@ for (const grantType of ['authorization_code', 'refresh_token']) {
       oauthConsent: { findUnique: async () => ({ scopes: token.scopes, createdAt: new Date(now.getTime() - 1000), reviewerEpoch: 1 }) },
       oauthRefreshToken: { findUnique: async () => token },
       tinyCloudNativeGrant: { findFirst: async () => null },
-      $queryRaw: async () => [{ id: session.id }],
+      mcpConnection: { findFirst: async () => null },
     } as unknown as ProviderInterceptorDatabase;
     const app = new Hono();
     app.use('/api/auth/*', createProviderInterceptors({

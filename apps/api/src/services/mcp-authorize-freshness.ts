@@ -2,7 +2,7 @@ import { MCP_AUTHORIZE_MAX_SESSION_AGE_SECONDS } from './session-lifetime';
 
 /**
  * A new MCP connection must not be approved on a sign-in with little life left:
- * a refresh can extend the session only up to the absolute cap after sign-in. An
+ * the connection ends at the absolute cap after that sign-in. An
  * authorize request for the MCP scope on a sign-in that is
  * `MCP_AUTHORIZE_MAX_SESSION_AGE_SECONDS` old or older is sent through the
  * provider's own login prompt first.

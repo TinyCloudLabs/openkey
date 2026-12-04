@@ -122,6 +122,7 @@ const preTc488AdditiveMigrations: ReadonlyMap<string, string> = new Map([
   ['20261221_0001_oauth_access_token_authorization_code_index', '6635038f6703b856edfbea5f058419842f1258b607a1cdb28c1b97f5b8d7cf51'],
   ['20261221_0002_oauth_refresh_token_authorization_code_index', 'dc2503a231e9a710efc038ae342de19a4471ec3419b7b18a6a1620cd3a043e7d'],
   ['20261222_0001_org_group_terms_acceptance', '9124a26f9968b96ce199eb29aa7c1891dba8198ca81ff246c757d18545af0e7e'],
+  ['20261204_0001_mcp_connection', 'b2aa4f1371a4013399a7c3004219c82f72761048403df31d6fbfd7b0890f7596'],
 ]);
 
 export type MigrationRow = {
