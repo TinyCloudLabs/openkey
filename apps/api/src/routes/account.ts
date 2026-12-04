@@ -48,6 +48,7 @@ import { revokeStoredAppleTokens } from '../services/apple-revocation';
 import { appleRelayEmailUndeliverable } from '../services/apple-notifications';
 import { liveLeaseWhere, revokeRenewalLeases, type LeaseRevocationReport } from '../services/renewal-lease-revocation';
 import { createRenewalLeaseRouter } from './renewal-leases';
+import { endMcpConnections } from '../services/mcp-connection';
 
 const prisma = createPrismaClient();
 
@@ -617,6 +618,7 @@ accountRouter.delete('/tinycloud-apps/mcp/:consentId', async (c) => {
     if (removed.count !== 1) return false;
     await tx.oauthAccessToken.deleteMany({ where: { userId, clientId: consent.clientId } });
     await tx.oauthRefreshToken.deleteMany({ where: { userId, clientId: consent.clientId } });
+    await endMcpConnections(tx, userId, { clientId: consent.clientId });
     return true;
   });
   if (!disconnected) return c.json({ error: 'Connected MCP app not found' }, 404);
