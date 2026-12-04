@@ -49,11 +49,13 @@
     unverifiedRequester?: { name: string; line: string; reason?: string | null } | null;
     /** The key an approval request's access goes to; see `SigningApproval`'s `recipientKey`. */
     recipientKey?: string | null;
+    /** The key that signed an approval request; see `SigningApproval`'s `requesterKey`. */
+    requesterKey?: string | null;
     /** The requester's name from OpenKey's own list, for the sign-in heading; see `SigningApproval`'s `signInApp`. */
     signInApp?: string | null;
   }
 
-  let { model, initialSelection, transport, topContext, context, showSigner = false, onEditingStateChange, oneSecret = null, unverifiedRequester = null, recipientKey = null, signInApp = null }: Props = $props();
+  let { model, initialSelection, transport, topContext, context, showSigner = false, onEditingStateChange, oneSecret = null, unverifiedRequester = null, recipientKey = null, requesterKey = null, signInApp = null }: Props = $props();
 
   // Internal review state. The adapter owns this because it is per-surface
   // presentational state — the route no longer touches it. We intentionally
@@ -117,6 +119,7 @@
   {oneSecret}
   {unverifiedRequester}
   {recipientKey}
+  {requesterKey}
   {signInApp}
   {onApprove}
   {onCancel}
