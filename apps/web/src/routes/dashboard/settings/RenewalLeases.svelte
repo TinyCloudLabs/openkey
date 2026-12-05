@@ -1,28 +1,17 @@
 <script lang="ts">
   import { api } from '$lib/api';
-  import { leaseStatements, nodeHost, renewalLeaseCopy as text, type RenewalLease } from '$lib/renewal-leases';
+  import {
+    leaseStatements,
+    nodeHost,
+    renewalLeaseCopy as text,
+    signLeaseRevocationWithWallet,
+    type RenewalLease,
+  } from '$lib/renewal-leases';
 
   let { leases, onchanged }: { leases: RenewalLease[]; onchanged: () => void | Promise<void> } = $props();
   let busyCid = $state<string | null>(null);
   let notice = $state('');
   let error = $state('');
-
-  type Eip1193 = { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> };
-
-  /** The owner wallet signs the exact revocation message the API prepared for this lease. */
-  async function walletSignature(message: string): Promise<string> {
-    const provider = (window as Window & { ethereum?: Eip1193 }).ethereum;
-    if (!provider) throw new Error(text.walletUnavailable);
-    const owner = /^0x[0-9a-fA-F]{40}$/m.exec(message)?.[0]?.toLowerCase();
-    const accounts = await provider.request({ method: 'eth_requestAccounts' }) as string[];
-    const account = accounts.find((candidate) => candidate.toLowerCase() === owner);
-    if (!account) throw new Error(text.walletUnavailable);
-    try {
-      return await provider.request({ method: 'personal_sign', params: [message, account] }) as string;
-    } catch {
-      throw new Error(text.walletDeclined);
-    }
-  }
 
   async function stop(lease: RenewalLease) {
     if (busyCid) return;
@@ -33,7 +22,7 @@
       let result = await api.stopRenewalLease(lease.leaseCid);
       if ('walletMessage' in result) {
         notice = text.walletPrompt;
-        const signature = await walletSignature(result.walletMessage);
+        const signature = await signLeaseRevocationWithWallet(result.walletMessage);
         result = await api.stopRenewalLease(lease.leaseCid, { siwe: result.walletMessage, signature });
       }
       notice = text.stopped(lease.grantExpiresAt);

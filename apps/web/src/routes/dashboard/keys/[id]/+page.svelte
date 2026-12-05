@@ -4,9 +4,10 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy,
-    type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
+    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
+    type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import { copyText } from '$lib/clipboard';
   import Button from '$lib/components/ui/button.svelte';
   import Card from '$lib/components/ui/card.svelte';
@@ -26,8 +27,9 @@
   // pauses; a passkey refusal spends the challenge, so the revision fetches a new one. Sign sends nothing until the
   // offer for the current key and message has landed: it waits while the fetch is in flight and fetches again after a
   // failure.
+  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
   const passkeyOfferInput = $derived(
-    key && !key.archivedAt && key.keyType === 'MANAGED' && message.trim() ? JSON.stringify([key.id, message]) : null,
+    passkeysSupported && key && !key.archivedAt && key.keyType === 'MANAGED' && message.trim() ? JSON.stringify([key.id, message]) : null,
   );
   let passkeyOffer = $state<{ input: string; need: ApprovalPasskeyNeed } | null>(null);
   let passkeyOfferRevision = $state(0);
@@ -111,9 +113,12 @@
     signature = '';
     try {
       // TC-3442: the passkey prompt comes first, straight from the tap. A dismissed prompt sends nothing; the same
-      // offer stays for the next tap.
-      const passkeyAssertion: ApprovalPasskeyAssertion | undefined = await answerApprovalPasskey(passkeyNeed);
-      const result = await api.signMessage(keyId, signedText, undefined, undefined, passkeyAssertion);
+      // offer stays for the next tap. Intentional behavior: skip the passkey prompt in runtimes without passkeys.
+      const { passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
+        passkeysSupported,
+        answer: answerApprovalPasskey,
+      });
+      const result = await api.signMessage(keyId, signedText, undefined, undefined, passkeyAssertion, undefined, passkeyUnsupported);
       signature = result.signature;
     } catch (e: any) {
       error = e.message || 'Failed to sign message';

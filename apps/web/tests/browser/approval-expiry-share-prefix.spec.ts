@@ -173,10 +173,13 @@ test.describe('the versioned sign-in with a renewal ask', () => {
     expect(previews.at(-1)!.renewal).toMatchObject({ choice: 'leased' });
   });
 
-  test('the same folder under another owner asks "Renew sensitive access?" when the box is ticked', async ({ page }) => {
-    const { frame } = await open(page, renewing, shareRequest(otherOwnerDid, 30), offered);
-    await frame.locator('.renewal-box').click();
-    await expect(frame.getByRole('alertdialog')).toContainText('Renew sensitive access?');
-    await expect(frame.locator('.renewal-box')).toHaveCount(0);
+  test('the same folder under another owner turns renewal on directly with no confirmation dialog', async ({ page }) => {
+    const { frame, previews } = await open(page, renewing, shareRequest(otherOwnerDid, 30), offered);
+    const box = frame.locator('.renewal-box');
+    await box.check();
+    await expect(frame.getByRole('alertdialog')).toHaveCount(0);
+    await expect(box).toBeChecked();
+    await expect.poll(() => previews.at(-1)?.renewal).toMatchObject({ choice: 'leased' });
+    expect(previews.at(-1)!.renewal).not.toHaveProperty('sensitiveConfirmed');
   });
 });
