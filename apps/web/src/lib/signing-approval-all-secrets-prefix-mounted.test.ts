@@ -249,12 +249,12 @@ describe('one secret\'s own key still shows the one-secret card', () => {
     cleanup();
   });
 
-  test('on the warning screen, no card offers all secrets', async () => {
+  test('with warning transport enabled, one secret\'s own key approves directly without opening the extra warning screen', async () => {
     const { target, cleanup } = mounted(modelOf(request('/secrets/openai_api_key')), { warning: true });
     expect(headline(target)).toBe(ONE_SECRET_WORDS.headline);
     await openWarning(target);
-    expect(warningHeadings(target).length).toBeGreaterThan(0);
-    for (const heading of warningHeadings(target)) expect(heading).not.toContain('all your secrets');
+    expect(warningHeadings(target)).toEqual([]);
+    expect(target.querySelector('.elevated')).toBeNull();
     cleanup();
   });
 });

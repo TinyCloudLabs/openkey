@@ -5,12 +5,16 @@
 // are the permissions that screen covers:
 //
 //   - `decrypt`, `key.create`, `key.block` or `key.unblock` on a whole encryption network
-//     (`urn:tinycloud:encryption:<owner>:<network>`), or on a key or prefix outside `apps/` (for example `share/`).
-//     An app's own `apps/<id>/` keys go through the manifest admission instead and are not listed here.
+//     (`urn:tinycloud:encryption:<owner>:<network>`), or on a broad/prefix path outside `apps/` (for example `share/`,
+//     `secrets/`, bare `default/secrets`, or unparseable/wildcard paths). Exact single named keys (such as
+//     `secrets/fireflies_api_key`, `bot_history`, or `qa/k`) are shown on the main approval screen with a Sensitive
+//     badge without opening a second warning screen. An app's own `apps/<id>/` keys go through manifest admission
+//     instead and are not listed here.
 //
 // The web screen and the API guard both call `elevatedKindOf`, so the screen can never decide on a different set of
-// permissions than the server later checks. This file has no imports beyond the key-resource helpers.
+// permissions than the server later checks. This file has no imports beyond the encryption/key-resource helpers.
 
+import { parseEncryptionResource } from "./encryption-resource.js";
 import {
   isAppsKeyResource,
   keyPathOfAnyResource,
@@ -19,7 +23,7 @@ import {
   parseKeyResource,
 } from "./key-resource.js";
 
-/** A whole encryption network, or keys and prefixes outside `apps/`. */
+/** A whole encryption network, or broad/prefix encryption paths outside `apps/`. */
 export type ElevatedKind = "encryption-network" | "encryption-keys";
 
 const ELEVATED_VERBS: ReadonlySet<string> = new Set(["decrypt", "key.create", "key.block", "key.unblock"]);
@@ -50,6 +54,8 @@ export function elevatedAbilityVerb(ability: string): string {
 
 /**
  * `encryption-network` or `encryption-keys` when this entry's ability needs the extra warning, otherwise null.
+ * Whole encryption networks, broad/prefix grants outside `apps/`, bare `default/secrets`, and unparseable/wildcard
+ * paths outside `apps/` trigger the extra warning; exact single named keys return null.
  * `network.create` alone is not listed: every sign-in carries it and it reads nothing.
  */
 export function elevatedKindOf(entry: ElevatedEntryLike, ability: string): ElevatedKind | null {
@@ -57,7 +63,15 @@ export function elevatedKindOf(entry: ElevatedEntryLike, ability: string): Eleva
   if (!ELEVATED_VERBS.has(elevatedAbilityVerb(ability))) return null;
   const resource = encryptionResourceOfEntry(entry);
   if (resource === null || isAppsKeyResource(resource)) return null;
-  return keyPathOfResource(resource) === null ? "encryption-network" : "encryption-keys";
+  const parsed = parseEncryptionResource(resource);
+  if (parsed === null) {
+    return keyPathOfResource(resource) === null ? "encryption-network" : "encryption-keys";
+  }
+  if (parsed.kind === "network") return "encryption-network";
+  if (parsed.kind === "prefix") return "encryption-keys";
+  // Bare `default/secrets` (no trailing `/`) is treated alongside `secrets/` prefixes as all secrets.
+  if (parsed.network === "default" && parsed.keyPath === "secrets") return "encryption-keys";
+  return null;
 }
 
 /**

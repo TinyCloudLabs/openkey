@@ -5,7 +5,7 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy,
+    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
     type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
   import { ARCHIVED_KEY_MESSAGE, autoSelectKey, signingKeyChoices } from '$lib/delegate-key-selection';
@@ -14,9 +14,9 @@
   import SigningKeyRefusal from '$lib/components/signing/signing-key-refusal.svelte';
   import Button from '$lib/components/ui/button.svelte';
   import Card from '$lib/components/ui/card.svelte';
-  import { passkeysSupportedFromParams, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
   import {
-    carryPopupSignFlow, newWebSignFlowId, releaseWebSignFlow, takePopupSignFlow, webSignFlowHeaders,
+    carryPopupSignFlow, forgetPopupSignFlow, popupSignFlowId, releaseWebSignFlow, webSignFlowHeaders,
   } from '$lib/web-sign-flow';
   import {
     coverNotHonoured, createApproveVisibility, offersCover, reviewSnapshot, sameReview, type ReviewSnapshot,
@@ -28,10 +28,11 @@
   import { serverActionId } from '$lib/delegate-review-selection';
   import { expiryAt, renewalWindowExpiryAt } from '$lib/approval-expiry';
   import { MAX_LEASE_MS, defaultLeaseMs } from '$lib/approval-expiry';
-  import { isOnceTier, renewalStartsTicked } from '$lib/renewal-default';
+  import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
   import { PREVIEW_EXPIRED_MESSAGE, signingPreviewDeadline, type SigningPreview } from '$lib/signing-preview';
   import {
     parseCapabilityReview,
+    RENEWAL_ONLY_COPY,
     parseSiweChainId,
     defaultSelection,
     annotateAppScopedGrants,
@@ -46,6 +47,8 @@
   import SiweOriginRefusal from '$lib/components/signing/siwe-origin-refusal.svelte';
   import RegistryRecordRefusal from '$lib/components/signing/registry-record-refusal.svelte';
   import ServerReplyRefusal from '$lib/components/signing/server-reply-refusal.svelte';
+  import AccountSetupCard from '$lib/components/signing/account-setup-card.svelte';
+  import { ACCOUNT_SETUP_COMPLETED, hostSigningRefusal } from '$lib/account-setup';
   import { hasSignResult, hasText, readReply, ServerRefusalError, ServerReplyError, SERVER_REPLY_ERROR, terminalRefusal } from '$lib/server-reply';
   import {
     createWidgetTransport,
@@ -131,19 +134,22 @@
   // TC-2933: the app's renewal ask (only ever with expiryChangeable), sent at prepare. The box shows only where the
   // prepare answer offers it (`renewalMaxLeaseMs`); `renewalLeaseMs` is the owner's lease, null while unticked.
   let renewalAsk: WidgetRenewalAsk | null = null;
+  let renewalOnlyResources: string[] | undefined;
+  let renewalTurnedOff = $state(false);
   let renewalMaxLeaseMs = $state<number | null>(null);
   let renewalLeaseMs = $state<number | null>(null);
-  // TC-3821: the owner confirmed "Renew sensitive access?" for the ticked lease; cleared when the box is unticked.
-  let renewalConfirmed = $state(false);
+  // The app asked for renewal and the prepare answer has not arrived: the face holds its access line until it does.
+  let renewalAnswerPending = $state(false);
   let renewalDefaulted = false;
   // The owner's choice as the preview seals it; null when the box is not offered.
   function renewalChoiceBody() {
     if (renewalMaxLeaseMs === null) return null;
     if (renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000), ...(renewalConfirmed ? { sensitiveConfirmed: true } : {}) };
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
   }
   // Adopt the prepare answer's offer. The first offer sets the default tick (spec D11/D12, never the Once tier).
   function adoptRenewalOffer(offer: unknown) {
+    renewalAnswerPending = false;
     const seconds = renewalAsk && offer && typeof offer === 'object' && 'leaseLifetimeSeconds' in offer
       ? offer.leaseLifetimeSeconds
       : undefined;
@@ -159,10 +165,10 @@
     renewalDefaulted = true;
     if (reviewModel && renewalStartsTicked(renewalAsk?.purpose, reviewModel.permissions)) renewalLeaseMs = defaultLeaseMs(maxLeaseMs);
   }
-  // A changed lease (and, from the sensitive-access step, the window) is a new preview carrying both.
-  function changeRenewal(leaseMs: number | null, windowMs?: number | null, sensitiveConfirmed?: true) {
+  // A changed lease (and, for sensitive grants, the 7-day window) is a new preview carrying both.
+  function changeRenewal(leaseMs: number | null, windowMs?: number | null) {
+    renewalTurnedOff = leaseMs === null;
     renewalLeaseMs = leaseMs;
-    renewalConfirmed = leaseMs !== null && (sensitiveConfirmed === true || renewalConfirmed);
     if (windowMs !== undefined) expiryChoiceMs = windowMs;
     invalidatePreviewForSelectionEdit();
   }
@@ -217,8 +223,9 @@
   // a real origin — '*' is refused for editing/rewriting flows.
   const origin = $page.url.searchParams.get('origin') || '*';
   // This page's own flow id for one sign request, drawn here and never taken from the app's request. The pop-up
-  // returns from the login page as a new page load, so the id the user left with is the one carried in this tab.
-  const webFlowId = takePopupSignFlow() ?? newWebSignFlowId();
+  // returns from the login page by a client-side navigation and can create this page more than once in the same
+  // document, so the id the user left with, carried in this tab, is read once and kept for the document.
+  const webFlowId = popupSignFlowId();
   // The flow id is named on offers and approvals only while the cover can be honoured here: not in a frame without
   // observer v2, and not after a tap reached a covered offer before it counted.
   const approveVisibility = createApproveVisibility();
@@ -241,7 +248,7 @@
   }
   const requester = originAuthority(origin);
   const reconnectHint = `Go back to ${requester || 'the requesting app'} and connect again to choose a key.`;
-  const passkeysSupported = passkeysSupportedFromParams($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
 
   // Use $effect instead of onMount for Svelte 5 compatibility with SSR disabled
   // onMount doesn't fire when ssr=false in SvelteKit, but $effect does
@@ -297,6 +304,7 @@
   $effect(() => {
     return () => {
       previewStopped = true;
+      window.removeEventListener('message', handleMessage);
       transport?.destroy();
       transport = null;
     };
@@ -346,10 +354,12 @@
     // approval shows no expiry control and the app's own expiry is signed.
     expiryChangeable = data.expiryChangeable === true;
     renewalAsk = data.renewal && typeof data.renewal === 'object' ? (data.renewal as WidgetRenewalAsk) : null;
+    renewalOnlyResources = Array.isArray(data.renewalOnlyResources) ? data.renewalOnlyResources : undefined;
+    renewalTurnedOff = false;
     renewalMaxLeaseMs = null;
     renewalLeaseMs = null;
-    renewalConfirmed = false;
     renewalDefaulted = false;
+    renewalAnswerPending = renewalAsk !== null;
     // Capture the caller-supplied presentation envelope. It has already
     // been validated + size-bounded by the widget transport; here we only
     // stash the resulting object so the review model can render it. Trust
@@ -709,6 +719,7 @@
           provenance: key.keyType === 'EXTERNAL' ? 'external' : 'managed',
         },
         editable: canEdit,
+        renewalOnlyResources,
         metadataTrust: effectiveTrust,
         reason: envelopeReasonText
           ? { text: envelopeReasonText, source: 'caller' }
@@ -790,16 +801,15 @@
     return reviewModel.protocol !== 'malformed-recap';
   }
 
-  // Convert the current review selection to canonical action IDs.
-  function currentSelectedActionIds(): string[] {
-    return requestedActionIds(reviewModel, reviewSelection);
-  }
+  const renewalOnlyNeedsPreview = $derived(
+    reviewModel?.permissions.some((grant) => grant.renewalOnly) === true && !canUseAuthorizeSignFn(),
+  );
 
   // A stable value avoids refetching when display-only metadata rebuilds the review model.
   const previewInput = $derived.by(() =>
     key && canUseAuthorizeSignFn() && !siweRefusal
       ? JSON.stringify([currentRequestId, key.id, message,
-          [...currentSelectedActionIds()].sort(), expiryChoiceMs, elevatedAllowed])
+          requestedActionIds(reviewModel, reviewSelection).sort(), expiryChoiceMs, elevatedAllowed])
       : null,
   );
 
@@ -823,7 +833,7 @@
   // Approve sends nothing until the offer for the current input has landed: it waits while the fetch is in flight and
   // fetches again after a failure.
   const exactBytePasskeyInput = $derived.by(() =>
-    key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
+    passkeysSupported && key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
       ? JSON.stringify([key.id, message, origin === '*' ? null : origin])
       : null,
   );
@@ -872,11 +882,6 @@
     if (!canUseAuthorizeSignFn()) return;
     if (signing || previewStopped) return;
     const isCurrent = () => !previewStopped && revision === previewRevision && input === previewInput;
-    const selectedIds = currentSelectedActionIds();
-    // TC-3821: a confirmed sensitive renewal counts the window from the message's own start, as the node renews it.
-    const requestedExpiry = expiryChoiceMs === null
-      ? null
-      : renewalConfirmed && renewalLeaseMs !== null ? renewalWindowExpiryAt(expiryChoiceMs, message) : expiryAt(expiryChoiceMs);
     previewing = true;
     if (keepPasskeyRefusal) keepPasskeyRefusal = false;
     else error = '';
@@ -1017,6 +1022,13 @@
         }
       }
       if (!isCurrent()) return;
+      // Resolve the renewal offer before narrowing the selection for this preview.
+      const selectedIds = requestedActionIds(reviewModel, reviewSelection, renewalLeaseMs !== null);
+      // Sensitive renewals count the 7-day window from the message's own start, as the node renews it.
+      const sensitiveRenewal = reviewModel !== null && renewalNeedsSensitiveConfirm(reviewModel.permissions);
+      const requestedExpiry = expiryChoiceMs === null
+        ? null
+        : sensitiveRenewal && renewalLeaseMs !== null ? renewalWindowExpiryAt(expiryChoiceMs, message) : expiryAt(expiryChoiceMs);
       const previewStarted = performance.now();
       const previewRes = await fetch(
         `${(import.meta.env.VITE_API_URL || '')}/api/delegate/authorize-sign-preview`,
@@ -1064,7 +1076,9 @@
       };
     } catch (e: any) {
       if (!isCurrent()) return;
-      if (e instanceof ServerRefusalError) refuse(e);
+      renewalAnswerPending = false;
+      if (accountSetupRefusal(e)) { /* the card or the refusal is on screen */ }
+      else if (e instanceof ServerRefusalError) refuse(e);
       else if (e instanceof ServerReplyError) unreadableReply(e.status);
       else if (!refuse(e)) error = e.message || 'Preview failed';
       // On failure, invalidate any stored token so the next attempt gets
@@ -1080,7 +1094,7 @@
 
   // The click captures one current preview; later state changes cannot replace its bytes or token.
   async function approveAndSign() {
-    if (refused) return;
+    if (refused || renewalOnlyNeedsPreview) return;
     if (!key || !message) return;
     if (signing || previewStopped || coverRefetch !== null) return;
     if (siweRefusal) {
@@ -1110,17 +1124,22 @@
     }
     // A covered offer counts only while Approve has been in plain view. Before that, this tap is answered with the
     // passkey: the page stops naming the flow, fetches the offer again and goes on once it lands.
-    if (coverNotHonoured(passkeyNeed, approveVisibility)) {
+    if (passkeysSupported && coverNotHonoured(passkeyNeed, approveVisibility)) {
       withdrawCover(approved);
       return;
     }
     signing = true;
     error = '';
     // TC-3442: the passkey prompt comes first, straight from the tap. A dismissed prompt reached nothing: the same
-    // offer (and preview) stays for the next tap.
+    // offer (and preview) stays for the next tap. Intentional behavior: when passkeys are unsupported in this runtime,
+    // skip the prompt and signal `passkeyUnsupported: true` so approval proceeds with the authenticated session.
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
+    let passkeyUnsupported: true | undefined;
     try {
-      passkeyAssertion = await answerApprovalPasskey(passkeyNeed);
+      ({ passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
+        passkeysSupported,
+        answer: answerApprovalPasskey,
+      }));
     } catch (e: unknown) {
       error = (e as Error).message;
       signing = false;
@@ -1162,6 +1181,7 @@
               selectedActionIds,
               protocolVersion: 1,
               passkeyAssertion,
+              ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
             }),
           },
         );
@@ -1198,6 +1218,7 @@
       // narrowing happened server-side).
       const result = await api.signMessage(
         key.id, message, origin === '*' ? undefined : origin, elevatedAllowed.length > 0, passkeyAssertion, coverFlowId,
+        ...(passkeyUnsupported ? [true] as const : []),
       );
       const effectivePermissions = reviewModel
         ? reviewModel.permissions.map((grant) => ({
@@ -1220,7 +1241,8 @@
       });
       sendClose();
     } catch (e: any) {
-      if (e instanceof ServerRefusalError) refuse(e);
+      if (accountSetupRefusal(e)) { /* the card or the refusal is on screen */ }
+      else if (e instanceof ServerRefusalError) refuse(e);
       else if (e instanceof ServerReplyError) unreadableReply(e.status);
       else if (!refuse(e)) error = e.message || 'Signing failed';
       // TC-3442: the API refused over the passkey; its text is shown and the spent challenge is replaced below.
@@ -1301,6 +1323,41 @@
   // tell the host once, without any reply content.
 
   let refusalMessage = $state<string | null>(null);
+
+  // A host message refused because the owner's TinyCloud account is not set up shows the account setup card. Once the
+  // owner has set the account up, the widget asks the API once more; a second host-signing refusal tells the app the
+  // account is set up (ACCOUNT_SETUP_COMPLETED), so it repeats its request without hosting the account's spaces.
+  let accountSetupNeeded = $state(false);
+  let accountSetupDone = false;
+
+  function accountSetupRefusal(failure: unknown): boolean {
+    const refusal = hostSigningRefusal(failure, origin);
+    if (!refusal) return false;
+    if (accountSetupDone) {
+      accountSetupNeeded = false;
+      refusalMessage = 'Your TinyCloud account is set up. Return to the app to continue.';
+      refused = true;
+      error = refusalMessage;
+      if (!refusalSent) {
+        refusalSent = true;
+        sendResponse({ type: 'openkey:sign:response', success: false, error: { code: 'UNKNOWN', message: ACCOUNT_SETUP_COMPLETED } });
+      }
+      return true;
+    }
+    if (refusal !== 'setup') return false;
+    accountSetupNeeded = true;
+    error = '';
+    return true;
+  }
+
+  function accountSetupFinished() {
+    accountSetupNeeded = false;
+    accountSetupDone = true;
+    previewToken = null;
+    heldPreview = null;
+    contextDeadline = 0;
+    previewRevision++;
+  }
 
   function unreadableReply(status: number) {
     replyFailureStatus = status;
@@ -1431,6 +1488,7 @@
   }
 
   function sendClose() {
+    forgetPopupSignFlow();
     previewStopped = true;
     heldPreview = null;
     // Sol MAJOR-4 (continuation): correlate close messages to the active
@@ -1471,6 +1529,15 @@
     {/if}
   {:else if replyFailureStatus !== null}
     <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
+  {:else if accountSetupNeeded && key}
+    <AccountSetupCard
+      {key}
+      requestOrigin={origin}
+      {passkeysSupported}
+      allowPopupFallback={false}
+      ondone={accountSetupFinished}
+      oncancel={cancel}
+    />
   {:else if !$session.data}
     <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
       <p class="mb-4">Sign in to sign messages</p>
@@ -1528,9 +1595,13 @@
         approving: signing,
         approveVisibility: coverOffered ? approveVisibility : undefined,
         passkeyPending: exactByteGate.action === 'wait',
+        passkeyRequired: currentPreview()?.passkey?.required === true
+          || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
         host: messageHost,
         error: error || offerFailure,
-        approveBlockedReason: refusalMessage,
+        approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
+          ? RENEWAL_ONLY_COPY.previewRequired(originAuthority(origin) ?? RENEWAL_ONLY_COPY.appFallback)
+          : null),
         refused,
         canUseAuthorizeSign: canUseAuthorizeSignFn(),
         previewReady: currentPreview() !== null,
@@ -1546,6 +1617,7 @@
           ? {
               chosenMs: expiryChoiceMs,
               onceDefault: true,
+              oncePickCapped: true,
               onChange: (ms) => {
                 expiryChoiceMs = ms;
                 invalidatePreviewForSelectionEdit();
@@ -1553,8 +1625,9 @@
             }
           : undefined,
         renewal: canUseAuthorizeSignFn() && renewalMaxLeaseMs !== null
-          ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, onChange: changeRenewal }
+          ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
           : undefined,
+        renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
         // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
         // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
         // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.

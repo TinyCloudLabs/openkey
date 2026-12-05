@@ -1,16 +1,18 @@
 // Two predicates for the approval screen: one for the one-hour expiry start
 // (`isOnceTier`: access to all secrets or all encrypted data), one for the
-// renewal opt-in and the "Renew sensitive access?" confirm
+// sensitive renewal default and 7-day window cap
 // (`renewalNeedsSensitiveConfirm`: any secret or decryption access, plus every
-// grant the API's renewal rule refuses without a confirm). Both read
+// grant covered by the API's sensitive-renewal 7-day window cap). Both read
 // capability-review's structural classifiers so the catalog, the UI and the
 // server agree on the set.
 import {
   grantIsBroadOnce,
   grantIsOwnShareFolder,
+  grantOnceReach,
   grantReachesSecretDataOrDecryption,
   renewalEntryVerdict,
   type CapabilityGrant,
+  type OnceReach,
 } from '@openkey/capability-review';
 
 /**
@@ -25,15 +27,21 @@ export function isOnceTier(grants: readonly CapabilityGrant[]): boolean {
 }
 
 /**
- * Renewing these grants needs the owner's "Renew sensitive access?" confirm. The screen asks wherever any of three
- * holds: the Once tier (`isOnceTier`), the grant reaches secret data or decryption
+ * What the one-hour tier reaches across these grants, for the caution under the length choice: a whole network over
+ * the secrets over a wide range of data. Null where no grant is in the tier.
+ */
+export function onceReachOf(grants: readonly CapabilityGrant[]): OnceReach | null {
+  const reaches = grants.map(grantOnceReach);
+  return reaches.includes('network') ? 'network' : reaches.includes('secrets') ? 'secrets' : reaches.includes('wide') ? 'wide' : null;
+}
+
+/**
+ * Sensitive grants for renewal: the checkbox starts unticked and renewing them caps each renewed window at 7 days.
+ * Applies wherever any of three holds: the Once tier (`isOnceTier`), the grant reaches secret data or decryption
  * (`grantReachesSecretDataOrDecryption`), or the shared `renewalEntryVerdict` (the rule
- * `leaseReachesSecrets` in apps/api/src/services/renewal-lease.ts runs) does not call it `none`. The last keeps the
- * screen from ever asking about fewer grants than the server later refuses: it covers the encryption permissions the
- * others miss (a key.create on `secrets/`, key.describe on one secret, every ability on the whole network), and an
- * unreadable encryption permission counts, since the API refuses its lease outright. The signer's own `default/share/`
- * folder (`grantIsOwnShareFolder`) is the app's working key and asks nothing: the server's rule calls it `none`.
- * Used only for renewal (the confirm and the box default), never for the expiry tier.
+ * `leaseReachesSecrets` in apps/api/src/services/renewal-lease.ts runs) does not call it `none`. The signer's own
+ * `default/share/` folder (`grantIsOwnShareFolder`) is the app's working key and is not treated as sensitive here.
+ * Used only for renewal (box default and 7-day window cap), never for the expiry tier.
  */
 export function renewalNeedsSensitiveConfirm(grants: readonly CapabilityGrant[]): boolean {
   return isOnceTier(grants) || grants.some((grant) =>
