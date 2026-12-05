@@ -86,27 +86,21 @@ test('a standing ask prepares the lease and unticking after a setup failure appr
   expect(requests.approvals[1]).toMatchObject({ revision: 3, digest: 'digest-3', renewal: finite, sessionSiwe: message(3600) });
 });
 
-test('sensitive renewal is explicit and increasing its duration requires confirming the new term', async ({ page }) => {
+test('sensitive renewal starts unticked and enables or updates duration directly without a confirmation dialog', async ({ page }) => {
   const requests = await setup(page, { sensitive: true });
   const box = page.getByRole('checkbox', { name: 'Renew access automatically' });
   await expect(box).toBeVisible();
   await expect(box).not.toBeChecked();
   await box.click();
-  const confirmation = page.getByRole('alertdialog', { name: 'Renew sensitive access?' });
-  await expect(confirmation).toBeVisible();
-  await expect(confirmation.getByText('This lets TinyChat keep the sensitive access listed here for up to 90 days. You can stop renewal under Renewing permissions in Settings.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Allow', exact: true })).toBeDisabled();
-  expect(requests.prepares).toHaveLength(1);
-  await page.getByRole('button', { name: 'Turn on renewal' }).click();
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
   await expect(box).toBeChecked();
   await page.getByText('Renewal duration', { exact: true }).click();
   await page.getByRole('button', { name: '6 months', exact: true }).click();
-  await expect(confirmation).toContainText('up to 6 months');
-  await page.getByRole('button', { name: 'Turn on renewal' }).click();
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
   await page.getByRole('button', { name: 'Allow', exact: true }).click();
   await page.waitForURL('https://example.test/callback?code=ok');
   expect(requests.prepares.map(body => body.renewal)).toEqual([
-    undefined, { ...leased, sensitiveConfirmed: true }, { choice: 'leased', leaseLifetimeSeconds: 182 * day, sensitiveConfirmed: true },
+    undefined, leased, { choice: 'leased', leaseLifetimeSeconds: 182 * day },
   ]);
   expect(requests.approvals[0]).toMatchObject({ revision: 3, digest: 'digest-3', renewal: requests.prepares[2]!.renewal });
 });

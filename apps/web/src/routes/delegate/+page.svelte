@@ -5,13 +5,17 @@
   import { authClient, authErrorMessage } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import Button from '$lib/components/ui/button.svelte';
+  import CloseTabButton from '$lib/components/ui/close-tab-button.svelte';
   import CodeBox from '$lib/components/approval/code-box.svelte';
+  import CodeTiles from '$lib/components/approval/code-tiles.svelte';
   import DonePage, { type ReceiptRow } from '$lib/components/approval/done-page.svelte';
+  import { focusHeading } from '$lib/components/approval/focus-heading';
+  import Icon from '$lib/components/approval/icon.svelte';
   import Loader from '$lib/components/approval/loader.svelte';
   import SignInCard from '$lib/components/approval/sign-in-card.svelte';
   import Slip from '$lib/components/approval/slip.svelte';
   import StopPage from '$lib/components/approval/stop-page.svelte';
-  import { APPROVAL_EXPIRY, CODE, DONE, ONE_SECRET, STOPS, STOP_PARTS, UNVERIFIED_REQUESTER, approvalStop, codeDestinationWord, fill, safeCode, stopForReply, supportLine, type StopView } from '@openkey/sdk/approval-copy';
+  import { APPROVAL_EXPIRY, CODE, DEVICE, DONE, ONE_SECRET, OWN_PAGE_APPROVAL, STOPS, STOP_PARTS, UNVERIFIED_REQUESTER, approvalStop, codeDestinationWord, fill, safeCode, stopForReply, supportLine, type StopView } from '@openkey/sdk/approval-copy';
   import { formatLocalAccessEnd } from '$lib/access-end';
   import { classifyDelegateError } from '$lib/delegate-error-classification';
   import {
@@ -23,7 +27,8 @@
     OwnerMessageError,
   } from '$lib/delegate-failure-text';
   import { apiBusyOrEndedMessage } from '$lib/api-busy-or-ended';
-  import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import SiweMessage from '$lib/components/ui/siwe-message.svelte';
   import CliSigningAdapter from '$lib/components/signing/cli-signing-adapter.svelte';
@@ -31,22 +36,37 @@
   import OwnerRevocationHandoff from './OwnerRevocationHandoff.svelte';
   import DeviceRequestNotice from '$lib/components/device/device-request-notice.svelte';
   import { publicDelegationForCode } from '$lib/delegation-code-body';
-  import { approvedDevicePermissions, cleanConsentText, delegationPasteCode, readDelegatePermissionsParam, DeviceLinkError, deviceRequestDefaultSeconds, deviceRequestReason, deviceRequestTtlSeconds, loadVerifiedDeviceRequest } from '$lib/device-authorization';
+  import {
+    approvedDevicePermissions,
+    cleanConsentText,
+    delegationPasteCode,
+    readDelegatePermissionsParam,
+    DeviceLinkError,
+    deviceRequestDefaultSeconds,
+    deviceRequestReason,
+    deviceRequestTtlSeconds,
+    formatDeviceUserCode,
+    loadVerifiedDeviceRequest,
+    type DeviceRequestRecord,
+  } from '$lib/device-authorization';
   import DelegateLinkNotice from '$lib/components/delegate/delegate-link-notice.svelte';
   import {
     KNOWN_NODE_ORIGINS,
     REGISTERED_CALLBACK_ENDPOINTS,
     checkDelegateCallback,
-    approvalRequester,
+    verifiedApprovalRequester,
     delegateRequester,
     checkDelegateHost,
     isCanonicalHttpsEndpoint,
     isCanonicalHttpsOrigin,
     isLoopbackHostname,
-    isEd25519DidKey,
-    TINYCLOUD_ONE_REQUESTER_DIDS,
+    TINYCLOUD_ONE_VERIFIED_REQUESTERS,
+    VERIFIED_REQUESTERS,
     withConfiguredEntries,
   } from '$lib/delegate-link-policy';
+  import { signedScopeOfMessage, type RequesterScopeRequest } from '$lib/requester-scope-policy';
+  import { withLiveRequester } from '$lib/live-requester-model';
+  import { requesterRefusalLine } from '$lib/requester-refusal-line';
   import { preparedMatchesSelection, reviewSelectionToActionKeys, selectedServerActionIds } from '$lib/delegate-review-selection';
   import { expectedSigner } from '$lib/delegate-expected-signer';
   import { activeKeys, autoSelectKey } from '$lib/delegate-key-selection';
@@ -73,6 +93,15 @@
   import { compareWallets, shortWallet, stopKeyName } from '$lib/approval-stop';
   import { isTermsRequired } from '$lib/terms';
   import { termsRefused } from '$lib/terms-gate';
+
+  interface Props {
+    /** Pre-verified device request passed directly by `/device` when the owner is already signed in. */
+    deviceRecord?: DeviceRequestRecord | null;
+    /** Called when the owner chooses "No, it’s different" on a merged device review. */
+    onDeviceCodeMismatch?: () => void;
+  }
+
+  let { deviceRecord = null, onDeviceCodeMismatch }: Props = $props();
 
   interface EIP6963ProviderInfo {
     uuid: string;
@@ -263,7 +292,6 @@
   // disappear from the review UI. `reviewSelection` is the effective
   // subset the user picked; only that changes when the user narrows.
   let reviewModel = $state<CapabilityReviewModel | null>(null);
-  const expiredRequesterName = $derived(reviewModel?.requester.displayName?.trim() || '');
   let baselineSiweForReview = $state<string | null>(null);
   let reviewSelection = $state(new Set<string>());
   let reviewEditing = $state(false);
@@ -290,10 +318,20 @@
   // The owner declined this request (TC-2459): from the Decline button, or the link was declined before.
   let declined = $state(false);
   let declining = $state(false);
+  let deviceCodeMismatch = $state(false);
+  function handleDeviceCodeMismatch() {
+    if (onDeviceCodeMismatch) {
+      onDeviceCodeMismatch();
+    } else {
+      deviceCodeMismatch = true;
+    }
+  }
   // The complete link, in memory only (the page scrubs it from the URL); Decline sends it in the body, never a URL.
   let approvalReference = '';
-  const preparedTransport = !approvalRequestMode && $page.url.searchParams.has('transportVersion');
-  let preparedStorageError = $state(!approvalRequestMode && $page.url.searchParams.get('transportVersion') === 'storage-error');
+  // svelte-ignore state_referenced_locally
+  const preparedTransport = !approvalRequestMode && !deviceRecord && $page.url.searchParams.has('transportVersion');
+  // svelte-ignore state_referenced_locally
+  let preparedStorageError = $state(!approvalRequestMode && !deviceRecord && $page.url.searchParams.get('transportVersion') === 'storage-error');
   let dispatchReady = $state(false);
   let preparedMode = $state(false);
   let preparedFragment = $state('');
@@ -332,7 +370,7 @@
     return true;
   }
   function dispatchClientNavigation(): boolean {
-    if (approvalRequestMode) return false;
+    if (approvalRequestMode || deviceRecord) return false;
     if (captureClientFragment()) return true;
     if (location.search === '?transportVersion=storage-error') {
       preparedStorageError = true;
@@ -360,6 +398,10 @@
       void loadApprovalRequest();
       return;
     }
+    if (deviceRecord) {
+      dispatchReady = true;
+      return;
+    }
     if (dispatchClientNavigation()) return;
     const onHashChange = () => { dispatchClientNavigation(); };
     window.addEventListener('hashchange', onHashChange);
@@ -373,16 +415,19 @@
     dispatchReady = true;
     return () => window.removeEventListener('hashchange', onHashChange);
   });
-  let did = $state($page.url.searchParams.get('did') || '');
+  // svelte-ignore state_referenced_locally
+  let did = $state(deviceRecord?.sessionDid ?? ($page.url.searchParams.get('did') || ''));
   const jwkB64 = $page.url.searchParams.get('jwk') || '';
   const callback = $page.url.searchParams.get('callback') || '';
-  let host = $state($page.url.searchParams.get('host') || 'https://node.tinycloud.xyz');
+  // svelte-ignore state_referenced_locally
+  let host = $state(deviceRecord?.nodeOrigin ?? ($page.url.searchParams.get('host') || 'https://node.tinycloud.xyz'));
   const reasonParam = $page.url.searchParams.get('reason') || '';
   // Optional caller-supplied delegation lifetime. The CLI encodes this as
   // an ms-format string ("7d", "30m") or a millisecond integer. Validation
   // and clamping (30 days at most) are owned by the API to keep the source
   // of truth in one place; we just forward it.
-  let expiryParam = $state($page.url.searchParams.get('expiry') || '');
+  // svelte-ignore state_referenced_locally
+  let expiryParam = $state(deviceRecord ? `${deviceRequestDefaultSeconds(deviceRecord)}s` : ($page.url.searchParams.get('expiry') || ''));
   // `expiryChangeable=true` on a /delegate link: the CLI that built it accepts a delegation longer than the
   // link's `expiry`. Without it a pick can only be shorter (a CLI refuses a longer one and saves nothing).
   const linkExpiryChangeable = $page.url.searchParams.get('expiryChangeable') === 'true';
@@ -408,8 +453,6 @@
   // A renewed grant repeats this window. Use the device suggestion while the owner leaves the window at its default.
   const deviceRenewalDefaultMs = $derived(renewalLeaseMs !== null && !expiryChosen ? deviceRenewalSuggestedMs : null);
   const reviewedExpiryParam = $derived(deviceRenewalDefaultMs === null ? expiryParam : `${deviceRenewalDefaultMs / 1000}s`);
-  // TC-3821: the owner confirmed "Renew sensitive access?" for the ticked lease; cleared when the box is unticked.
-  let renewalConfirmed = $state(false);
   // Spec D12: standing access starts ticked; D7: never in the Once tier (secrets or decrypt); D11: no purpose is a task.
   // Ticking it re-prepares, so the preview the owner approves is the one that carries the lease.
   $effect(() => {
@@ -423,20 +466,19 @@
   function renewalChoiceBody(forceFinite = false) {
     if (deviceRenewalMaxLeaseMs === null && renewalMaxLeaseMs === null) return null;
     if (forceFinite || renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000), ...(renewalConfirmed ? { sensitiveConfirmed: true } : {}) };
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
   }
   const RENEWAL_NOT_SET_UP = "Renewal wasn't set up, so nothing was approved. Try again.";
   // While an external wallet signs the lease: how long renewal lasts, shown in the prompt.
   let renewalSigningMs = $state<number | null>(null);
-  // A changed lease (and, from the sensitive-access step, the window) is a new preview: prepare once with both.
-  async function changeRenewal(leaseMs: number | null, windowMs?: number | null, sensitiveConfirmed?: true) {
+  // A changed lease (and, for sensitive grants, the 7-day window) is a new preview: prepare once with both.
+  async function changeRenewal(leaseMs: number | null, windowMs?: number | null) {
     if (!selectedKey || !jwk) {
       error = 'Missing key or JWK parameter.';
       return;
     }
-    const previous = { lease: renewalLeaseMs, confirmed: renewalConfirmed, choice: expiryChoiceMs, chosen: expiryChosen, param: expiryParam, requested: requestedExpiryParam };
+    const previous = { lease: renewalLeaseMs, choice: expiryChoiceMs, chosen: expiryChosen, param: expiryParam, requested: requestedExpiryParam };
     renewalLeaseMs = leaseMs;
-    renewalConfirmed = leaseMs !== null && (sensitiveConfirmed === true || renewalConfirmed);
     if (windowMs !== undefined) {
       requestedExpiryParam ??= expiryParam;
       expiryChoiceMs = windowMs;
@@ -450,12 +492,11 @@
       applyPreparedDelegation(data);
     } catch (e: any) {
       renewalLeaseMs = previous.lease;
-      renewalConfirmed = previous.confirmed;
       expiryChoiceMs = previous.choice;
       expiryChosen = previous.chosen;
       expiryParam = previous.param;
       requestedExpiryParam = previous.requested;
-      error = delegateErrorMessage(e, () => changeRenewal(leaseMs, windowMs, sensitiveConfirmed), true);
+      error = delegateErrorMessage(e, () => changeRenewal(leaseMs, windowMs), true);
     } finally {
       updatingPermissions = false;
     }
@@ -483,14 +524,21 @@
       updatingPermissions = false;
     }
   }
-  const deviceTransactionId = approvalRequestMode ? '' : $page.url.searchParams.get('deviceTransactionId') || '';
-  const deviceShareOrigin = $page.url.searchParams.get('deviceShareOrigin') || '';
-  const deviceUserCode = $page.url.searchParams.get('deviceUserCode') || '';
+  // svelte-ignore state_referenced_locally
+  const deviceTransactionId = approvalRequestMode ? '' : (deviceRecord?.id ?? ($page.url.searchParams.get('deviceTransactionId') || ''));
+  // svelte-ignore state_referenced_locally
+  const deviceShareOrigin = deviceRecord?.shareOrigin ?? ($page.url.searchParams.get('deviceShareOrigin') || '');
+  // svelte-ignore state_referenced_locally
+  const deviceUserCode = deviceRecord ? formatDeviceUserCode(deviceRecord.userCode) : ($page.url.searchParams.get('deviceUserCode') || '');
+  const deviceCodeFormatted = $derived(deviceUserCode ? formatDeviceUserCode(deviceUserCode) : '');
+  const deviceMerged = $derived(Boolean(deviceTransactionId && deviceCodeFormatted));
   const relayJwkB64 = $page.url.searchParams.get('relayJwk') || '';
 
-  // Decode JWK from base64url
-  let jwk = $state<object | null>(null);
-  if (jwkB64 && !approvalRequestMode) {
+  // Decode JWK from base64url (or use the verified device record directly).
+  // svelte-ignore state_referenced_locally
+  let jwk = $state<object | null>(deviceRecord?.publicJwk ?? null);
+  // svelte-ignore state_referenced_locally
+  if (!deviceRecord && jwkB64 && !approvalRequestMode) {
     try {
       jwk = JSON.parse(atob(jwkB64.replace(/-/g, '+').replace(/_/g, '/')));
     } catch {
@@ -499,9 +547,11 @@
   }
   const incompleteLegacyRequest = $derived(!approvalRequestMode && !deviceTransactionId && !jwk);
 
-  let relayPublicJwk: JsonWebKey | null = null;
+  // svelte-ignore state_referenced_locally
+  let relayPublicJwk: JsonWebKey | null = deviceRecord ? (deviceRecord.relayPublicJwk as JsonWebKey) : null;
   let relayInvalid = false;
-  if (relayJwkB64 && !approvalRequestMode) {
+  // svelte-ignore state_referenced_locally
+  if (!deviceRecord && relayJwkB64 && !approvalRequestMode) {
     try {
       relayPublicJwk = JSON.parse(atob(relayJwkB64.replace(/-/g, '+').replace(/_/g, '/'))) as JsonWebKey;
     } catch {
@@ -573,27 +623,34 @@
     path: string;
     actions: string[];
   }
-  let requestedPermissions = $state<RequestedPermission[]>([]);
-  let requestReason = $state(normalizeReason(reasonParam));
+  // svelte-ignore state_referenced_locally
+  let requestedPermissions = $state<RequestedPermission[]>(deviceRecord ? deviceRecord.permissions : []);
+  // svelte-ignore state_referenced_locally
+  let requestReason = $state(deviceRecord ? normalizeReason(deviceRequestReason(deviceRecord)) : normalizeReason(reasonParam));
   // The signer of a one-tap request, as the API checked it at /load; it alone can name the requester.
   let approvalIssuer = $state('');
+  // What the loaded request asks for, as `/load` returned it; a listed signer is named only for a request inside its policy.
+  let approvalRequestScope = $state<RequesterScopeRequest | null>(null);
   // Set when a `permissions` parameter is present (even empty) but
   // unreadable: the request is refused rather than falling back to the
   // default abilities, which apply only when the parameter is absent.
   let permissionsParamError = '';
-  try {
-    // UTF-8 JSON: `atob` alone would mangle non-ASCII reasons.
-    const payload = approvalRequestMode ? null : readDelegatePermissionsParam($page.url.searchParams);
-    if (payload) {
-      requestedPermissions = payload.permissions;
-      const payloadReason = normalizeReason(payload.reason);
-      if (payloadReason) {
-        requestReason = payloadReason;
+  // svelte-ignore state_referenced_locally
+  if (!deviceRecord && !approvalRequestMode) {
+    try {
+      // UTF-8 JSON: `atob` alone would mangle non-ASCII reasons.
+      const payload = readDelegatePermissionsParam($page.url.searchParams);
+      if (payload) {
+        requestedPermissions = payload.permissions;
+        const payloadReason = normalizeReason(payload.reason);
+        if (payloadReason) {
+          requestReason = payloadReason;
+        }
       }
+    } catch {
+      permissionsParamError = 'Could not decode the requested permissions. Restart the CLI command to get a new link.';
+      error = permissionsParamError;
     }
-  } catch {
-    permissionsParamError = 'Could not decode the requested permissions. Restart the CLI command to get a new link.';
-    error = permissionsParamError;
   }
 
   // TC-547: an ordinary link (no device transaction) may only return the
@@ -610,10 +667,32 @@
     ? callbackCheck.reason
     : hostCheck?.ok === false ? hostCheck.reason : '');
   const approvedCallback = $derived(callbackCheck?.ok ? callbackCheck.callback : null);
+  // What is signed: the grants and lifetime of the prepared message, read from the bytes the key will sign. A listed
+  // signer is named only when this and the loaded request both stay inside its policy; before a message is prepared,
+  // and for a message that adds or widens anything, no signer is named.
+  const signedScope = $derived(approvalRequestMode && siweMessage && selectedKey
+    ? signedScopeOfMessage(siweMessage, {
+        label: selectedKey.label ?? `Key ${selectedKey.keyIndex}`,
+        address: selectedKey.address,
+        chainId: 1,
+        provenance: selectedKey.keyType === 'EXTERNAL' ? 'external' : 'managed',
+      })
+    : null);
+  // The key-only TinyCloud One list does not name a requester here: a key with no policy would be named for any
+  // request it signs.
   const requester = $derived(approvalRequestMode
-    ? approvalRequester(approvalIssuer, withConfiguredEntries(TINYCLOUD_ONE_REQUESTER_DIDS, import.meta.env.VITE_TINYCLOUD_ONE_REQUESTER_DIDS, isEd25519DidKey))
+    ? verifiedApprovalRequester(approvalIssuer, TINYCLOUD_ONE_VERIFIED_REQUESTERS, VERIFIED_REQUESTERS, approvalRequestScope, signedScope)
     : delegateRequester(approvedCallback));
-  // A one-tap request for one named secret names TinyCloud One in its heading only when One's key signed it.
+  // When a listed signer is shown as not verified because its request or prepared message is outside its policy, the
+  // one line saying why; any other unverified link has none.
+  const requesterRefusalText = $derived(approvalRequestMode && !requester
+    ? requesterRefusalLine(approvalIssuer, TINYCLOUD_ONE_VERIFIED_REQUESTERS, VERIFIED_REQUESTERS, approvalRequestScope, signedScope)
+    : null);
+  // The names below read the live requester, not the one the review model was built with: the model is kept while
+  // the owner narrows the request, and a name frozen into it would stay after a later message stops being named.
+  const expiredRequesterName = $derived(reviewModel ? requester?.displayName?.trim() || '' : '');
+  const reviewModelShown = $derived(withLiveRequester(reviewModel, requester));
+  // A one-tap request for one named secret names its verified signer in its heading.
   const oneSecretWords = $derived(approvalRequestMode
     ? {
         headline: requester ? fill(ONE_SECRET.heading, { requester: requester.displayName }) : ONE_SECRET.headingUnnamed,
@@ -632,8 +711,19 @@
 
   // Device approvals never trust the link: the reason and every binding it
   // carries must come from (or equal) the server's pending request. Key
-  // selection waits for this check.
-  if (deviceTransactionId) requestReason = '';
+  // selection waits for this check (already done when `/device` hands in `deviceRecord`).
+  function applyVerifiedDeviceRecord(record: DeviceRequestRecord) {
+    requestReason = normalizeReason(deviceRequestReason(record));
+    expiryMaxMs = deviceRequestTtlSeconds(record) * 1000;
+    expiryParam = `${deviceRequestDefaultSeconds(record)}s`;
+    if (record.renewal?.version === 1) {
+      deviceRenewalMaxLeaseMs = Math.min(record.renewal.leaseLifetimeSeconds * 1000, MAX_LEASE_MS);
+      const suggestedSeconds = record.suggestedTtlSeconds;
+      if (typeof suggestedSeconds === 'number' && Number.isSafeInteger(suggestedSeconds) && suggestedSeconds >= 60) {
+        deviceRenewalSuggestedMs = Math.min(suggestedSeconds * 1000, expiryMaxMs, SENSITIVE_RENEWAL_WINDOW_MS);
+      }
+    }
+  }
   // True while a device link is checked against the server's own record.
   let deviceLinkPending = $state(false);
   let deviceRequestVerified = Promise.resolve();
@@ -648,16 +738,7 @@
       permissions: requestedPermissions,
       expiry: expiryParam,
     });
-    requestReason = normalizeReason(deviceRequestReason(record));
-    expiryMaxMs = deviceRequestTtlSeconds(record) * 1000;
-    expiryParam = `${deviceRequestDefaultSeconds(record)}s`;
-    if (record.renewal?.version === 1) {
-      deviceRenewalMaxLeaseMs = Math.min(record.renewal.leaseLifetimeSeconds * 1000, MAX_LEASE_MS);
-      const suggestedSeconds = record.suggestedTtlSeconds;
-      if (typeof suggestedSeconds === 'number' && Number.isSafeInteger(suggestedSeconds) && suggestedSeconds >= 60) {
-        deviceRenewalSuggestedMs = Math.min(suggestedSeconds * 1000, expiryMaxMs, SENSITIVE_RENEWAL_WINDOW_MS);
-      }
-    }
+    applyVerifiedDeviceRecord(record);
   }
   function startDeviceVerification() {
     deviceLinkPending = true;
@@ -671,7 +752,13 @@
       },
     );
   }
-  if (deviceTransactionId && !relayInvalid && !permissionsParamError) startDeviceVerification();
+  // svelte-ignore state_referenced_locally
+  if (deviceRecord) {
+    applyVerifiedDeviceRecord(deviceRecord);
+  } else if (deviceTransactionId) {
+    requestReason = '';
+    if (!relayInvalid && !permissionsParamError) startDeviceVerification();
+  }
 
   // The wallet the CLI requested: the one owner (chain and address) every
   // requested space and raw encryption network resolves to. Owners that
@@ -762,6 +849,7 @@
       host = request.nodeOrigin;
       requestedPermissions = request.permissions;
       approvalIssuer = typeof request.issuer === 'string' ? request.issuer : '';
+      approvalRequestScope = { permissions: request.permissions, grantLifetimeSeconds: request.grantLifetimeSeconds, renewal: request.renewal, context: request.context };
       requestReason = normalizeReason(request.reason);
       // A request that decrypts secrets lasts 7 days at most, whatever it signed; the server refuses more.
       const maxSeconds = approvalLifetimeCapSeconds(request.permissions, request.grantLifetimeSeconds);
@@ -925,7 +1013,6 @@
         renewalPurpose = 'standing';
         renewalDefaulted = false;
         renewalLeaseMs = null;
-        renewalConfirmed = false;
       }
       const data = await prepareDelegation(key);
       applyPreparedDelegation(data);
@@ -980,6 +1067,16 @@
     if ((approvalRequestMode || deviceTransactionId) && renewal) body.renewal = renewal;
     // The API refuses a device delegation outside the transaction's lifetime.
     if (deviceTransactionId) body.deviceTransactionId = deviceTransactionId;
+    // A plain link says how it returns the delegation. The API classifies this itself (a loopback callback or a code
+    // to copy); it is a compatibility allowance, not a check of who made the link.
+    if (!approvalRequestMode && !deviceTransactionId) {
+      if (callback) {
+        body.linkDelivery = 'callback';
+        body.linkCallback = callback;
+      } else {
+        body.linkDelivery = 'paste';
+      }
+    }
 
     const res = await fetch(`${API_URL}/api/delegate/prepare`, {
       method: 'POST',
@@ -1327,7 +1424,6 @@
       const data = await prepareDelegation(selectedKey, nextKeys, forceFinite);
       if (forceFinite) {
         renewalLeaseMs = null;
-        renewalConfirmed = false;
       }
       applyPreparedDelegation(data);
       editingPermissions = true;
@@ -1374,7 +1470,7 @@
     const refreshed = parseCapabilityReview({
       message: data.prepared.siwe,
       signer: reviewModel.signer,
-      requester: reviewModel.requester,
+      requester: withLiveRequester(reviewModel, requester)!.requester,
       reason: reviewModel.reason,
       metadataTrust: reviewModel.metadataTrust,
       editable: true,
@@ -1413,7 +1509,12 @@
       }
 
       const API_URL = import.meta.env.VITE_API_URL || '';
-      const passkeyAssertion = await answerApprovalPasskey(passkeyNeed);
+      // Intentional behavior: when passkeys are unsupported in this runtime, skip the passkey
+      // prompt and signal `passkeyUnsupported: true` so approval proceeds with the session.
+      const { passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
+        passkeysSupported: passkeysSupportedInRuntime($page.url.searchParams),
+        answer: answerApprovalPasskey,
+      });
       const body: Record<string, unknown> = {
         keyId: selectedKey!.id,
         jwk,
@@ -1427,6 +1528,7 @@
         selectedActionIds: selectedActionKeys,
         protocolVersion: 1,
         ...(passkeyAssertion ? { passkeyAssertion } : {}),
+        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
       };
       if (approvalRequestMode) body.approvalRequestId = approvalRequestId;
       if (permissionsEdited) {
@@ -1834,8 +1936,8 @@
     }
   }
 
-  // The end pages. `requesterName` is the app or command the review named.
-  const requesterName = $derived(expiredRequesterName || requester?.displayName || '');
+  // The end pages. `requesterName` is the app or command named now, by the live requester.
+  const requesterName = $derived(requester?.displayName ?? '');
   // The full code was opened in place of the short one; its countdown no longer ends the page.
   let fullCodeOpen = $state(false);
   const codeExpired = $derived(!!shortCode && !!codeCountdown?.expired && !fullCodeOpen);
@@ -1934,7 +2036,8 @@
 
   // What the page shows while it waits, and where it is in the three steps.
   type LoaderPhase = 'link' | 'session' | 'keys' | 'prepare';
-  const loaderPhases: readonly LoaderPhase[] = approvalRequestMode || deviceTransactionId
+  // svelte-ignore state_referenced_locally
+  const loaderPhases: readonly LoaderPhase[] = approvalRequestMode || (deviceTransactionId && !deviceRecord)
     ? ['link', 'session', 'keys', 'prepare']
     : ['session', 'keys', 'prepare'];
   const showLoader = $derived(
@@ -1976,6 +2079,18 @@
 {:else if declined}
   <Slip at={3} last="agent" center>
     <DonePage outcome="declined" requester={requesterName} line={requester ? '' : UNVERIFIED_REQUESTER.declinedLine} />
+  </Slip>
+{:else if deviceCodeMismatch}
+  <Slip at={2} last="terminal" center email={$session.data?.user.email ?? null} onSignOut={() => { void authClient.signOut(); }}>
+    <div class="mt-1 mb-[18px] grid h-[52px] w-[52px] place-items-center rounded-full border border-red-line bg-red-wash text-[#b42318]" aria-hidden="true">
+      <Icon name="x" class="h-[26px] w-[26px] [stroke-width:2.2]" />
+    </div>
+    <h1 use:focusHeading class="m-0 mb-2.5 text-[25px] leading-[1.17] font-bold tracking-[-0.012em] text-balance text-surface-950">{DEVICE.noHeading}</h1>
+    <p class="m-0 mb-3.5 text-pretty">{DEVICE.noLine}</p>
+    <div class="grid w-full gap-2.5">
+      <CloseTabButton />
+      <Button variant="ghost" class="w-full" onclick={() => { deviceCodeMismatch = false; }}>{DEVICE.noMisread}</Button>
+    </div>
   </Slip>
 {:else if preparedMode}
   {#if ownerRevocationMode || ownerRevocationSelected}
@@ -2116,6 +2231,17 @@
         </div>
 
       {:else if step === 'consent' && selectedKey}
+        {#snippet deviceCodeBanner()}
+          <section
+            class="flex flex-col items-center rounded-xl border border-surface-200 bg-surface-50/60 px-2.5 py-3 text-center"
+            aria-label={DEVICE.eyebrow}
+          >
+            <p class="m-0 mb-1 text-[11px] font-semibold tracking-[0.09em] text-surface-500 uppercase">{DEVICE.eyebrow}</p>
+            <p class="m-0 mb-1 text-[15px] font-semibold text-surface-950">{DEVICE.headingCode}</p>
+            <CodeTiles code={deviceCodeFormatted} compact />
+          </section>
+        {/snippet}
+
         <!--
           CLI-only facts. With a review model they render in the shared
           SigningApproval context slot, which also owns the header, reason,
@@ -2166,11 +2292,13 @@
         {#if ownFolderLine}
           <div role="note" class="p-3 border rounded-xl text-sm bg-surface-50 border-surface-200 text-surface-700">{ownFolderLine}</div>
         {/if}
-        {#if spaceSetup}
-          <div
-            role="note"
-            class={`p-3 border rounded-xl text-sm ${spaceSetup.plan === 'setup' ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-surface-50 border-surface-200 text-surface-700'}`}
-          >
+        {#if spaceSetup?.plan === 'setup'}
+          <!-- The server says the account has no space and this approval sets it up: said once, in place of the generic setup note. -->
+          <div role="note" class="p-3 border rounded-xl text-sm bg-blue-50 border-blue-200 text-blue-700">
+            {OWN_PAGE_APPROVAL.creates}
+          </div>
+        {:else if spaceSetup}
+          <div role="note" class="p-3 border rounded-xl text-sm bg-surface-50 border-surface-200 text-surface-700">
             {spaceSetupNoticeText(spaceSetup)}
           </div>
         {/if}
@@ -2189,13 +2317,16 @@
           -->
           <div bind:this={actionRow}>
             <CliSigningAdapter
-              model={reviewModel}
+              model={reviewModelShown!}
               initialSelection={reviewSelection}
+              topContext={deviceMerged ? deviceCodeBanner : undefined}
               context={cliContext}
               onEditingStateChange={(editing) => { reviewEditing = editing; }}
               showSigner={keys.length > 1}
               oneSecret={oneSecretWords}
-              unverifiedRequester={approvalRequestMode && !requester ? UNVERIFIED_REQUESTER : null}
+              unverifiedRequester={approvalRequestMode && !requester ? { name: UNVERIFIED_REQUESTER.name, line: UNVERIFIED_REQUESTER.line, reason: requesterRefusalText } : null}
+              recipientKey={approvalRequestMode && did ? did : null}
+              requesterKey={approvalRequestMode && approvalIssuer ? approvalIssuer : null}
               signInApp={requester?.displayName ?? null}
               transport={{
                 approving: delegating || updatingPermissions,
@@ -2204,7 +2335,11 @@
                 approveBlockedByFailure,
                 approveDelegate,
                 goBack,
-                ...(approvalRequestMode ? { decline: declineRequest, declining } : {}),
+                ...(approvalRequestMode
+                  ? { decline: declineRequest, declining }
+                  : deviceMerged
+                    ? { approveText: DEVICE.approveMerged, decline: handleDeviceCodeMismatch, declineText: DEVICE.no }
+                    : {}),
                 updateSelection: (next) => {
                   reviewSelection = next;
                   const nextServerKeys = mapReviewSelectionToActionKeys(next);
@@ -2244,13 +2379,17 @@
                     leaseMs: renewalLeaseMs,
                     maxLeaseMs: renewalMaxLeaseMs,
                     ...(deviceTransactionId ? { deviceSignIn: true } : {}),
-                    onChange: (ms: number | null, windowMs?: number | null, sensitiveConfirmed?: true) => { void changeRenewal(ms, windowMs, sensitiveConfirmed); },
+                    onChange: (ms: number | null, windowMs?: number | null) => { void changeRenewal(ms, windowMs); },
                   },
                 } : {}),
               }}
             />
           </div>
         {:else}
+        {#if deviceMerged}
+          <div class="mb-4">{@render deviceCodeBanner()}</div>
+        {/if}
+
         <!-- Legacy raw-SIWE fallback when the request does not parse into a review model. -->
         <header class="mb-5">
           <h1 class="text-lg font-semibold text-surface-900">Authorize CLI Access</h1>
@@ -2299,8 +2438,8 @@
 
             <!-- Actions (legacy raw-SIWE fallback) -->
             <div class="flex gap-3 mt-1" bind:this={actionRow}>
-              <Button variant="secondary" onclick={goBack} disabled={delegating} class="flex-1 rounded-xl">
-                Back
+              <Button variant="secondary" onclick={deviceMerged ? handleDeviceCodeMismatch : goBack} disabled={delegating} class="flex-1 rounded-xl">
+                {deviceMerged ? DEVICE.no : 'Back'}
               </Button>
               <Button onclick={approveDelegate} disabled={delegating || updatingPermissions || approveBlockedByFailure || selectedActionKeys.length === 0 || !selectedMatchesExpected || (hostNeedsAcknowledgment && !hostAcknowledged)} class="flex-1 rounded-xl">
                 {#if delegating}
@@ -2310,7 +2449,7 @@
                 {:else if !selectedMatchesExpected}
                   Wallet mismatch
                 {:else}
-                  Approve
+                  {deviceMerged ? DEVICE.approveMerged : 'Approve'}
                 {/if}
               </Button>
             </div>

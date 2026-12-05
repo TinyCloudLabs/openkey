@@ -4,34 +4,30 @@
   import { tinyCloudDisconnectCopy as text } from '$lib/connected-tinycloud-apps';
   import Button from '$lib/components/ui/button.svelte';
 
-  // The TinyCloud signing apps that can be disconnected, with Settings' typed confirmation and nothing
-  // else: the ways-out page offers no allow or block.
+  // The TinyCloud signing apps that can be disconnected: the ways-out page offers no allow or block.
   let { apps, onchanged }: { apps: TinyCloudManageKeyApp[]; onchanged: () => void | Promise<void> } = $props();
   let confirming = $state<TinyCloudManageKeyApp | null>(null);
-  let typed = $state('');
   let busyId = $state<string | null>(null);
   let error = $state('');
-  let input = $state<HTMLInputElement | null>(null);
+  let cancelButton = $state<HTMLButtonElement | null>(null);
   let returnFocus: HTMLElement | null = null;
 
   function request(app: TinyCloudManageKeyApp) {
     if (busyId) return;
     returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     error = '';
-    typed = '';
     confirming = app;
-    void tick().then(() => input?.focus());
+    void tick().then(() => cancelButton?.focus());
   }
 
   function dismiss() {
     confirming = null;
-    typed = '';
     void tick().then(() => returnFocus?.focus());
   }
 
   async function disconnect() {
     const app = confirming;
-    if (!app || typed !== text.confirmation || busyId) return;
+    if (!app || busyId) return;
     dismiss();
     busyId = app.clientId;
     try {
@@ -74,19 +70,11 @@
       onkeydown={(event) => { if (event.key === 'Escape') { event.preventDefault(); dismiss(); } }}>
       <h2 id="tinycloud-disconnect-title" class="text-xl font-semibold text-surface-900">{text.title(confirming.name)}</h2>
       <p id="tinycloud-disconnect-description" class="mt-3 text-sm leading-6 text-surface-600">{text.body}</p>
-      <label class="mt-5 block text-sm font-medium text-surface-800" for="tinycloud-disconnect-input">{text.typeToConfirm}</label>
-      <input
-        bind:this={input}
-        id="tinycloud-disconnect-input"
-        bind:value={typed}
-        autocomplete="off"
-        spellcheck={false}
-        class="flex h-10 w-full rounded-xl border border-surface-200 bg-white px-3 py-2 text-sm text-surface-900 focus-visible:outline-none focus-visible:border-primary-500 focus-visible:ring-2 focus-visible:ring-primary-200"
-      />
       <p class="mt-2 text-xs text-surface-500">{text.sessionNote}</p>
       <div class="mt-6 flex justify-end gap-3">
-        <Button variant="secondary" onclick={dismiss}>{text.cancel}</Button>
-        <Button onclick={disconnect} disabled={typed !== text.confirmation}>{text.action}</Button>
+        <button type="button" bind:this={cancelButton} onclick={dismiss}
+          class="rounded-lg border border-surface-300 bg-white px-4 py-2 text-sm font-medium text-surface-700 hover:border-surface-400">{text.cancel}</button>
+        <Button onclick={disconnect}>{text.action}</Button>
       </div>
     </div>
   </div>
