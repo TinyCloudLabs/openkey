@@ -204,7 +204,7 @@ describe('one named secret starts at what the app asked for', () => {
     cleanup();
   });
 
-  test('turning renewal on for it still asks first', () => {
+  test('turning renewal on turns it on directly without an extra confirmation dialog', () => {
     const leases: Array<number | null> = [];
     const renewal = { leaseMs: null, maxLeaseMs: 365 * D, onChange: (ms: number | null) => { leases.push(ms); } };
     const { target, calls, cleanup } = mounted(modelOf(kvGet('vault/secrets/DEPLOY_KEY')), { renewal });
@@ -214,8 +214,8 @@ describe('one named secret starts at what the app asked for', () => {
     box.checked = true;
     box.dispatchEvent(new win.Event('change', { bubbles: true }) as unknown as Event);
     flushSync();
-    expect(leases).toEqual([]);
-    expect(text(target.querySelector('.renewal-confirm-heading'))).toBe('Renew sensitive access?');
+    expect(leases).toEqual([90 * D]);
+    expect(target.querySelector('.renewal-confirm-heading')).toBeNull();
     cleanup();
   });
 });

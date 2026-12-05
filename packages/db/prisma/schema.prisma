@@ -833,7 +833,8 @@ model TinyCloudNativeRequest {
   grantId                 String?
   appId                   String?
   // TC-3596: which gate let the approval through: NOT_REQUIRED, FLOW_PASSKEY (the passkey sign-in made for this
-  // request) or REQUEST_PASSKEY (a passkey assertion bound to this request's revision). Null until approved.
+  // request), REQUEST_PASSKEY (a passkey assertion bound to this request's revision), or UNSUPPORTED_RUNTIME
+  // (intentional fallback when the client runtime does not support WebAuthn passkeys). Null until approved.
   approvalPasskeyMethod   String?
 
   client OauthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)

@@ -248,9 +248,9 @@ export function exactShareKeyRefusalForMessage(message: string): AppKeyRefusal |
 
 /**
  * Does this message ask for anything the extra warning screen covers: `decrypt`, `key.create`, `key.block` or
- * `key.unblock` on a whole encryption network, or on a key or prefix outside `apps/` (`elevatedKindOf`, shared with
- * the screen)? Text and `0x` hex are both read. A ReCap that cannot be read is not elevated here: the refusal checks
- * report it.
+ * `key.unblock` on a whole encryption network, or on a broad/prefix path outside `apps/` (`elevatedKindOf`, shared
+ * with the screen)? Text and `0x` hex are both read. A ReCap that cannot be read is not elevated here: the refusal
+ * checks report it.
  */
 export function messageHasElevatedPermissions(message: string): boolean {
   const hasElevated = (siwe: string): boolean =>
@@ -260,6 +260,28 @@ export function messageHasElevatedPermissions(message: string): boolean {
   if (hasElevated(message)) return true;
   const decoded = decodeHexUtf8(message);
   return decoded !== null && hasElevated(decoded);
+}
+
+/** The one ability of an owner's renewal lease (`renewal-lease.ts`), compared case-insensitively. */
+const RENEWAL_LEASE_ABILITY = 'tinycloud.delegation/renew';
+
+/** `POST /api/keys/:keyId/sign` refuses a caller-built renewal lease (TC-3821) with 403 and this code and message. */
+export const RENEWAL_LEASE_NOT_SIGNABLE_CODE = 'renewal_lease_not_signable';
+export const RENEWAL_LEASE_NOT_SIGNABLE_MESSAGE =
+  'OpenKey turns on renewal only when you choose it on an approval screen. This request asked to sign renewal directly, so nothing was signed.';
+
+/**
+ * Does this message carry `tinycloud.delegation/renew`, the ability of an owner's renewal lease (TC-3821)? OpenKey signs
+ * renewal leases itself after the owner turns on renewal on an approval screen, so a caller-built message carrying it is
+ * not signed on the raw signing route. Text and `0x` hex are both checked. A ReCap that cannot be read is handled by the
+ * refusal checks.
+ */
+export function messageCarriesRenewalLease(message: string): boolean {
+  const carries = (siwe: string): boolean =>
+    (recapResources(siwe) ?? []).some(([, abilities]) => abilities.some((ability) => ability.toLowerCase() === RENEWAL_LEASE_ABILITY));
+  if (carries(message)) return true;
+  const decoded = decodeHexUtf8(message);
+  return decoded !== null && carries(decoded);
 }
 
 /**
