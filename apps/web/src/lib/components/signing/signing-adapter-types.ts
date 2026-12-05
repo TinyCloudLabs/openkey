@@ -228,4 +228,6 @@ export interface WidgetSigningTransport {
    * Display-only: the approval shows it under the verified origin and nothing here reaches the signer or the API.
    */
   claimedPresentation?: ClaimedPresentationView | null;
+  /** The host a revoked grant was approved for, where OpenKey knows it; the approval shows it beside a revoke's short CID. */
+  revokedHolder?: string | null;
 }

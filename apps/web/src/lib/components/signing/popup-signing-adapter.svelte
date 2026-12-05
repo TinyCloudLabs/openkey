@@ -109,6 +109,7 @@
   elevated={transport.elevated ?? null}
   approveVisibility={transport.approveVisibility ?? null}
   claimed={transport.claimedPresentation ?? null}
+  revokedHolder={transport.revokedHolder ?? null}
   {onApprove}
   {onCancel}
   onRetry={transport.retryPreview}

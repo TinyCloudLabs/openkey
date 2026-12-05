@@ -1,4 +1,6 @@
 import { getAddress, isAddress } from 'viem';
+import { parseSiweFields } from './siwe-fields.js';
+import { decodeHexUtf8 } from './siwe-origin.js';
 export type OwnerRevocationRequest = {
   kind: 'owner-revocation';
   ownerDid: string;
@@ -57,4 +59,73 @@ export function buildOwnerRevocationSiwe(request: OwnerRevocationRequest, domain
 export function ownerRevocationResult(siwe: string, signature: string) {
   if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) throw new Error('Invalid owner signature');
   return { siwe, signature };
+}
+
+/** How long a signed revoke may stay valid, counted from its Issued At: the window the SDK and the Account app use. */
+export const OWNER_REVOCATION_WINDOW_MS = 10 * 60_000;
+
+/**
+ * The words of a revoke's review (`ownerRevocationSiweCid`): it names the action, not a sign-in, and says which
+ * permission by a short form of its CID, with the host the grant was approved for where OpenKey knows it.
+ */
+export const OWNER_REVOCATION_COPY = {
+  headline: 'Remove access',
+  hint: "You're signing to stop an app using a permission.",
+  permission: 'Permission:',
+} as const;
+
+/** Words for the refusal of a revoke that is not a plain, short-lived one, in one place: the popup page, the embed page and the API. */
+export const OWNER_REVOCATION_REFUSED = {
+  code: 'owner_revocation_window_refused',
+  title: "This request can't be signed",
+  popupBody:
+    "It would remove access, but it isn't a plain request: its end time is missing or more than 10 minutes away, or it asks for other permissions too. Nothing was signed. You can close this window.",
+  embedBody:
+    "It would remove access, but it isn't a plain request: its end time is missing or more than 10 minutes away, or it asks for other permissions too. Nothing was signed. You can go back to the app.",
+  popupButton: 'Close',
+  embedButton: 'Back to the app',
+  apiMessage:
+    'A request to remove access must end within 10 minutes of when it was made and carry no other permissions. This one does not, so it was not signed.',
+} as const;
+
+const UCAN_SCHEME = 'ucan:';
+
+/**
+ * The delegation CID a sign-in message revokes, as written, or null when the message does not revoke one. The node
+ * reads any SIWE whose `URI` is `ucan:<CID>` as the owner's revocation of that delegation, in any CID encoding, and
+ * ignores the statement and resources. So the scheme alone decides: every such message gets the revoke face, whatever
+ * else it carries. A message that does not parse as SIWE is never one (it is refused before it is signed).
+ */
+export function ownerRevocationSiweCid(message: string): string | null {
+  const parsed = parseSiweFields(message);
+  if (!parsed.ok || !parsed.fields.uri.startsWith(UCAN_SCHEME)) return null;
+  return parsed.fields.uri.slice(UCAN_SCHEME.length);
+}
+
+/** A CID short enough for one line: its first 8 characters (nearly constant) and its last 12, so two grants are told apart. */
+export function shortRevokedCid(cid: string): string {
+  return cid.length > 20 ? `${cid.slice(0, 8)}…${cid.slice(-12)}` : cid;
+}
+
+function windowRefused(text: string): boolean {
+  const parsed = parseSiweFields(text);
+  if (!parsed.ok || !parsed.fields.uri.startsWith(UCAN_SCHEME)) return false;
+  const { expirationTime, issuedAt, resources } = parsed.fields;
+  // The node reads the scheme alone as a revoke and ignores resources, so a ReCap or any resource here would be shown
+  // as a grant while it revokes; no client builds one.
+  if (resources !== undefined) return true;
+  if (expirationTime === undefined) return true;
+  return Date.parse(expirationTime) - Date.parse(issuedAt) > OWNER_REVOCATION_WINDOW_MS;
+}
+
+/**
+ * The refusal for a revoke (a SIWE whose `URI` is `ucan:<CID>`, as written or as the UTF-8 text a `0x` hex string
+ * covers) that carries resources (a ReCap included), has no `Expiration Time`, or has one more than ten minutes after
+ * `Issued At`: the node checks only the expiry and ignores resources, so such a message could be held and sent
+ * whenever the requester likes, or be shown as a grant while it revokes. Null for every other message.
+ */
+export function ownerRevocationWindowRefusal(message: string): { reason: 'owner_revocation_window'; message: string } | null {
+  const decoded = decodeHexUtf8(message);
+  if (!windowRefused(message) && !(decoded !== null && windowRefused(decoded))) return null;
+  return { reason: 'owner_revocation_window', message: OWNER_REVOCATION_REFUSED.apiMessage };
 }
