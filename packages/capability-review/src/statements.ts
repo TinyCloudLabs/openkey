@@ -2275,6 +2275,74 @@ function secretKeyRows(
 
 const KV_GET_ABILITIES = new Set(["tinycloud.kv/get", "kv/get"]);
 
+/** The sentence under the row for one exact key: what the permission does not reach. */
+const EXACT_KEY_DETAIL = "This permission covers only that key.";
+
+/**
+ * The key path of one plain exact key, or null. Plain means a key (no trailing `/`) on the signer's own `default`
+ * network that has no wording of its own: not under `apps/`, not a secret's key or the bare `secrets` key, not a share
+ * key. A prefix, a whole network and any other network are never one key here.
+ */
+function ownPlainExactKeyPath(grant: CapabilityGrant): string | null {
+  if (!ENCRYPTION_SERVICES.has(grant.service) || grant.ownedBySelf !== true || grant.serviceMismatch === true) return null;
+  const view = canonicalEncryptionUrn(grant);
+  if (view.kind !== "urn" || view.parsed.kind !== "key" || view.parsed.network !== "default") return null;
+  if (isAppsKeyResource(view.resource) || coversManySecrets(view.parsed)) return null;
+  const keyPath = view.parsed.keyPath;
+  const lower = keyPath.toLowerCase();
+  return lower.startsWith("secrets/") || lower.startsWith("share/") ? null : keyPath;
+}
+
+type ExactKeyState = { severity: PermissionSeverity; shown: boolean };
+
+/** The keys on which the selected grants, together, both create and decrypt, with the strongest severity of the decrypts. */
+function exactKeysToCreateAndUse(grants: readonly CapabilityGrant[]): Map<string, ExactKeyState> {
+  const seen = new Map<string, { create: boolean; decrypt: PermissionSeverity | null }>();
+  for (const grant of grants) {
+    const keyPath = ownPlainExactKeyPath(grant);
+    if (keyPath === null) continue;
+    const found = seen.get(keyPath) ?? { create: false, decrypt: null };
+    for (const action of grant.actions) {
+      const verb = namedKeyVerbOf(action.ability);
+      if (verb === "create") found.create = true;
+      if (verb === "decrypt" && (found.decrypt === null || SUMMARY_SEVERITY_RANK[grant.severity] > SUMMARY_SEVERITY_RANK[found.decrypt])) {
+        found.decrypt = grant.severity;
+      }
+    }
+    seen.set(keyPath, found);
+  }
+  const both = new Map<string, ExactKeyState>();
+  for (const [keyPath, found] of seen) {
+    if (found.create && found.decrypt !== null) {
+      both.set(keyPath, { severity: SUMMARY_SEVERITY_RANK[found.decrypt] > SUMMARY_SEVERITY_RANK.attention ? found.decrypt : "attention", shown: false });
+    }
+  }
+  return both;
+}
+
+/**
+ * Rows for a grant on a plain exact key that the request both creates and decrypts: one row for the pair, shown once
+ * where its first grant is. The grant's other abilities (block, unblock, delete) keep their own rows. Null for every
+ * other grant.
+ */
+function exactKeyRows(grant: CapabilityGrant, keys: Map<string, ExactKeyState>): StatementEntry[] | null {
+  const keyPath = ownPlainExactKeyPath(grant);
+  const key = keyPath === null ? undefined : keys.get(keyPath);
+  if (keyPath === null || key === undefined) return null;
+  const isPair = (action: CapabilityAction) => {
+    const verb = namedKeyVerbOf(action.ability);
+    return verb === "create" || verb === "decrypt";
+  };
+  const rows: StatementEntry[] = [];
+  if (!key.shown && grant.actions.some(isPair)) {
+    key.shown = true;
+    rows.push({ primaryText: `Create and use one encryption key: ${keyPath}`, detail: EXACT_KEY_DETAIL, service: grant.service, resource: resourceOf(grant), severity: key.severity });
+  }
+  const rest = grant.actions.filter((action) => !isPair(action));
+  if (rest.length > 0) rows.push(...buildStatements({ ...grant, actions: rest }));
+  return rows;
+}
+
 /** The row a read of secrets the review cannot place reads as. */
 const READ_SECRETS_ROW = "Read secrets";
 
@@ -2309,7 +2377,11 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
   // A read of one secret names it when its own key is requested, or when nothing in the request decrypts more than
   // one secret's own key: a wider decrypt (a prefix or the whole network) opens secrets the row would not name.
   const readsAlone = !grants.some((grant) => grant.actions.some((action) => action.ability.endsWith("/decrypt")) && ownSecretKeyPath(grant) === null);
-  const rows = grants.map((grant) => ({ grant, statements: secretKeyRows(grant, names, decryptKeys, readsAlone) ?? buildStatements(grant) }));
+  const exactKeys = exactKeysToCreateAndUse(grants);
+  const rows = grants.map((grant) => ({
+    grant,
+    statements: secretKeyRows(grant, names, decryptKeys, readsAlone) ?? exactKeyRows(grant, exactKeys) ?? buildStatements(grant),
+  }));
   // The plural row names its secret when every grant behind it reads that one secret in that one space.
   const reads = rows
     .filter((row) => row.statements.some((statement) => statement.primaryText === READ_SECRETS_ROW))
