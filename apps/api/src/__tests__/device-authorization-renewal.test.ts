@@ -278,9 +278,10 @@ test('requires finite consent for wallets and after the feature is disabled', as
 
 
 test.each([
-  { name: 'refuses a sensitive device grant without confirmation', expiry: '7d', confirmed: false, status: 400 },
-  { name: 'refuses a confirmed sensitive device grant with an eight-day window', expiry: '8d', confirmed: true, status: 400 },
-  { name: 'signs a confirmed sensitive device grant with a seven-day window', expiry: '7d', confirmed: true, status: 200 },
+  { name: 'signs a sensitive device grant with a seven-day window without extra confirmation', expiry: '7d', confirmed: false, status: 200 },
+  { name: 'refuses a sensitive device grant with an eight-day window', expiry: '8d', confirmed: false, status: 400 },
+  { name: 'refuses a legacy-confirmed sensitive device grant with an eight-day window', expiry: '8d', confirmed: true, status: 400 },
+  { name: 'signs a legacy-confirmed sensitive device grant with a seven-day window', expiry: '7d', confirmed: true, status: 200 },
 ])('$name', async ({ expiry, confirmed, status }) => {
   // The current device allowlist excludes sensitive grants. Inject one sensitivity verdict while exercising D7
   // against the actual prepared SIWE, with the real device scope checks, window calculation and managed signing.

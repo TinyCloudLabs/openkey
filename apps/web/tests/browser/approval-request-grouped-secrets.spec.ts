@@ -99,12 +99,12 @@ test('25 exact keys occupy one row and disclose each name', async ({ page }) => 
   await expect(secrets.locator('.grant-title')).toHaveText(names.map((name) => `Secret: ${name}`));
   await expect(secrets.locator('.grant-path')).toHaveText(names.map((name) => `secrets/${name}`));
 
-  await page.getByRole('checkbox').click();
-  const confirm = page.getByRole('alertdialog', { name: 'Renew sensitive access?' });
-  await expect(confirm).toHaveCount(1);
-  await expect(confirm).toBeVisible();
-  await confirm.getByRole('button', { name: "Don't renew" }).click();
-  await expect(confirm).toHaveCount(0);
+  const box = page.getByRole('checkbox');
+  await box.check();
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
+  await expect(box).toBeChecked();
+  await box.uncheck();
+  await expect(box).not.toBeChecked();
 });
 
 test('a mixed request keeps its other permission and can narrow one exact key', async ({ page }) => {

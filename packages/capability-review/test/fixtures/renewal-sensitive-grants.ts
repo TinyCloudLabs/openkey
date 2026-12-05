@@ -1,8 +1,7 @@
-// TC-3821: one list of grants, each with what the API's renewal rule (`leaseReachesSecrets` in
-// apps/api/src/services/renewal-lease.ts) and the web's renewal confirm (`renewalNeedsSensitiveConfirm` in
-// apps/web/src/lib/renewal-default.ts) must say about it. apps/api/src/__tests__/renewal-sensitive-parity.test.ts runs
-// both over every row on the same WASM-built message; apps/web/src/lib/signing-approval-renewal-confirm-mounted.test.ts
-// mounts the confirm for the rows the web used to miss.
+// TC-3821: one list of grants, each with what the API's encryption rule (`leaseReachesSecrets` in
+// apps/api/src/services/renewal-lease.ts) and the shared sensitive-renewal classifier (`renewalNeedsSensitiveConfirm`
+// in packages/capability-review/src/renewal-sensitive.ts) must say about it.
+// apps/api/src/__tests__/renewal-sensitive-parity.test.ts runs both over every row on the same WASM-built message.
 import { FIXTURE_META, makeRecapResource, siweWithResources } from "./index";
 
 const OWNER = `did:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}`;
