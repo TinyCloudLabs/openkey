@@ -71,6 +71,8 @@ export const requiredRuntimeMigrationChecksums = new Map<string, string>([
   ['20261124_0002_tinycloud_bootstrap_authority', '1dc898a4ffa69aa926fcbd197f00e4543cd9d5afc13c8772f3b3e71386bbb44e'],
   ['20261125_0001_account_setup_request', '4e7aa3d81c35c67126bb04a733eba0e47a9679aeeec9b6330fb824da68a41cee'],
   ['20261125_0002_bootstrap_authority_account_setup', '585f1528893926937e54c73055d96cff060b6e9e82bbb3a67c6066403e7c76a8'],
+  ['20261129_0001_account_setup_custom_placement', 'ed6e011290d985352b93275603727ae377fae551f9a81e2a4e770181ad58afd2'],
+  ['20261130_0001_native_approval_passkey_unsupported_runtime', '310f3a60cd292dbb037ac074134b44c2893868b23e36aa381cb02f3c44cc07e3'],
 ]);
 
 export type SchemaContractDatabase = {

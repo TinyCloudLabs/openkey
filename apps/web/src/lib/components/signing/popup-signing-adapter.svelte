@@ -98,6 +98,7 @@
   approveBlockedReason={transport.approveBlockedReason ?? null}
   refused={transport.refused ?? false}
   previewPending={(transport.canUseAuthorizeSign && !transport.previewReady) || (transport.passkeyPending ?? false)}
+  passkeyRequired={transport.passkeyRequired}
   {peerRecognition}
   expiryMs={transport.expiry?.chosenMs ?? null}
   onExpiryChange={transport.expiry?.onChange}

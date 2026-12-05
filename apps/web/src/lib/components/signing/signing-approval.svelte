@@ -96,7 +96,7 @@
     SECRET_GRANT_MAX_SECONDS,
     type ElevatedKind,
   } from "@openkey/capability-review";
-  import { OWN_PAGE_APPROVAL, RECIPIENT_KEY } from "@openkey/sdk/approval-copy";
+  import { OWN_PAGE_APPROVAL, RECIPIENT_KEY, REQUESTER_KEY } from "@openkey/sdk/approval-copy";
   import { shortRecipientKey } from "$lib/recipient-key";
   import type { PeerRecognitionState } from "$lib/host-peer-recognition";
   import { NETWORK_DECRYPT_CAP } from "$lib/network-decrypt-cap";
@@ -145,6 +145,7 @@
     refused?: boolean;
     /** Disable only Approve while the route prepares the current preview. */
     previewPending?: boolean;
+    passkeyRequired?: boolean;
     approveText?: string;
     cancelText?: string;
     /**
@@ -155,6 +156,8 @@
     declineText?: string;
     /** A decline is being sent: Decline, Approve and the dismiss control are off, so it cannot go twice. */
     declining?: boolean;
+    /** Optional top banner rendered above the header (e.g. device code tiles on a merged device review). */
+    topContext?: Snippet;
     /** Surface-specific context rendered in a fixed slot under the header. */
     context?: Snippet;
     /** Show which key signs; for users who chose one of several keys. */
@@ -223,6 +226,12 @@
      */
     recipientKey?: string | null;
     /**
+     * The key that signed an approval request (its `did:key`), set only by the approval request page. It is shown
+     * under the requester line in short form, with the whole key on opening it, whether or not OpenKey names the
+     * requester.
+     */
+    requesterKey?: string | null;
+    /**
      * The app a sign-in is for, set by a surface that took the name from OpenKey's own list of requesters and never
      * from the request (the CLI link page). A manifest name or origin host the request carries is read from the model.
      */
@@ -249,11 +258,13 @@
     stickyActions = false,
     refused = false,
     previewPending = false,
+    passkeyRequired = false,
     approveText = "Approve",
     cancelText = "Cancel",
     onDecline,
     declineText = "Decline",
     declining = false,
+    topContext,
     context,
     showSigner = false,
     peerRecognition = null,
@@ -274,6 +285,7 @@
     revokedHolder = null,
     unverifiedRequester = null,
     recipientKey = null,
+    requesterKey = null,
     onApprove,
     onCancel,
     onRetry,
@@ -930,8 +942,7 @@
       for (const group of rejectedGroups) for (const id of group.actionIds) next.delete(id);
       onSelectionChange(next);
     }
-    // The allowed ids go into the next preview (or the exact-byte sign); Approve then continues on its own, once that
-    // preview is ready, so the owner's one tap on Approve is still the only approval.
+    // The allowed ids go into the next preview (or the exact-byte sign). Complete the approval when it is ready.
     elevated?.onDecide([...nextAllowed]);
     warningOpen = false;
     await tick();
@@ -952,6 +963,11 @@
   $effect(() => {
     if (!awaitingApprove || warningOpen || previewPending || approving || approveButtonDisabled) return;
     awaitingApprove = false;
+    // The preview can take longer than the gesture that started it. A passkey prompt needs a fresh tap in that case.
+    if (passkeyRequired && !navigator.userActivation?.isActive) {
+      approveButton?.focus();
+      return;
+    }
     handleApproveClick();
   });
 
@@ -1003,6 +1019,9 @@
   aria-describedby="signing-approval-hint"
   tabindex="-1"
 >
+  {#if topContext}
+    <div class="top-context">{@render topContext()}</div>
+  {/if}
   <header class="header">
     {#if identity}
       <!-- The app's name, then its id; the name never appears without the id. -->
@@ -1026,6 +1045,12 @@
           <p class="requester-line" data-testid="requester-refusal">{unverifiedRequester!.reason}</p>
         {/if}
       {/if}
+    {/if}
+    {#if requesterKey}
+      <details class="requester-key" data-testid="requester-key">
+        <summary class="requester-line">{REQUESTER_KEY.label} <code class="mono key-short" data-testid="requester-key-short">{shortRecipientKey(requesterKey)}</code></summary>
+        <code class="mono key-full" data-testid="requester-key-full">{requesterKey}</code>
+      </details>
     {/if}
     {#if recipientKey}
       <details class="recipient-key">
@@ -1206,7 +1231,6 @@
         {renewal}
         {renewalPending}
         sensitive={renewalSensitive}
-        {requestedBy}
         chooser={false}
         permissionCount={effectiveStatements.length}
       />
@@ -1787,14 +1811,17 @@
     font-weight: 600;
     color: #0f172a;
   }
-  .recipient-key summary {
+  .recipient-key summary,
+  .requester-key summary {
     cursor: pointer;
   }
-  .recipient-key-short {
+  .recipient-key-short,
+  .key-short {
     font-weight: 600;
     color: #0f172a;
   }
-  .recipient-key-full {
+  .recipient-key-full,
+  .key-full {
     display: block;
     margin: 4px 0 0;
     font-size: 12px;

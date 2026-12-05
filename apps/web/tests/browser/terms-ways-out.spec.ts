@@ -152,8 +152,8 @@ test('without agreeing, Disconnect apps disconnects apps, stops renewals and rea
 
   await page.getByRole('button', { name: 'Disconnect Courier' }).click();
   const dialog = page.getByRole('dialog', { name: 'Disconnect Courier' });
-  await expect(dialog.getByRole('button', { name: 'Disconnect app' })).toBeDisabled();
-  await dialog.getByLabel('Type DISCONNECT to confirm').fill('DISCONNECT');
+  await expect(dialog.locator('input')).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Disconnect app' })).toBeEnabled();
   await shot(page, '3-disconnect-confirm');
   await dialog.getByRole('button', { name: 'Disconnect app' }).click();
   await expect(page.locator('#connected-tinycloud-apps')).toContainText('No connected apps can request TinyCloud signatures.');
