@@ -18,7 +18,7 @@ describe("Courier capability review", () => {
       expect(grant.actions.map(action => action.ability).sort()).toEqual(verbs.map(verb => `${service}/${verb}`).sort());
     }
   });
-  test("recognizes a read of the whole Courier mailbox, and nothing wider (TC-4469, draft wording)", () => {
+  test("recognizes a read of the whole Courier mailbox, and nothing wider (TC-4469)", () => {
     const root = "xyz.tinycloud.courier/";
     const model = parseCapabilityReview(courierContext(courierMessage([["tinycloud.kv", root, ["get", "list"]]])));
     expect(model.permissions).toHaveLength(1);
