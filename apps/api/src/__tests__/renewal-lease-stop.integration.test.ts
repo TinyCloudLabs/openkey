@@ -242,6 +242,92 @@ if (process.env.OPENKEY_RENEWAL_STOP_CI_CHILD !== '1') {
     expect(await stopped(withRequest)).toBe(false);
   });
 
+  test('the list says which leases the signed-in session\'s own sign-out stops', async () => {
+    const owner = await account();
+    const here = await owner.session();
+    const elsewhere = await owner.session();
+    const signInHere = await lease(owner, here.id, 'ok', 3_600_000, false, false);
+    const signInElsewhere = await lease(owner, elsewhere.id, 'ok', 3_600_000, false, false);
+    const approvedHere = await lease(owner, here.id);
+
+    const listed = await (await call(here.cookie, '/api/account/renewal-leases', 'GET')).json() as { leases: Array<{ leaseCid: string; endsOnSignOut: boolean }> };
+
+    const endsOnSignOut = Object.fromEntries(listed.leases.map((row) => [row.leaseCid, row.endsOnSignOut]));
+    expect(endsOnSignOut).toEqual({ [signInHere]: true, [signInElsewhere]: false, [approvedHere]: false });
+  });
+
+  test('the stop sweep revokes every OpenKey-signed lease, reports wallet-signed ones, retries what the node did not confirm, and runs only for `stop`', async () => {
+    const sweep = await import('../services/renewal-lease-sweep');
+    const saved = process.env.OPENKEY_RENEWAL_LEASES;
+    try {
+      for (const [value, expected] of [[undefined, false], ['enabled', false], ['disabled', false], ['STOP', false], ['stop', true]] as const) {
+        if (value === undefined) delete process.env.OPENKEY_RENEWAL_LEASES; else process.env.OPENKEY_RENEWAL_LEASES = value;
+        expect(sweep.renewalLeaseStopSweepEnabled()).toBe(expected);
+      }
+    } finally {
+      if (saved === undefined) delete process.env.OPENKEY_RENEWAL_LEASES; else process.env.OPENKEY_RENEWAL_LEASES = saved;
+    }
+
+    // Earlier tests in this file leave live leases behind; the sweep counts every account's, so start clean.
+    await prisma.renewalLease.updateMany({ data: { revokedAt: new Date() } });
+    const first = await account();
+    const second = await account();
+    const walletOwner = await account('EXTERNAL');
+    const firstLease = await lease(first, null);
+    const secondLease = await lease(second, null);
+    const secondDown = await lease(second, null, 'down');
+    const walletLease = await lease(walletOwner, null);
+    const ended = await lease(first, null, 'ok', -1_000);
+
+    // Stopped, wallet-signed and unconfirmed leases are each counted once; one that already ended is left alone.
+    expect(await sweep.stopAllRenewalLeasesOnce(prisma)).toEqual({ users: 3, stopped: 2, walletRequired: 1, notStopped: 1 });
+    expect(await stopped(firstLease)).toBe(true);
+    expect(await stopped(secondLease)).toBe(true);
+    expect(await stopped(secondDown)).toBe(false);
+    expect(await stopped(walletLease)).toBe(false);
+    expect(await stopped(ended)).toBe(false);
+
+    // The node comes back: the next pass settles the one it did not confirm; the wallet lease still waits for its wallet.
+    nodes.down.up = true;
+    try {
+      expect(await sweep.stopAllRenewalLeasesOnce(prisma)).toEqual({ users: 2, stopped: 1, walletRequired: 1, notStopped: 0 });
+    } finally {
+      nodes.down.up = false;
+    }
+    expect(await stopped(secondDown)).toBe(true);
+    // Running again changes nothing.
+    expect(await sweep.stopAllRenewalLeasesOnce(prisma)).toEqual({ users: 1, stopped: 0, walletRequired: 1, notStopped: 0 });
+    expect(await stopped(walletLease)).toBe(false);
+  });
+
+  test('the operator report counts only live leases, split by who signed them, and the stop sweep takes its OpenKey-signed count to zero', async () => {
+    const { renewalLeaseReport } = await import('../services/renewal-lease-report');
+    const { stopAllRenewalLeasesOnce } = await import('../services/renewal-lease-sweep');
+    await prisma.renewalLease.updateMany({ data: { revokedAt: new Date() } });
+    expect(await renewalLeaseReport(prisma)).toEqual({ live: 0, openkeySigned: 0, walletSigned: 0, unconfirmed: 0, accounts: 0, earliestEnd: null, latestEnd: null });
+
+    const managed = await account();
+    const other = await account();
+    const wallet = await account('EXTERNAL');
+    await lease(managed, null, 'ok', 3_600_000);
+    await lease(managed, null, 'ok', 7_200_000);
+    await lease(other, null, 'ok', 5_400_000, true); // recorded before the node confirmed it
+    await lease(wallet, null);
+    await lease(managed, null, 'ok', -1_000); // already ended
+    const stoppedAlready = await lease(other, null);
+    await prisma.renewalLease.update({ where: { leaseCid: stoppedAlready }, data: { revokedAt: new Date() } });
+
+    const before = await renewalLeaseReport(prisma);
+    expect(before).toMatchObject({ live: 4, openkeySigned: 3, walletSigned: 1, unconfirmed: 1, accounts: 3 });
+    expect(Date.parse(before.earliestEnd!)).toBeLessThan(Date.parse(before.latestEnd!));
+
+    // Counts only: nothing in the report can name a lease, an account or an address.
+    expect(JSON.stringify(before)).not.toMatch(/did:pkh|0x[0-9a-f]{40}|bafkr/i);
+
+    await stopAllRenewalLeasesOnce(prisma);
+    expect(await renewalLeaseReport(prisma)).toMatchObject({ live: 1, openkeySigned: 0, walletSigned: 1, unconfirmed: 0, accounts: 1 });
+  });
+
   test('a node that does not confirm leaves the lease on; the retry stops it', async () => {
     const owner = await account();
     const { cookie } = await owner.session();
@@ -280,6 +366,55 @@ if (process.env.OPENKEY_RENEWAL_STOP_CI_CHILD !== '1') {
     expect(signed.status).toBe(200);
     expect(await stopped(leaseCid)).toBe(true);
     expect(await stopped(otherLease)).toBe(false);
+  });
+
+  test('a group stop stops every named live lease of the account, and nothing else', async () => {
+    const owner = await account();
+    const { cookie } = await owner.session();
+    const group = [await lease(owner, null), await lease(owner, null), await lease(owner, null)];
+    const unnamed = await lease(owner, null);
+    const stranger = await account();
+    const strangerLease = await lease(stranger, null);
+
+    const response = await call(cookie, '/api/account/renewal-leases/stop', 'POST', { leaseCids: [...group, strangerLease] });
+    expect(response.status).toBe(200);
+    const report = await response.json() as { stopped: string[]; notStopped: unknown[] };
+    expect(report.stopped.sort()).toEqual([...group].sort());
+    expect(report.notStopped).toEqual([]);
+    for (const leaseCid of group) expect(await stopped(leaseCid)).toBe(true);
+    expect(await stopped(unnamed)).toBe(false);
+    expect(await stopped(strangerLease)).toBe(false);
+    const listed = await (await call(cookie, '/api/account/renewal-leases', 'GET')).json() as { leases: Array<{ leaseCid: string }> };
+    expect(listed.leases.map((row) => row.leaseCid)).toEqual([unnamed]);
+  });
+
+  test('a group stop the node only partly confirms reports each lease still on; wallet-signed ones wait for their wallet', async () => {
+    const owner = await account();
+    const { cookie } = await owner.session();
+    const confirmed = [await lease(owner, null), await lease(owner, null)];
+    const unconfirmed = await lease(owner, null, 'down');
+    const partial = await (await call(cookie, '/api/account/renewal-leases/stop', 'POST', { leaseCids: [...confirmed, unconfirmed] })).json() as { stopped: string[]; notStopped: unknown[] };
+    expect(partial.stopped.sort()).toEqual([...confirmed].sort());
+    expect(partial.notStopped).toEqual([{ leaseCid: unconfirmed, reason: 'node_unavailable' }]);
+    expect(await stopped(unconfirmed)).toBe(false);
+    const listed = await (await call(cookie, '/api/account/renewal-leases', 'GET')).json() as { leases: Array<{ leaseCid: string }> };
+    expect(listed.leases.map((row) => row.leaseCid)).toEqual([unconfirmed]);
+
+    const walletOwner = await account('EXTERNAL');
+    const walletSession = await walletOwner.session();
+    const walletLeases = [await lease(walletOwner, null), await lease(walletOwner, null)];
+    const walletReport = await (await call(walletSession.cookie, '/api/account/renewal-leases/stop', 'POST', { leaseCids: walletLeases })).json() as { stopped: string[]; notStopped: Array<{ leaseCid: string; reason: string }> };
+    expect(walletReport.stopped).toEqual([]);
+    expect(walletReport.notStopped.map((row) => row.reason)).toEqual(['wallet_required', 'wallet_required']);
+    for (const leaseCid of walletLeases) expect(await stopped(leaseCid)).toBe(false);
+  });
+
+  test('a group stop needs a list of lease CIDs', async () => {
+    const owner = await account();
+    const { cookie } = await owner.session();
+    for (const body of [{}, { leaseCids: [] }, { leaseCids: 'one' }, { leaseCids: [1] }, { leaseCids: Array.from({ length: 101 }, (_, index) => `cid-${index}`) }]) {
+      expect((await call(cookie, '/api/account/renewal-leases/stop', 'POST', body)).status).toBe(400);
+    }
   });
 
   test('no way of signing out stops an approved permission\'s lease: this session, a named one, other sessions or everywhere; each answers as before', async () => {
@@ -355,7 +490,7 @@ if (process.env.OPENKEY_RENEWAL_STOP_CI_CHILD !== '1') {
 
     // The app's embedded frame signs its own session out with its bearer token, no cookie.
     const embeddedOut = await app.fetch(new Request('https://api.openkey.test/api/auth/sign-out', {
-      method: 'POST', headers: { authorization: `Bearer ${embedded.token}`, origin: ORIGIN },
+      method: 'POST', headers: { authorization: `Bearer ${embedded.cookie.slice(embedded.cookie.indexOf('=') + 1)}`, origin: ORIGIN },
     }));
     expect([embeddedOut.status, await embeddedOut.json()]).toEqual([200, { success: true }]);
     expect(await prisma.session.count({ where: { id: embedded.id } })).toBe(0);

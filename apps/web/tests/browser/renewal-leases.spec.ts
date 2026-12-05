@@ -3,6 +3,7 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { FIXTURE_META, makeRecapResource, siweWithResources } from '../../../../packages/capability-review/test/fixtures/index';
 import { ORIGIN } from './e2e-port';
+import { TERMS_ACCEPTED } from './terms-fixtures';
 
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 const session = { session: { id: 's', userId: 'u', expiresAt: new Date(Date.now() + 3600000).toISOString() }, user: { id: 'u', email: 'owner@example.test', name: 'Owner' } };
@@ -31,6 +32,7 @@ async function setup(page: Page, leases: unknown[], stop: (route: Route, body: u
     if (path.includes('tinycloud')) return json(route, { tinyCloudManageKeyEnabled: true, mode: 'APP_MANAGED', policyEpoch: 0, apps: [], mcpApps: [], identityApps: [], activity: [] });
     return json(route, {});
   });
+  await page.route('**/api/account/terms', (route) => route.fulfill({ json: TERMS_ACCEPTED }));
 }
 
 async function shot(page: Page, name: string) {
@@ -72,7 +74,7 @@ test('a node that does not confirm leaves the permission listed, with the reason
   await setup(page, [lease('bafkr4ifirst')], (route) => json(route, { error: 'refused', code: 'node_unavailable' }, 503));
   await page.goto('/dashboard/settings');
   const card = page.locator('#renewing-permissions');
-  await card.getByRole('button').click();
+  await card.getByRole('button', { name: 'Stop renewal' }).click();
   await expect(card.getByRole('alert')).toBeVisible();
   await expect(card.getByTestId('renewal-lease')).toHaveCount(1);
   await shot(page, 'renewal-not-confirmed');
@@ -98,7 +100,7 @@ test('a wallet-signed permission is stopped with the wallet signing the exact me
       : json(route, { stopped: true });
   });
   await page.goto('/dashboard/settings');
-  await page.locator('#renewing-permissions').getByRole('button').click();
+  await page.locator('#renewing-permissions').getByRole('button', { name: 'Stop renewal' }).click();
   await expect(page.locator('#renewing-permissions').getByRole('status')).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { signed: unknown[] }).signed)).toEqual([[message, OWNER]]);
   expect(bodies).toEqual([{}, { siwe: message, signature: `0x${'ab'.repeat(65)}` }]);

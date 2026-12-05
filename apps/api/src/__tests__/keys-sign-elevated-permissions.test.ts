@@ -1,8 +1,9 @@
 // `/api/keys/:keyId/sign` (TC-2927): exact-byte signing. A message that asks to `decrypt` or `key.create` on the
 // encryption network, or on keys outside `apps/`, may be signed from any site, ours or not, once the owner decided
 // on it on the warning screen (`elevatedAcknowledged`): these exact bytes cannot be narrowed, so the choice is all or
-// nothing. An exact share key (`share/<id>`) is never signed from any site. Everything is checked before the key is
-// unsealed, for the SIWE text and for the same text as `0x` hex.
+// nothing. An exact share key (`share/<id>`) is never signed from any site, and neither is an owner's renewal lease
+// (`tinycloud.delegation/renew`, TC-3821). Everything is checked before the key is unsealed, for the SIWE text and for
+// the same text as `0x` hex.
 
 import './tc1777-test-env';
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
@@ -10,7 +11,7 @@ import { createMiddleware } from 'hono/factory';
 import { privateKeyToAccount } from 'viem/accounts';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
 import { mockModules, replaceModules } from './mock-module';
-import { exactShareKeyRefusal, exactShareKeyRefusalForMessage, messageHasElevatedPermissions } from '../services/app-key-refusal';
+import { exactShareKeyRefusal, exactShareKeyRefusalForMessage, messageHasElevatedPermissions, RENEWAL_LEASE_NOT_SIGNABLE_MESSAGE } from '../services/app-key-refusal';
 
 const privateKey = '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const address = privateKeyToAccount(privateKey).address;
@@ -113,14 +114,14 @@ async function fieldOf(res: Response, name: string): Promise<unknown> {
 const SHARE_REFUSED = { error: "This site isn't allowed to request that access.", code: 'app_key_grant_refused' };
 const NOT_DECIDED = 'elevated_not_decided';
 
-// The shapes a site may now ask for with the warning screen.
+// The broad/prefix and whole-network shapes a site may ask for with the warning screen.
 const SHAPES: Array<[string, Record<string, string[]>]> = [
   ['decrypt on the bare network', { [urn('')]: [`${E}decrypt`] }],
   ['decrypt and network.create on the bare network (the SDK default)', { [urn('')]: [`${E}decrypt`, `${E}network.create`] }],
   ['key.create on the bare network', { [urn('')]: [`${E}key.create`] }],
   ['decrypt on share/', { [urn('/share/')]: [`${E}decrypt`] }],
+  ['decrypt on secrets/', { [urn('/secrets/')]: [`${E}decrypt`] }],
   ['decrypt and key.create on a folder', { [urn('/qa/')]: [`${E}key.create`, `${E}decrypt`] }],
-  ['decrypt on an exact key outside apps/ and outside share/', { [urn('/secrets/k')]: [`${E}decrypt`] }],
 ];
 const ORIGINS = [THIRD_PARTY, 'https://share.tinycloud.xyz', 'https://tinycloud.one', 'https://gk.gbafa.com'];
 
@@ -161,8 +162,14 @@ describe('a message that asks for extra permissions', () => {
     expect(unseal).not.toHaveBeenCalled();
   });
 
-  test('a sign-in with no extra permission needs no decision: network.create alone, no encryption row, and a message that is not a sign-in', async () => {
-    for (const raw of [{}, { [urn('')]: [`${E}network.create`] }]) {
+  test('a sign-in with no extra permission needs no decision: network.create alone, exact single named keys outside share/, no encryption row, and a message that is not a sign-in', async () => {
+    for (const raw of [
+      {},
+      { [urn('')]: [`${E}network.create`] },
+      { [urn('/secrets/fireflies_api_key')]: [`${E}decrypt`] },
+      { [urn('/bot_history')]: [`${E}decrypt`] },
+      { [urn('/qa/k')]: [`${E}decrypt`] },
+    ]) {
       const res = await sign({ message: siweWith(THIRD_PARTY, raw), requestOrigin: THIRD_PARTY });
       expect(res.status, JSON.stringify(raw)).toBe(200);
     }
@@ -218,6 +225,35 @@ describe('the earlier answers are unchanged', () => {
   });
 });
 
+describe('a renewal lease built by the caller (TC-3821)', () => {
+  /** An owner renewal lease as `renewal-lease.ts` shapes it: `tinycloud.delegation/renew` on the grant's CID. */
+  function leaseFor(origin: string): string {
+    const now = new Date();
+    return prepareSession({
+      address, chainId: 1, domain: domainOf(origin), spaceId: SPACE,
+      delegateUri: 'did:key:z6MkgWpiYdQV8pAr3dtHLdQsoZR3wF5wsS7fpkzAuX6q1PZj',
+      issuedAt: now.toISOString(), expirationTime: new Date(now.getTime() + 365 * 86_400_000).toISOString(),
+      abilities: {},
+      rawAbilities: { 'urn:cid:bafyreigdmqpykrgxyaxtlafqpqhzrb7qy2rh75nldvfd4tucqmqqme5yje': ['tinycloud.delegation/renew'] },
+    } as never).siwe;
+  }
+
+  test.each([
+    [THIRD_PARTY, 'text'], [THIRD_PARTY, 'hex'], ['https://tinycloud.one', 'text'], ['https://tinycloud.one', 'hex'],
+  ] as const)('from %s (%s) is refused with or without the warning decision, and the key is not unsealed', async (origin, form) => {
+    const siwe = leaseFor(origin);
+    for (const elevatedAcknowledged of [false, true]) {
+      const res = await sign({
+        message: form === 'hex' ? hex(siwe) : siwe, format: form === 'hex' ? 'raw' : 'personal_sign', requestOrigin: origin, elevatedAcknowledged,
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: RENEWAL_LEASE_NOT_SIGNABLE_MESSAGE, code: 'renewal_lease_not_signable' });
+    }
+    expect(unseal).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+});
+
 describe('the shared checks', () => {
   test('exactShareKeyRefusal refuses a ReCap it cannot read, instead of passing it', () => {
     const unreadable = 'x wants you to sign in with your Ethereum account:\n0x0\n\nURI: https://x\nVersion: 1\nChain ID: 1\nNonce: 12345678\nIssued At: 2026-01-01T00:00:00.000Z\nResources:\n- urn:recap:!!!';
@@ -228,6 +264,9 @@ describe('the shared checks', () => {
   test('messageHasElevatedPermissions names exactly the shapes that need a decision', () => {
     expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('')]: [`${E}decrypt`] }))).toBe(true);
     expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/share/')]: [`${E}key.create`] }))).toBe(true);
+    expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/secrets/')]: [`${E}decrypt`] }))).toBe(true);
+    expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/secrets/fireflies_api_key')]: [`${E}decrypt`] }))).toBe(false);
+    expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/qa/k')]: [`${E}decrypt`] }))).toBe(false);
     expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('')]: [`${E}network.create`] }))).toBe(false);
     expect(messageHasElevatedPermissions(siweWith(THIRD_PARTY, { [urn('/apps/a.b/')]: [`${E}decrypt`] }))).toBe(false);
     expect(messageHasElevatedPermissions('hello world')).toBe(false);
