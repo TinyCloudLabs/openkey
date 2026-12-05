@@ -125,6 +125,13 @@ jobs:
           OPENKEY_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
         run: bun test apps/api/src/__tests__/email-otp-verify-race.integration.test.ts
 
+      # Parallel account setup budget spends must let exactly the limit through, which holds only while the
+      # user row is locked; PGlite serializes the calls and cannot show a missing lock.
+      - name: Account setup budget race (PGlite and Postgres)
+        env:
+          OPENKEY_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+        run: bun test apps/api/src/__tests__/account-setup-budget-race.integration.test.ts
+
       # The production migration deploy sets lock_timeout, statement_timeout and idle_in_transaction_session_timeout
       # on its migration connections through the URL. Proves on Postgres 16 that Prisma honours them (a migration
       # blocked by a held lock fails with 55P03), and drives the narrow auto-resolve of a migration that failed

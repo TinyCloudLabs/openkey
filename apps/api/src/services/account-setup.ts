@@ -7,7 +7,8 @@
 // The node is TinyCloud hosting, or a node the owner typed on the page (placement `custom`, TC-4436). OpenKey reaches
 // an owner's node only through the egress guard (own-node-egress.ts), checks before anything is signed that the node
 // still states the DID the owner approved, and publishes the record only after the setup completed on that node.
-// The record text is built here when the owner taps "Continue", stored on the request row and shown on the page. It
+// The record text is built here when the setup page prepares the request (on load, or on the owner's own-node tap),
+// stored on the request row and shown on the own-node confirm screen. It
 // is the only text the key signs: the publisher's prepared record must equal it byte for byte. Nothing the app sends
 // reaches the record: the subject comes from the key, the chain is 1, the node is OpenKey's trusted TinyCloud node or
 // the one the owner typed.
@@ -56,7 +57,7 @@ export const ACCOUNT_SETUP_APPROVING_LEASE_MS = 2 * 60 * 1000;
 export const ACCOUNT_SETUP_PUBLISHING_LEASE_MS = 2 * 60 * 1000;
 /**
  * The registry takes a record whose `updated_at` is within ten minutes of its clock. The stored text carries the time
- * the owner tapped "Set up", so it is published within nine minutes of that or not at all.
+ * the request was prepared, so it is published within nine minutes of that or not at all.
  */
 export const ACCOUNT_SETUP_RECORD_WINDOW_MS = 9 * 60 * 1000;
 export const ACCOUNT_SETUP_REGISTRY_URL = DEFAULT_TINYCLOUD_LOCATION_REGISTRY_URL;
