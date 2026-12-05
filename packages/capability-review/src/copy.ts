@@ -86,6 +86,15 @@ export const FILES_FOR_YOU_STATEMENT =
   "Read and change files shared with you";
 
 /**
+ * Consent sentence (and grant title) of the KV grant a share-by-email tool
+ * makes on the signer's own `default` space: the `shares/` folder with exactly
+ * `get`, `metadata`, `put`, `del`. Change and delete reach every share in the
+ * folder, including shares made in other apps, so the line says so.
+ */
+export const SHARES_FOLDER_STATEMENT =
+  "Create, change and delete any of your shares";
+
+/**
  * Consent sentences of the three grants a feed connect step makes on the
  * signer's own `applications` space (see feed-grant.ts), one per grant:
  * SQL read, write and schema on the registry database, SQL read, write and
@@ -296,6 +305,23 @@ export function appKeyStatementText(
 
 /** Shown while a request with app keys is being edited: the app keys are one unit. */
 export const APP_KEY_GROUP_NOTE = "App keys are approved together: keep all or none.";
+
+function renewalOnlyBlocked(reason: string, app: string): string {
+  return `${reason}, so ${app} doesn't get these.`;
+}
+
+export const RENEWAL_ONLY_COPY = {
+  heading: "Only with renewal",
+  dependsOnRenewal: (app: string) => `${app} gets these only if renewal is on.`,
+  unavailable: (app: string) => renewalOnlyBlocked("Renewal isn't available for this sign-in", app),
+  turnedOff: (app: string) => renewalOnlyBlocked("Renewal is off", app),
+  appFallback: "This app",
+  previewRequired: (app: string) => [
+    "OpenKey can't show what this sign-in allows,",
+    "so it can't be approved.",
+    `${app} needs an update before it can ask for this.`,
+  ].join(" "),
+};
 
 /** The line above the rows of a request with app keys. */
 export function appRequestingLine(name: string | null): string {

@@ -35,6 +35,8 @@
     initialSelection: Set<string>;
     /** Transport for CLI-specific completion. */
     transport: CliSigningTransport;
+    /** Optional banner rendered at the top of the approval card (e.g. device code tiles). */
+    topContext?: Snippet;
     /** CLI facts (node, return target, acknowledgements) for the shared context slot. */
     context?: Snippet;
     /** True when the user chose one of several keys. */
@@ -44,12 +46,16 @@
     /** Words for a request for one named secret; see `SigningApproval`'s `oneSecret`. */
     oneSecret?: { headline: string; hint: string; decryptNote: string } | null;
     /** A one-tap request whose signer OpenKey can't name; see `SigningApproval`'s `unverifiedRequester`. */
-    unverifiedRequester?: { name: string; line: string } | null;
+    unverifiedRequester?: { name: string; line: string; reason?: string | null } | null;
+    /** The key an approval request's access goes to; see `SigningApproval`'s `recipientKey`. */
+    recipientKey?: string | null;
+    /** The key that signed an approval request; see `SigningApproval`'s `requesterKey`. */
+    requesterKey?: string | null;
     /** The requester's name from OpenKey's own list, for the sign-in heading; see `SigningApproval`'s `signInApp`. */
     signInApp?: string | null;
   }
 
-  let { model, initialSelection, transport, context, showSigner = false, onEditingStateChange, oneSecret = null, unverifiedRequester = null, signInApp = null }: Props = $props();
+  let { model, initialSelection, transport, topContext, context, showSigner = false, onEditingStateChange, oneSecret = null, unverifiedRequester = null, recipientKey = null, requesterKey = null, signInApp = null }: Props = $props();
 
   // Internal review state. The adapter owns this because it is per-surface
   // presentational state — the route no longer touches it. We intentionally
@@ -100,6 +106,7 @@
   errorDetail={transport.errorDetail ?? null}
   approveBlockedReason={transport.approveBlockedReason ?? null}
   approveBlockedByFailure={transport.approveBlockedByFailure ?? false}
+  {topContext}
   {context}
   expiryMs={transport.expiry?.chosenMs ?? null}
   onExpiryChange={transport.expiry?.onChange}
@@ -111,11 +118,15 @@
   {showSigner}
   {oneSecret}
   {unverifiedRequester}
+  {recipientKey}
+  {requesterKey}
   {signInApp}
   {onApprove}
   {onCancel}
+  approveText={transport.approveText}
   cancelText={transport.decline ? "Back" : undefined}
   onDecline={transport.decline ? onDecline : undefined}
+  declineText={transport.declineText}
   declining={transport.declining ?? false}
   {onSelectionChange}
   {onEditingChange}

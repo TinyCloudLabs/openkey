@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  allSecretsCard,
   elevatedActionsOf,
   elevatedCard,
   elevatedDecidedAnnouncement,
@@ -26,13 +27,16 @@ describe("elevatedKindOf", () => {
     ["decrypt on the whole network", urn(""), `${E}decrypt`, "encryption-network"],
     ["key.create on the whole network", urn(""), `${E}key.create`, "encryption-network"],
     ["decrypt on the share/ prefix", urn("/share/"), `${E}decrypt`, "encryption-keys"],
+    ["decrypt on the secrets/ prefix", urn("/secrets/"), `${E}decrypt`, "encryption-keys"],
+    ["decrypt on bare default/secrets", urn("/secrets"), `${E}decrypt`, "encryption-keys"],
     ["key.create on a folder", urn("/qa/"), `${E}key.create`, "encryption-keys"],
-    ["decrypt on an exact key outside apps/", urn("/secrets/k"), `${E}decrypt`, "encryption-keys"],
+    ["decrypt on an unparseable wildcard path", urn("/qa/*"), `${E}decrypt`, "encryption-keys"],
+    ["decrypt on an uppercase secrets path", urn("/Secrets/"), `${E}decrypt`, "encryption-keys"],
     ["the short service and ability names", urn("/qa/"), "encryption/decrypt", "encryption-keys"],
     ["an upper-case verb", urn("/qa/"), `${E}Decrypt`, "encryption-keys"],
     ["key.block on the whole network", urn(""), `${E}key.block`, "encryption-network"],
     ["key.unblock on a folder", urn("/qa/"), `${E}key.unblock`, "encryption-keys"],
-    ["key.block on an exact key outside apps/", urn("/share/abc"), `${E}key.block`, "encryption-keys"],
+    ["key.block on a folder outside apps/", urn("/share/"), `${E}key.block`, "encryption-keys"],
   ])("%s", (_name, resource, ability, kind) => {
     expect(elevatedKindOf(parserForm(resource), ability)).toBe(kind as never);
     expect(elevatedKindOf(reportedForm(resource), ability)).toBe(kind as never);
@@ -46,8 +50,15 @@ describe("elevatedKindOf", () => {
     ["an app's own key", urn("/apps/xyz.tinycloud.listen/k"), `${E}key.create`],
     ["an app's own key being blocked", urn("/apps/xyz.tinycloud.listen/k"), `${E}key.block`],
     ["an app's own keys in any case", urn("/Apps/xyz.tinycloud.listen/"), `${E}decrypt`],
+    ["an exact single named secret key", urn("/secrets/fireflies_api_key"), `${E}decrypt`],
+    ["an exact single named key at network root", urn("/bot_history"), `${E}decrypt`],
+    ["an exact single named key under a folder", urn("/qa/k"), `${E}decrypt`],
+    ["key.create on an exact single named key", urn("/secrets/fireflies_api_key"), `${E}key.create`],
+    ["key.block on an exact single named key", urn("/share/abc"), `${E}key.block`],
+    ["key.unblock on an exact single named key", urn("/qa/k"), `${E}key.unblock`],
   ])("%s needs no extra warning", (_name, resource, ability) => {
     expect(elevatedKindOf(parserForm(resource), ability)).toBeNull();
+    expect(elevatedKindOf(reportedForm(resource), ability)).toBeNull();
   });
 
   test("a non-encryption service or resource is never elevated", () => {
@@ -62,6 +73,7 @@ describe("elevatedActionsOf", () => {
     const entries = [
       { ...parserForm(urn("")), actions: [`${E}decrypt`, `${E}network.create`] },
       { ...parserForm(urn("/qa/")), actions: [`${E}key.create`, `${E}decrypt`] },
+      { ...parserForm(urn("/secrets/fireflies_api_key")), actions: [`${E}decrypt`] },
       { ...parserForm(urn("/apps/a.b/")), actions: [`${E}decrypt`] },
       { service: "kv", space: "s", path: "p", actions: ["tinycloud.kv/get"] },
     ];
@@ -108,11 +120,11 @@ describe("the warning copy", () => {
     expect(elevatedWholeNote("gk.gbafa.com")).toBe("gk.gbafa.com sent this as one request, so you can approve all of it or none of it.");
   });
 
-  test("Card A: decrypt on the whole network says what it reaches and for how long", () => {
+  test("Card A: decrypt on the whole network asks to use the master key", () => {
     const card = elevatedCard("encryption-network", { decrypt: true, create: false }, "gk.gbafa.com", elevatedWhereText(null));
-    expect(card.heading).toBe("Unlock all your encrypted data");
+    expect(card.heading).toBe("Use your master key to decrypt?");
     expect(card.body).toBe(
-      "gk.gbafa.com could unlock everything encrypted to your account, including your secrets and data other apps saved, for as long as this approval lasts.",
+      "gk.gbafa.com is asking to use your master key, which can open all your encrypted data. Some apps do this because they don't have app-specific keys.",
     );
   });
 
@@ -161,15 +173,33 @@ describe("the warning copy", () => {
     for (const kind of ["encryption-network", "encryption-keys"] as const) {
       for (const abilities of [{ decrypt: true, create: false }, { decrypt: false, create: true }, { decrypt: true, create: true }]) {
         const { body } = elevatedCard(kind, abilities, "x.test", elevatedWhereText("qa"));
-        expect(body).toContain("for as long as this approval lasts");
+        if (!(kind === "encryption-network" && abilities.decrypt)) expect(body).toContain("for as long as this approval lasts");
         expect(body).not.toMatch(/\buntil\b/);
       }
     }
   });
 
+  test("whole-network decrypt: the master-key question, the site in the body, and the cue only for an unverified site", () => {
+    const body = "is asking to use your master key, which can open all your encrypted data. Some apps do this because they don't have app-specific keys.";
+    const verified = elevatedCard("encryption-network", { decrypt: true, create: false }, "gk.gbafa.com", elevatedWhereText(null));
+    expect(verified).toEqual({ heading: "Use your master key to decrypt?", body: `gk.gbafa.com ${body}` });
+    const unverified = elevatedCard("encryption-network", { decrypt: true, create: false }, null, elevatedWhereText(null));
+    expect(unverified).toEqual({ heading: "Use your master key to decrypt?", body: `This app ${body} OpenKey can't confirm the site.` });
+  });
+
+  test("whole-network decrypt with key creation adds one line, and the all-secrets card says the same words", () => {
+    const body = "is asking to use your master key, which can open all your encrypted data. Some apps do this because they don't have app-specific keys.";
+    const combo = elevatedCard("encryption-network", { decrypt: true, create: true }, "gk.gbafa.com", elevatedWhereText(null));
+    expect(combo).toEqual({ heading: "Use your master key to decrypt?", body: `gk.gbafa.com ${body} It can also create encryption keys.` });
+    const card = allSecretsCard({ kind: "whole-account", alsoWholeAccount: false }, "gk.gbafa.com");
+    expect(card).toEqual({ heading: "Use your master key to decrypt?", body: `gk.gbafa.com ${body}`, cue: null });
+    const unverified = allSecretsCard({ kind: "whole-account", alsoWholeAccount: false }, null);
+    expect(unverified).toEqual({ heading: "Use your master key to decrypt?", body: `This app ${body}`, cue: "OpenKey can't confirm the site." });
+  });
+
   test("announcements and the review row", () => {
-    expect(elevatedDecidedAnnouncement("Unlock all your encrypted data", false, 1)).toBe("Rejected: Unlock all your encrypted data. 1 left to decide.");
-    expect(elevatedDecidedAnnouncement("Unlock all your encrypted data", true, 0)).toBe("Allowed: Unlock all your encrypted data. All decided.");
-    expect(elevatedNotApprovedRow("Unlock all your encrypted data")).toBe("Not approved: Unlock all your encrypted data");
+    expect(elevatedDecidedAnnouncement("Use your master key to decrypt?", false, 1)).toBe("Rejected: Use your master key to decrypt. 1 left to decide.");
+    expect(elevatedDecidedAnnouncement("Use your master key to decrypt?", true, 0)).toBe("Allowed: Use your master key to decrypt. All decided.");
+    expect(elevatedNotApprovedRow("Use your master key to decrypt?")).toBe("Not approved: Use your master key to decrypt");
   });
 });
