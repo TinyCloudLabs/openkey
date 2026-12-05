@@ -310,3 +310,56 @@ describe('a segment pattern is a bounded literal-and-class form', () => {
     expect(pathFits(loose('[A-Z]{2}$'), 'vault/secrets/xAB')).toBe(true);
   });
 });
+
+describe('exact-path rules', () => {
+  const index: RequesterScopePolicy = {
+    maxLifetimeSeconds: 3600,
+    rules: [{ kind: 'exact-path', service: KV, spaces: ['account'], actions: [GET], paths: ['spaces/', 'applications/'] }],
+  };
+  const ask = (path: string) => checkRequesterScope(index, { permissions: [{ service: KV, space: 'account', path, actions: [GET] }], grantLifetimeSeconds: 3600 });
+
+  test('only the listed prefixes are admitted, exactly', () => {
+    expect(ask('spaces/')).toEqual({ ok: true });
+    expect(ask('applications/')).toEqual({ ok: true });
+    for (const path of ['spaces', 'spaces/a', 'spaces/a/', 'spaces//', 'Spaces/', '', '/spaces/', 'spaces/../', 'applications/?x=1', 'vault/']) {
+      expect(ask(path), path).toEqual({ ok: false, reason: 'path' });
+    }
+  });
+
+  test('a policy needs whole-prefix paths', () => {
+    expect(isRequesterScopePolicy(index)).toBe(true);
+    for (const paths of [[], ['spaces'], ['/spaces/'], ['spaces/a b/'], [''], 'spaces/', [1]]) {
+      const bad = { ...index, rules: [{ ...index.rules[0]!, paths }] } as unknown as RequesterScopePolicy;
+      expect(isRequesterScopePolicy(bad), JSON.stringify(paths)).toBe(false);
+    }
+  });
+});
+
+describe('a policy that allows renewal', () => {
+  const leased: RequesterScopePolicy = { ...policy, renewal: { maxLeaseSeconds: 7_776_000 } };
+  const ask = (renewal: unknown) => checkRequesterScope(leased, request({ renewal }));
+
+  test('a version 1 lease up to its maximum is admitted; anything else is a renewal refusal', () => {
+    expect(ask({ version: 1, leaseLifetimeSeconds: 7_776_000 })).toEqual({ ok: true });
+    expect(ask({ version: 1, leaseLifetimeSeconds: 1 })).toEqual({ ok: true });
+    for (const renewal of [
+      { version: 1, leaseLifetimeSeconds: 7_776_001 }, { version: 2, leaseLifetimeSeconds: 60 }, { leaseLifetimeSeconds: 60 },
+      { version: 1, leaseLifetimeSeconds: 0 }, { version: 1, leaseLifetimeSeconds: -1 }, { version: 1, leaseLifetimeSeconds: 1.5 },
+      { version: 1, leaseLifetimeSeconds: '60' }, { version: 1, leaseLifetimeSeconds: 60, extra: true }, {}, null, 'x', [],
+    ]) {
+      expect(ask(renewal), JSON.stringify(renewal)).toEqual({ ok: false, reason: 'renewal' });
+    }
+  });
+
+  test('renewal stays outside a policy that does not allow it, and a request without it is unaffected', () => {
+    expect(checkRequesterScope(policy, request({ renewal: { version: 1, leaseLifetimeSeconds: 60 } }))).toEqual({ ok: false, reason: 'renewal' });
+    expect(checkRequesterScope(leased, request())).toEqual({ ok: true });
+  });
+
+  test('the renewal bound itself must be a positive integer', () => {
+    expect(isRequesterScopePolicy(leased)).toBe(true);
+    for (const renewal of [{ maxLeaseSeconds: 0 }, { maxLeaseSeconds: -5 }, { maxLeaseSeconds: 1.5 }, { maxLeaseSeconds: '90' }, {}, null]) {
+      expect(isRequesterScopePolicy({ ...policy, renewal } as unknown as RequesterScopePolicy), JSON.stringify(renewal)).toBe(false);
+    }
+  });
+});

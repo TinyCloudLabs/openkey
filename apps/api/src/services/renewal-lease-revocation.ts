@@ -52,6 +52,7 @@ export type LeaseRevocationDatabase = Pick<PrismaClient, 'renewalLease' | 'ether
  */
 export type LeaseScope =
   | { kind: 'lease'; leaseCid: string }
+  | { kind: 'leases'; leaseCids: string[] }
   | { kind: 'sign-in'; sessionId: string }
   | { kind: 'native-stop'; grantId?: string }
   | { kind: 'all'; includeNativeStops?: true };
@@ -99,6 +100,7 @@ export function liveLeaseWhere(userId: string, scope: LeaseScope, now: Date): Pr
   const live = { revokedAt: null, neverAdmittedAt: null, leaseExpiresAt: { gt: now } };
   switch (scope.kind) {
     case 'lease': return { userId, ...live, leaseCid: scope.leaseCid };
+    case 'leases': return { userId, ...live, leaseCid: { in: scope.leaseCids } };
     case 'sign-in': return { userId, ...live, sessionId: scope.sessionId, approvalRequestId: null };
     case 'native-stop':
       return { userId, nativeRenewal: { is: { ...nativeStopsPendingWhere(now), ...(scope.grantId && { grantId: scope.grantId }) } } };

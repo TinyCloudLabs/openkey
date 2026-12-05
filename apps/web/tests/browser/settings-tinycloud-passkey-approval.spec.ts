@@ -93,10 +93,18 @@ async function confirm(page: Page, calls: { offers: unknown[] }, offers: number,
   await expect(dialog).toBeHidden();
 }
 
+async function openAdvanced(page: Page) {
+  await expect(page.getByText('owner@example.test')).toBeVisible();
+  const advanced = page.locator('#advanced-settings');
+  await advanced.locator('summary').click();
+  await expect(advanced).toHaveJSProperty('open', true);
+}
+
 test('taking shared control sends the passkey assertion for its offer; blocking every app never asks', async ({ page }) => {
   await virtualAuthenticator(page);
   const calls = await setup(page, { mode: 'APP_MANAGED', appEnabled: false });
   await page.goto('/dashboard/settings');
+  await openAdvanced(page);
   const card = page.locator('#tinycloud-signing');
 
   await card.getByRole('button', { name: 'Take shared control' }).click();
@@ -116,24 +124,25 @@ test('taking shared control sends the passkey assertion for its offer; blocking 
   expect(calls.patches[1]).not.toHaveProperty('passkeyAssertion');
 });
 
-test("allowing an app sends the passkey assertion for its offer; blocking it never asks", async ({ page }) => {
+test("allowing an app sends the passkey assertion directly without a typed dialog; blocking it never asks", async ({ page }) => {
   await virtualAuthenticator(page);
   const calls = await setup(page, { mode: 'USER_CONTROLLED_SHARED', appEnabled: false });
   await page.goto('/dashboard/settings');
-  const apps = page.locator('#connected-tinycloud-apps');
+  const apps = page.locator('#apps-and-access');
 
   await apps.getByRole('switch', { name: 'Allow Notes' }).click();
-  await confirm(page, calls, 1, 'Allow app');
-  expect(calls.offers[0]).toEqual({ enabled: true, expectedEpoch: 3 });
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect.poll(() => calls.patches.length).toBe(1);
+  expect(calls.offers[0]).toEqual({ enabled: true, expectedEpoch: 3 });
   expect(calls.patches[0]).toMatchObject({
     enabled: true, expectedEpoch: 3,
     passkeyAssertion: { challengeToken: 'token-1', response: { id: credentialId.toString('base64url') } },
   });
 
   await apps.getByRole('switch', { name: 'Block Notes' }).click();
-  await confirm(page, calls, 2, 'Block app');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect.poll(() => calls.patches.length).toBe(2);
+  expect(calls.offers).toHaveLength(1);
   expect(calls.patches[1]).toMatchObject({ enabled: false, expectedEpoch: 4 });
   expect(calls.patches[1]).not.toHaveProperty('passkeyAssertion');
 });
@@ -142,6 +151,7 @@ test('a passkey refusal shows the Settings line and the next confirm answers a f
   await virtualAuthenticator(page);
   const calls = await setup(page, { mode: 'APP_MANAGED', appEnabled: false }, true);
   await page.goto('/dashboard/settings');
+  await openAdvanced(page);
   const card = page.locator('#tinycloud-signing');
 
   await card.getByRole('button', { name: 'Take shared control' }).click();

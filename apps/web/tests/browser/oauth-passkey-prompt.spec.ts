@@ -27,12 +27,14 @@ const OAUTH_PARAMS = new URLSearchParams({
   sig: 'signed',
 }).toString();
 
-const session = {
-  session: { id: 's', userId: 'u', expiresAt: new Date(Date.now() + 3600000).toISOString() },
-  user: { id: 'u', email: 'sam@example.test', name: 'Sam' },
-};
+const makeSession = (userId: string, email: string) => ({
+  session: { id: `s-${userId}`, userId, expiresAt: new Date(Date.now() + 3600000).toISOString() },
+  user: { id: userId, email, name: 'Sam' },
+});
 
-async function mockOAuthSignIn(page: Page, passkeys: unknown[]) {
+const session = makeSession('u', 'sam@example.test');
+
+async function mockOAuthSignIn(page: Page, passkeys: unknown[], activeSession: () => ReturnType<typeof makeSession> = () => session) {
   const calls: string[] = [];
   // The server's redirect URL for this sign-in, echoed verbatim from the
   // oauth_query it received. Read after the sign-in response.
@@ -41,7 +43,7 @@ async function mockOAuthSignIn(page: Page, passkeys: unknown[]) {
     const url = new URL(route.request().url());
     const path = url.pathname;
     calls.push(path);
-    if (path === '/api/auth/get-session') return json(route, session);
+    if (path === '/api/auth/get-session') return json(route, activeSession());
     if (path === '/api/auth/providers') return json(route, { providers: [] });
     if (path === '/api/auth/email-otp/send-verification-otp') return json(route, { success: true });
     if (path === '/api/auth/sign-in/email-otp') {
@@ -57,13 +59,13 @@ async function mockOAuthSignIn(page: Page, passkeys: unknown[]) {
   return { calls, serverRedirectUrl: () => serverRedirectUrl };
 }
 
-async function signInWithEmailCode(page: Page) {
+async function signInWithEmailCode(page: Page, email = 'sam@example.test') {
   // Wait for hydration to settle: bind:value rewrites the input from state
   // when hydration lands, so a fill that races it is silently cleared and the
   // required-field submit no-ops.
   await page.waitForLoadState('networkidle');
-  await page.getByLabel('Email address').fill('sam@example.test');
-  await expect(page.locator('#email')).toHaveValue('sam@example.test');
+  await page.getByLabel('Email address').fill(email);
+  await expect(page.locator('#email')).toHaveValue(email);
   await page.getByRole('button', { name: 'Continue with email' }).click();
   await page.locator('#otp').fill('123456');
   await page.getByRole('button', { name: 'Verify and continue' }).click();
@@ -105,4 +107,33 @@ test('consent page renders without the account nav', async ({ page }) => {
   await expect(page.getByRole('link', { name: 'Dashboard' })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'API keys' })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Admin console' })).toHaveCount(0);
+});
+
+test('skipping the passkey offer remembers the choice per account on subsequent sign-ins', async ({ page }) => {
+  let current = makeSession('user-a', 'alex@example.test');
+  const { calls, serverRedirectUrl } = await mockOAuthSignIn(page, [], () => current);
+
+  // First sign-in for user-a offers passkey creation and records dismissal on Skip.
+  await page.goto(`/auth/login?${OAUTH_PARAMS}`);
+  await signInWithEmailCode(page, 'alex@example.test');
+  await expect(page.getByRole('heading', { name: 'Secure your account' })).toBeVisible();
+  await page.getByRole('button', { name: 'Skip for now' }).click();
+  await expect(page).toHaveURL(serverRedirectUrl());
+
+  const listCallsAfterFirst = calls.filter((path) => path === '/api/auth/passkey/list-user-passkeys').length;
+  expect(listCallsAfterFirst).toBe(1);
+
+  // Subsequent sign-in for user-a on the same device skips the interstitial straight to consent.
+  await page.goto(`/auth/login?${OAUTH_PARAMS}`);
+  await signInWithEmailCode(page, 'alex@example.test');
+  await expect(page).toHaveURL(serverRedirectUrl());
+  await expect(page.getByRole('heading', { name: 'Secure your account' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Allow', exact: true })).toBeVisible();
+  expect(calls.filter((path) => path === '/api/auth/passkey/list-user-passkeys').length).toBe(listCallsAfterFirst);
+
+  // A different account on the same device still sees the passkey offer.
+  current = makeSession('user-b', 'blair@example.test');
+  await page.goto(`/auth/login?${OAUTH_PARAMS}`);
+  await signInWithEmailCode(page, 'blair@example.test');
+  await expect(page.getByRole('heading', { name: 'Secure your account' })).toBeVisible();
 });

@@ -177,7 +177,7 @@ test.describe('a link', () => {
 test.describe('a device request', () => {
   const DEVICE_REASON = 'Sync my notes';
 
-  test('the code page and the review page label the reason the same way', async ({ page }) => {
+  test('the merged signed-in device review shows the code tiles and labels the reason once', async ({ page }) => {
     await mockApi(page, null);
     await page.route('**/api/device-authorizations/lookup?*', (route) => route.fulfill({ json: {
       id: 'device-fixture', userCode: 'ABCDEFGH', sessionDid: AUDIENCE,
@@ -190,13 +190,8 @@ test.describe('a device request', () => {
       delegationExpiresAt: new Date(Date.now() + (30 * 86_400 + 600) * 1000).toISOString(),
     } }));
     await page.goto('/device?user_code=ABCD-EFGH');
-    await expect(page.getByText(DEVICE_REASON)).toBeVisible();
-    await expect(page.getByText(REQUESTER_TEXT)).toHaveCount(1);
-    await expect(page.getByText(OLD_REASON_NOTE)).toHaveCount(0);
-    await shot(page, 'device-code');
-
-    await page.getByRole('link', { name: 'Yes, it matches. Review the request' }).click();
-    await expect(approveButton(page)).toBeEnabled();
+    await expect(page.getByRole('img', { name: 'Code A B C D, E F G H' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Code matches — Approve', exact: true })).toBeEnabled();
     await expectReasonLabel(page, DEVICE_REASON);
     await expect(page.getByText(NO_SPACE_NOTE)).toHaveCount(0);
     await expect(page.getByText(CREATES)).toHaveCount(0);

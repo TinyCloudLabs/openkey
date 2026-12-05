@@ -152,14 +152,16 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await expect(extraSetup.getByRole('link', { name: 'TinyCloud One', exact: true })).toHaveAttribute('href', 'https://tinycloud.one/?finish-setup=registry');
       await shot(popup, `default-${name}`);
 
-      await popup.getByTestId('account-setup-set-up').click();
-      await expect(popup.getByRole('heading', { name: 'Confirm setup' })).toBeVisible();
+      await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
+      await expect(popup.getByTestId('account-setup-set-up')).toBeEnabled();
       expect(calls.prepare[0]).toEqual({ keyId: 'selected-key', placement: 'tinycloud', requestOrigin: ORIGIN });
-      await popup.getByText('Advanced details').click();
+      // "Advanced options" was opened at the top of this test and stays open: the record details show above the own-node choice.
+      await expect(advanced).toHaveAttribute('aria-expanded', 'true');
+      await expect(popup.getByTestId('account-setup-details')).toBeVisible();
       await expect(popup.getByTestId('account-setup-details')).toContainText('node.tinycloud.xyz');
-      await shot(popup, `confirm-passkey-${name}`);
+      await shot(popup, `one-screen-advanced-${name}`);
 
-      await popup.getByTestId('account-setup-confirm').click();
+      await popup.getByTestId('account-setup-set-up').click();
       await expect(popup.getByRole('heading', { name: 'Your TinyCloud account is set up', exact: true })).toBeVisible();
       await expect(popup.getByText('Return to the app to continue.')).toBeVisible();
       expect(calls.approve[0]).toMatchObject({ passkeyAssertion: { challengeToken: 'token-1', response: { id: credentialId.toString('base64url') } } });
@@ -185,7 +187,6 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       });
       const { popup } = await openSetup(page, viewport);
       await popup.getByTestId('account-setup-set-up').click();
-      await popup.getByTestId('account-setup-confirm').click();
       await expect(popup.getByRole('heading', { name: 'Setting up your account' })).toBeVisible();
       await expect(popup.getByText('Create your spaces')).toBeVisible();
       await shot(popup, `working-${name}`);
@@ -197,25 +198,9 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await expect(popup.getByRole('heading', { name: 'Your TinyCloud account is set up', exact: true })).toBeVisible();
     });
 
-    test('an account that is set up answers present only after Continue', async ({ page }) => {
-      await mockApi(page, { prepare: () => ({ body: { state: 'present' } }) });
-      const { popup, received } = await openSetup(page, viewport);
-      await popup.getByTestId('account-setup-set-up').click();
-      await expect(popup.getByRole('heading', { name: 'Your TinyCloud account is set up', exact: true })).toBeVisible();
-      await shot(popup, `present-${name}`);
-      expect(await received()).toEqual([]);
-      const closed = popup.waitForEvent('close');
-      await popup.getByTestId('account-setup-continue').click();
-      await closed;
-      expect(await received()).toEqual([
-        { type: 'openkey:account-setup:response', requestId: 'r1', protocolVersion: 1, success: true, outcome: 'present' },
-      ]);
-    });
-
     test('the email code path sends a code only on a tap', async ({ page }) => {
       const calls = await mockApi(page, { stepUp: 'email' });
       const { popup } = await openSetup(page, viewport);
-      await popup.getByTestId('account-setup-set-up').click();
       await expect(popup.getByText("We'll email a code to n•••@mail.com to confirm setup.")).toBeVisible();
       expect(calls.emailCodes).toBe(0);
       await popup.getByTestId('account-setup-send-code').click();
@@ -223,7 +208,7 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       expect(calls.emailCodes).toBe(1);
       await popup.getByLabel('Code').fill('123456');
       await shot(popup, `confirm-email-${name}`);
-      await popup.getByRole('button', { name: 'Confirm', exact: true }).click();
+      await popup.getByRole('button', { name: 'Set up your account', exact: true }).click();
       await expect(popup.getByRole('heading', { name: 'Your TinyCloud account is set up', exact: true })).toBeVisible();
       expect(calls.approve[0]).toEqual({ emailCode: '123456' });
     });
@@ -246,7 +231,6 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
         error: 'Add a passkey in OpenKey settings to set up your TinyCloud account.', code: 'ACCOUNT_SETUP_UNAVAILABLE', reason: 'no_step_up',
       } }) });
       const { popup } = await openSetup(page, viewport);
-      await popup.getByTestId('account-setup-set-up').click();
       await expect(popup.getByText('Add a passkey in OpenKey settings to set up your TinyCloud account.')).toBeVisible();
       await expect(popup.getByRole('link', { name: 'Open OpenKey settings' })).toBeVisible();
       await shot(popup, `unavailable-passkey-${name}`);
@@ -254,24 +238,22 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
   });
 }
 
-test('opened on its own, the page names the account and creates nothing before the owner taps Set up', async ({ page }) => {
+test('opened on its own, the page prepares by itself and shows the one screen', async ({ page }) => {
   const calls = await mockApi(page, {});
   await page.goto('/widget/account-setup');
   await expect(page.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
   await expect(page.getByTestId('account-setup-account')).toHaveText(`Account: ${address}`);
   await expect(page.getByTestId('account-setup-requester')).toHaveCount(0);
-  await expect(page.getByTestId('account-setup-card')).toHaveAttribute('data-phase', 'ready');
-  expect(calls.prepare).toEqual([]);
-  await shot(page, 'standalone-desktop');
-  await page.getByTestId('account-setup-set-up').click();
-  await expect(page.getByRole('heading', { name: 'Confirm setup' })).toBeVisible();
+  await expect(page.getByTestId('account-setup-card')).toHaveAttribute('data-phase', 'confirm');
   expect(calls.prepare).toEqual([{ keyId: 'selected-key', placement: 'tinycloud' }]);
+  await shot(page, 'standalone-desktop');
+  await expect(page.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
   expect(calls.approve).toEqual([]);
 });
 
 test('the embedded hand-off opens the setup window and relays its answer', async ({ page }) => {
   await page.setViewportSize(VIEWPORTS.mobile);
-  await mockApi(page, { prepare: () => ({ body: { state: 'present' } }) });
+  await mockApi(page, {});
   await page.goto('/__parity_harness');
   await page.evaluate(() => {
     const host = window as unknown as HostWindow;
@@ -299,24 +281,23 @@ test('the embedded hand-off opens the setup window and relays its answer', async
   const opened = page.waitForEvent('popup');
   await frame.getByTestId('account-setup-finish').click();
   const popup = await opened;
+  await virtualAuthenticator(popup);
   expect(popup.url()).toContain('/widget/account-setup?via=embed');
   await expect(popup.getByTestId('account-setup-requester')).toContainText(`Requested by ${HOST}`);
   await expect(popup.getByTestId('account-setup-requester')).toContainText('the site that asked OpenKey to open this window');
-  await popup.getByTestId('account-setup-set-up').click();
   const closed = popup.waitForEvent('close');
-  await popup.getByTestId('account-setup-continue').click();
+  await popup.getByTestId('account-setup-set-up').click();
   await closed;
   await expect.poll(() => page.evaluate(() => (window as unknown as HostWindow).received)).toEqual([
-    { type: 'openkey:account-setup:response', requestId: 'r-embed', protocolVersion: 1, success: true, outcome: 'present' },
+    { type: 'openkey:account-setup:response', requestId: 'r-embed', protocolVersion: 1, success: true, outcome: 'published' },
   ]);
 });
 
-test("the sign widget's Finish setup card sets the account up, prepares the request a second time and tells the app the account is set up", async ({ page }) => {
+test('the sign widget completes account setup inline without opening a second popup, prepares the request a second time and tells the app the account is set up', async ({ page }) => {
   const siwe = siweWithResources([makeRecapResource({
     [`tinycloud:pkh:eip155:1:${address}:default/space`]: { 'tinycloud.space/host': [{}] },
   })], { domain: HOST, uri: `http://${HOST}` });
   const calls = await mockApi(page, {
-    prepare: () => ({ body: { state: 'present' } }),
     signPrepare: (n) => ({ status: 403, body: {
       error: 'Only TinyCloud can create your TinyCloud spaces.', code: 'host_signing_first_party_only', ...(n === 1 ? { accountSetup: 'required' } : {}),
     } }),
@@ -334,6 +315,9 @@ test("the sign widget's Finish setup card sets the account up, prepares the requ
     (window as unknown as HostWindow).setupWindow = window.open(`/widget/sign?origin=${encodeURIComponent(location.origin)}`)!;
   });
   const signWindow = await opened;
+  await virtualAuthenticator(signWindow);
+  let nestedPopups = 0;
+  signWindow.on('popup', () => { nestedPopups += 1; });
   await signWindow.setViewportSize(VIEWPORTS.mobile);
   await expect.poll(() => page.evaluate(() => (window as unknown as HostWindow).received.some((m) => m.type === 'openkey:ready'))).toBe(true);
   await page.evaluate((message) => {
@@ -343,23 +327,80 @@ test("the sign widget's Finish setup card sets the account up, prepares the requ
     }, location.origin);
   }, siwe);
   await expect(signWindow.getByTestId('account-setup-card')).toBeVisible();
-  await expect(signWindow.getByText('Finish setting up your TinyCloud account')).toBeVisible();
+  await expect(signWindow.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
+  await expect(signWindow.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
+  await expect(signWindow.getByTestId('account-setup-set-up')).toBeEnabled();
+  await expect.poll(() => calls.prepare[0]).toEqual({ keyId: 'selected-key', placement: 'tinycloud', requestOrigin: ORIGIN });
   await shot(signWindow, 'sign-card-mobile');
   await signWindow.setViewportSize(VIEWPORTS.desktop);
   await shot(signWindow, 'sign-card-desktop');
 
-  const setupOpened = signWindow.waitForEvent('popup');
-  await signWindow.getByTestId('account-setup-finish').click();
-  const setup = await setupOpened;
-  await expect(setup.getByTestId('account-setup-requester')).toContainText(`Requested by ${HOST}`);
-  await setup.getByTestId('account-setup-set-up').click();
-  expect(calls.prepare[0]).toEqual({ keyId: 'selected-key', placement: 'tinycloud', requestOrigin: ORIGIN });
-  const closed = setup.waitForEvent('close');
-  await setup.getByTestId('account-setup-continue').click();
+  await signWindow.getByTestId('account-setup-set-up').click();
+
+  await expect.poll(() => calls.approve.length).toBe(1);
+  expect(calls.approve[0]).toMatchObject({ passkeyAssertion: { challengeToken: 'token-1', response: { id: credentialId.toString('base64url') } } });
+  expect(nestedPopups).toBe(0);
+  await expect.poll(() => calls.signPrepare).toBe(2);
+  await expect(signWindow.getByText('Your TinyCloud account is set up. Return to the app to continue.').first()).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (window as unknown as HostWindow).received.filter((m) => m.type === 'openkey:sign:response')))
+    .toMatchObject([{ success: false, error: { code: 'UNKNOWN', message: 'ACCOUNT_SETUP_COMPLETED' } }]);
+});
+
+test('the embedded sign widget falls back to the top-level account setup window when iframe WebAuthn requires a top-level context', async ({ page }) => {
+  const siwe = siweWithResources([makeRecapResource({
+    [`tinycloud:pkh:eip155:1:${address}:default/space`]: { 'tinycloud.space/host': [{}] },
+  })], { domain: HOST, uri: `http://${HOST}` });
+  await page.context().addInitScript(() => {
+    sessionStorage.setItem('openkey_session_token', 'test-session');
+    if (window.top !== window) {
+      navigator.credentials.get = async () => {
+        throw new DOMException('WebAuthn requires a top-level context in this frame.', 'SecurityError');
+      };
+    }
+  });
+  const calls = await mockApi(page, {
+    signPrepare: (n) => ({ status: 403, body: {
+      error: 'Only TinyCloud can create your TinyCloud spaces.', code: 'host_signing_first_party_only', ...(n === 1 ? { accountSetup: 'required' } : {}),
+    } }),
+  });
+  await page.goto('/__parity_harness');
+  await page.evaluate(() => {
+    const host = window as unknown as HostWindow;
+    host.received = [];
+    const iframe = document.createElement('iframe');
+    iframe.id = 'sign-embed';
+    iframe.src = `/widget/embed/sign?origin=${encodeURIComponent(location.origin)}&requestId=r1&protocolVersion=2&keyId=selected-key`;
+    iframe.style.width = '440px';
+    iframe.style.height = '640px';
+    document.body.append(iframe);
+    host.setupWindow = iframe.contentWindow!;
+    window.addEventListener('message', (event) => {
+      if (event.origin === location.origin && event.source === host.setupWindow) host.received.push(event.data);
+    });
+  });
+  await expect.poll(() => page.evaluate(() => (window as unknown as HostWindow).received.some((m) => m.type === 'openkey:ready'))).toBe(true);
+  await page.evaluate((message) => {
+    (window as unknown as HostWindow).setupWindow.postMessage({
+      type: 'openkey:sign:request', requestId: 'r1', protocolVersion: 2,
+      authorizationProtocolVersion: 1, keyId: 'selected-key', jwk: { kty: 'EC' }, message,
+    }, location.origin);
+  }, siwe);
+
+  const frame = page.frameLocator('#sign-embed');
+  await expect(frame.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
+  await expect(frame.getByTestId('account-setup-set-up')).toBeEnabled();
+
+  const opened = page.waitForEvent('popup');
+  await frame.getByTestId('account-setup-set-up').click();
+  const popup = await opened;
+  await virtualAuthenticator(popup);
+  expect(popup.url()).toContain('/widget/account-setup?via=embed');
+  await expect(popup.getByTestId('account-setup-set-up')).toBeEnabled();
+  const closed = popup.waitForEvent('close');
+  await popup.getByTestId('account-setup-set-up').click();
   await closed;
 
   await expect.poll(() => calls.signPrepare).toBe(2);
-  await expect(signWindow.getByText('Your TinyCloud account is set up. Return to the app to continue.').first()).toBeVisible();
   await expect.poll(() => page.evaluate(() => (window as unknown as HostWindow).received.filter((m) => m.type === 'openkey:sign:response')))
     .toMatchObject([{ success: false, error: { code: 'UNKNOWN', message: 'ACCOUNT_SETUP_COMPLETED' } }]);
 });
