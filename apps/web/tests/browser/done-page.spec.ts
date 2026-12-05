@@ -103,7 +103,10 @@ test('a device link: the receipt says the approval went to the terminal that sho
     relayJwk: encodeBase64UrlJson(relayPublicJwk), expiry: '2592000s', permissions: encodeBase64UrlJson({ permissions }),
   });
   await page.goto(`/delegate?${params}`);
-  await approve(page);
+  await expect(page.getByRole('img', { name: 'Code A B C D, E F G H' })).toBeVisible();
+  const deviceApprove = page.getByRole('button', { name: 'Code matches — Approve', exact: true });
+  await expect(deviceApprove).toBeEnabled();
+  await deviceApprove.click();
   await expect(page.getByRole('heading', { name: 'Approved. Go back to your agent.' })).toBeVisible();
   await expect(receipt(page, 'Sent to')).toHaveText('The terminal that showed the code');
   await expectNothingToCopy(page);
