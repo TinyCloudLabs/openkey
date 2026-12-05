@@ -79,11 +79,10 @@ for (const rest of [
   });
 }
 
-test("one secret's own key opens no all-secrets card", async ({ page }) => {
+test("one secret's own key does not open the extra warning screen", async ({ page }) => {
   const frame = await open(page, '/secrets/openai_api_key');
   await expect(frame.getByRole('dialog')).toContainText('Read the secret OPENAI_API_KEY');
   await frame.locator('button.approve').click();
-  await expect(frame.locator('#elevated-title')).toContainText('is asking for more access');
-  await expect(frame.locator('.elevated .card h2').first()).toBeVisible();
-  await expect(frame.locator('.elevated')).not.toContainText('all your secrets');
+  await expect(frame.locator('#elevated-title')).toHaveCount(0);
+  await expect(frame.locator('.elevated')).toHaveCount(0);
 });

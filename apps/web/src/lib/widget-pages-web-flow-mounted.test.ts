@@ -14,9 +14,11 @@ import { termsAcceptedStubs } from './terms-accepted-stubs';
 
 const win = new Window({ url: 'https://openkey.test/' });
 (win as unknown as { postMessage: () => void }).postMessage = () => {};
+Object.defineProperty(win.navigator, 'credentials', { value: { get: async () => null }, configurable: true });
 Object.assign(globalThis, {
   window: win,
   document: win.document,
+  PublicKeyCredential: class {},
   HTMLElement: win.HTMLElement,
   HTMLInputElement: win.HTMLInputElement,
   HTMLFormElement: win.HTMLFormElement,

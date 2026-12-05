@@ -14,6 +14,8 @@ export interface RenewalLease {
   reason: string | null;
   /** The approved grant's SIWE message, as signed: its permissions are shown as the approval screen showed them. */
   grantSiwe: string;
+  /** A sign-in lease recorded under the session being signed out: signing out stops it. */
+  endsOnSignOut: boolean;
 }
 
 export const renewalLeaseCopy = {
@@ -33,16 +35,25 @@ export const renewalLeaseCopy = {
       : `Renewal stopped. This permission ends on ${end.toLocaleDateString(undefined, { dateStyle: 'medium' })}.`;
   },
   walletPrompt: 'Sign with your wallet to stop renewal.',
+  walletPromptProgress: (current: number, total: number) => `Sign with your wallet to stop renewal (${current} of ${total}).`,
+  /** Stopping every permission Settings shows together for one app. */
+  confirmStopAll: (count: number, name: string) => `Stop ${count} renewing permissions for ${name}?`,
+  confirmStopAllBody: "Each one stops renewing and ends on the date it had when you approved it, or right away if that date has passed. This can't be undone.",
+  confirmStopAllAction: (count: number) => `Stop ${count}`,
+  stoppedAll: (count: number) => `Renewal stopped for all ${count} permissions.`,
+  stillRenewing: (left: number, total: number) => `${left} of ${total} permissions are still renewing. Try again.`,
   walletUnavailable: "Your wallet isn't available here. Open this page where your wallet is installed.",
   walletDeclined: "You didn't sign, so renewal is still on.",
   failed: "Couldn't stop renewal, so it's still on. Try again.",
   loadFailed: "Couldn't load your renewing permissions. Reload to try again.",
-  /** By a sign-out button, shown only while the account has renewing permissions. */
-  signOutKeepsRenewing: 'Signing out doesn’t stop apps renewing the access you approved.',
+  /** By a sign-out button on the dashboard, shown only while apps other than this sign-in keep renewing. */
+  signOutKeepsRenewing: 'Apps you allowed to stay signed in keep renewing after you sign out.',
   /** The dashboard's link to Renewing permissions in Settings. */
   stopRenewalsLink: 'Stop renewals',
-  /** Inside apps, where Settings is a step away. */
-  stopRenewalsInSettings: 'You can stop renewals in OpenKey Settings.',
+  /** Inside apps, where OpenKey settings is a step away: what signing out ends, then what it leaves on. */
+  signOutEndsThisApp: 'Signing out ends this app’s sign-in and its renewal.',
+  signOutKeepsOthersRenewing: 'Other apps you allowed to stay signed in keep renewing.',
+  stopRenewalsInSettings: 'To stop them, choose Stop renewal under Renewing permissions in OpenKey settings.',
 } as const;
 
 /**
@@ -66,4 +77,21 @@ export function leaseStatements(grantSiwe: string): string[] {
 
 export function nodeHost(origin: string): string {
   try { return new URL(origin).host; } catch { return origin; }
+}
+
+type Eip1193Provider = { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> };
+
+/** The owner wallet signs the exact revocation message the API prepared for this lease. */
+export async function signLeaseRevocationWithWallet(message: string): Promise<string> {
+  const provider = (window as Window & { ethereum?: Eip1193Provider }).ethereum;
+  if (!provider) throw new Error(renewalLeaseCopy.walletUnavailable);
+  const owner = /^0x[0-9a-fA-F]{40}$/m.exec(message)?.[0]?.toLowerCase();
+  const accounts = await provider.request({ method: 'eth_requestAccounts' }) as string[];
+  const account = accounts.find((candidate) => candidate.toLowerCase() === owner);
+  if (!account) throw new Error(renewalLeaseCopy.walletUnavailable);
+  try {
+    return await provider.request({ method: 'personal_sign', params: [message, account] }) as string;
+  } catch {
+    throw new Error(renewalLeaseCopy.walletDeclined);
+  }
 }
