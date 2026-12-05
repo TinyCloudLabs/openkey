@@ -4,11 +4,12 @@ import { webSignFlowHeaders } from './web-sign-flow';
 import { isDefiniteRefusal, ServerRefusalError } from './server-reply';
 import { isTermsRequired } from './terms';
 import { termsRefused } from './terms-gate';
+import { dropSetupBearer, heldSetupBearer } from './setup-bearer';
 import type { RenewalLease } from './renewal-leases';
 import type {
   ApprovalPasskeyAssertion, ApprovalPasskeyNeed, ApprovalPasskeyOffer, PasskeyApprovalMode, PasskeyApprovalSetting,
 } from './approval-passkey';
-import type { AccountSetupPrepared, AccountSetupState, AccountSetupStepUp } from './account-setup';
+import type { AccountSetupApprovalProof, AccountSetupPrepared, AccountSetupState, AccountSetupStepUp } from './account-setup';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
@@ -19,15 +20,18 @@ const API_URL = import.meta.env.VITE_API_URL || '';
  *
  * `cookieOnly`: never send the stored token, even in an embedded frame. The API refuses any request carrying an
  * Authorization header when it changes a TinyCloud signing control (they are cookie-session only).
+ *
+ * `bearer`: the setup window's held token (`setup-bearer.ts`), sent in place of the cookie to the setup routes and the
+ * key list. A 401 means the token is rejected: it is dropped so the page asks for a sign-in.
  */
-async function fetchAPI<T>(path: string, options: RequestInit = {}, cookieOnly = false): Promise<T> {
+async function fetchAPI<T>(path: string, options: RequestInit = {}, cookieOnly = false, bearer: string | null = null): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string>),
   };
 
   // In embed context, use bearer token instead of cookies
-  const sessionToken = cookieOnly || !isEmbedContext() ? null : getSessionToken();
+  const sessionToken = bearer ?? (cookieOnly || !isEmbedContext() ? null : getSessionToken());
   if (sessionToken) {
     headers['Authorization'] = `Bearer ${sessionToken}`;
   }
@@ -39,6 +43,7 @@ async function fetchAPI<T>(path: string, options: RequestInit = {}, cookieOnly =
   });
 
   if (!res.ok) {
+    if (bearer && res.status === 401) dropSetupBearer();
     const error = await res.json().catch(() => ({ error: 'Unknown error' }));
     const detail = error?.error;
     // TC-3232: the account owes the current Terms (a release went live while the page was open): the page's
@@ -245,31 +250,40 @@ export const api = {
     },
   },
 
-  // OpenKey's own account setup page (/widget/account-setup). Cookie session only: the API refuses a bearer token.
+  // OpenKey's account setup routes (/widget/account-setup and inline setup inside sign widgets).
+  // Uses the held setup bearer when opened via hand-off, the embedded session token when running inside an
+  // embedded widget frame, or the cookie session in a top-level window.
   accountSetup: {
-    async prepare(keyId: string, requestOrigin: string | null): Promise<AccountSetupPrepared> {
+    /** The accounts' keys the page picks from, by the same session as the setup calls. */
+    async keys(): Promise<{ keys: EthereumKey[] }> {
+      return fetchAPI('/api/keys', {}, false, heldSetupBearer());
+    },
+
+    /** `nodeUrl`: a node the owner typed in the page's own field, never one an app sent. Absent: TinyCloud hosting. */
+    async prepare(keyId: string, requestOrigin: string | null, nodeUrl: string | null = null): Promise<AccountSetupPrepared> {
+      const placement = nodeUrl === null ? { placement: 'tinycloud' } : { placement: 'custom', nodeUrl };
       return fetchAPI('/api/account-setup/prepare', {
         method: 'POST',
-        body: JSON.stringify({ keyId, placement: 'tinycloud', ...(requestOrigin ? { requestOrigin } : {}) }),
-      }, true);
+        body: JSON.stringify({ keyId, ...placement, ...(requestOrigin ? { requestOrigin } : {}) }),
+      }, false, heldSetupBearer());
     },
 
     async stepUp(id: string): Promise<AccountSetupStepUp> {
-      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/passkey`, { method: 'POST', body: '{}' }, true);
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/passkey`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
     },
 
     async sendEmailCode(id: string): Promise<{ sent: boolean; email: string }> {
-      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/email-code`, { method: 'POST', body: '{}' }, true);
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/email-code`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
     },
 
     async approve(
-      id: string, proof: { passkeyAssertion: ApprovalPasskeyAssertion } | { emailCode: string },
+      id: string, proof: AccountSetupApprovalProof,
     ): Promise<AccountSetupState> {
-      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify(proof) }, true);
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify(proof) }, false, heldSetupBearer());
     },
 
     async finish(id: string): Promise<AccountSetupState> {
-      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/finish`, { method: 'POST', body: '{}' }, true);
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/finish`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
     },
   },
 
@@ -324,12 +338,15 @@ export const api = {
     passkeyAssertion?: ApprovalPasskeyAssertion,
     /** The sign page's own flow id; see `signMessagePasskey`. */
     webFlowId?: string,
+    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
+    passkeyUnsupported?: boolean,
   ): Promise<{ signature: string; address: string }> {
     return fetchAPI(`/api/keys/${keyId}/sign`, {
       method: 'POST',
       headers: webFlowId ? webSignFlowHeaders(webFlowId) : undefined,
       body: JSON.stringify({
         message, requestOrigin, ...(elevatedAcknowledged ? { elevatedAcknowledged: true } : {}), passkeyAssertion,
+        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
       }),
     });
   },
@@ -435,14 +452,14 @@ export const api = {
   },
 
   async updateTinyCloudManageKeyApp(
-    clientId: string, enabled: boolean, policyEpoch: number, confirmation: string,
+    clientId: string, enabled: boolean, policyEpoch: number,
     passkeyAssertion?: ApprovalPasskeyAssertion,
   ): Promise<{
     clientId: string; enabled: boolean; status: string; policyEpoch: number;
   }> {
     return fetchAPI(`/api/account/tinycloud-apps/${encodeURIComponent(clientId)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ enabled, expectedEpoch: policyEpoch, confirmation, passkeyAssertion }),
+      body: JSON.stringify({ enabled, expectedEpoch: policyEpoch, passkeyAssertion }),
     }, true);
   },
 
@@ -456,18 +473,18 @@ export const api = {
 
   async disconnectTinyCloudApp(clientId: string): Promise<{ clientId: string; disconnected: boolean }> {
     return fetchAPI(`/api/account/tinycloud-apps/${encodeURIComponent(clientId)}`, {
-      method: 'DELETE', body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      method: 'DELETE',
     }, true);
   },
 
   async disconnectMcpApp(consentId: string): Promise<{ consentId: string; disconnected: boolean }> {
     return fetchAPI(`/api/account/tinycloud-apps/mcp/${encodeURIComponent(consentId)}`, {
-      method: 'DELETE', body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      method: 'DELETE',
     }, true);
   },
   async disconnectIdentityApp(consentId: string): Promise<{ consentId: string; disconnected: boolean }> {
     return fetchAPI(`/api/account/tinycloud-apps/identity/${encodeURIComponent(consentId)}`, {
-      method: 'DELETE', body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      method: 'DELETE',
     }, true);
   },
 
@@ -489,6 +506,21 @@ export const api = {
     const body = await res.json().catch(() => null) as { stopped?: boolean; code?: string; siwe?: string; error?: string } | null;
     if (res.ok && body?.stopped === true) return { stopped: true };
     if (res.status === 409 && body?.code === 'wallet_required' && typeof body.siwe === 'string') return { walletMessage: body.siwe };
+    throw Object.assign(new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`), { code: body?.code, status: res.status });
+  },
+  /**
+   * Stop every named lease that OpenKey's key signed, in one call. Wallet-signed ones come back `wallet_required`:
+   * stop each with `stopRenewalLease` and its wallet's signature. A lease no longer renewing is in neither list.
+   */
+  async stopRenewalLeases(leaseCids: string[]): Promise<{ stopped: string[]; notStopped: Array<{ leaseCid: string; reason: 'wallet_required' | 'node_unavailable' }> }> {
+    const res = await fetch(`${API_URL}/api/account/renewal-leases/stop`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leaseCids }),
+    });
+    const body = await res.json().catch(() => null) as { stopped?: string[]; notStopped?: Array<{ leaseCid: string; reason: 'wallet_required' | 'node_unavailable' }>; error?: string; code?: string } | null;
+    if (res.ok && Array.isArray(body?.stopped) && Array.isArray(body?.notStopped)) return { stopped: body.stopped, notStopped: body.notStopped };
     throw Object.assign(new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`), { code: body?.code, status: res.status });
   },
 

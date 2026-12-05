@@ -178,3 +178,15 @@ describe('an empty request id is not a signed request', () => {
     }
   });
 });
+
+describe('a /delegate link cannot carry renewal (TC-3821)', () => {
+  test('a leased choice is refused with nothing prepared', async () => {
+    const leased = { choice: 'leased', leaseLifetimeSeconds: 90 * 86_400 };
+    for (const renewal of [leased, { ...leased, sensitiveConfirmed: true }]) {
+      const refused = await pick('7d', '7d', { renewal });
+      expect(refused.status).toBe(400);
+      expect(refused.body).toMatchObject({ code: 'request_binding', error: 'Only an approval request can carry a renewal choice' });
+      expect(refused.body.prepared).toBeUndefined();
+    }
+  });
+});

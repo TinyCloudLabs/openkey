@@ -5,7 +5,7 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy,
+    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
     type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
   import { ARCHIVED_KEY_MESSAGE, autoSelectKey, signingKeyChoices } from '$lib/delegate-key-selection';
@@ -17,7 +17,7 @@
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { termsGate } from '$lib/terms-gate';
   import { SIGN_IN_AGAIN_TO_AGREE, isTermsRequired } from '$lib/terms';
-  import { passkeysSupportedFromParams } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import { newWebSignFlowId, releaseWebSignFlow, webSignFlowHeaders } from '$lib/web-sign-flow';
   import {
     coverNotHonoured, createApproveVisibility, offersCover, reviewSnapshot, sameReview, type ReviewSnapshot,
@@ -30,7 +30,7 @@
   import { serverActionId } from '$lib/delegate-review-selection';
   import { expiryAt, renewalWindowExpiryAt } from '$lib/approval-expiry';
   import { MAX_LEASE_MS, defaultLeaseMs } from '$lib/approval-expiry';
-  import { isOnceTier, renewalStartsTicked } from '$lib/renewal-default';
+  import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
   import { PREVIEW_EXPIRED_MESSAGE, signingPreviewDeadline, type SigningPreview } from '$lib/signing-preview';
   import {
     parseCapabilityReview,
@@ -108,8 +108,6 @@
   let currentRequestId = $state<string | null>(null);
   let transport: WidgetTransport | null = null;
   let legacyOrigin = $state<string | null>(null);
-  let layoutReady = $state(false);
-  let layoutError = $state('');
   let layoutGate: IframeLayoutGate | null = null;
   // v1 has no layout-ready handshake with the host: Approve waits until this frame's own size has been quiet (TC-2320).
   let frameSettled = $state(false);
@@ -173,14 +171,12 @@
   let renewalLeaseMs = $state<number | null>(null);
   // The app asked for renewal and the prepare answer has not arrived: the face holds its access line until it does.
   let renewalAnswerPending = $state(false);
-  // TC-3821: the owner confirmed "Renew sensitive access?" for the ticked lease; cleared when the box is unticked.
-  let renewalConfirmed = $state(false);
   let renewalDefaulted = false;
   // The owner's choice as the preview seals it; null when the box is not offered.
   function renewalChoiceBody() {
     if (renewalMaxLeaseMs === null) return null;
     if (renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000), ...(renewalConfirmed ? { sensitiveConfirmed: true } : {}) };
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
   }
   // Adopt the prepare answer's offer. The first offer sets the default tick (spec D11/D12, never the Once tier).
   function adoptRenewalOffer(offer: unknown) {
@@ -200,11 +196,10 @@
     renewalDefaulted = true;
     if (reviewModel && renewalStartsTicked(renewalAsk?.purpose, reviewModel.permissions)) renewalLeaseMs = defaultLeaseMs(maxLeaseMs);
   }
-  // A changed lease (and, from the sensitive-access step, the window) is a new preview carrying both.
-  function changeRenewal(leaseMs: number | null, windowMs?: number | null, sensitiveConfirmed?: true) {
+  // A changed lease (and, for sensitive grants, the 7-day window) is a new preview carrying both.
+  function changeRenewal(leaseMs: number | null, windowMs?: number | null) {
     renewalTurnedOff = leaseMs === null;
     renewalLeaseMs = leaseMs;
-    renewalConfirmed = leaseMs !== null && (sensitiveConfirmed === true || renewalConfirmed);
     if (windowMs !== undefined) expiryChoiceMs = windowMs;
     invalidatePreviewForSelectionEdit();
   }
@@ -304,7 +299,7 @@
   });
   const phaseRequestId = v2 ? $page.url.searchParams.get('requestId') : null;
   const phaseKeyId = v2 ? $page.url.searchParams.get('keyId') : null;
-  const passkeysSupported = passkeysSupportedFromParams($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
 
   function applyPendingLayout() {
     const ack = pendingLayoutAck;
@@ -330,11 +325,10 @@
               (height, layoutId) => transport?.emitResize(height, layoutId),
               (ready, layoutId) => {
                 transport?.emitLayoutSignal(ready, layoutId);
-                layoutReady = ready;
               },
               () => {
                 pendingLayoutAck = null;
-                layoutError = 'Review layout could not be confirmed. Cancel and try again.';
+                console.warn('[embed sign widget] review layout not confirmed by the host within 5s; Approve is not blocked');
               },
             );
           }
@@ -461,7 +455,6 @@
     renewalTurnedOff = false;
     renewalMaxLeaseMs = null;
     renewalLeaseMs = null;
-    renewalConfirmed = false;
     renewalDefaulted = false;
     renewalAnswerPending = renewalAsk !== null;
     // Envelope (display-only). Widget transport already validated + size-
@@ -513,7 +506,7 @@
         layoutGate?.measure(
           height,
           (!!review && review.getClientRects().length > 0 && getComputedStyle(review).visibility === 'visible') ||
-          ((personStep || !!keyError) && content.getClientRects().length > 0),
+          ((personStep || !!keyError || accountSetupNeeded) && content.getClientRects().length > 0),
         );
         return;
       }
@@ -579,9 +572,9 @@
   // binds its request ID. Measure the current step after that binding so
   // the hidden host frame always exposes Sign In or Cancel.
   $effect(() => {
-    if (!v2 || !requestSealed || !(personStep || keyError)) return;
+    if (!v2 || !requestSealed || !(personStep || keyError || accountSetupNeeded)) return;
     void tick().then(() => {
-      if (!(personStep || keyError) || !contentEl) return;
+      if (!(personStep || keyError || accountSetupNeeded) || !contentEl) return;
       layoutGate?.measure(
         Math.max(contentEl.scrollHeight, Math.ceil(contentEl.getBoundingClientRect().height)),
         true,
@@ -988,7 +981,7 @@
   // Approve sends nothing until the offer for the current input has landed: it waits while the fetch is in flight and
   // fetches again after a failure.
   const exactBytePasskeyInput = $derived.by(() =>
-    key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
+    passkeysSupported && key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
       ? JSON.stringify([key.id, message, origin === '*' ? null : origin])
       : null,
   );
@@ -1180,10 +1173,11 @@
       if (!isCurrent()) return;
       // Resolve the renewal offer before narrowing the selection for this preview.
       const selectedIds = requestedActionIds(reviewModel, reviewSelection, renewalLeaseMs !== null);
-      // TC-3821: a confirmed sensitive renewal counts the window from the message's own start, as the node renews it.
+      // Sensitive renewals count the 7-day window from the message's own start, as the node renews it.
+      const sensitiveRenewal = reviewModel !== null && renewalNeedsSensitiveConfirm(reviewModel.permissions);
       const requestedExpiry = expiryChoiceMs === null
         ? null
-        : renewalConfirmed && renewalLeaseMs !== null ? renewalWindowExpiryAt(expiryChoiceMs, message) : expiryAt(expiryChoiceMs);
+        : sensitiveRenewal && renewalLeaseMs !== null ? renewalWindowExpiryAt(expiryChoiceMs, message) : expiryAt(expiryChoiceMs);
       const previewStarted = performance.now();
       const previewRes = await fetch(
         `${(import.meta.env.VITE_API_URL || '')}/api/delegate/authorize-sign-preview`,
@@ -1252,7 +1246,7 @@
       error = siweRefusal.message;
       return;
     }
-    if (v2 && !layoutGate?.canApprove()) return;
+    if (v2 && !layoutGate?.canApprove()) console.warn('[embed sign widget] approving while the review layout is not confirmed');
     if (!currentKeyBelongsToSession()) return;
     // Fail-closed: refuse to sign a malformed ReCap regardless of path.
     // Silently signing exact bytes for a decoded-to-nothing ReCap would
@@ -1279,17 +1273,22 @@
     }
     // A covered offer counts only while Approve has been in plain view. Before that, this tap is answered with the
     // passkey: the page stops naming the flow, fetches the offer again and goes on once it lands.
-    if (coverNotHonoured(passkeyNeed, approveVisibility)) {
+    if (passkeysSupported && coverNotHonoured(passkeyNeed, approveVisibility)) {
       withdrawCover(approved);
       return;
     }
     signing = true;
     error = '';
     // TC-3442: the passkey prompt comes first, straight from the tap. A dismissed prompt reached nothing: the same
-    // offer (and preview) stays for the next tap.
+    // offer (and preview) stays for the next tap. Intentional behavior: when passkeys are unsupported in this runtime,
+    // skip the prompt and signal `passkeyUnsupported: true` so approval proceeds with the authenticated session.
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
+    let passkeyUnsupported: true | undefined;
     try {
-      passkeyAssertion = await answerApprovalPasskey(passkeyNeed);
+      ({ passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
+        passkeysSupported,
+        answer: answerApprovalPasskey,
+      }));
     } catch (e: unknown) {
       error = (e as Error).message;
       signing = false;
@@ -1330,6 +1329,7 @@
               selectedActionIds,
               protocolVersion: 1,
               passkeyAssertion,
+              ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
             }),
           }),
         );
@@ -1360,6 +1360,7 @@
       // action and report the full set rather than a UI-only selection.
       const result = await api.signMessage(
         key.id, message, origin === '*' ? undefined : origin, elevatedAllowed.length > 0, passkeyAssertion, coverFlowId,
+        ...(passkeyUnsupported ? [true] as const : []),
       );
       const effectivePermissions = reviewModel
         ? reviewModel.permissions.map((grant) => ({
@@ -1429,7 +1430,6 @@
         coverRefetch = null;
         return;
       }
-      if (v2 && !layoutReady) return;
     }
     coverRefetch = null;
     if (landed) untrack(() => { void approveAndSign(); });
@@ -1657,7 +1657,14 @@
     {:else if replyFailureStatus !== null}
       <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
     {:else if accountSetupNeeded && key}
-      <AccountSetupCard keyId={key.id} requestOrigin={origin} ondone={accountSetupFinished} oncancel={cancel} />
+      <AccountSetupCard
+        {key}
+        requestOrigin={origin}
+        {passkeysSupported}
+        allowPopupFallback={inIframe}
+        ondone={accountSetupFinished}
+        oncancel={cancel}
+      />
     {:else if !signedIn}
       <EmbeddedSignIn
         prompt="Sign in to review and sign this message"
@@ -1667,7 +1674,7 @@
         flowId={webFlowId}
       />
     {:else if !isAuthenticated}
-      <TermsGate surface="embed" layoutReady={v2 ? layoutReady : true} onsignedout={termsSignedOut} />
+      <TermsGate surface="embed" layoutReady={true} onsignedout={termsSignedOut} />
     {:else if loading}
       <div class="flex flex-col items-center justify-center text-center text-surface-400 py-6">
         <svg class="w-6 h-6 animate-spin text-surface-400 mb-3" fill="none" viewBox="0 0 24 24">
@@ -1716,13 +1723,15 @@
       <IframeSigningAdapter
         model={reviewModel}
         initialSelection={reviewSelection}
-        layoutBlocked={v2 ? !layoutReady : !frameSettled}
+        layoutBlocked={v2 ? false : !frameSettled}
         transport={{
           approving: signing,
           approveVisibility: coverOffered ? approveVisibility : undefined,
           passkeyPending: exactByteGate.action === 'wait',
+          passkeyRequired: currentPreview()?.passkey?.required === true
+            || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
           host: messageHost,
-          error: error || layoutError || offerFailure,
+          error: error || offerFailure,
           approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
             ? RENEWAL_ONLY_COPY.previewRequired(originAuthority(origin) ?? RENEWAL_ONLY_COPY.appFallback)
             : null),

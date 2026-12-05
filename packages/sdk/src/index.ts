@@ -449,6 +449,8 @@ type MessageType =
   | { type: 'openkey:layout-ready'; requestId: string; protocolVersion: 2; layoutId: number }
   | { type: 'openkey:layout-invalidated'; requestId: string; protocolVersion: 2; layoutId: number }
   | { type: 'openkey:ready'; requestId?: string; protocolVersion?: number; presentation?: 1 }
+  /** Posted by the embedded widget's page as soon as its HTML runs, before its scripts load: the frame is not blocked. */
+  | { type: 'openkey:loading' }
   | { type: 'openkey:close'; requestId?: string; protocolVersion?: number };
 
 type WidgetResponseMessage = Extract<MessageType, { success: boolean }>;
@@ -464,7 +466,11 @@ interface ReservedPopup {
 const POPUP_WIDTH = 400;
 const POPUP_HEIGHT = 600;
 const DEFAULT_TIMEOUT = 5 * 60 * 1000; // 5 minutes
-const IFRAME_READY_TIMEOUT = 3000; // 3 seconds
+/**
+ * An embedded frame not ready this long after opening gets the "Open in a new window" offer. Only a CSP violation the
+ * page reports for the frame opens a popup by itself (TC-4438).
+ */
+const IFRAME_LOADING_TIMEOUT = 15000;
 const OAUTH_STORAGE_KEY = 'openkey_oauth';
 
 /**
@@ -700,6 +706,7 @@ class IframeModal {
   private displayedHeight = 0;
   private hasDisplayedLayout = false;
   private revealTimer?: ReturnType<typeof setTimeout>;
+  private newWindowOffer: HTMLDivElement | null = null;
 
   constructor(opts: { url: string; host: string; hideUntilLayout?: boolean; onClose: () => void; onMessage: (data: MessageType) => void }) {
     this.host = opts.host;
@@ -716,9 +723,13 @@ class IframeModal {
       :host{all:initial}
       .ok-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.42);z-index:999999;display:flex;align-items:${isMobile ? 'flex-end' : 'center'};justify-content:center;animation:ok-fade-in 150ms ease-out}
       .ok-card{position:relative;background:#fafafa;width:${isMobile ? '100%' : '400px'};border-radius:${isMobile ? '16px 16px 0 0' : '16px'};box-shadow:0 25px 50px -12px rgba(0,0,0,0.25);overflow:hidden;overflow-y:auto;animation:${isMobile ? 'ok-slide-up 250ms ease-out' : 'ok-scale-in 200ms ease-out'};max-height:90vh}
-      .ok-close{position:absolute;top:8px;right:8px;width:24px;height:24px;border:none;background:transparent;color:#6b7280;font-size:18px;cursor:pointer;z-index:1;display:flex;align-items:center;justify-content:center;border-radius:4px}
+      .ok-strip{position:relative;display:flex;align-items:flex-start;justify-content:flex-end;box-sizing:border-box;height:32px;padding:8px 8px 0}
+      .ok-close{width:24px;height:24px;border:none;background:transparent;color:#6b7280;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;border-radius:4px}
       .ok-close:hover{color:#111827}
-      .ok-handle{width:40px;height:4px;background:#d4d4d4;border-radius:2px;margin:8px auto 0}
+      .ok-handle{position:absolute;top:8px;left:50%;width:40px;height:4px;margin-left:-20px;background:#d4d4d4;border-radius:2px}
+      .ok-new-window{padding:12px 16px 16px;text-align:center;font:14px/1.4 system-ui,sans-serif;color:#4b5563}
+      .ok-new-window button{border:none;background:none;padding:0;color:#2563eb;font:inherit;text-decoration:underline;cursor:pointer}
+      .ok-new-window p{margin:4px 0 0;font-size:13px}
       iframe{border:none;width:100%;height:400px;display:block;transition:height 200ms ease}
       .ok-backdrop.ok-exit{animation:ok-fade-out 150ms ease-in}
       .ok-backdrop.ok-exit .ok-card{animation:${isMobile ? 'ok-slide-down 200ms ease-in' : 'ok-scale-out 150ms ease-in'}}
@@ -747,17 +758,23 @@ class IframeModal {
       this.card.style.animation = 'none';
     }
 
+    // The handle and the close button sit in a strip above the frame, never over it: Chromium reports a
+    // cross-origin frame that any element of the embedding page overlaps as occluded (intersection observer v2),
+    // which keeps the sign page from honouring a covered offer.
+    const strip = document.createElement('div');
+    strip.className = 'ok-strip';
     if (isMobile) {
       const handle = document.createElement('div');
       handle.className = 'ok-handle';
-      this.card.appendChild(handle);
+      strip.appendChild(handle);
     }
 
     const closeBtn = document.createElement('button');
     closeBtn.className = 'ok-close';
     closeBtn.textContent = '\u00d7';
     closeBtn.addEventListener('click', () => this.close());
-    this.card.appendChild(closeBtn);
+    strip.appendChild(closeBtn);
+    this.card.appendChild(strip);
 
     this.iframe = document.createElement('iframe');
     this.iframe.src = opts.url;
@@ -857,6 +874,34 @@ class IframeModal {
 
   revealLegacy(): void {
     this.revealFrame();
+  }
+
+  /**
+   * Offer the user a popup instead of a frame that is still not ready (TC-4438). Only the user's click opens it. If
+   * the card is hidden until the widget's layout, this reveals the card (not the frame) so the offer can be seen.
+   */
+  offerNewWindow(onOpen: () => void): void {
+    if (this.newWindowOffer) return;
+    const offer = document.createElement('div');
+    offer.className = 'ok-new-window';
+    const open = document.createElement('button');
+    open.textContent = 'Open in a new window';
+    open.addEventListener('click', onOpen);
+    const note = document.createElement('p');
+    note.textContent = 'You may need to sign in again there.';
+    offer.appendChild(open);
+    offer.appendChild(note);
+    this.card.appendChild(offer);
+    this.newWindowOffer = offer;
+    this.card.inert = false;
+    this.card.style.opacity = '1';
+    this.card.style.pointerEvents = 'auto';
+    this.card.style.visibility = 'visible';
+  }
+
+  withdrawNewWindowOffer(): void {
+    this.newWindowOffer?.remove();
+    this.newWindowOffer = null;
   }
   hasDisplayedCurrentPhase(): boolean {
     return this.hasDisplayedLayout;
@@ -1023,6 +1068,11 @@ export class OpenKey {
   private discoveredProviders: EIP6963ProviderDetail[] = [];
   /** Cancels widget flows that could outlive a sign-out on this instance. */
   private activeFlowCancellations = new Set<() => void>();
+  /**
+   * Set once a flow on this instance ran in a popup. The popup holds a different OpenKey session than an embedded
+   * frame, so from then on 'iframe' flows open a popup too (TC-4438). A page reload makes a new instance.
+   */
+  private popupFlowSeen = false;
   /**
    * Nostr identity custody + signing (secp256k1 Schnorr / BIP-340). Kept
    * fully separate from the Ethereum flows above: it never reuses
@@ -1993,7 +2043,8 @@ export class OpenKey {
   }
 
   private resolveMode(override?: OpenKeyMode): OpenKeyMode {
-    return override ?? this.mode;
+    const mode = override ?? this.mode;
+    return mode === 'iframe' && this.popupFlowSeen ? 'popup' : mode;
   }
 
   private hasDetectedEoa(): boolean {
@@ -2003,7 +2054,9 @@ export class OpenKey {
   }
 
   private async openFlow<T>(action: string, message: object, modeOverride?: OpenKeyMode, reserved?: ReservedPopup | null): Promise<T> {
-    const mode = this.resolveMode(modeOverride);
+    // Account setup is OpenKey's own page, a popup by design with an embedded card only when the popup is blocked: it
+    // neither switches the instance to popups nor follows that switch.
+    const mode = action === 'account-setup' ? modeOverride ?? this.mode : this.resolveMode(modeOverride);
     const origin = encodeURIComponent(window.location.origin);
     const eoaFlag = action === 'connect' && this.hasDetectedEoa() ? '&hasEoa=true' : '';
     const passkeysFlag = passkeysQueryFlag(this.passkeysSupported);
@@ -2047,6 +2100,7 @@ export class OpenKey {
       outgoingProtocolVersion >= 1;
     return new Promise((resolve, reject) => {
       let readyReceived = false;
+      let loadingReceived = false;
       let settled = false;
       let modal: IframeModal | null = null;
       let cancel: () => void;
@@ -2057,9 +2111,19 @@ export class OpenKey {
         fn();
       };
 
+      const onSecurityPolicyViolation = (event: SecurityPolicyViolationEvent) => {
+        if (!['frame-src', 'child-src', 'default-src'].includes(event.effectiveDirective)) return;
+        try {
+          if (new URL(event.blockedURI).origin !== this.host) return;
+        } catch { return; /* blockedURI is not a URL (e.g. 'inline'): not this frame. */ }
+        fallBackToPopup(event.effectiveDirective);
+      };
+      window.addEventListener('securitypolicyviolation', onSecurityPolicyViolation);
+
       const cleanup = () => {
-        clearTimeout(readyTimeout);
+        clearTimeout(loadingTimeout);
         clearTimeout(overallTimeout);
+        window.removeEventListener('securitypolicyviolation', onSecurityPolicyViolation);
         modal?.destroy();
         modal = null;
         this.activeFlowCancellations.delete(cancel);
@@ -2077,6 +2141,10 @@ export class OpenKey {
         },
         onMessage: (data: MessageType) => {
           if (settled) return;
+          if (data.type === 'openkey:loading') {
+            loadingReceived = true;
+            return;
+          }
           if (data.type === 'openkey:ready') {
             if (readyReceived) return;
             if (phase && data.protocolVersion === 2) {
@@ -2100,6 +2168,7 @@ export class OpenKey {
               modal?.postMessage(messageForWidget(message, data));
             }
             readyReceived = true;
+            modal?.withdrawNewWindowOffer();
             if (action === 'sign-out') this.signOutProgress?.get(outgoingRequestId as string)?.('ready');
             return;
           }
@@ -2192,20 +2261,45 @@ export class OpenKey {
         );
       }
 
-      // Auto-fallback: if no openkey:ready within 3s, fall back to popup
-      const readyTimeout = setTimeout(() => {
+      const popupUrl = `${this.host}/widget/${action}?origin=${origin}${passkeysQueryFlag(this.passkeysSupported)}`;
+      const openInPopup = () => {
+        cleanup();
+        this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)));
+      };
+
+      // The only automatic popup: the page reported that its CSP blocked the frame, so nothing will ever load in it.
+      const fallBackToPopup = (directive: string) => {
         if (readyReceived || settled) return;
         cleanup();
+        const cause = `the page's Content Security Policy blocked the OpenKey frame (${directive}). Add frame-src ${this.host} to your CSP.`;
         if (isEmbeddedAppWebView()) {
-          console.warn('OpenKey: iframe did not load in an embedded app WebView, which cannot open a popup. Add frame-src https://openkey.so to your CSP.');
+          console.warn(`OpenKey: ${cause} An embedded app WebView cannot open a popup instead.`);
           settle(() => reject(popupUnavailableError(true)));
           return;
         }
-        console.warn('OpenKey: iframe blocked by CSP, falling back to popup. Add frame-src https://openkey.so to your CSP.');
+        console.warn(`OpenKey: falling back to popup: ${cause}`);
         showToast();
-        const popupUrl = `${this.host}/widget/${action}?origin=${origin}${passkeysQueryFlag(this.passkeysSupported)}`;
-        this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)));
-      }, IFRAME_READY_TIMEOUT);
+        openInPopup();
+      };
+
+      // A silent or slow frame never opens a popup by itself: the popup would hold a different session (TC-4438). Not
+      // ready after IFRAME_LOADING_TIMEOUT, the card offers a new window and the user decides; the card stays until
+      // ready, close or the overall timeout. An app WebView cannot open one, so it gets no offer.
+      const loadingTimeout = setTimeout(() => {
+        if (readyReceived || settled) return;
+        const cause = loadingReceived
+          ? `the OpenKey frame started loading but was not ready within ${IFRAME_LOADING_TIMEOUT} ms (slow network).`
+          : `no message from the OpenKey frame within ${IFRAME_LOADING_TIMEOUT} ms (slow to load, or blocked without a CSP report, for example by a browser extension).`;
+        if (isEmbeddedAppWebView()) {
+          console.warn(`OpenKey: ${cause} Still waiting; an embedded app WebView cannot open a new window.`);
+          return;
+        }
+        console.warn(`OpenKey: ${cause} The card offers to open it in a new window.`);
+        modal?.offerNewWindow(() => {
+          if (readyReceived || settled) return;
+          openInPopup();
+        });
+      }, IFRAME_LOADING_TIMEOUT);
 
       // Overall 5-minute timeout
       const overallTimeout = setTimeout(() => {
@@ -2366,6 +2460,7 @@ export class OpenKey {
       return;
     }
     this.popup = popup;
+    if (action !== 'account-setup') this.popupFlowSeen = true;
 
     let settled = false;
     let cancel: () => void;

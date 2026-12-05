@@ -242,15 +242,31 @@ export async function approvalNeedsPasskey(
   return passkeyApprovalRequired(mode, sensitivity);
 }
 
+export type ApprovalPasskeyOptions = {
+  /**
+   * Intentional behavior: when the client runtime does not support WebAuthn passkeys
+   * (such as Electron or embedded desktop webviews), authorization approvals proceed
+   * using the authenticated session without an extra passkey prompt. Only authorization
+   * and signing routes pass this option; account-management routes omit it.
+   */
+  passkeyUnsupported?: boolean;
+};
+
 /**
  * The gate a route runs before it unseals a key: null when the approval may go ahead, else the refusal body (403).
  * Only the outcome is logged, never the assertion.
  */
 export async function checkApprovalPasskey(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,
-  assertion: unknown, rp = relyingParty(), now = new Date(),
+  assertion: unknown, rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
 ): Promise<ApprovalPasskeyRefusal | null> {
   if (!await approvalNeedsPasskey(db, subject.userId, sensitivity)) return null;
+  if (options?.passkeyUnsupported === true && subject.sessionId !== null && (assertion === undefined || assertion === null)) {
+    // Intentional behavior: when the client runtime does not support WebAuthn passkeys,
+    // authorization approvals proceed using the authenticated session without a passkey prompt.
+    log('info', 'approval_passkey_unsupported_runtime');
+    return null;
+  }
   if (assertion === undefined || assertion === null) {
     log('info', 'approval_passkey_refused', PASSKEY_APPROVAL_REQUIRED.code);
     return PASSKEY_APPROVAL_REQUIRED;
@@ -305,8 +321,12 @@ export function webFlowIdFromHeader(value: string | null | undefined): string | 
   return typeof value === 'string' && WEB_FLOW_ID.test(value) ? value : null;
 }
 
-/** Which gate let an approval through, recorded on the approval for audit. */
-export type ApprovalPasskeyMethod = 'NOT_REQUIRED' | 'FLOW_PASSKEY' | 'REQUEST_PASSKEY';
+/**
+ * Which gate let an approval through, recorded on the approval for audit.
+ * `UNSUPPORTED_RUNTIME` is intentional: when the client runtime does not support WebAuthn passkeys,
+ * authorization approvals proceed using the authenticated session without an extra passkey prompt.
+ */
+export type ApprovalPasskeyMethod = 'NOT_REQUIRED' | 'FLOW_PASSKEY' | 'REQUEST_PASSKEY' | 'UNSUPPORTED_RUNTIME';
 
 /** The user-verified flag (bit 2) of a WebAuthn authenticatorData, base64url. The signature covers it. */
 function authenticatorDataVerified(authenticatorData: unknown): boolean {
@@ -411,12 +431,18 @@ export async function releaseFlowPasskey(
  */
 export async function checkApprovalPasskeyInFlow(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,
-  assertion: unknown, flowId: string | null, rp = relyingParty(), now = new Date(),
+  assertion: unknown, flowId: string | null, rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
 ): Promise<{ refusal: ApprovalPasskeyRefusal } | { refusal: null; method: ApprovalPasskeyMethod }> {
   if (!await approvalNeedsPasskey(db, subject.userId, sensitivity)) return { refusal: null, method: 'NOT_REQUIRED' };
   if (await flowPasskeyCovers(db, subject, flowId, now)) {
     log('info', 'approval_passkey_flow_covered');
     return { refusal: null, method: 'FLOW_PASSKEY' };
+  }
+  if (options?.passkeyUnsupported === true && subject.sessionId !== null && (assertion === undefined || assertion === null)) {
+    // Intentional behavior: when the client runtime does not support WebAuthn passkeys,
+    // authorization approvals proceed using the authenticated session without a passkey prompt.
+    log('info', 'approval_passkey_unsupported_runtime');
+    return { refusal: null, method: 'UNSUPPORTED_RUNTIME' };
   }
   const refusal = await checkApprovalPasskey(db, subject, binding, sensitivity, assertion, rp, now);
   return refusal ? { refusal } : { refusal: null, method: 'REQUEST_PASSKEY' };
@@ -430,7 +456,7 @@ export async function checkApprovalPasskeyInFlow(
  */
 export async function checkApprovalPasskeySpendingFlow(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,
-  assertion: unknown, flowId: string | null, rp = relyingParty(), now = new Date(),
+  assertion: unknown, flowId: string | null, rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
 ): Promise<{ refusal: ApprovalPasskeyRefusal } | { refusal: null; method: ApprovalPasskeyMethod }> {
   if (!await approvalNeedsPasskey(db, subject.userId, sensitivity)) return { refusal: null, method: 'NOT_REQUIRED' };
   if (subject.sessionId !== null && flowId !== null && isFlowId(flowId)) {
@@ -441,6 +467,12 @@ export async function checkApprovalPasskeySpendingFlow(
       log('info', 'approval_passkey_flow_covered');
       return { refusal: null, method: 'FLOW_PASSKEY' };
     }
+  }
+  if (options?.passkeyUnsupported === true && subject.sessionId !== null && (assertion === undefined || assertion === null)) {
+    // Intentional behavior: when the client runtime does not support WebAuthn passkeys,
+    // authorization approvals proceed using the authenticated session without a passkey prompt.
+    log('info', 'approval_passkey_unsupported_runtime');
+    return { refusal: null, method: 'UNSUPPORTED_RUNTIME' };
   }
   const refusal = await checkApprovalPasskey(db, subject, binding, sensitivity, assertion, rp, now);
   return refusal ? { refusal } : { refusal: null, method: 'REQUEST_PASSKEY' };

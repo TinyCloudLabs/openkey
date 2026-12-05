@@ -80,9 +80,9 @@ test('identity app settings show the connected app and one-step disconnect dialo
   await page.route('**/api/account/terms', (route) => route.fulfill({ json: TERMS_ACCEPTED }));
 
   await page.goto('/dashboard/settings');
-  const section = page.locator('#connected-identity-apps');
-  await expect(section.getByRole('heading', { name: 'Apps that can see your wallet address' })).toBeVisible();
-  await expect(section).toContainText("These apps can see your OpenKey wallet address. They can't sign anything or use your TinyCloud data. Disconnect an app to stop its future access.");
+  const section = page.locator('#apps-and-access');
+  await expect(section.getByRole('heading', { name: 'Apps & Access' })).toBeVisible();
+  await expect(section).toContainText("Can see your OpenKey wallet address. Can't sign anything or use your TinyCloud data.");
   await expect(section).toContainText('Address Viewer');
   await expect(section).toContainText('viewer.example.test');
   await expect(section.locator('time')).toHaveAttribute('datetime', identityApp.connectedAt);
@@ -96,6 +96,6 @@ test('identity app settings show the connected app and one-step disconnect dialo
   await expect(dialog.locator('input')).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Disconnect app' }).click();
   await expect(page.getByRole('status')).toHaveText("Disconnected. Within 5 minutes the app can no longer get your wallet address. It keeps anything it already received.");
-  expect(disconnectBody).toEqual({ confirmation: 'DISCONNECT' });
-  await expect(page.locator('#connected-identity-apps')).toHaveCount(0);
+  expect(disconnectBody).toBeNull();
+  await expect(section.getByTestId('app-access-group')).toHaveCount(0);
 });

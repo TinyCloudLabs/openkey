@@ -29,12 +29,64 @@ export type EnrolmentDecision = 'offer' | 'check' | 'skip';
  * - 'offer': show the passkey offer without asking the account, because the person just found no usable
  *   passkey on this device (native or not, whatever other passkeys the account holds);
  * - 'check': show it only when the account has no passkey (web sign-in);
- * - 'skip': continue; native sheets return to the app and clients without WebAuthn never prompt.
+ * - 'skip': continue; accounts that already dismissed the offer on this device, native sheets that did not
+ *   fall back from a missing passkey, and clients without WebAuthn never prompt.
  */
-export function enrolmentDecision(input: { passkeysSupported: boolean; native: boolean; afterNoPasskey: boolean }): EnrolmentDecision {
-  if (!input.passkeysSupported) return 'skip';
+export function enrolmentDecision(input: {
+  passkeysSupported: boolean;
+  native: boolean;
+  afterNoPasskey: boolean;
+  dismissedOnDevice?: boolean;
+}): EnrolmentDecision {
+  if (!input.passkeysSupported || input.dismissedOnDevice) return 'skip';
   if (input.afterNoPasskey) return 'offer';
   return input.native ? 'skip' : 'check';
+}
+
+export const PASSKEY_ENROL_DISMISSED_KEY_PREFIX = 'openkey.passkeyEnrolDismissed.v1:';
+
+export type DismissalStorage = Pick<Storage, 'getItem' | 'setItem'>;
+
+function resolveDismissalStorage(storage?: DismissalStorage | null): DismissalStorage | null {
+  if (storage !== undefined) return storage;
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function passkeyEnrolDismissedKey(userId: string | null | undefined): string | null {
+  const normalized = typeof userId === 'string' ? userId.trim() : '';
+  return normalized ? `${PASSKEY_ENROL_DISMISSED_KEY_PREFIX}${normalized}` : null;
+}
+
+/** True when this account previously dismissed the post-login passkey offer on this device. */
+export function isPasskeyEnrolmentDismissed(
+  userId: string | null | undefined,
+  storage?: DismissalStorage | null,
+): boolean {
+  const key = passkeyEnrolDismissedKey(userId);
+  if (!key) return false;
+  try {
+    return resolveDismissalStorage(storage)?.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** Records that this account dismissed the post-login passkey offer on this device. */
+export function markPasskeyEnrolmentDismissed(
+  userId: string | null | undefined,
+  storage?: DismissalStorage | null,
+): void {
+  const key = passkeyEnrolDismissedKey(userId);
+  if (!key) return;
+  try {
+    resolveDismissalStorage(storage)?.setItem(key, '1');
+  } catch {
+    // Ignore unavailable or restricted storage (SSR, private browsing, quota).
+  }
 }
 
 /** True when `listUserPasskeys` answered successfully with an empty list. */
