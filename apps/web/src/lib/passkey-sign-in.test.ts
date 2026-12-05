@@ -2,13 +2,17 @@
 import { describe, expect, test } from 'bun:test';
 import { PASSKEY_FALLBACK_COPY } from './passkey-fallback-copy';
 import {
+  PASSKEY_ENROL_DISMISSED_KEY_PREFIX,
   accountHasNoPasskeys,
   enrolmentDecision,
   isCeremonyAborted,
   isNoPasskeyError,
+  isPasskeyEnrolmentDismissed,
+  markPasskeyEnrolmentDismissed,
   startPasskeyAutofill,
   supersedePasskeyAutofill,
   type AutofillDeps,
+  type DismissalStorage,
 } from './passkey-sign-in';
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -55,11 +59,81 @@ describe('enrolmentDecision', () => {
   test('keeps the existing behaviour for every other path', () => {
     expect(enrolmentDecision({ passkeysSupported: true, native: false, afterNoPasskey: false })).toBe('check');
     expect(enrolmentDecision({ passkeysSupported: true, native: true, afterNoPasskey: false })).toBe('skip');
+    expect(enrolmentDecision({ passkeysSupported: true, native: false, afterNoPasskey: false, dismissedOnDevice: false })).toBe('check');
+    expect(enrolmentDecision({ passkeysSupported: true, native: true, afterNoPasskey: true, dismissedOnDevice: false })).toBe('offer');
+  });
+
+  test('skips whenever the account already dismissed the offer on this device', () => {
+    expect(enrolmentDecision({ passkeysSupported: true, native: false, afterNoPasskey: false, dismissedOnDevice: true })).toBe('skip');
+    expect(enrolmentDecision({ passkeysSupported: true, native: false, afterNoPasskey: true, dismissedOnDevice: true })).toBe('skip');
+    expect(enrolmentDecision({ passkeysSupported: true, native: true, afterNoPasskey: true, dismissedOnDevice: true })).toBe('skip');
   });
 
   test('never prompts a client without WebAuthn', () => {
     expect(enrolmentDecision({ passkeysSupported: false, native: false, afterNoPasskey: false })).toBe('skip');
     expect(enrolmentDecision({ passkeysSupported: false, native: true, afterNoPasskey: true })).toBe('skip');
+    expect(enrolmentDecision({ passkeysSupported: false, native: false, afterNoPasskey: false, dismissedOnDevice: false })).toBe('skip');
+  });
+});
+
+function memoryStorage(): { storage: DismissalStorage; map: Map<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    map,
+    storage: {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => { map.set(key, value); },
+    },
+  };
+}
+
+describe('passkey enrolment dismissal persistence', () => {
+  test('persists dismissal per account under the versioned device key', () => {
+    const { storage, map } = memoryStorage();
+    expect(isPasskeyEnrolmentDismissed('user-a', storage)).toBe(false);
+    expect(isPasskeyEnrolmentDismissed('user-b', storage)).toBe(false);
+
+    markPasskeyEnrolmentDismissed('user-a', storage);
+
+    expect(map.get(`${PASSKEY_ENROL_DISMISSED_KEY_PREFIX}user-a`)).toBe('1');
+    expect(isPasskeyEnrolmentDismissed('user-a', storage)).toBe(true);
+    expect(isPasskeyEnrolmentDismissed('user-b', storage)).toBe(false);
+  });
+
+  test('ignores missing or blank user ids', () => {
+    const { storage, map } = memoryStorage();
+    markPasskeyEnrolmentDismissed(null, storage);
+    markPasskeyEnrolmentDismissed(undefined, storage);
+    markPasskeyEnrolmentDismissed('   ', storage);
+    expect(map.size).toBe(0);
+    expect(isPasskeyEnrolmentDismissed(null, storage)).toBe(false);
+    expect(isPasskeyEnrolmentDismissed(undefined, storage)).toBe(false);
+    expect(isPasskeyEnrolmentDismissed('', storage)).toBe(false);
+  });
+
+  test('falls back safely when storage is unavailable or throws', () => {
+    const broken: DismissalStorage = {
+      getItem: () => { throw new Error('SecurityError'); },
+      setItem: () => { throw new Error('QuotaExceededError'); },
+    };
+    expect(() => markPasskeyEnrolmentDismissed('user-a', broken)).not.toThrow();
+    expect(isPasskeyEnrolmentDismissed('user-a', broken)).toBe(false);
+    expect(() => markPasskeyEnrolmentDismissed('user-a', null)).not.toThrow();
+    expect(isPasskeyEnrolmentDismissed('user-a', null)).toBe(false);
+
+    // Default global localStorage resolution in SSR / non-browser environments must also not throw.
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    try {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        get() { throw new Error('SecurityError'); },
+      });
+      expect(() => markPasskeyEnrolmentDismissed('user-a')).not.toThrow();
+      expect(isPasskeyEnrolmentDismissed('user-a')).toBe(false);
+    } finally {
+      if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor);
+      else delete (globalThis as Record<string, unknown>).localStorage;
+    }
   });
 });
 
