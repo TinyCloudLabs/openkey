@@ -646,15 +646,15 @@ describe('where the renewal offer is made, the toggle states the length and the 
     cleanup();
   });
 
-  test('turning renewal on for it asks first', () => {
+  test('turning renewal on enables renewal directly without a confirmation dialog', () => {
     const leases: Array<number | null> = [];
     const { target, cleanup } = mounted(modelOf(ONE_SECRET), { renewal: { leaseMs: null, maxLeaseMs: 365 * D, onChange: (ms: number | null) => { leases.push(ms); } } });
     const box = target.querySelector<HTMLInputElement>('.renewal-box')!;
     box.checked = true;
     box.dispatchEvent(new win.Event('change', { bubbles: true }) as unknown as Event);
     flushSync();
-    expect(leases).toEqual([]);
-    expect(text(target.querySelector('.renewal-confirm-heading'))).toBe('Renew sensitive access?');
+    expect(leases).toEqual([90 * D]);
+    expect(target.querySelector('.renewal-confirm-heading')).toBeNull();
     cleanup();
   });
 
