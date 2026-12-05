@@ -45,6 +45,7 @@ import { ENCRYPTION_URN_PREFIX, parseEncryptionResource } from "./encryption-res
 import { isAppsKeyResource, parseKeyResource } from "./key-resource.js";
 import { isMetadataOnlyAccess } from "./action-semantics.js";
 import { feedGrantStatement } from "./feed-grant.js";
+import { inboxMessagesStatement } from "./inbox-messages.js";
 import { coversManySecrets, exactSecretKeyPath, secretKeyDisplayName, secretOfKvPath, secretScopeOfKeyPath } from "./secret-keys.js";
 import { KV_VERBS, SECRETS_KNOWN_VERBS, SQL_DATABASE_VERBS } from "./known-verbs.js";
 import {
@@ -1499,6 +1500,15 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
     return { primaryText: SHARES_FOLDER_STATEMENT, service, resource };
   }
 
+  const inboxText = inboxMessagesStatement(
+    { ...grant, actions: abilityStrings },
+    grant.ownedBySelf === true,
+    grant.actions[0]?.caveats,
+  );
+  // Classification proved the chain and the original wire caveat shape.
+  if (inboxText !== null && grant.displayLabel === inboxText) {
+    return { primaryText: inboxText, service, resource };
+  }
 
   // Classification is the authority for whether a structural shape is
   // understood. Ownership or a familiar-looking path must never upgrade an
