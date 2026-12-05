@@ -9,7 +9,7 @@
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { termsGate } from '$lib/terms-gate';
   import { SIGN_IN_AGAIN_TO_AGREE } from '$lib/terms';
-  import { passkeysSupportedFromParams } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import Button from '$lib/components/ui/button.svelte';
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import { activeKeys } from '$lib/delegate-key-selection';
@@ -51,7 +51,7 @@
   // Every message goes to the exact embedding origin; never '*' (TC-688).
   const origin = resolveWidgetOrigin($page.url.searchParams.get('origin'));
   const hasEoa = $page.url.searchParams.get('hasEoa') === 'true';
-  const passkeysSupported = passkeysSupportedFromParams($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
   const requestId = $page.url.searchParams.get('requestId');
   const protocolVersion = $page.url.searchParams.get('protocolVersion') === '2' && requestId ? 2 : null;
   const phase = protocolVersion === 2 && requestId ? { requestId, protocolVersion } : {};

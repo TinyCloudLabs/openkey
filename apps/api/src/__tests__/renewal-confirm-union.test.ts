@@ -1,18 +1,19 @@
-// The approval screen asks "Renew sensitive access?" wherever any of three rules would:
+// The approval screen applies the sensitive-renewal default and 7-day cap wherever any of three rules holds:
 // the grant reaches secret data or decryption, the grant is in the one-hour Once tier, or the
-// API's renewal rule (`leaseReachesSecrets`) refuses an unconfirmed lease. The screen's `renewalNeedsSensitiveConfirm`
-// must be at least that union, and never looser than the API. Each row is built into a real signed message by the WASM
-// signer; the API reads its ReCap, the page reads the review model.
+// API's encryption rule (`leaseReachesSecrets`) marks it sensitive. The shared `renewalNeedsSensitiveConfirm`
+// covers that union, and the API's `leaseNeedsSensitiveConfirm` matches every row on the same WASM-built message
+// (TC-3821).
 import { describe, expect, test } from 'bun:test';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
 import {
   grantIsBroadOnce,
   grantReachesSecretDataOrDecryption,
   parseCapabilityReview,
+  renewalNeedsSensitiveConfirm,
 } from '../../../../packages/capability-review/src/index';
 import { FIXTURE_META } from '../../../../packages/capability-review/test/fixtures/index';
-import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from '../../../web/src/lib/renewal-default';
-import { RenewalLeaseError, leaseReachesSecrets } from '../services/renewal-lease';
+import { isOnceTier, renewalStartsTicked } from '../../../web/src/lib/renewal-default';
+import { RenewalLeaseError, leaseNeedsSensitiveConfirm } from '../services/renewal-lease';
 
 const jwk = { kty: 'OKP', crv: 'Ed25519', x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' };
 const OWNER = `did:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}`;
@@ -44,15 +45,8 @@ const ROWS: readonly Row[] = [
   { name: 'decrypt on an unparseable encryption resource', att: { [`urn:tinycloud:encryption:${OWNER}:Default/secrets/a`]: ['tinycloud.encryption/decrypt'] } },
 ];
 
-/** The rows where the page asks but the API's `leaseReachesSecrets` would not refuse: asking more is the safe side. */
-const ASKS_BEYOND_THE_API = [
-  'read one secret (KV)',
-  'write one secret (KV)',
-  'read the whole vault (KV, empty name)',
-  'decrypt on an app prefix',
-  'decrypt on a share key',
-  'decrypt on a key outside secrets/',
-];
+/** The rows where the screen marks sensitive but the API's `leaseNeedsSensitiveConfirm` does not: none (TC-3821). */
+const ASKS_BEYOND_THE_API: string[] = [];
 
 function signed(row: Row): string {
   const issuedAt = Date.parse('2026-11-22T00:00:00.000Z');
@@ -81,10 +75,10 @@ function grantsOf(message: string) {
   }).permissions;
 }
 
-/** The API's answer: `refuses` when an unconfirmed lease would be refused (a confirm needed, or the grant unreadable). */
+/** The API's answer: true when the grant carries the 7-day cap (or is unreadable). */
 function apiRefusesUnconfirmed(message: string): boolean {
   try {
-    return leaseReachesSecrets(message);
+    return leaseNeedsSensitiveConfirm(message);
   } catch (error) {
     expect(error).toBeInstanceOf(RenewalLeaseError);
     return true;
@@ -110,7 +104,7 @@ describe('the renewal confirm is at least the union of the three rules', () => {
     });
   }
 
-  test('the rows where the page asks but the API does not refuse are exactly the listed ones', () => {
+  test('the API applies the sensitive-renewal rule on every row the screen marks sensitive', () => {
     const beyond = ROWS.filter((row) => {
       const message = signed(row);
       return renewalNeedsSensitiveConfirm(grantsOf(message)) && !apiRefusesUnconfirmed(message);

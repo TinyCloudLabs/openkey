@@ -79,7 +79,9 @@ describe('verifiedApprovalRequester', () => {
   });
 
   test('unlisted signers receive no built-in name', () => {
-    expect(VERIFIED_REQUESTERS).toEqual([]);
+    expect(VERIFIED_REQUESTERS.map((entry) => entry.displayName)).toEqual([
+      'TinyCloud MCP', 'ChatGPT via TinyCloud', 'Claude via TinyCloud', 'Grok via TinyCloud', 'Muse via TinyCloud',
+    ]);
     expect(verifiedApprovalRequester(APP, TINYCLOUD_ONE_VERIFIED_REQUESTERS, VERIFIED_REQUESTERS, inPolicy, inPolicy)).toBeNull();
     expect(verifiedApprovalRequester(ONE, TINYCLOUD_ONE_VERIFIED_REQUESTERS, VERIFIED_REQUESTERS, inPolicy, inPolicy)).toBeNull();
   });

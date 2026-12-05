@@ -59,23 +59,21 @@ const onceTierGrants: Record<string, Record<string, string[]>> = {
 };
 
 for (const [name, abilities] of Object.entries(onceTierGrants)) {
-  test(`${name} requires owner confirmation`, async () => {
+  test(`${name} accepts a seven-day grant window without extra confirmation`, async () => {
     const lease = setupLease(abilities, 7 * daySeconds);
-    await expect(lease.prepare(false)).rejects.toMatchObject({
-      code: 'renewal_refused', status: 400, message: expect.stringContaining('needs your confirmation'),
-    });
-    expect(lease.nodeCalls).toEqual([]);
+    expect((await lease.prepare(false)).approvedLeaseLifetimeSeconds).toBe(90 * daySeconds);
+    expect(lease.nodeCalls.sort()).toEqual(['/.well-known/tinycloud/node-keys', '/info']);
   });
 
-  test(`${name} with confirmation refuses a 30-day grant window`, async () => {
+  test(`${name} refuses a 30-day grant window`, async () => {
     const lease = setupLease(abilities, 30 * daySeconds);
-    await expect(lease.prepare(true)).rejects.toMatchObject({
+    await expect(lease.prepare(false)).rejects.toMatchObject({
       code: 'renewal_refused', status: 400, message: expect.stringContaining('at most 7 days'),
     });
     expect(lease.nodeCalls).toEqual([]);
   });
 
-  test(`${name} with confirmation accepts a seven-day grant window`, async () => {
+  test(`${name} with legacy sensitiveConfirmed accepts a seven-day grant window`, async () => {
     const lease = setupLease(abilities, 7 * daySeconds);
     expect((await lease.prepare(true)).approvedLeaseLifetimeSeconds).toBe(90 * daySeconds);
     expect(lease.nodeCalls.sort()).toEqual(['/.well-known/tinycloud/node-keys', '/info']);
