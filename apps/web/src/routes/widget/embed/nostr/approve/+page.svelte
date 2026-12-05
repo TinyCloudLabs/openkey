@@ -40,7 +40,7 @@
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { termsGate } from '$lib/terms-gate';
   import { SIGN_IN_AGAIN_TO_AGREE, isTermsRequired } from '$lib/terms';
-  import { passkeysSupportedFromParams } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import Button from '$lib/components/ui/button.svelte';
 
   type NostrErrorCode = 'USER_CANCELLED' | 'TIMEOUT' | 'INTERACTION_REQUIRED' | 'UNAUTHORIZED' | 'UNKNOWN';
@@ -58,7 +58,7 @@
     ? parseCanonicalOrigin(new URL(window.location.href).searchParams.get('origin'))
     : null;
   const passkeysSupported = typeof window === 'undefined'
-    || passkeysSupportedFromParams(new URL(window.location.href).searchParams);
+    || passkeysSupportedInRuntime(new URL(window.location.href).searchParams);
 
   // A stored token is a credential, not yet a signed-in account: the Terms check reads it first (and drops it if it
   // no longer signs anyone in).
