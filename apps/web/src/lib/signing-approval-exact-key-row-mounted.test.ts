@@ -1,6 +1,6 @@
-// The warning screen's card for one exact encryption key (TC-4073), mounted on the production approval component in
-// happy-dom: a grant of decrypt and key creation on `share/<id>` reads as one key and says it can't use any other, and
-// the same grant on the folder `share/` keeps the folder wording.
+// The approval summary row for one exact encryption key (TC-4073), mounted on the production approval component in
+// happy-dom: a grant that creates and decrypts one plain key reads "Create and use one encryption key: <key path>"
+// with the sentence that the permission covers only that key, and a folder or the bare `default/secrets` key does not.
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { afterAll, describe, expect, test } from 'bun:test';
 import { tick } from 'svelte';
@@ -45,7 +45,7 @@ const browserGlobals: Record<string, unknown> = {
 Object.assign(globalThis, browserGlobals);
 
 // HOME and the tool homes point at a temp dir for this file.
-const TEST_HOME = mkdtempSync('/var/tmp/tc2272.');
+const TEST_HOME = mkdtempSync('/var/tmp/tc4073.');
 const savedHomes = ['HOME', 'COURIER_HOME', 'BUN_INSTALL_CACHE_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'TINYCLOUD_HOME']
   .map((name) => [name, process.env[name]] as const);
 for (const [name] of savedHomes) process.env[name] = TEST_HOME;
@@ -55,7 +55,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = join(here, '..', '..');
 // Compiled components go under .svelte-kit so their `svelte` imports resolve.
 mkdirSync(join(WEB_ROOT, '.svelte-kit'), { recursive: true });
-const OUT_DIR = mkdtempSync(join(WEB_ROOT, '.svelte-kit', 'tc2272.'));
+const OUT_DIR = mkdtempSync(join(WEB_ROOT, '.svelte-kit', 'tc4073.'));
 afterAll(() => {
   rmSync(OUT_DIR, { recursive: true, force: true });
   rmSync(TEST_HOME, { recursive: true, force: true });
@@ -186,38 +186,43 @@ async function click(el: HTMLElement) {
   flushSync();
 }
 
+function mountedRows(m: CapabilityReviewModel) {
+  const view = mounted(m);
+  const rows = [...view.target.querySelectorAll<HTMLElement>('.summary-statement')].map((row) => ({
+    primary: text(row.querySelector('.statement-primary')),
+    detail: text(row.querySelector('.statement-detail')),
+    sensitive: row.querySelector('.summary-sensitive-pill') !== null,
+  }));
+  return { rows, cleanup: view.cleanup, target: view.target };
+}
+
 const both = (resource: string) => ({ [urn(resource)]: { [`${E}decrypt`]: [{}], [`${E}key.create`]: [{}] } });
 
-describe('The warning screen for an exact encryption key', () => {
-  test('decrypt and key creation on one key read as one key, and say no other key can be used', async () => {
-    const { target, cleanup } = mounted(modelOf([both('/share/abc')]));
-    await click(approve(target));
-    const found = cards(target);
-    expect(found).toHaveLength(1);
-    expect(text(found[0]!.querySelector('h2'))).toContain('Create and use one encryption key: abc');
-    expect(text(found[0]!)).toContain(
-      'gk.gbafa.com could create the encryption key named abc and unlock the items encrypted with it, for as long as this approval lasts. This permission covers only that key.',
-    );
-    expect(text(found[0]!)).not.toContain('folder');
+describe('The approval summary for an exact encryption key', () => {
+  test('decrypt and key creation on one key read as one key, with the key path and the covers-only sentence', () => {
+    const { rows, target, cleanup } = mountedRows(modelOf([both('/qa/x')]));
+    expect(rows).toEqual([{ primary: 'Create and use one encryption key: qa/x', detail: 'This permission covers only that key.', sensitive: true }]);
+    expect(target.querySelector('.elevated')).toBeNull();
     cleanup();
   });
 
-  test('the same grant on the folder keeps the folder wording and does not claim one key', async () => {
-    const { target, cleanup } = mounted(modelOf([both('/share/')]));
-    await click(approve(target));
-    const found = cards(target);
-    expect(found).toHaveLength(1);
-    expect(text(found[0]!.querySelector('h2'))).toContain('Unlock and create encrypted items in a folder named share');
-    expect(text(found[0]!)).not.toContain('covers only that key');
+  test('the same grant on a folder keeps the folder wording and does not claim one key', () => {
+    const { rows, cleanup } = mountedRows(modelOf([both('/qa/')]));
+    expect(rows.map((row) => row.primary)).toEqual([
+      'Decrypt data locked with your keys in qa/',
+      'Create your own encryption keys in qa/',
+    ]);
+    expect(rows.every((row) => row.detail === null)).toBe(true);
     cleanup();
   });
 
-  test('a rejected one-key card is listed on the review under its heading', async () => {
-    const { target, cleanup } = mounted(modelOf([both('/share/abc'), kvGet]));
-    await click(approve(target));
-    await click(cardButton(cards(target)[0]!, 'Reject this permission'));
-    await click(continueButton(target));
-    expect(text(target)).toContain('Not approved: Create and use one encryption key: abc');
+  test('the bare default/secrets key keeps its current wording', () => {
+    const { rows, cleanup } = mountedRows(modelOf([both('/secrets')]));
+    expect(rows.map((row) => row.primary)).toEqual([
+      'Decrypt data with your key default/secrets',
+      'Create your encryption key default/secrets',
+    ]);
+    expect(rows.some((row) => row.detail !== null)).toBe(false);
     cleanup();
   });
 });

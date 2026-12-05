@@ -2,6 +2,6 @@
 "@openkey/capability-review": minor
 ---
 
-The approval for a grant that unlocks and creates one exact encryption key names the key. Its heading reads "Create and use one encryption key: {name}" and its sentence reads "{site} could create the encryption key named {name} and unlock the items encrypted with it, for as long as this approval lasts. This permission covers only that key." A grant on a folder keeps its folder wording.
+The approval summary names one exact encryption key when a request creates and unlocks it. The row reads "Create and use one encryption key: {key path}" with the sentence "This permission covers only that key." It applies to a plain key on the owner's own default network. A folder, a group of keys, a whole network, the bare secrets key, a secret's key, a share key, an app's key and a key on another network keep their own wording.
 
 Details: TC-4073
