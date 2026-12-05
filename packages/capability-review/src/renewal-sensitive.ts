@@ -1,9 +1,10 @@
-// TC-3821: which grants a renewal lease needs the owner's "Renew sensitive access?" confirm for. The API refuses the
-// lease without it, and the approval screen asks for it; both call `renewalEntryVerdict`, so the screen can never ask
-// about a different set of grants than the server later checks. This file has no imports beyond the encryption helpers.
+// TC-3821: which grants carry the 7-day renewed-window cap and opt-in renewal default. The API and approval screen
+// share `renewalNeedsSensitiveConfirm` here so both evaluate the same set of grants.
 
 import { elevatedAbilityVerb, encryptionResourceOfEntry, type ElevatedEntryLike } from "./elevated.js";
 import { parseEncryptionResource } from "./encryption-resource.js";
+import type { CapabilityGrant } from "./model.js";
+import { grantIsBroadOnce, grantIsOwnShareFolder, grantReachesSecretDataOrDecryption } from "./statements.js";
 
 /** The encryption key path under which secrets live. */
 const SECRETS_KEY_PREFIX = "secrets/";
@@ -36,4 +37,22 @@ export function renewalEntryVerdict(entry: RenewalEntryLike): RenewalEntryVerdic
     return entry.actions.some((action) => ["decrypt", "*"].includes(elevatedAbilityVerb(action))) ? "confirm" : "none";
   }
   return parsed.keyPath.startsWith(SECRETS_KEY_PREFIX) ? "confirm" : "none";
+}
+
+/**
+ * Grants subject to the 7-day renewed-window cap and opt-in renewal default (spec D6/D7). Applies wherever any of three
+ * holds: the one-hour tier (`grantIsBroadOnce`), the grant reaches secret data or decryption
+ * (`grantReachesSecretDataOrDecryption`), or `renewalEntryVerdict` does not call it `none` (encryption permissions such
+ * as key.create on `secrets/`, key.describe on one secret, wildcard abilities on the whole network, or an unreadable
+ * encryption permission). The signer's own `default/share/` folder (`grantIsOwnShareFolder`) is the app's working key
+ * and is not included. Shared between the approval screen and the API's `leaseNeedsSensitiveConfirm` over the review
+ * model of the exact message.
+ */
+export function renewalNeedsSensitiveConfirm(grants: readonly CapabilityGrant[]): boolean {
+  return grants.some(grantIsBroadOnce) || grants.some((grant) =>
+    !grantIsOwnShareFolder(grant) && (
+      grantReachesSecretDataOrDecryption(grant) ||
+      renewalEntryVerdict({
+        service: grant.service, space: grant.space, path: grant.path, actions: grant.actions.map((action) => action.ability),
+      }) !== "none"));
 }

@@ -12,7 +12,9 @@
 
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
 // Relative, not `$lib/`: the mounted widget-page tests stub `$lib/widget-transport` with the transport alone.
+import { isPasskeyNotSupportedError, type ApprovalPasskeyAssertion } from './approval-passkey';
 import { resolveWidgetOrigin } from './widget-transport';
+import { getSessionToken, isEmbedContext } from './embed-passkey';
 
 export const ACCOUNT_SETUP_REQUEST = 'openkey:account-setup:request';
 export const ACCOUNT_SETUP_RESPONSE = 'openkey:account-setup:response';
@@ -21,8 +23,34 @@ export const ACCOUNT_SETUP_PROTOCOL_VERSION = 1;
 /** Where an owner finishes a setup OpenKey cannot do here: a wallet key, or a location of their own. First-party. */
 export const TINYCLOUD_ONE_SETUP_URL = 'https://tinycloud.one/?finish-setup=registry';
 
+/** What the owner reads when the account's hourly limit of codes or approval attempts is spent (API code `account_setup_rate_limited`). */
+export const ACCOUNT_SETUP_RATE_LIMITED_CODE = 'account_setup_rate_limited';
+export const ACCOUNT_SETUP_RATE_LIMITED_MESSAGE = 'Too many attempts in the last hour. Wait an hour, then try once more.';
 /** The one format hint the page gives before any request. Everything the server refuses reads alike. */
 export const NODE_ADDRESS_FORMAT_ERROR = 'Use an https:// address.';
+
+/**
+ * The words of the one setup screen (TinyCloud hosting). Provisional: the copy owner signs these off, so they live
+ * here and nowhere else. The own-node confirm screen keeps its own labels.
+ */
+export const ACCOUNT_SETUP_COPY = {
+  /**
+   * Directly above the one button that sets the account up, and on the own-node confirm screen. An empty string
+   * hides it everywhere. Empty until the sentence is approved; to show it, set it to
+   * 'Setup publishes a public record of where your data lives.'
+   */
+  publicRecord: '',
+  passkeyButton: 'Set up with your passkey',
+  /** No passkey that counts: the first tap mails a code, the second sets the account up with it. */
+  emailButton: 'Email me a code',
+  codeButton: 'Set up your account',
+  /** Under "Advanced options", above the own-node choice: the node and the record the one button approves. */
+  recordHeading: 'Your public record',
+  recordNode: 'Node address',
+  recordText: 'The location record you approve:',
+  /** The second step of the progress list while the account is set up. */
+  progressRecord: 'Publish a public record of where your data lives',
+} as const;
 
 /**
  * The owner's node address as the page sends it, or null when it isn't `https://` and a DNS name (port 443, nothing
@@ -107,6 +135,26 @@ export function readAccountSetupRequest(
   };
 }
 
+const SESSION_TOKEN = /^[\x21-\x7e]{1,4096}$/;
+
+/**
+ * The session token an OpenKey hand-off put in its request, or null. Only a valid request from the hand-off window of
+ * the OpenKey origin counts (`relayed`); an app's own message never carries one. The reader returns the string and
+ * touches no storage: the caller holds it in memory (`setup-bearer.ts`).
+ */
+export function readAccountSetupBearer(
+  event: Pick<MessageEvent, 'origin' | 'source' | 'data'>,
+  counterpartyOrigin: string | null,
+  counterparty: MessageEventSource | null,
+  relayed: boolean,
+): string | null {
+  const data: unknown = event.data;
+  if (readAccountSetupRequest(event, counterpartyOrigin, counterparty, relayed) === null || !relayed) return null;
+  if (!data || typeof data !== 'object' || !('sessionToken' in data)) return null;
+  const token = data.sessionToken;
+  return typeof token === 'string' && SESSION_TOKEN.test(token) ? token : null;
+}
+
 export function accountSetupSuccess(request: AccountSetupRequest, outcome: 'published' | 'present'): AccountSetupResponse {
   return {
     type: ACCOUNT_SETUP_RESPONSE,
@@ -119,7 +167,7 @@ export function accountSetupSuccess(request: AccountSetupRequest, outcome: 'publ
 
 export function accountSetupFailure(
   request: AccountSetupRequest, code: AccountSetupErrorCode, message: string,
-): AccountSetupResponse {
+): Extract<AccountSetupResponse, { success: false }> {
   return {
     type: ACCOUNT_SETUP_RESPONSE,
     requestId: request.requestId,
@@ -151,16 +199,100 @@ export type AccountSetupState =
   | { state: 'published' | 'present' | 'working' }
   | { state: 'failed'; code: string; error: string; retry: boolean };
 
+/** Lifecycle phase of the account setup UI. */
+export type AccountSetupPhase =
+  | 'waiting' | 'ready' | 'preparing' | 'confirm' | 'approving' | 'working'
+  | 'failed' | 'done' | 'unavailable';
+
+/** Proof sent to `POST /api/account-setup/:id/approve`. */
+export type AccountSetupApprovalProof =
+  | { passkeyAssertion: ApprovalPasskeyAssertion }
+  | { emailCode: string }
+  | { passkeyUnsupported: true };
+
 /** How the owner confirms this request: the passkey offer, or the masked email a code goes to. */
 export type AccountSetupStepUp =
   | { stepUp: 'passkey'; challengeToken: string; options: PublicKeyCredentialRequestOptionsJSON }
   | { stepUp: 'email'; email: string };
+
+export interface PasskeyTopLevelContext {
+  /** True when running inside an iframe (`window.top !== window`). */
+  embedded: boolean;
+  /** Result of `document.permissionsPolicy?.allowsFeature('publickey-credentials-get')`, if available. */
+  credentialsGetAllowed?: boolean | null;
+}
+
+const TOP_LEVEL_CONTEXT_MESSAGE_RE =
+  /publickey-credentials-get|permissions?\s*policy|feature\s*policy|cross-origin|same-origin|top-level|not enabled in this document|not allowed in this document|origin is not allowed/i;
+
+const TOP_LEVEL_WEBAUTHN_CODES = new Set([
+  'ERROR_INVALID_DOMAIN',
+  'ERROR_INVALID_RP_ID',
+]);
+
+/**
+ * True when passkey confirmation in an embedded frame cannot run in-place and
+ * needs OpenKey's top-level account setup window instead. Always returns false
+ * outside an embedded frame and for unsupported-runtime errors (which use the
+ * `passkeyUnsupported` fallback instead of a popup).
+ */
+export function passkeyNeedsTopLevelContext(
+  error: unknown,
+  context: PasskeyTopLevelContext,
+): boolean {
+  if (!context.embedded) return false;
+  if (isPasskeyNotSupportedError(error)) return false;
+  if (context.credentialsGetAllowed === false) return true;
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (typeof current === 'object' && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const { name, code, message, cause } = current as {
+      name?: unknown; code?: unknown; message?: unknown; cause?: unknown;
+    };
+    if (name === 'SecurityError') return true;
+    if (typeof code === 'string' && TOP_LEVEL_WEBAUTHN_CODES.has(code)) return true;
+    if (name === 'NotAllowedError' && typeof message === 'string' && TOP_LEVEL_CONTEXT_MESSAGE_RE.test(message)) {
+      return true;
+    }
+    current = cause;
+  }
+  return false;
+}
+
+/** Reads whether this document is framed and whether Permissions Policy allows `publickey-credentials-get`. */
+export function readPasskeyTopLevelContext(): PasskeyTopLevelContext {
+  const embedded = isEmbedContext();
+  if (typeof document === 'undefined') return { embedded, credentialsGetAllowed: null };
+  const page = document as Document & {
+    permissionsPolicy?: { allowsFeature(feature: string): boolean };
+    featurePolicy?: { allowsFeature(feature: string): boolean };
+  };
+  const policy = page.permissionsPolicy ?? page.featurePolicy;
+  let credentialsGetAllowed: boolean | null = null;
+  try {
+    credentialsGetAllowed = policy?.allowsFeature('publickey-credentials-get') ?? null;
+  } catch {
+    credentialsGetAllowed = null;
+  }
+  return { embedded, credentialsGetAllowed };
+}
 
 export type AccountSetupHandoffResult =
   | { success: true; outcome: 'published' | 'present' }
   | { success: false; error: { code: AccountSetupErrorCode | 'POPUP_BLOCKED'; message: string; setupUrl?: string } };
 
 const POPUP_FEATURES = 'popup=true,width=440,height=720';
+
+/** The token of the session this embedded frame holds, or null (a top-level page uses its cookie). */
+function embedSessionToken(): string | null {
+  if (!isEmbedContext()) return null;
+  try {
+    return getSessionToken();
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Opens OpenKey's own account setup window for an OpenKey page (the embedded hand-off, a sign widget's card), relays
@@ -193,12 +325,15 @@ export function openAccountSetupWindow(input: { keyId: string | null; requestOri
       if (!data || typeof data !== 'object') return;
       // The window asks on each load (a sign-in in between reloads it): the same request each time.
       if (data.type === 'openkey:ready') {
+        const sessionToken = embedSessionToken();
         popup!.postMessage({
           type: ACCOUNT_SETUP_REQUEST,
           requestId,
           protocolVersion: ACCOUNT_SETUP_PROTOCOL_VERSION,
           keyId: input.keyId,
           requestOrigin: input.requestOrigin,
+          // The embed's own session, for the setup window to call the setup routes with (never in the URL).
+          ...(sessionToken ? { sessionToken } : {}),
         }, own);
         return;
       }

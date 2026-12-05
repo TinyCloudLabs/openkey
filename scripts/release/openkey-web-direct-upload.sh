@@ -83,7 +83,11 @@ fi
 upload=$(env -i "${safe_env[@]}" "CLOUDFLARE_API_TOKEN=$token" "CLOUDFLARE_ACCOUNT_ID=$account" \
   wrangler pages deploy "$dist" --project-name openkey --branch "$branch" --commit-hash "$sha")
 if [[ "$mode" == preview ]]; then
-  url=$(env -i "${safe_env[@]}" grep -Eo 'https://[a-zA-Z0-9-]+\.openkey\.pages\.dev' <<<"$upload" | tail -n 1)
+  # Read the URL wrangler returns. The Pages subdomain carries an account suffix (`openkey-49x.pages.dev`), so the
+  # project label is `openkey` with an optional `-<suffix>`. The deployment URL is preferred over the branch alias.
+  urls=$(env -i "${safe_env[@]}" grep -Eo 'https://[a-zA-Z0-9-]+\.openkey(-[a-z0-9]+)?\.pages\.dev' <<<"$upload" || true)
+  url=$(env -i "${safe_env[@]}" grep -v -F -- "https://${branch}." <<<"$urls" | head -n 1 || true)
+  [[ -n "$url" ]] || url=$(head -n 1 <<<"$urls")
   [[ -n "$url" ]] || die 'Wrangler did not return a unique preview deployment URL'
   printf 'Preview deployment: %s\n' "$url"
   for path in /auth/register /auth/login; do
