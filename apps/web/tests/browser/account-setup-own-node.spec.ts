@@ -5,7 +5,7 @@ import { HOST, ORIGIN } from './e2e-port';
 import { TERMS_ACCEPTED } from './terms-fixtures';
 
 // TC-4436: the owner's own node, chosen under "Advanced options" on OpenKey's account setup page. The default path
-// stays one tap (the field isn't on the page until the owner opens the section); the address comes only from the
+// stays one screen (the field isn't on the page until the owner opens the section); the address comes only from the
 // page's field; the page checks the format on blur and on submit; every server refusal reads alike under the field,
 // which keeps the address; the confirm screen names the host and goes Back to the address as typed.
 // An obviously made-up account: these screenshots go into briefs and the PR.
@@ -59,7 +59,15 @@ async function mockApi(page: Page) {
     if (path === '/api/keys') return json(route, { keys: [key] });
     if (path === '/api/keys/selected-key') return json(route, { key });
     if (path === '/api/account-setup/prepare') {
-      calls.prepare.push(request.postDataJSON());
+      const body = request.postDataJSON() as Record<string, unknown>;
+      // TinyCloud hosting, which the page prepares by itself on load and after Back: a ready request of its own.
+      if (body.placement !== 'custom') {
+        return json(route, {
+          state: 'ready', id: 'setup-0', record, nodeUrl: 'https://node.tinycloud.xyz', placement: 'tinycloud', nodeDid,
+          expiresAt: new Date(Date.now() + 300_000).toISOString(), stepUp: 'passkey',
+        });
+      }
+      calls.prepare.push(body);
       if (calls.prepare.length === 1) {
         // Held until the test has seen the button checking.
         await new Promise<void>((resolve) => { releasePrepare = resolve; });
@@ -70,7 +78,7 @@ async function mockApi(page: Page) {
         expiresAt: new Date(Date.now() + 300_000).toISOString(), stepUp: 'passkey',
       });
     }
-    if (path === '/api/account-setup/setup-1/passkey') {
+    if (path === '/api/account-setup/setup-1/passkey' || path === '/api/account-setup/setup-0/passkey') {
       return json(route, { stepUp: 'passkey', challengeToken: 'token-1', options: {
         challenge: randomBytes(32).toString('base64url'), rpId: 'localhost', userVerification: 'required', timeout: 60000,
         allowCredentials: [{ id: credentialId.toString('base64url'), type: 'public-key', transports: ['internal'] }],
@@ -123,7 +131,7 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
     // Collapsed: one tap to TinyCloud hosting, and no node field on the page.
     await expect(popup.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
     await expect(popup.getByTestId('account-setup-requester')).toContainText(`Requested by ${HOST}`);
-    await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Continue');
+    await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
     const advanced = popup.getByRole('button', { name: 'Advanced options' });
     await expect(advanced).toHaveAttribute('aria-expanded', 'false');
     await expect(advanced).toHaveAttribute('aria-controls', 'account-setup-advanced');

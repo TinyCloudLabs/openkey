@@ -13,7 +13,9 @@
     type CapabilityAction, type CapabilityGrant, type CapabilityReviewModel,
   } from '@openkey/capability-review';
   import { reviewSelectionToActionKeys, preparedMatchesSelection, type ServerPermissionOption } from '$lib/delegate-review-selection';
-  import { answerApprovalPasskey, isPasskeyApprovalRefusal, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { renewalNeedsSensitiveConfirm } from '$lib/renewal-default';
+  import { answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import NativeStepUpConsent from './NativeStepUpConsent.svelte';
   import { isStepUpPreview, stepUpAppName, type StepUpSpace } from '$lib/native-stepup';
 
@@ -22,7 +24,7 @@
     /** The session has resolved; the request is only prepared once it has. */
     ready: boolean;
   } = $props();
-  type LeasedChoice = { choice: 'leased'; leaseLifetimeSeconds: number; sensitiveConfirmed?: true };
+  type LeasedChoice = { choice: 'leased'; leaseLifetimeSeconds: number };
   type RenewalChoice = { choice: 'finite' } | LeasedChoice;
   const finiteChoice: RenewalChoice = { choice: 'finite' };
   type Preview = {
@@ -51,9 +53,6 @@
   let loading = $state(true);
   let submitting = $state(false);
   let approved = $state(false);
-  let confirmingLeaseMs = $state<number | null>(null);
-  let renewalCheckbox = $state<HTMLInputElement | null>(null);
-  let renewalConfirm = $state<HTMLHeadingElement | null>(null);
   let error = $state('');
   /** The API refused to prepare or approve a step-up because a space it needs is not hosted (`space_not_hosted`). */
   let unhosted = $state(false);
@@ -131,7 +130,9 @@
         model = { ...model, rawMessage: data.sessionSiwe, expiry: parsed.ok ? parsed.fields.expirationTime ?? null : null };
       }
       preview = data;
-      if (data.renewalAvailable && !data.renewalSensitiveConfirmationRequired && data.renewalMaxLeaseLifetimeSeconds) {
+      const sensitiveRenewal = Boolean(data.renewalSensitiveConfirmationRequired)
+        || (model !== null && renewalNeedsSensitiveConfirm(model.permissions));
+      if (data.renewalAvailable && !sensitiveRenewal && data.renewalMaxLeaseLifetimeSeconds) {
         const leaseSeconds = reapply?.leaseLifetimeSeconds ??
           (initialPreview && data.renewalPurpose === 'standing' ? defaultLeaseMs(data.renewalMaxLeaseLifetimeSeconds * 1000) / 1000 : null);
         if (leaseSeconds !== null) await prepare(actionKeys, {
@@ -161,50 +162,37 @@
   function setRenewal(renewal: RenewalChoice) {
     return prepare(preparedKeys(), renewal);
   }
-  function useLease(leaseMs: number, sensitiveConfirmed?: true) {
-    return setRenewal({ choice: 'leased', leaseLifetimeSeconds: Math.round(leaseMs / 1000),
-      ...(sensitiveConfirmed && { sensitiveConfirmed }) });
+  function useLease(leaseMs: number) {
+    return setRenewal({ choice: 'leased', leaseLifetimeSeconds: Math.round(leaseMs / 1000) });
   }
   function toggleRenewal(event: Event) {
     const checkbox = event.currentTarget as HTMLInputElement;
     const checked = checkbox.checked;
     checkbox.checked = leased !== null;
     if (!checked) { void setRenewal(finiteChoice); return; }
-    if (preview?.renewalSensitiveConfirmationRequired) {
-      confirmRenewal(defaultLeaseMs(leaseMaxMs));
-      return;
-    }
     void useLease(defaultLeaseMs(leaseMaxMs));
   }
-  function confirmRenewal(ms: number) {
-    confirmingLeaseMs = ms;
-    queueMicrotask(() => renewalConfirm?.focus());
-  }
   function changeLeaseDuration(ms: number) {
-    if (preview?.renewalSensitiveConfirmationRequired && ms > (leased?.leaseLifetimeSeconds ?? 0) * 1000) {
-      confirmRenewal(ms);
-    } else {
-      void useLease(ms, leased?.sensitiveConfirmed);
-    }
-  }
-  function closeRenewalConfirm(confirmed: boolean) {
-    const ms = confirmingLeaseMs;
-    confirmingLeaseMs = null;
-    if (confirmed && ms !== null) void useLease(ms, true);
-    queueMicrotask(() => renewalCheckbox?.focus());
+    void useLease(ms);
   }
   async function approve() {
-    if ((!approved && (!preview || blocked || loading || confirmingLeaseMs !== null)) || submitting) return;
+    if ((!approved && (!preview || blocked || loading)) || submitting) return;
     submitting = true; error = '';
     const current = preview;
     try {
       if (!approved) {
         if (!current) throw new Error('Preparation missing');
         // TC-3442: the passkey prompt comes first, while the tap still counts as the user's gesture.
-        const passkeyAssertion = await answerApprovalPasskey(current.passkey);
+        // Intentional behavior: when passkeys are unsupported in this runtime, skip the prompt and signal
+        // `passkeyUnsupported: true` so approval proceeds with the authenticated session.
+        const { passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(current.passkey, {
+          passkeysSupported: passkeysSupportedInRuntime(),
+          answer: answerApprovalPasskey,
+        });
         await route('approve', { revision: current.revision, digest: current.digest,
           sessionSiwe: current.sessionSiwe, ...(current.hostPlan ? { hostSiwe: current.hostPlan.hostSiwe } : {}),
-          ...(current.renewal && { renewal: current.renewal }), ...(passkeyAssertion ? { passkeyAssertion } : {}) });
+          ...(current.renewal && { renewal: current.renewal }), ...(passkeyAssertion ? { passkeyAssertion } : {}),
+          ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}) });
         approved = true;
       }
       await providerConsent(true);
@@ -236,16 +224,18 @@
   }
   function changeSelection(next: Set<string>) {
     selection = next;
-    confirmingLeaseMs = null;
     if (!model) return;
     const actionKeys = reviewSelectionToActionKeys(model, baselineOptions, next);
-    if (leased) void prepare(actionKeys, finiteChoice, leased.sensitiveConfirmed ? undefined : leased);
+    if (leased) void prepare(actionKeys, finiteChoice, leased);
     else void prepare(actionKeys, preview?.renewal);
   }
   const duration = (seconds: number) => formatDuration(seconds * 1000);
   // Over two days the day the longest grant ends too: "30 days, until 17 Dec,".
   const lifetime = (seconds: number) =>
     daysOverTwoDays(seconds * 1000) === null ? duration(seconds) : `${duration(seconds)}, until ${formatEndDay(seconds * 1000)},`;
+  // The same end the note names: its day over two days, otherwise just "your access ends".
+  const grantEnd = (seconds: number) =>
+    daysOverTwoDays(seconds * 1000) === null ? 'your access ends' : formatEndDay(seconds * 1000);
   let started = false;
   $effect(() => { if (ready && !started) { started = true; prepare(); } });
   const summary = $derived(model && preview ? nativeAccessSummary(model, selection, preview.client.name) : null);
@@ -309,29 +299,17 @@
       {/if}
       {#if preview.renewalAvailable}
         <div class="renewal-options">
-          {#if confirmingLeaseMs !== null}
-            <div role="alertdialog" tabindex="-1" aria-labelledby="native-renewal-heading" aria-describedby="native-renewal-description"
-              onkeydown={(event) => { if (event.key === 'Escape') closeRenewalConfirm(false); }}>
-              <h2 id="native-renewal-heading" tabindex="-1" bind:this={renewalConfirm}>Renew sensitive access?</h2>
-              <p id="native-renewal-description" class="note">This lets {preview.client.name} keep the sensitive access listed here for up to {formatDuration(confirmingLeaseMs)}. You can stop renewal under Renewing permissions in Settings.</p>
-              <div class="renewal-actions">
-                <button type="button" class="nb-button" onclick={() => closeRenewalConfirm(false)}>Don't renew</button>
-                <button type="button" class="nb-button nb-primary" onclick={() => closeRenewalConfirm(true)}>Turn on renewal</button>
-              </div>
-            </div>
-          {:else}
-            <label class="action-toggle">
-              <input type="checkbox" checked={leased !== null} disabled={loading || submitting} bind:this={renewalCheckbox} onchange={toggleRenewal} />
-              <span>Renew access automatically</span>
-            </label>
-            {#if leased}
-              <details class="renewal-length">
-                <summary class="nb-details-summary">Renewal duration</summary>
-                <DurationChoice id="native-renewal-lease" legend="Renews for up to" presets={LEASE_PRESETS}
-                  valueMs={leased.leaseLifetimeSeconds * 1000} maxMs={leaseMaxMs} limitNote={leaseLimitNote}
-                  disabled={loading || submitting} onChoose={changeLeaseDuration} />
-              </details>
-            {/if}
+          <label class="action-toggle">
+            <input type="checkbox" checked={leased !== null} disabled={loading || submitting} onchange={toggleRenewal} />
+            <span>Renew access automatically</span>
+          </label>
+          {#if leased}
+            <details class="renewal-length">
+              <summary class="nb-details-summary">Renewal duration</summary>
+              <DurationChoice id="native-renewal-lease" legend="Renews for up to" presets={LEASE_PRESETS}
+                valueMs={leased.leaseLifetimeSeconds * 1000} maxMs={leaseMaxMs} limitNote={leaseLimitNote}
+                disabled={loading || submitting} onChoose={changeLeaseDuration} />
+            </details>
           {/if}
         </div>
       {/if}
@@ -351,11 +329,11 @@
           <dt>Returns to</dt><dd><code>{preview.redirectScheme}://</code></dd>
           <dt>Signing key</dt><dd>{model.signer.label} <code>{model.signer.address}</code></dd>
           <dt>App identity</dt><dd>{trustLabel[model.metadataTrust.status]}</dd>
-          {#if model.expiry}<dt>Expires</dt><dd>{formatLocalAccessEnd(model.expiry)}</dd>{/if}
+          {#if model.expiry}<dt>Current period ends</dt><dd>{formatLocalAccessEnd(model.expiry)}</dd>{/if}
           {#if leased}
             <dt>Each renewal lasts</dt><dd>Each renewal lasts up to {duration(preview.ttlSeconds)}.</dd>
           {:else}
-            <dt>Renewals</dt><dd>Each renewal lasts {duration(preview.ttlSeconds)} from approval.</dd>
+            <dt>Renewals</dt><dd>{preview.client.name} renews it up to {duration(preview.ttlSeconds)} at a time while you use it, until {grantEnd(preview.grantLifetimeSeconds)}.</dd>
           {/if}
         </dl>
         {#if model.metadataTrust.reason}
@@ -417,7 +395,7 @@
     {/if}
 
     <div class="nb-stack actions-row">
-      <button type="button" class="nb-button nb-primary" onclick={approve} disabled={submitting || loading || confirmingLeaseMs !== null || malformed || Boolean(blocked)}>
+      <button type="button" class="nb-button nb-primary" onclick={approve} disabled={submitting || loading || malformed || Boolean(blocked)}>
         {submitting ? 'Working…' : 'Allow'}
       </button>
       <button type="button" class="nb-button" onclick={deny} disabled={submitting}>Don't allow</button>
@@ -458,19 +436,8 @@
     margin-top: 12px;
   }
 
-  .renewal-options h2 {
-    margin-bottom: 0;
-  }
-
   .renewal-length {
     margin-top: 4px;
-  }
-
-  .renewal-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 12px;
   }
 
   .warning {
