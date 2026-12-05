@@ -78,8 +78,10 @@ describe('verifiedApprovalRequester', () => {
     }
   });
 
-  test('the empty built-in lists name no signer', () => {
-    expect(VERIFIED_REQUESTERS).toEqual([]);
+  test('the built-in lists name no signer but the hosted MCP\'s own keys', () => {
+    expect(VERIFIED_REQUESTERS.map((entry) => entry.displayName)).toEqual([
+      'TinyCloud MCP', 'ChatGPT via TinyCloud', 'Claude via TinyCloud', 'Grok via TinyCloud', 'Muse via TinyCloud',
+    ]);
     expect(TINYCLOUD_ONE_VERIFIED_REQUESTERS).toEqual([]);
     expect(verifiedApprovalRequester(APP, TINYCLOUD_ONE_VERIFIED_REQUESTERS, VERIFIED_REQUESTERS, inPolicy, inPolicy)).toBeNull();
     expect(verifiedApprovalRequester(ONE, TINYCLOUD_ONE_VERIFIED_REQUESTERS, VERIFIED_REQUESTERS, inPolicy, inPolicy)).toBeNull();

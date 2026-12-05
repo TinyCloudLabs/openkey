@@ -19,9 +19,11 @@ import { termsAcceptedStubs } from './terms-accepted-stubs';
 
 const win = new Window({ url: 'http://openkey.test/' });
 (win as unknown as { postMessage: () => void }).postMessage = () => {};
+Object.defineProperty(win.navigator, 'credentials', { value: { get: async () => null }, configurable: true });
 Object.assign(globalThis, {
   window: win,
   document: win.document,
+  PublicKeyCredential: class {},
   HTMLElement: win.HTMLElement,
   HTMLMediaElement: win.HTMLMediaElement,
   HTMLInputElement: win.HTMLInputElement,
@@ -378,6 +380,50 @@ for (const { name } of PAGES) {
         expect(shared().prompts).toEqual([REQUIRED, REQUIRED]);
         expect(shared().signCalls[1]![4]).toEqual(ASSERTION);
       });
+    });
+
+    test('when passkeys=false is in the URL, Approve skips the passkey offer and prompt and sends passkeyUnsupported: true', async () => {
+      const page = PAGES.find((entry) => entry.name === name)!;
+      const stubs: Record<string, string> = {
+        ...baseStubs(`${page.url}&passkeys=false`),
+        '$lib/components/auth/embedded-sign-in.svelte': `export { default } from '${emptyUrl}';`,
+        ...termsAcceptedStubs(emptyUrl),
+      };
+      const realAdapterUrl = compileComponent(page.adapterFile, `${name}-unsupported`, stubs);
+      stubs[page.adapter] = `export { default } from '${compileSource(wrapperSource(realAdapterUrl), `${name}-unsupported-wrapper`)}';`;
+      const UnsupportedPage = (await import(compileComponent(page.file, `${name}-unsupported`, stubs))).default;
+
+      reset(async () => REQUIRED);
+      const realConsole = { error: console.error, log: console.log, warn: console.warn };
+      console.error = () => {};
+      console.log = () => {};
+      console.warn = () => {};
+      const target = document.createElement('div');
+      document.body.appendChild(target);
+      const app = mount(UnsupportedPage, { target, props: {} });
+      try {
+        await until(() => shared().options !== null, 'the transport');
+        shared().options!.onRequest({
+          requestId: 'req-unsupported',
+          protocolVersion: 1,
+          data: { message: plainSiwe(), keyId: KEY.id },
+        });
+        const approve = () => target.querySelector('button.approve') as HTMLButtonElement;
+        await until(() => approve() !== null && !approve().disabled, 'Approve to be ready');
+        approve().click();
+        await until(() => shared().signCalls.length === 1, 'the sign request');
+
+        expect(shared().offerCalls).toEqual([]);
+        expect(shared().prompts).toEqual([]);
+        const [keyId, , , , assertion, , passkeyUnsupported] = shared().signCalls[0]!;
+        expect(keyId).toBe(KEY.id);
+        expect(assertion).toBeUndefined();
+        expect(passkeyUnsupported).toBe(true);
+      } finally {
+        unmount(app);
+        target.remove();
+        Object.assign(console, realConsole);
+      }
     });
   });
 }

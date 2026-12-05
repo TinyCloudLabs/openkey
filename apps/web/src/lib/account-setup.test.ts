@@ -8,6 +8,7 @@ import {
   accountSetupSuccess,
   hostSigningRefusal,
   openAccountSetupWindow,
+  passkeyNeedsTopLevelContext,
   readAccountSetupRequest,
   TINYCLOUD_ONE_SETUP_URL,
 } from './account-setup';
@@ -119,5 +120,79 @@ describe('the OpenKey hand-off to the setup window', () => {
     expect(await openAccountSetupWindow({ keyId: null, requestOrigin: APP })).toMatchObject({
       success: false, error: { code: 'POPUP_BLOCKED' },
     });
+  });
+
+  it('closes the setup window once it answers, not before', async () => {
+    let requestId: unknown;
+    let closes = 0;
+    const popup = {
+      closed: false,
+      postMessage: (data: unknown) => { if (data && typeof data === 'object' && 'requestId' in data) requestId = data.requestId; },
+      close: () => { closes++; },
+    };
+    const send = fakeWindow(popup);
+    const result = openAccountSetupWindow({ keyId: 'key_1', requestOrigin: APP });
+    send({ origin: OPENKEY, source: popup, data: { type: 'openkey:ready' } });
+    send({ origin: OPENKEY, source: popup, data: { type: ACCOUNT_SETUP_RESPONSE, requestId: 'other', protocolVersion: 1, success: true, outcome: 'published' } });
+    expect(closes).toBe(0);
+    send({ origin: OPENKEY, source: popup, data: { type: ACCOUNT_SETUP_RESPONSE, requestId, protocolVersion: 1, success: true, outcome: 'published' } });
+    expect(await result).toEqual({ success: true, outcome: 'published' });
+    expect(closes).toBe(1);
+  });
+});
+
+describe('passkeyNeedsTopLevelContext', () => {
+  const embedded = { embedded: true, credentialsGetAllowed: true } as const;
+  const topLevel = { embedded: false, credentialsGetAllowed: false } as const;
+
+  it('never requests a popup outside an embedded frame', () => {
+    expect(passkeyNeedsTopLevelContext(Object.assign(new Error('blocked'), { name: 'SecurityError' }), topLevel)).toBe(false);
+    expect(passkeyNeedsTopLevelContext(Object.assign(new Error('publickey-credentials-get not enabled'), { name: 'NotAllowedError' }), topLevel)).toBe(false);
+    expect(passkeyNeedsTopLevelContext(Object.assign(new Error('invalid rp'), { code: 'ERROR_INVALID_RP_ID' }), topLevel)).toBe(false);
+  });
+
+  it('never requests a popup for unsupported-runtime errors', () => {
+    const notSupported = Object.assign(new Error('not supported'), { name: 'NotSupportedError' });
+    expect(passkeyNeedsTopLevelContext(notSupported, { embedded: true, credentialsGetAllowed: false })).toBe(false);
+    expect(passkeyNeedsTopLevelContext(new Error('WebAuthn is not supported in this browser'), embedded)).toBe(false);
+  });
+
+  it('returns true in an embedded frame when Permissions Policy disallows publickey-credentials-get', () => {
+    expect(passkeyNeedsTopLevelContext(new Error('failed'), { embedded: true, credentialsGetAllowed: false })).toBe(true);
+  });
+
+  it('returns true in an embedded frame for SecurityError, domain/RP errors, and policy NotAllowedError', () => {
+    expect(passkeyNeedsTopLevelContext(Object.assign(new Error('cross-origin'), { name: 'SecurityError' }), embedded)).toBe(true);
+    expect(passkeyNeedsTopLevelContext(
+      Object.assign(new Error('wrapped'), { cause: Object.assign(new Error('cross-origin'), { name: 'SecurityError' }) }),
+      embedded,
+    )).toBe(true);
+    expect(passkeyNeedsTopLevelContext(Object.assign(new Error('invalid domain'), { code: 'ERROR_INVALID_DOMAIN' }), embedded)).toBe(true);
+    expect(passkeyNeedsTopLevelContext(Object.assign(new Error('invalid rp'), { code: 'ERROR_INVALID_RP_ID' }), embedded)).toBe(true);
+    expect(passkeyNeedsTopLevelContext(
+      Object.assign(new Error("The 'publickey-credentials-get' feature is not enabled in this document."), { name: 'NotAllowedError' }),
+      embedded,
+    )).toBe(true);
+    expect(passkeyNeedsTopLevelContext(
+      Object.assign(new Error('wrapped'), {
+        cause: Object.assign(new Error('Permissions Policy disallows WebAuthn in cross-origin iframe'), { name: 'NotAllowedError' }),
+      }),
+      embedded,
+    )).toBe(true);
+  });
+
+  it('returns false in an embedded frame for normal user cancellation or abort', () => {
+    expect(passkeyNeedsTopLevelContext(
+      Object.assign(new Error('The operation either timed out or was not allowed.'), { name: 'NotAllowedError' }),
+      embedded,
+    )).toBe(false);
+    expect(passkeyNeedsTopLevelContext(
+      Object.assign(new Error('The user aborted a request.'), { name: 'NotAllowedError' }),
+      embedded,
+    )).toBe(false);
+    expect(passkeyNeedsTopLevelContext(
+      Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }),
+      embedded,
+    )).toBe(false);
   });
 });

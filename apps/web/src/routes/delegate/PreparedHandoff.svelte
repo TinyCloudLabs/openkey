@@ -26,7 +26,8 @@
   import { formatLocalAccessEnd } from '$lib/access-end';
   import CodeBox from '$lib/components/approval/code-box.svelte';
   import DonePage, { type ReceiptRow } from '$lib/components/approval/done-page.svelte';
-  import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import Loader from '$lib/components/approval/loader.svelte';
   import SignInCard from '$lib/components/approval/sign-in-card.svelte';
   import SignedInCard from '$lib/components/approval/signed-in-card.svelte';
@@ -561,9 +562,26 @@
     try {
       // TC-3442: the passkey prompt comes first, while the tap still counts as the user's gesture. Without one the tap
       // stays synchronous up to `submitted`, so a deadline passing mid-tap can't throw the handoff away.
-      const passkeyAssertion = signingKey.keyType === 'EXTERNAL' || !passkeyNeed?.required ? undefined : await answerApprovalPasskey(passkeyNeed);
+      // Intentional behavior: when passkeys are unsupported in this runtime, skip the prompt and signal
+      // `passkeyUnsupported: true` so approval proceeds with the authenticated session.
+      const passkeysSupported = passkeysSupportedInRuntime();
+      const { passkeyAssertion, passkeyUnsupported } = signingKey.keyType === 'EXTERNAL'
+        ? {}
+        : !passkeysSupported
+          ? { passkeyUnsupported: true as const }
+          : !passkeyNeed?.required
+            ? {}
+            : await resolveApprovalPasskey(passkeyNeed, { passkeysSupported, answer: answerApprovalPasskey });
       if (!approvalIsCurrent()) return;
-      const body: Record<string, unknown> = { ticket, authorizationContextToken: contextToken, previewApprovalToken: approvedToken, selectedActionIds: previewActions, protocolVersion: 1, ...(passkeyAssertion ? { passkeyAssertion } : {}) };
+      const body: Record<string, unknown> = {
+        ticket,
+        authorizationContextToken: contextToken,
+        previewApprovalToken: approvedToken,
+        selectedActionIds: previewActions,
+        protocolVersion: 1,
+        ...(passkeyAssertion ? { passkeyAssertion } : {}),
+        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
+      };
       if (signingKey.keyType === 'EXTERNAL') {
         const provider = (window as Window & { ethereum?: { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> } }).ethereum;
         if (!provider) throw new OwnerMessageError(STOPS.S32.lines.noWallet);

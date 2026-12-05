@@ -134,15 +134,14 @@ test('manual OpenKey login mints a short code from public fields and keeps the f
 });
 
 test.describe('TC-660 /device prefilled code', () => {
-  test('a code from the link is read-only and the two answers are the only actions', async ({ page }) => {
+  test('a code from the link is read-only and signed-in /device opens the merged review directly', async ({ page }) => {
     await mock(page);
     await page.goto('/device?user_code=ABCD-EFGH');
     await expect(page.getByRole('img', { name: 'Code A B C D, E F G H' })).toBeVisible();
     await expect(page.getByRole('textbox')).toHaveCount(0);
-    const card = page.locator('main');
-    await expect(card.getByRole('button')).toHaveCount(1);
-    await expect(card.getByRole('button', { name: 'No, it’s different' })).toBeVisible();
-    await expect(card.locator('a[href^="/delegate?"]')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Code matches — Approve', exact: true })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'No, it’s different', exact: true })).toBeVisible();
+    await expect(page.locator('a[href^="/delegate?"]')).toHaveCount(0);
   });
 
   test('typing a code looks it up only on submit, with no error mid-entry', async ({ page }) => {
@@ -248,7 +247,7 @@ async function openDeviceRelayReview(
     permissions: encodeBase64UrlJson({ permissions: request }),
   });
   await page.goto(`/delegate?${params}`);
-  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Code matches — Approve', exact: true })).toBeEnabled();
 }
 
 test('a prepare fetch failure uses fixed text, not the browser error message', async ({ page }) => {
@@ -319,11 +318,11 @@ test('device relay failure shows only safe status and code and keeps Approve ava
     relayStatus: 503,
     relayBody: { code: 'some_code', errorDescription: 'private relay detail' },
   });
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Code matches — Approve', exact: true }).click();
   const alert = page.getByRole('alert');
   await expect(alert).toHaveText("You approved this, but OpenKey couldn't send it to the app or command. Press Approve to try again. (Error 503 · some_code)");
   await expect(alert).not.toContainText('private relay detail');
-  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Code matches — Approve', exact: true })).toBeEnabled();
   const shots = process.env.DELEGATE_FAILURE_SHOT_DIR;
   if (shots) await page.screenshot({ path: `${shots}/f-device-delivery.png`, fullPage: false });
 });
@@ -334,7 +333,7 @@ test('device relay shows the safe API code and a later 410 stops approval', asyn
     relayBody: { error: 'invalid_result', errorDescription: 'private route message' },
     secondDelegateStatus: 410,
   });
-  const approve = page.getByRole('button', { name: 'Approve', exact: true });
+  const approve = page.getByRole('button', { name: 'Code matches — Approve', exact: true });
   await approve.click();
   await expect(page.getByRole('alert')).toHaveText("You approved this, but OpenKey couldn't send it to the app or command. Press Approve to try again. (Error 500 · invalid_result)");
   await expect(page.getByRole('alert')).not.toContainText('private route message');
@@ -345,14 +344,14 @@ test('device relay shows the safe API code and a later 410 stops approval', asyn
 
 test('device relay network failure has no status suffix', async ({ page }) => {
   await openDeviceRelayReview(page, { relayStatus: 'network' });
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.getByRole('button', { name: 'Code matches — Approve', exact: true }).click();
   await expect(page.getByRole('alert')).toHaveText("You approved this, but OpenKey couldn't send it to the app or command. Press Approve to try again.");
 });
 
 test('the device-link review has no self-started notice or checkbox, and Approve sends without either', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await openDeviceRelayReview(page, { relayStatus: 200 });
-  const approve = page.getByRole('button', { name: 'Approve', exact: true });
+  const approve = page.getByRole('button', { name: 'Code matches — Approve', exact: true });
   await expect(approve).toBeEnabled();
   await expect(page.getByRole('region', { name: 'Device request' })).toContainText('https://node.tinycloud.xyz');
   await expect(page.getByText('Only approve if you started this on your own device.')).toHaveCount(0);
@@ -417,14 +416,14 @@ async function expectNoApproval(page: Page, prepares: unknown[], heading: string
   await expect(stop.getByText(action, { exact: true })).toBeVisible();
   await page.waitForTimeout(500);
   expect(prepares).toEqual([]);
-  const approve = page.getByRole('button', { name: 'Approve', exact: true });
+  const approve = page.getByRole('button', { name: /Approve$/, exact: false });
   if (await approve.count()) await expect(approve).toBeDisabled();
 }
 
 test.describe('TC-2984 device-link lifetime on /delegate', () => {
   test('the shortest default applies only after the server request is verified', async ({ page }) => {
     const { events, prepares } = await openDeviceLinkDelegate(page, { linkExpiry: '604800s', lookupDelayMs: 1_500 });
-    await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Code matches — Approve', exact: true })).toBeEnabled();
     expect(events[0]).toBe('lookup');
     expect(prepares.length).toBeGreaterThan(0);
     for (const body of prepares) {

@@ -66,11 +66,19 @@ async function createAccountInTheWidget(page: Page) {
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem('openkey_session_token'))).toBe('tok-widget');
 }
 
+async function openAdvanced(page: Page) {
+  await expect(page.getByText(EMAIL)).toBeVisible();
+  const advanced = page.locator('#advanced-settings');
+  await advanced.locator('summary').click();
+  await expect(advanced).toHaveJSProperty('open', true);
+}
+
 test('a widget-created account turns Auto-Sign off on openkey.so from the same tab', async ({ page }) => {
   const api = await mockApi(page);
   await createAccountInTheWidget(page);
 
   await page.goto('/dashboard/settings');
+  await openAdvanced(page);
   const toggle = page.getByRole('switch', { name: 'Toggle Auto-Sign' });
   await expect(toggle).toHaveAttribute('aria-checked', 'true');
   await toggle.click();
@@ -92,6 +100,7 @@ test('the settings page shows and changes the cookie account even if the tab hol
   await page.addInitScript(() => sessionStorage.setItem('openkey_session_token', 'token-of-B'));
 
   await page.goto('/dashboard/settings');
+  await openAdvanced(page);
   const toggle = page.getByRole('switch', { name: 'Toggle Auto-Sign' });
   // A's setting is on; B's (what a bearer read returns in this mock) is off. The page must show A's.
   await expect(toggle).toHaveAttribute('aria-checked', 'true');
