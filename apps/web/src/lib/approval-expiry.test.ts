@@ -210,6 +210,22 @@ describe('formatDuration over two days', () => {
     });
   }
 
+  const exact: Array<[number, string]> = [
+    [5600 * S, '1 hour 33 minutes 20 seconds'],
+    [90 * S, '1 minute 30 seconds'],
+    [H + S, '1 hour 1 second'],
+    [2 * H + 5 * M + 7 * S, '2 hours 5 minutes 7 seconds'],
+    [H + 20 * S, '1 hour 20 seconds'],
+    [47 * H + 59 * M + 59 * S, '47 hours 59 minutes 59 seconds'],
+    [S, '1 second'],
+    [100, '0 seconds'],
+  ];
+  for (const [ms, label] of exact) {
+    test(`${ms} ms that is not a whole day, hour or minute names every unit, largest first: ${label}`, () => {
+      expect(formatDuration(ms)).toBe(label);
+    });
+  }
+
   test('no duration over two days is ever worded in hours', () => {
     for (let hours = 49; hours <= 24 * 400; hours += 7) {
       expect(formatDuration(hours * H)).not.toMatch(/hour|minute|second/);
