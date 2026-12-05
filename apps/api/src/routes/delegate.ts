@@ -1691,6 +1691,8 @@ delegateRouter.post('/', async (c) => {
     protocolVersion?: number;
     /** TC-3442: `{ challengeToken, response }` for the challenge /prepare offered, when Approve needs the passkey. */
     passkeyAssertion?: unknown;
+    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
+    passkeyUnsupported?: boolean;
   }>(c);
   const privateMembers = hasPrivateJwkMember(body.jwk);
   logSessionJwk('/api/delegate', privateMembers);
@@ -1996,6 +1998,9 @@ delegateRouter.post('/', async (c) => {
       delegatePasskeyBinding(token, address, bound.originalSiwe),
       messageApprovalSensitivity(bound.originalSiwe, address),
       body.passkeyAssertion,
+      undefined,
+      undefined,
+      { passkeyUnsupported: body.passkeyUnsupported === true },
     );
     if (passkeyRefusal) return c.json(passkeyRefusal, 403);
 
@@ -2185,6 +2190,9 @@ delegateRouter.post('/', async (c) => {
     { purpose: 'delegate_unbound', requestDigest: approvalRequestDigest(preparedResult.prepared.siwe) },
     messageApprovalSensitivity(preparedResult.prepared.siwe, address),
     undefined,
+    undefined,
+    undefined,
+    { passkeyUnsupported: body.passkeyUnsupported === true },
   );
   if (legacyPasskeyRefusal) return c.json(legacyPasskeyRefusal, 403);
 
@@ -3624,6 +3632,8 @@ delegateRouter.post('/authorize-sign', async (c) => {
     renewal?: unknown;
     /** TC-3442: `{ challengeToken, response }` for the challenge the preview offered, when Approve needs the passkey. */
     passkeyAssertion?: unknown;
+    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
+    passkeyUnsupported?: boolean;
     ticket?: string;
     transportVersion?: number;
     callback?: unknown;
@@ -4072,6 +4082,9 @@ delegateRouter.post('/authorize-sign', async (c) => {
       messageApprovalSensitivity(signedMessage, boundAddress),
       body.passkeyAssertion,
       webFlow,
+      undefined,
+      undefined,
+      { passkeyUnsupported: body.passkeyUnsupported === true },
     );
     if (gate.refusal) return c.json(gate.refusal, 403);
   }

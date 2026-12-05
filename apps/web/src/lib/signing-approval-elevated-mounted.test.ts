@@ -350,9 +350,22 @@ describe('no screen where none applies', () => {
     ['ordinary data', [kvGet]],
     ['the app\'s own keys', [ownKeys]],
     ['network.create alone', [{ [urn('')]: { [`${E}network.create`]: [{}] } }]],
+    ['an exact single named secret key', [{ [urn('/secrets/fireflies_api_key')]: { [`${E}decrypt`]: [{}] } }]],
+    ['an exact single named key at network root', [{ [urn('/bot_history')]: { [`${E}decrypt`]: [{}] } }]],
+    ['an exact single named key under a folder', [{ [urn('/qa/k')]: { [`${E}decrypt`]: [{}] } }]],
   ];
   test.each(NO_SCREEN)('%s approves at once', async (_name: string, resources: Array<Record<string, Record<string, unknown[]>>>) => {
     const { target, events, cleanup } = mounted(modelOf(resources));
+    await click(approve(target));
+    expect(screen(target)).toBeNull();
+    expect(events.approved).toBe(1);
+    expect(events.decided).toEqual([]);
+    cleanup();
+  });
+
+  test('an exact single named key still shows the Sensitive badge on SigningApproval and approves directly', async () => {
+    const { target, events, cleanup } = mounted(modelOf([{ [urn('/secrets/fireflies_api_key')]: { [`${E}decrypt`]: [{}] } }]));
+    expect(text(target.querySelector('.summary-statement'))).toContain('Sensitive');
     await click(approve(target));
     expect(screen(target)).toBeNull();
     expect(events.approved).toBe(1);

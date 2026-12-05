@@ -137,18 +137,18 @@ function render(message: string | boolean, leaseMs: number | null) {
   document.body.appendChild(target);
   const m = model(typeof message === 'string' ? message : requestMessage(message));
   const selection = new Set<string>(m.permissions.flatMap((grant) => grant.actions.filter((action) => action.selected).map((action) => action.id)));
-  const confirms: Array<true | undefined> = [];
+  const changes: Array<{ leaseMs: number | null; windowMs?: number | null }> = [];
   const app = mount(Approval, {
     target,
     props: {
       model: m, selection, editing: false, approving: false,
       onApprove() {}, onCancel() {}, onSelectionChange() {}, onEditingChange() {},
       expiryMs: null, onExpiryChange() {}, expiryBounded: true,
-      renewal: { leaseMs, maxLeaseMs: 365 * D, onChange: (_ms: number | null, _windowMs?: number | null, confirmed?: true) => { confirms.push(confirmed); } },
+      renewal: { leaseMs, maxLeaseMs: 365 * D, onChange: (ms: number | null, windowMs?: number | null) => { changes.push({ leaseMs: ms, windowMs }); } },
     },
   });
   flushSync();
-  return { target, confirms, cleanup: () => { unmount(app); target.remove(); } };
+  return { target, changes, cleanup: () => { unmount(app); target.remove(); } };
 }
 
 const box = (t: HTMLElement) => t.querySelector<HTMLInputElement>('.renewal-box')!;
@@ -158,33 +158,29 @@ function toggle(t: HTMLElement) {
   input.dispatchEvent(new win.Event('change', { bubbles: true }) as unknown as Event);
   flushSync();
 }
-function clickButton(t: HTMLElement, name: string) {
-  [...t.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === name)!.click();
-  flushSync();
-}
 
-describe('the sensitive-access confirm in the renewal choice', () => {
-  test('Turn on renewal reports the confirm', () => {
-    const { target, confirms, cleanup } = render(true, null);
+describe('ticking renewal on sensitive grants turns it on immediately with the 7-day window cap', () => {
+  test('ticking sensitive access turns renewal on directly with no confirmation dialog', () => {
+    const { target, changes, cleanup } = render(true, null);
     toggle(target);
-    clickButton(target, 'Turn on renewal');
-    expect(confirms).toEqual([true]);
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(changes).toEqual([{ leaseMs: 90 * D, windowMs: 7 * D }]);
     cleanup();
   });
 
-  test("ordinary data ticks without it, and unticking never carries it", () => {
+  test('ordinary data ticks without changing window, and unticking reports null', () => {
     const ordinary = render(false, null);
     toggle(ordinary.target);
-    expect(ordinary.confirms).toEqual([undefined]);
+    expect(ordinary.changes).toEqual([{ leaseMs: 90 * D, windowMs: undefined }]);
     ordinary.cleanup();
     const ticked = render(true, 90 * D);
     toggle(ticked.target);
-    expect(ticked.confirms).toEqual([undefined]);
+    expect(ticked.changes).toEqual([{ leaseMs: null, windowMs: undefined }]);
     ticked.cleanup();
   });
 });
 
-describe('a confirmed window counts from the message start', () => {
+describe('a sensitive renewal window counts from the message start', () => {
   const message = (lines: string) => `openkey.so wants you to sign in with your Ethereum account:\n${FIXTURE_META.address}\n\n\nURI: https://openkey.so\nVersion: 1\nChain ID: 1\nNonce: abcdefgh12345678\n${lines}`;
   test('from Issued At, or Not Before when present, never later than now', () => {
     const now = Date.parse('2026-11-22T12:00:30.000Z');
@@ -195,24 +191,22 @@ describe('a confirmed window counts from the message start', () => {
   });
 });
 
-// Rows of the shared TC-3821 list the page used to tick through without a confirm, though the API refuses the lease
-// without one: each now asks first, and the box starts unticked even on a standing request.
-describe('grants the API leases only with the confirm, which the page used to miss', () => {
+// Rows of the shared TC-3821 list still start unticked on standing requests, and ticking turns renewal on directly
+// with the 7-day window cap and no interstitial confirmation dialog.
+describe('sensitive renewal grants start unticked and enable directly with the 7-day window', () => {
   const missed = RENEWAL_SENSITIVE_CASES.filter((row) => row.formerDeadEnd);
   test('the shared list names the three', () => {
     expect(missed.map((row) => row.name)).toEqual(['key.create on the secrets/ prefix', 'key.describe on one secret', 'every ability on the whole network']);
   });
   for (const row of missed) {
-    test(`${row.name}: ticking asks "Renew sensitive access?", and the box starts unticked`, () => {
+    test(`${row.name}: starts unticked and ticking turns renewal on directly without an alertdialog`, () => {
       const message = renewalSensitiveReviewMessage(row);
       expect(renewalStartsTicked('standing', model(message).permissions)).toBe(false);
-      const { target, confirms, cleanup } = render(message, null);
+      const { target, changes, cleanup } = render(message, null);
       expect(box(target).checked).toBe(false);
       toggle(target);
-      expect(target.querySelector('#renewal-confirm-heading')?.textContent).toBe('Renew sensitive access?');
-      expect(confirms).toEqual([]);
-      clickButton(target, 'Turn on renewal');
-      expect(confirms).toEqual([true]);
+      expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(changes).toEqual([{ leaseMs: 90 * D, windowMs: undefined }]);
       cleanup();
     });
   }
