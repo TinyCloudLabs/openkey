@@ -151,16 +151,11 @@ test('the lease is changed under the fold, as a new preview', async ({ page }) =
   await expect.poll(() => lastPrepare(calls)).toMatchObject({ renewal: { choice: 'leased', leaseLifetimeSeconds: 365 * DAY } });
 });
 
-test('ongoing access to decrypt starts unticked, and ticking asks first', async ({ page }) => {
+test('ongoing access to decrypt starts unticked, and ticking turns renewal on directly', async ({ page }) => {
   await open(page, { purpose: 'standing', sensitive: true });
   await expect(box(page)).not.toBeChecked();
-  // The box stays unticked until the owner confirms, so this is a click, not `check()`.
-  await box(page).click();
-  await expect(page.getByRole('alertdialog', { name: 'Renew sensitive access?' })).toBeVisible();
-  await page.getByRole('button', { name: "Don't renew" }).click();
-  await expect(box(page)).not.toBeChecked();
-  await box(page).click();
-  await page.getByRole('button', { name: 'Turn on renewal' }).click();
+  await box(page).check();
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
   await expect(box(page)).toBeChecked();
 });
 
@@ -213,7 +208,7 @@ test('declining the second signature approves nothing', async ({ page }) => {
 });
 
 for (const [name, viewport] of [['390', { width: 390, height: 844 }], ['1280', { width: 1280, height: 900 }]] as const) {
-  test(`screenshots at ${name}: ticked, unticked, fold open, sensitive warning, wallet second signature`, async ({ page }) => {
+  test(`screenshots at ${name}: ticked, unticked, fold open, sensitive ticked, wallet second signature`, async ({ page }) => {
     const shots = process.env.SHOT_DIR;
     const shot = async (label: string) => { if (shots) await page.screenshot({ path: `${shots}/renewal-${label}-${name}.png` }); };
     await page.setViewportSize(viewport);
@@ -231,9 +226,11 @@ for (const [name, viewport] of [['390', { width: 390, height: 844 }], ['1280', {
 
     await page.goto('about:blank');
     await open(page, { purpose: 'standing', sensitive: true });
-    await box(page).click();
-    await page.getByRole('alertdialog').scrollIntoViewIfNeeded();
-    await shot('4-sensitive-warning');
+    await box(page).check();
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    await expect(box(page)).toBeChecked();
+    await line(page).scrollIntoViewIfNeeded();
+    await shot('4-sensitive-ticked');
 
     await page.goto('about:blank');
     await wallet(page);

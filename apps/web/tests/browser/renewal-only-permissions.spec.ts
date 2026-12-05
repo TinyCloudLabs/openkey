@@ -119,9 +119,8 @@ async function open(page: Page, options: { iframe?: boolean; prefix?: boolean; u
   const renewalRows = view.getByRole('region', { name: 'Only with renewal' });
   if (!options.exactBytes) await expect(approve).toBeEnabled();
   async function turnOn() {
-    await box.click();
-    await expect(view.getByRole('alertdialog', { name: 'Renew sensitive access?' })).toBeVisible();
-    await view.getByRole('button', { name: 'Turn on renewal' }).click();
+    await box.check();
+    await expect(view.getByRole('alertdialog')).toHaveCount(0);
     await expect(box).toBeChecked();
     await expect(approve).toBeEnabled();
   }
@@ -149,7 +148,7 @@ for (const iframe of [false, true]) {
     expect(h.previews).toHaveLength(2);
     expect(h.previews[1]).toMatchObject({
       selectedActionIds: [ordinary, actionId(first), actionId(second)],
-      renewal: { choice: 'leased', sensitiveConfirmed: true },
+      renewal: { choice: 'leased' },
     });
     await expect(h.renewalRows).toContainText(`${HOST} gets these only if renewal is on.`);
 
