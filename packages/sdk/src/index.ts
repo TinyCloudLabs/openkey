@@ -64,9 +64,39 @@ export function passkeysQueryFlag(passkeysSupported: boolean): string {
   return passkeysSupported ? '' : '&passkeys=false';
 }
 
+/**
+ * What the app says about a `signMessage()` request, for OpenKey's sign screen to show as the app's own words. It is
+ * display-only: the signed bytes are the `message` and nothing here is signed or stored. OpenKey shows it beneath the
+ * verified origin, marked as unchecked, and leaves out any part it does not accept (a name that imitates OpenKey or a
+ * TinyCloud product, an image that is not a small PNG, JPEG or WebP data URI).
+ */
+export type SignMessagePresentationV1 = Pick<CapabilityPresentationEnvelopeV1, 'protocolVersion' | 'displayName' | 'reason'> & {
+  /** Who the grant is for, such as "Notes in Acme". */
+  onBehalfOf?: string;
+  /** A `data:image/png|jpeg|webp;base64,...` URI of at most 32768 characters. */
+  iconUrl?: string;
+};
+
 export interface SignMessageRequest {
   message: string;
   keyId?: string; // If not provided, user selects
+  /** Sent only to an OpenKey window that reports it can show it (`openkey:ready` with `presentation: 1`). */
+  presentation?: SignMessagePresentationV1;
+}
+
+/** The fields of a `signMessage()` presentation that go on the wire; nothing else the caller attached is sent. */
+function signMessagePresentationField(presentation: SignMessagePresentationV1): SignMessagePresentationV1 {
+  const { protocolVersion, displayName, reason, onBehalfOf, iconUrl } = presentation;
+  return { protocolVersion, displayName, reason, onBehalfOf, iconUrl };
+}
+
+/**
+ * A plain sign request (one with no `protocolVersion`; the TinyCloud authorization request carries its own
+ * presentation) keeps its `presentation` only for an OpenKey window whose `openkey:ready` says `presentation: 1`.
+ */
+function messageForWidget(message: object, ready: { presentation?: unknown }): object {
+  if (ready.presentation === 1 || !('presentation' in message) || 'protocolVersion' in message) return message;
+  return Object.fromEntries(Object.entries(message).filter(([field]) => field !== 'presentation'));
 }
 
 export interface SignTypedDataRequest {
@@ -94,6 +124,15 @@ export interface AuthResult {
 }
 
 /**
+ * What {@link OpenKey.setupAccount} resolves with. `published`: OpenKey set the account up on TinyCloud hosting and
+ * published its location record. `present`: the account has a location record; nothing was written.
+ * Neither carries the account's address or node: the app reads the registry itself.
+ */
+export interface AccountSetupResult {
+  outcome: 'published' | 'present';
+}
+
+/**
  * Confirmation returned by {@link OpenKey.signOut}. `requestId` is generated
  * by the SDK and echoed by the OpenKey-owned widget, so callers can associate
  * the acknowledgement with the sign-out they initiated.
@@ -111,18 +150,26 @@ export interface SignOutAcknowledgement {
 /**
  * The server's definite refusals of a signing request. Asking again with the same request cannot succeed.
  * `APP_KEY_GRANT_REFUSED`: the request asks for an encryption key this website may not be granted.
+ * `ACCOUNT_SETUP_COMPLETED`: the owner set the account up from the sign widget and the request is refused a second
+ * time: setup created the account's spaces, so the app asks without hosting them.
  */
-export type OpenKeyRefusalCode = 'APP_KEY_GRANT_REFUSED' | 'KEY_DELETE_NOT_GRANTABLE' | 'INVALID_SIWE_RECAP';
+export type OpenKeyRefusalCode = 'APP_KEY_GRANT_REFUSED' | 'KEY_DELETE_NOT_GRANTABLE' | 'INVALID_SIWE_RECAP' | 'ACCOUNT_SETUP_COMPLETED';
 
 export interface OpenKeyError {
-  code: 'USER_CANCELLED' | 'POPUP_BLOCKED' | 'TIMEOUT' | 'NO_KEY' | 'UNAUTHORIZED' | 'UNKNOWN' | 'STATE_MISMATCH' | OpenKeyRefusalCode;
+  code:
+    | 'USER_CANCELLED' | 'POPUP_BLOCKED' | 'TIMEOUT' | 'NO_KEY' | 'UNAUTHORIZED' | 'UNKNOWN' | 'STATE_MISMATCH'
+    | 'ACCOUNT_SETUP_FAILED' | 'ACCOUNT_SETUP_UNAVAILABLE' | OpenKeyRefusalCode;
   message: string;
   /** On `POPUP_BLOCKED`: `'embedded-webview'` when the page runs in an app WebView that cannot open popups. */
   reason?: 'embedded-webview';
+  /** On `ACCOUNT_SETUP_UNAVAILABLE`: where the owner finishes setup (TinyCloud One). */
+  setupUrl?: string;
 }
 
 /** The widget reports a definite refusal as `{ code: 'UNKNOWN', message: <refusal code> }`. */
-const REFUSAL_CODES: ReadonlySet<string> = new Set<OpenKeyRefusalCode>(['APP_KEY_GRANT_REFUSED', 'KEY_DELETE_NOT_GRANTABLE', 'INVALID_SIWE_RECAP']);
+const REFUSAL_CODES: ReadonlySet<string> = new Set<OpenKeyRefusalCode>([
+  'APP_KEY_GRANT_REFUSED', 'KEY_DELETE_NOT_GRANTABLE', 'INVALID_SIWE_RECAP', 'ACCOUNT_SETUP_COMPLETED',
+]);
 
 // ======= OAuth 2.1 Types =======
 
@@ -193,8 +240,8 @@ export interface TinyCloudAuthorizationRequestV1 {
   presentation?: CapabilityPresentationEnvelopeV1;
   /**
    * Set only when the caller accepts a signed message whose `Expiration Time`
-   * differs from `siwe` (shorter or longer): OpenKey then shows "This permission
-   * expires in …" with the time under "How long it lasts", and signs the time the user picks. Read the signed
+   * differs from `siwe` (shorter or longer): OpenKey then shows "This app's access
+   * to your data lasts …" with the time under "How long it lasts", and signs the time the user picks. Read the signed
    * expiry from the returned `signedMessage`. Forwarded only when literally `true`.
    */
   expiryChangeable?: boolean;
@@ -334,7 +381,7 @@ type MessageType =
   | { type: 'openkey:auth:request'; appName: string; requestId?: string; protocolVersion?: number }
   | { type: 'openkey:auth:response'; success: true; address: string; keyId: string; keyType?: 'MANAGED' | 'EXTERNAL'; requestId?: string; protocolVersion?: number }
   | { type: 'openkey:auth:response'; success: false; error: OpenKeyError; requestId?: string; protocolVersion?: number }
-  | { type: 'openkey:sign:request'; message: string; keyId?: string; requestId?: string; protocolVersion?: number; authorizationProtocolVersion?: 1; expiryChangeable?: true; renewal?: TinyCloudRenewalRequestV1 }
+  | { type: 'openkey:sign:request'; message: string; keyId?: string; presentation?: SignMessagePresentationV1; requestId?: string; protocolVersion?: number; authorizationProtocolVersion?: 1; expiryChangeable?: true; renewal?: TinyCloudRenewalRequestV1 }
   | { type: 'openkey:sign:response'; success: true; signature: string; address: string; requestId?: string; protocolVersion?: number }
   | {
       type: 'openkey:sign:response';
@@ -391,13 +438,19 @@ type MessageType =
   | { type: 'openkey:link-wallet:result'; success: false; error: OpenKeyError; requestId?: string; protocolVersion?: number }
   | { type: 'openkey:auth:use-external-wallet'; requestId?: string; protocolVersion?: number }
   | { type: 'openkey:sign-out:request'; requestId: string; protocolVersion: 1 }
+  | { type: 'openkey:sign-out:confirmed'; requestId: string; protocolVersion: 1 }
   | { type: 'openkey:sign-out:response'; success: true; requestId: string; protocolVersion: 1; revoked: boolean }
   | { type: 'openkey:sign-out:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
+  | { type: 'openkey:account-setup:request'; requestId: string; protocolVersion: 1; keyId?: string }
+  | { type: 'openkey:account-setup:response'; success: true; requestId: string; protocolVersion: 1; outcome: 'published' | 'present' }
+  | { type: 'openkey:account-setup:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
   | { type: 'openkey:resize'; height: number; requestId?: string; protocolVersion?: number; layoutId?: number }
   | { type: 'openkey:layout-applied'; height: number; requestId: string; protocolVersion: 2; layoutId: number }
   | { type: 'openkey:layout-ready'; requestId: string; protocolVersion: 2; layoutId: number }
   | { type: 'openkey:layout-invalidated'; requestId: string; protocolVersion: 2; layoutId: number }
-  | { type: 'openkey:ready'; requestId?: string; protocolVersion?: number }
+  | { type: 'openkey:ready'; requestId?: string; protocolVersion?: number; presentation?: 1 }
+  /** Posted by the embedded widget's page as soon as its HTML runs, before its scripts load: the frame is not blocked. */
+  | { type: 'openkey:loading' }
   | { type: 'openkey:close'; requestId?: string; protocolVersion?: number };
 
 type WidgetResponseMessage = Extract<MessageType, { success: boolean }>;
@@ -413,7 +466,11 @@ interface ReservedPopup {
 const POPUP_WIDTH = 400;
 const POPUP_HEIGHT = 600;
 const DEFAULT_TIMEOUT = 5 * 60 * 1000; // 5 minutes
-const IFRAME_READY_TIMEOUT = 3000; // 3 seconds
+/**
+ * An embedded frame not ready this long after opening gets the "Open in a new window" offer. Only a CSP violation the
+ * page reports for the frame opens a popup by itself (TC-4438).
+ */
+const IFRAME_LOADING_TIMEOUT = 15000;
 const OAUTH_STORAGE_KEY = 'openkey_oauth';
 
 /**
@@ -649,6 +706,7 @@ class IframeModal {
   private displayedHeight = 0;
   private hasDisplayedLayout = false;
   private revealTimer?: ReturnType<typeof setTimeout>;
+  private newWindowOffer: HTMLDivElement | null = null;
 
   constructor(opts: { url: string; host: string; hideUntilLayout?: boolean; onClose: () => void; onMessage: (data: MessageType) => void }) {
     this.host = opts.host;
@@ -665,9 +723,13 @@ class IframeModal {
       :host{all:initial}
       .ok-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.42);z-index:999999;display:flex;align-items:${isMobile ? 'flex-end' : 'center'};justify-content:center;animation:ok-fade-in 150ms ease-out}
       .ok-card{position:relative;background:#fafafa;width:${isMobile ? '100%' : '400px'};border-radius:${isMobile ? '16px 16px 0 0' : '16px'};box-shadow:0 25px 50px -12px rgba(0,0,0,0.25);overflow:hidden;overflow-y:auto;animation:${isMobile ? 'ok-slide-up 250ms ease-out' : 'ok-scale-in 200ms ease-out'};max-height:90vh}
-      .ok-close{position:absolute;top:8px;right:8px;width:24px;height:24px;border:none;background:transparent;color:#6b7280;font-size:18px;cursor:pointer;z-index:1;display:flex;align-items:center;justify-content:center;border-radius:4px}
+      .ok-strip{position:relative;display:flex;align-items:flex-start;justify-content:flex-end;box-sizing:border-box;height:32px;padding:8px 8px 0}
+      .ok-close{width:24px;height:24px;border:none;background:transparent;color:#6b7280;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;border-radius:4px}
       .ok-close:hover{color:#111827}
-      .ok-handle{width:40px;height:4px;background:#d4d4d4;border-radius:2px;margin:8px auto 0}
+      .ok-handle{position:absolute;top:8px;left:50%;width:40px;height:4px;margin-left:-20px;background:#d4d4d4;border-radius:2px}
+      .ok-new-window{padding:12px 16px 16px;text-align:center;font:14px/1.4 system-ui,sans-serif;color:#4b5563}
+      .ok-new-window button{border:none;background:none;padding:0;color:#2563eb;font:inherit;text-decoration:underline;cursor:pointer}
+      .ok-new-window p{margin:4px 0 0;font-size:13px}
       iframe{border:none;width:100%;height:400px;display:block;transition:height 200ms ease}
       .ok-backdrop.ok-exit{animation:ok-fade-out 150ms ease-in}
       .ok-backdrop.ok-exit .ok-card{animation:${isMobile ? 'ok-slide-down 200ms ease-in' : 'ok-scale-out 150ms ease-in'}}
@@ -696,17 +758,23 @@ class IframeModal {
       this.card.style.animation = 'none';
     }
 
+    // The handle and the close button sit in a strip above the frame, never over it: Chromium reports a
+    // cross-origin frame that any element of the embedding page overlaps as occluded (intersection observer v2),
+    // which keeps the sign page from honouring a covered offer.
+    const strip = document.createElement('div');
+    strip.className = 'ok-strip';
     if (isMobile) {
       const handle = document.createElement('div');
       handle.className = 'ok-handle';
-      this.card.appendChild(handle);
+      strip.appendChild(handle);
     }
 
     const closeBtn = document.createElement('button');
     closeBtn.className = 'ok-close';
     closeBtn.textContent = '\u00d7';
     closeBtn.addEventListener('click', () => this.close());
-    this.card.appendChild(closeBtn);
+    strip.appendChild(closeBtn);
+    this.card.appendChild(strip);
 
     this.iframe = document.createElement('iframe');
     this.iframe.src = opts.url;
@@ -806,6 +874,34 @@ class IframeModal {
 
   revealLegacy(): void {
     this.revealFrame();
+  }
+
+  /**
+   * Offer the user a popup instead of a frame that is still not ready (TC-4438). Only the user's click opens it. If
+   * the card is hidden until the widget's layout, this reveals the card (not the frame) so the offer can be seen.
+   */
+  offerNewWindow(onOpen: () => void): void {
+    if (this.newWindowOffer) return;
+    const offer = document.createElement('div');
+    offer.className = 'ok-new-window';
+    const open = document.createElement('button');
+    open.textContent = 'Open in a new window';
+    open.addEventListener('click', onOpen);
+    const note = document.createElement('p');
+    note.textContent = 'You may need to sign in again there.';
+    offer.appendChild(open);
+    offer.appendChild(note);
+    this.card.appendChild(offer);
+    this.newWindowOffer = offer;
+    this.card.inert = false;
+    this.card.style.opacity = '1';
+    this.card.style.pointerEvents = 'auto';
+    this.card.style.visibility = 'visible';
+  }
+
+  withdrawNewWindowOffer(): void {
+    this.newWindowOffer?.remove();
+    this.newWindowOffer = null;
   }
   hasDisplayedCurrentPhase(): boolean {
     return this.hasDisplayedLayout;
@@ -968,9 +1064,15 @@ export class OpenKey {
   private config: OpenKeyConfig;
   private popup: Window | null = null;
   private lastAuth: AuthResult | null = null;
+  private signOutProgress = new Map<string, (progress: 'ready' | 'confirmed') => void>();
   private discoveredProviders: EIP6963ProviderDetail[] = [];
   /** Cancels widget flows that could outlive a sign-out on this instance. */
   private activeFlowCancellations = new Set<() => void>();
+  /**
+   * Set once a flow on this instance ran in a popup. The popup holds a different OpenKey session than an embedded
+   * frame, so from then on 'iframe' flows open a popup too (TC-4438). A page reload makes a new instance.
+   */
+  private popupFlowSeen = false;
   /**
    * Nostr identity custody + signing (secp256k1 Schnorr / BIP-340). Kept
    * fully separate from the Ethereum flows above: it never reuses
@@ -979,6 +1081,26 @@ export class OpenKey {
    * the OpenKey-origin iframe for the whole lifetime of this client.
    */
   readonly nostr: OpenKeyNostr;
+  /**
+   * Marker for the TinyCloud web SDK: this client sends `SignMessageRequest.presentation` to an OpenKey window that
+   * reports it can show it. A client without the marker drops the field.
+   */
+  readonly signMessagePresentation = 1 as const;
+
+  /** The key type of the connected key: `null` when not connected or when the connect response named no known type. */
+  private connectedKeyType(): 'MANAGED' | 'EXTERNAL' | null {
+    const keyType = this.lastAuth?.keyType;
+    return keyType === 'MANAGED' || keyType === 'EXTERNAL' ? keyType : null;
+  }
+
+  /**
+   * True when `signMessage()` opens the OpenKey approval screen: the client is connected with a key OpenKey holds
+   * (a managed key). False when it goes straight to the person's own wallet (an external key), when the client is not
+   * connected and when the key type is not known.
+   */
+  get signMessageShowsApproval(): boolean {
+    return this.connectedKeyType() === 'MANAGED';
+  }
 
   constructor(config: OpenKeyConfig = {}) {
     this.config = config;
@@ -1070,6 +1192,8 @@ export class OpenKey {
 
   /**
    * Signs the active OpenKey account out through the OpenKey-owned widget.
+   * `onProgress` reports when the dialog is ready and when the owner confirms,
+   * so callers can bound transport waits separately from the owner's decision.
    *
    * The OpenKey-owned widget revokes the OpenKey session it holds itself;
    * the SDK never holds an OpenKey session token. Local SDK state is cleared
@@ -1082,7 +1206,7 @@ export class OpenKey {
    * Remote revocation did not happen then, so clearing any app session is the
    * caller's decision.
    */
-  async signOut(opts?: { mode?: OpenKeyMode }): Promise<SignOutAcknowledgement> {
+  async signOut(opts?: { mode?: OpenKeyMode; onProgress?: (progress: 'ready' | 'confirmed') => void }): Promise<SignOutAcknowledgement> {
     const requestId = `ok-signout-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
     // Redirect flows intentionally never resolve. Sign-out needs to return a
     // correlated acknowledgement, so use the OpenKey popup boundary instead.
@@ -1094,20 +1218,25 @@ export class OpenKey {
     // A failed/blocked widget must never leave this SDK instance authenticated.
     this.lastAuth = null;
 
-    const acknowledgement = await this.openFlow<SignOutAcknowledgement>(
-      'sign-out',
-      {
-        type: 'openkey:sign-out:request',
-        requestId,
-        protocolVersion: 1,
-      },
-      mode,
-    );
+    if (opts?.onProgress) this.signOutProgress.set(requestId, opts.onProgress);
+    try {
+      const acknowledgement = await this.openFlow<SignOutAcknowledgement>(
+        'sign-out',
+        {
+          type: 'openkey:sign-out:request',
+          requestId,
+          protocolVersion: 1,
+        },
+        mode,
+      );
 
-    if (acknowledgement.requestId !== requestId) {
-      throw new Error('OpenKey signOut received an acknowledgement for a different request');
+      if (acknowledgement.requestId !== requestId) {
+        throw new Error('OpenKey signOut received an acknowledgement for a different request');
+      }
+      return acknowledgement;
+    } finally {
+      this.signOutProgress?.delete(requestId);
     }
-    return acknowledgement;
   }
 
   /**
@@ -1146,11 +1275,41 @@ export class OpenKey {
   }
 
   /**
+   * Opens OpenKey's own account setup page, where the owner sets their TinyCloud account up on TinyCloud hosting with
+   * one approval. Call it from a user gesture: it opens a popup. When the popup is blocked, an embedded card opens and
+   * its button opens the same page.
+   *
+   * Resolves with the outcome only. Rejects with `USER_CANCELLED`, `POPUP_BLOCKED` (an app WebView that cannot open
+   * popups), `ACCOUNT_SETUP_FAILED` or `ACCOUNT_SETUP_UNAVAILABLE` (with `setupUrl`, where the owner finishes setup).
+   */
+  async setupAccount(opts?: { keyId?: string }): Promise<AccountSetupResult> {
+    const keyId = opts?.keyId ?? (this.lastAuth?.keyType === 'MANAGED' ? this.lastAuth.keyId : undefined);
+    const message = {
+      type: 'openkey:account-setup:request',
+      requestId: crypto.randomUUID(),
+      protocolVersion: 1,
+      ...(keyId ? { keyId } : {}),
+    };
+    let result: AccountSetupResult;
+    try {
+      result = await this.openFlow<AccountSetupResult>('account-setup', message, 'popup');
+    } catch (error) {
+      const failure = error as OpenKeyError;
+      if (failure?.code !== 'POPUP_BLOCKED' || failure.reason === 'embedded-webview') throw error;
+      result = await this.openFlow<AccountSetupResult>('account-setup', message, 'iframe');
+    }
+    if (result.outcome !== 'published' && result.outcome !== 'present') {
+      throw { code: 'ACCOUNT_SETUP_FAILED', message: 'OpenKey answered account setup with an unknown outcome.' } satisfies OpenKeyError;
+    }
+    return { outcome: result.outcome };
+  }
+
+  /**
    * Sign a message with the user's OpenKey wallet
    * For external keys, routes directly to the user's wallet provider
    */
   async signMessage(request: SignMessageRequest, opts?: { mode?: OpenKeyMode }): Promise<SignResult> {
-    if (this.lastAuth?.keyType === 'EXTERNAL') {
+    if (this.connectedKeyType() === 'EXTERNAL') {
       return this.signWithExternalWallet(request);
     }
     return this.signWithOpenKey(request, opts?.mode);
@@ -1618,6 +1777,7 @@ export class OpenKey {
       type: 'openkey:sign:request',
       message: request.message,
       keyId: request.keyId ?? this.lastAuth?.keyId,
+      ...(request.presentation ? { presentation: signMessagePresentationField(request.presentation) } : {}),
     }, mode);
   }
 
@@ -1883,7 +2043,8 @@ export class OpenKey {
   }
 
   private resolveMode(override?: OpenKeyMode): OpenKeyMode {
-    return override ?? this.mode;
+    const mode = override ?? this.mode;
+    return mode === 'iframe' && this.popupFlowSeen ? 'popup' : mode;
   }
 
   private hasDetectedEoa(): boolean {
@@ -1893,7 +2054,9 @@ export class OpenKey {
   }
 
   private async openFlow<T>(action: string, message: object, modeOverride?: OpenKeyMode, reserved?: ReservedPopup | null): Promise<T> {
-    const mode = this.resolveMode(modeOverride);
+    // Account setup is OpenKey's own page, a popup by design with an embedded card only when the popup is blocked: it
+    // neither switches the instance to popups nor follows that switch.
+    const mode = action === 'account-setup' ? modeOverride ?? this.mode : this.resolveMode(modeOverride);
     const origin = encodeURIComponent(window.location.origin);
     const eoaFlag = action === 'connect' && this.hasDetectedEoa() ? '&hasEoa=true' : '';
     const passkeysFlag = passkeysQueryFlag(this.passkeysSupported);
@@ -1937,6 +2100,7 @@ export class OpenKey {
       outgoingProtocolVersion >= 1;
     return new Promise((resolve, reject) => {
       let readyReceived = false;
+      let loadingReceived = false;
       let settled = false;
       let modal: IframeModal | null = null;
       let cancel: () => void;
@@ -1947,9 +2111,19 @@ export class OpenKey {
         fn();
       };
 
+      const onSecurityPolicyViolation = (event: SecurityPolicyViolationEvent) => {
+        if (!['frame-src', 'child-src', 'default-src'].includes(event.effectiveDirective)) return;
+        try {
+          if (new URL(event.blockedURI).origin !== this.host) return;
+        } catch { return; /* blockedURI is not a URL (e.g. 'inline'): not this frame. */ }
+        fallBackToPopup(event.effectiveDirective);
+      };
+      window.addEventListener('securitypolicyviolation', onSecurityPolicyViolation);
+
       const cleanup = () => {
-        clearTimeout(readyTimeout);
+        clearTimeout(loadingTimeout);
         clearTimeout(overallTimeout);
+        window.removeEventListener('securitypolicyviolation', onSecurityPolicyViolation);
         modal?.destroy();
         modal = null;
         this.activeFlowCancellations.delete(cancel);
@@ -1967,13 +2141,17 @@ export class OpenKey {
         },
         onMessage: (data: MessageType) => {
           if (settled) return;
+          if (data.type === 'openkey:loading') {
+            loadingReceived = true;
+            return;
+          }
           if (data.type === 'openkey:ready') {
             if (readyReceived) return;
             if (phase && data.protocolVersion === 2) {
               if (data.requestId !== phase.requestId) return;
               modal?.activatePhase(phase.requestId, phase.protocolVersion);
               modal?.postMessage({
-                ...message,
+                ...messageForWidget(message, data),
                 ...phase,
                 ...(action === 'sign' && isVersionedRequest && outgoingProtocolVersion === 1
                   ? { authorizationProtocolVersion: 1 } : {}),
@@ -1987,9 +2165,11 @@ export class OpenKey {
                 isVersionedRequest ? outgoingProtocolVersion as number : null,
               );
               modal?.revealLegacy();
-              modal?.postMessage(message);
+              modal?.postMessage(messageForWidget(message, data));
             }
             readyReceived = true;
+            modal?.withdrawNewWindowOffer();
+            if (action === 'sign-out') this.signOutProgress?.get(outgoingRequestId as string)?.('ready');
             return;
           }
           if (!readyReceived) return;
@@ -2000,6 +2180,11 @@ export class OpenKey {
           if (activeRequestId !== null) {
             if (!('requestId' in data) || data.requestId !== activeRequestId ||
                 !('protocolVersion' in data) || data.protocolVersion !== activeVersion) return;
+          }
+
+          if (action === 'sign-out' && data.type === 'openkey:sign-out:confirmed') {
+            this.signOutProgress?.get(outgoingRequestId as string)?.('confirmed');
+            return;
           }
 
           if (data.type === 'openkey:close') {
@@ -2033,8 +2218,10 @@ export class OpenKey {
                   resolve({ address: data.address, keyId: data.keyId, keyType: data.keyType || 'MANAGED' } as T);
                 } else if (data.type === 'openkey:link-wallet:response') {
                   resolve({ address: data.address, keyId: data.keyId } as T);
+                } else if (data.type === 'openkey:account-setup:response') {
+                  resolve({ outcome: data.outcome } as T);
                 } else if (data.type === 'openkey:sign-out:response') {
-                  resolve({ requestId: data.requestId, revoked: data.revoked } as T);
+                  resolve({ requestId: data.requestId, revoked: data.revoked === true } as T);
                 } else if (data.type === 'openkey:externalSign:approve') {
                   resolve({
                     authorizationContextToken: (data as any).authorizationContextToken,
@@ -2074,20 +2261,45 @@ export class OpenKey {
         );
       }
 
-      // Auto-fallback: if no openkey:ready within 3s, fall back to popup
-      const readyTimeout = setTimeout(() => {
+      const popupUrl = `${this.host}/widget/${action}?origin=${origin}${passkeysQueryFlag(this.passkeysSupported)}`;
+      const openInPopup = () => {
+        cleanup();
+        this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)));
+      };
+
+      // The only automatic popup: the page reported that its CSP blocked the frame, so nothing will ever load in it.
+      const fallBackToPopup = (directive: string) => {
         if (readyReceived || settled) return;
         cleanup();
+        const cause = `the page's Content Security Policy blocked the OpenKey frame (${directive}). Add frame-src ${this.host} to your CSP.`;
         if (isEmbeddedAppWebView()) {
-          console.warn('OpenKey: iframe did not load in an embedded app WebView, which cannot open a popup. Add frame-src https://openkey.so to your CSP.');
+          console.warn(`OpenKey: ${cause} An embedded app WebView cannot open a popup instead.`);
           settle(() => reject(popupUnavailableError(true)));
           return;
         }
-        console.warn('OpenKey: iframe blocked by CSP, falling back to popup. Add frame-src https://openkey.so to your CSP.');
+        console.warn(`OpenKey: falling back to popup: ${cause}`);
         showToast();
-        const popupUrl = `${this.host}/widget/${action}?origin=${origin}${passkeysQueryFlag(this.passkeysSupported)}`;
-        this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)));
-      }, IFRAME_READY_TIMEOUT);
+        openInPopup();
+      };
+
+      // A silent or slow frame never opens a popup by itself: the popup would hold a different session (TC-4438). Not
+      // ready after IFRAME_LOADING_TIMEOUT, the card offers a new window and the user decides; the card stays until
+      // ready, close or the overall timeout. An app WebView cannot open one, so it gets no offer.
+      const loadingTimeout = setTimeout(() => {
+        if (readyReceived || settled) return;
+        const cause = loadingReceived
+          ? `the OpenKey frame started loading but was not ready within ${IFRAME_LOADING_TIMEOUT} ms (slow network).`
+          : `no message from the OpenKey frame within ${IFRAME_LOADING_TIMEOUT} ms (slow to load, or blocked without a CSP report, for example by a browser extension).`;
+        if (isEmbeddedAppWebView()) {
+          console.warn(`OpenKey: ${cause} Still waiting; an embedded app WebView cannot open a new window.`);
+          return;
+        }
+        console.warn(`OpenKey: ${cause} The card offers to open it in a new window.`);
+        modal?.offerNewWindow(() => {
+          if (readyReceived || settled) return;
+          openInPopup();
+        });
+      }, IFRAME_LOADING_TIMEOUT);
 
       // Overall 5-minute timeout
       const overallTimeout = setTimeout(() => {
@@ -2114,6 +2326,7 @@ export class OpenKey {
     if (action === 'sign-typed-data') return type === 'openkey:signTypedData:response';
     if (action === 'link-wallet') return type === 'openkey:link-wallet:response';
     if (action === 'sign-out') return type === 'openkey:sign-out:response';
+    if (action === 'account-setup') return type === 'openkey:account-setup:response';
     return false;
   }
 
@@ -2247,6 +2460,7 @@ export class OpenKey {
       return;
     }
     this.popup = popup;
+    if (action !== 'account-setup') this.popupFlowSeen = true;
 
     let settled = false;
     let cancel: () => void;
@@ -2302,7 +2516,15 @@ export class OpenKey {
 
       if (data.type === 'openkey:ready') {
         // Widget is ready, send our request
-        popup.postMessage(message, this.host);
+        popup.postMessage(messageForWidget(message, data), this.host);
+        if (action === 'sign-out') this.signOutProgress?.get(outgoingRequestId as string)?.('ready');
+        return;
+      }
+
+      if (action === 'sign-out' && data.type === 'openkey:sign-out:confirmed') {
+        if (data.requestId === outgoingRequestId && data.protocolVersion === outgoingProtocolVersion) {
+          this.signOutProgress?.get(outgoingRequestId as string)?.('confirmed');
+        }
         return;
       }
 
@@ -2352,8 +2574,10 @@ export class OpenKey {
             resolve({ address: data.address, keyId: data.keyId, keyType: data.keyType || 'MANAGED' } as T);
           } else if (data.type === 'openkey:link-wallet:response') {
             resolve({ address: data.address, keyId: data.keyId } as T);
+          } else if (data.type === 'openkey:account-setup:response') {
+            resolve({ outcome: data.outcome } as T);
           } else if (data.type === 'openkey:sign-out:response') {
-            resolve({ requestId: data.requestId, revoked: data.revoked } as T);
+            resolve({ requestId: data.requestId, revoked: data.revoked === true } as T);
           } else if (data.type === 'openkey:externalSign:approve') {
             // Sol MAJOR-3 (continuation): hand the preview payload back
             // to authorizeTinyCloudExternal so it can invoke the wallet.

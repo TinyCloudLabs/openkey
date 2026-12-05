@@ -1,9 +1,15 @@
 // API client for key management
 import { getSessionToken, isEmbedContext } from './embed-passkey';
+import { webSignFlowHeaders } from './web-sign-flow';
 import { isDefiniteRefusal, ServerRefusalError } from './server-reply';
-import { isPreTermsPage, isTermsRequired, sendToTerms } from './terms';
+import { isTermsRequired } from './terms';
+import { termsRefused } from './terms-gate';
+import { dropSetupBearer, heldSetupBearer } from './setup-bearer';
 import type { RenewalLease } from './renewal-leases';
-import type { ApprovalPasskeyAssertion, ApprovalPasskeyOffer, PasskeyApprovalMode, PasskeyApprovalSetting } from './approval-passkey';
+import type {
+  ApprovalPasskeyAssertion, ApprovalPasskeyNeed, ApprovalPasskeyOffer, PasskeyApprovalMode, PasskeyApprovalSetting,
+} from './approval-passkey';
+import type { AccountSetupApprovalProof, AccountSetupPrepared, AccountSetupState, AccountSetupStepUp } from './account-setup';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
@@ -14,15 +20,18 @@ const API_URL = import.meta.env.VITE_API_URL || '';
  *
  * `cookieOnly`: never send the stored token, even in an embedded frame. The API refuses any request carrying an
  * Authorization header when it changes a TinyCloud signing control (they are cookie-session only).
+ *
+ * `bearer`: the setup window's held token (`setup-bearer.ts`), sent in place of the cookie to the setup routes and the
+ * key list. A 401 means the token is rejected: it is dropped so the page asks for a sign-in.
  */
-async function fetchAPI<T>(path: string, options: RequestInit = {}, cookieOnly = false): Promise<T> {
+async function fetchAPI<T>(path: string, options: RequestInit = {}, cookieOnly = false, bearer: string | null = null): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string>),
   };
 
   // In embed context, use bearer token instead of cookies
-  const sessionToken = cookieOnly || !isEmbedContext() ? null : getSessionToken();
+  const sessionToken = bearer ?? (cookieOnly || !isEmbedContext() ? null : getSessionToken());
   if (sessionToken) {
     headers['Authorization'] = `Bearer ${sessionToken}`;
   }
@@ -34,11 +43,12 @@ async function fetchAPI<T>(path: string, options: RequestInit = {}, cookieOnly =
   });
 
   if (!res.ok) {
+    if (bearer && res.status === 401) dropSetupBearer();
     const error = await res.json().catch(() => ({ error: 'Unknown error' }));
     const detail = error?.error;
-    // TC-3232: the account has not accepted the current Terms. The sign-in pages and the ways out (deletion
-    // included) work before it does; anywhere else the Terms screen is shown, and brings the user back here.
-    if (isTermsRequired(res.status, error) && !isPreTermsPage(window.location.pathname)) sendToTerms();
+    // TC-3232: the account owes the current Terms (a release went live while the page was open): the page's
+    // Terms gate checks again and shows the Terms in place.
+    if (isTermsRequired(res.status, error)) termsRefused();
     const message = typeof detail === 'string' ? detail : detail?.message;
     // A definite refusal of a sign-in keeps its code so the widget can tell the app (TC-2291).
     if (isDefiniteRefusal(res.status, error?.code)) throw new ServerRefusalError(message || `HTTP ${res.status}`, res.status, error.code);
@@ -47,6 +57,8 @@ async function fetchAPI<T>(path: string, options: RequestInit = {}, cookieOnly =
       code: detail?.code ?? (typeof error?.code === 'string' ? error.code : undefined),
       status: res.status,
       policyEpoch: typeof error?.policyEpoch === 'number' ? error.policyEpoch : undefined,
+      reason: typeof error?.reason === 'string' ? error.reason : undefined,
+      ...(error?.accountSetup === 'required' ? { accountSetup: 'required' as const } : {}),
     });
     throw failure;
   }
@@ -201,8 +213,20 @@ export const api = {
     async createGrant(
       keyId: string,
       input: { clientOrigin: string; kinds: number[]; relayUrl?: string; ttlSeconds?: number },
+      passkeyAssertion?: ApprovalPasskeyAssertion,
     ): Promise<{ grant: NostrGrant }> {
       return fetchAPI(`/api/keys/nostr/${encodeURIComponent(keyId)}/grants`, {
+        method: 'POST',
+        body: JSON.stringify({ ...input, passkeyAssertion }),
+      });
+    },
+
+    /** TC-3442: whether approving this grant needs the passkey, with the challenge for exactly this grant. */
+    async createGrantPasskey(
+      keyId: string,
+      input: { clientOrigin: string; kinds: number[]; relayUrl?: string; ttlSeconds?: number },
+    ): Promise<ApprovalPasskeyNeed> {
+      return fetchAPI(`/api/keys/nostr/${encodeURIComponent(keyId)}/grants/passkey`, {
         method: 'POST',
         body: JSON.stringify(input),
       });
@@ -223,6 +247,43 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ event, clientOrigin }),
       });
+    },
+  },
+
+  // OpenKey's account setup routes (/widget/account-setup and inline setup inside sign widgets).
+  // Uses the held setup bearer when opened via hand-off, the embedded session token when running inside an
+  // embedded widget frame, or the cookie session in a top-level window.
+  accountSetup: {
+    /** The accounts' keys the page picks from, by the same session as the setup calls. */
+    async keys(): Promise<{ keys: EthereumKey[] }> {
+      return fetchAPI('/api/keys', {}, false, heldSetupBearer());
+    },
+
+    /** `nodeUrl`: a node the owner typed in the page's own field, never one an app sent. Absent: TinyCloud hosting. */
+    async prepare(keyId: string, requestOrigin: string | null, nodeUrl: string | null = null): Promise<AccountSetupPrepared> {
+      const placement = nodeUrl === null ? { placement: 'tinycloud' } : { placement: 'custom', nodeUrl };
+      return fetchAPI('/api/account-setup/prepare', {
+        method: 'POST',
+        body: JSON.stringify({ keyId, ...placement, ...(requestOrigin ? { requestOrigin } : {}) }),
+      }, false, heldSetupBearer());
+    },
+
+    async stepUp(id: string): Promise<AccountSetupStepUp> {
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/passkey`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
+    },
+
+    async sendEmailCode(id: string): Promise<{ sent: boolean; email: string }> {
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/email-code`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
+    },
+
+    async approve(
+      id: string, proof: AccountSetupApprovalProof,
+    ): Promise<AccountSetupState> {
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify(proof) }, false, heldSetupBearer());
+    },
+
+    async finish(id: string): Promise<AccountSetupState> {
+      return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/finish`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
     },
   },
 
@@ -274,20 +335,55 @@ export const api = {
     requestOrigin?: string,
     /** TC-2927: the owner allowed the extra permissions this exact message carries, on the warning screen. */
     elevatedAcknowledged?: boolean,
+    passkeyAssertion?: ApprovalPasskeyAssertion,
+    /** The sign page's own flow id; see `signMessagePasskey`. */
+    webFlowId?: string,
+    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
+    passkeyUnsupported?: boolean,
   ): Promise<{ signature: string; address: string }> {
     return fetchAPI(`/api/keys/${keyId}/sign`, {
       method: 'POST',
-      body: JSON.stringify({ message, requestOrigin, ...(elevatedAcknowledged ? { elevatedAcknowledged: true } : {}) }),
+      headers: webFlowId ? webSignFlowHeaders(webFlowId) : undefined,
+      body: JSON.stringify({
+        message, requestOrigin, ...(elevatedAcknowledged ? { elevatedAcknowledged: true } : {}), passkeyAssertion,
+        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
+      }),
+    });
+  },
+
+  /**
+   * TC-3442: whether approving this signature needs the passkey, with the challenge for exactly this message.
+   * `webFlowId` is the sign page's own flow id: a passkey sign-in made for that flow covers the approval.
+   */
+  async signMessagePasskey(keyId: string, message: string, requestOrigin?: string, webFlowId?: string): Promise<ApprovalPasskeyNeed> {
+    return fetchAPI(`/api/keys/${keyId}/sign/passkey`, {
+      method: 'POST',
+      headers: webFlowId ? webSignFlowHeaders(webFlowId) : undefined,
+      body: JSON.stringify({ message, requestOrigin }),
     });
   },
 
   async signTypedData(
     keyId: string,
-    data: { domain: any; types: any; primaryType: string; message: any }
+    data: { domain: any; types: any; primaryType: string; message: any },
+    passkeyAssertion?: ApprovalPasskeyAssertion,
+    requestOrigin?: string,
   ): Promise<{ signature: string; address: string }> {
     return fetchAPI(`/api/keys/${keyId}/sign-typed-data`, {
       method: 'POST',
-      body: JSON.stringify(data),
+      body: JSON.stringify({ ...data, passkeyAssertion, requestOrigin }),
+    });
+  },
+
+  /** TC-3442: whether approving this typed data needs the passkey, with the challenge for exactly this data. */
+  async signTypedDataPasskey(
+    keyId: string,
+    data: { domain: any; types: any; primaryType: string; message: any },
+    requestOrigin?: string,
+  ): Promise<ApprovalPasskeyNeed> {
+    return fetchAPI(`/api/keys/${keyId}/sign-typed-data/passkey`, {
+      method: 'POST',
+      body: JSON.stringify({ ...data, requestOrigin }),
     });
   },
 
@@ -333,10 +429,21 @@ export const api = {
     return fetchAPI('/api/account/tinycloud-manage-key');
   },
 
-  async updateTinyCloudManageKeyPreference(mode: TinyCloudManageKeyPreference['mode'], policyEpoch: number, confirmation: string): Promise<TinyCloudManageKeyPreference> {
+  async updateTinyCloudManageKeyPreference(
+    mode: TinyCloudManageKeyPreference['mode'], policyEpoch: number, confirmation: string,
+    passkeyAssertion?: ApprovalPasskeyAssertion,
+  ): Promise<TinyCloudManageKeyPreference> {
     return fetchAPI('/api/account/tinycloud-manage-key', {
       method: 'PATCH',
-      body: JSON.stringify({ mode, expectedEpoch: policyEpoch, confirmation }),
+      body: JSON.stringify({ mode, expectedEpoch: policyEpoch, confirmation, passkeyAssertion }),
+    }, true);
+  },
+
+  /** TC-3442: whether this TinyCloud key management change needs the passkey, with its challenge. */
+  async tinyCloudManageKeyPasskey(mode: TinyCloudManageKeyPreference['mode'], policyEpoch: number): Promise<ApprovalPasskeyNeed> {
+    return fetchAPI('/api/account/tinycloud-manage-key/passkey', {
+      method: 'POST',
+      body: JSON.stringify({ mode, expectedEpoch: policyEpoch }),
     }, true);
   },
 
@@ -344,34 +451,46 @@ export const api = {
     return fetchAPI('/api/account/tinycloud-apps');
   },
 
-  async updateTinyCloudManageKeyApp(clientId: string, enabled: boolean, policyEpoch: number, confirmation: string): Promise<{
+  async updateTinyCloudManageKeyApp(
+    clientId: string, enabled: boolean, policyEpoch: number,
+    passkeyAssertion?: ApprovalPasskeyAssertion,
+  ): Promise<{
     clientId: string; enabled: boolean; status: string; policyEpoch: number;
   }> {
     return fetchAPI(`/api/account/tinycloud-apps/${encodeURIComponent(clientId)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ enabled, expectedEpoch: policyEpoch, confirmation }),
+      body: JSON.stringify({ enabled, expectedEpoch: policyEpoch, passkeyAssertion }),
+    }, true);
+  },
+
+  /** TC-3442: whether turning this app's signing on needs the passkey, with its challenge. */
+  async tinyCloudManageKeyAppPasskey(clientId: string, enabled: boolean, policyEpoch: number): Promise<ApprovalPasskeyNeed> {
+    return fetchAPI(`/api/account/tinycloud-apps/${encodeURIComponent(clientId)}/passkey`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled, expectedEpoch: policyEpoch }),
     }, true);
   },
 
   async disconnectTinyCloudApp(clientId: string): Promise<{ clientId: string; disconnected: boolean }> {
     return fetchAPI(`/api/account/tinycloud-apps/${encodeURIComponent(clientId)}`, {
-      method: 'DELETE', body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      method: 'DELETE',
     }, true);
   },
 
   async disconnectMcpApp(consentId: string): Promise<{ consentId: string; disconnected: boolean }> {
     return fetchAPI(`/api/account/tinycloud-apps/mcp/${encodeURIComponent(consentId)}`, {
-      method: 'DELETE', body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      method: 'DELETE',
     }, true);
   },
   async disconnectIdentityApp(consentId: string): Promise<{ consentId: string; disconnected: boolean }> {
     return fetchAPI(`/api/account/tinycloud-apps/identity/${encodeURIComponent(consentId)}`, {
-      method: 'DELETE', body: JSON.stringify({ confirmation: 'DISCONNECT' }),
+      method: 'DELETE',
     }, true);
   },
 
   async listRenewalLeases(): Promise<{ leases: RenewalLease[] }> {
-    return fetchAPI('/api/account/renewal-leases', {}, true);
+    // A read, so an embedded frame (the in-app sign-out confirm) may send its token.
+    return fetchAPI('/api/account/renewal-leases');
   },
   /**
    * Stop one lease. `{ walletMessage }` when an external wallet must sign the stop: call again with
@@ -387,6 +506,21 @@ export const api = {
     const body = await res.json().catch(() => null) as { stopped?: boolean; code?: string; siwe?: string; error?: string } | null;
     if (res.ok && body?.stopped === true) return { stopped: true };
     if (res.status === 409 && body?.code === 'wallet_required' && typeof body.siwe === 'string') return { walletMessage: body.siwe };
+    throw Object.assign(new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`), { code: body?.code, status: res.status });
+  },
+  /**
+   * Stop every named lease that OpenKey's key signed, in one call. Wallet-signed ones come back `wallet_required`:
+   * stop each with `stopRenewalLease` and its wallet's signature. A lease no longer renewing is in neither list.
+   */
+  async stopRenewalLeases(leaseCids: string[]): Promise<{ stopped: string[]; notStopped: Array<{ leaseCid: string; reason: 'wallet_required' | 'node_unavailable' }> }> {
+    const res = await fetch(`${API_URL}/api/account/renewal-leases/stop`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leaseCids }),
+    });
+    const body = await res.json().catch(() => null) as { stopped?: string[]; notStopped?: Array<{ leaseCid: string; reason: 'wallet_required' | 'node_unavailable' }>; error?: string; code?: string } | null;
+    if (res.ok && Array.isArray(body?.stopped) && Array.isArray(body?.notStopped)) return { stopped: body.stopped, notStopped: body.notStopped };
     throw Object.assign(new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`), { code: body?.code, status: res.status });
   },
 

@@ -182,15 +182,15 @@ function typeLease(t: HTMLElement, value: string) {
   flushSync();
 }
 
-// Over two days the line also names the day it ends ("…30 days, on Dec 18").
-const EXPIRES_IN_30_DAYS = /^This permission expires in 30 days, on [A-Z][a-z]{2} \d{1,2}(, \d{4})?$/;
+// Over two days the line also names the day it ends ("…30 days, until Dec 18").
+const EXPIRES_IN_30_DAYS = /^This app's access to your data lasts 30 days, until [A-Z][a-z]{2} \d{1,2}(, \d{4})?\.$/;
 
 describe('where the requester cannot use renewal', () => {
   test('there is no box, only how long it lasts', () => {
     const { target, cleanup } = render({ renewal: false });
     expect(box(target)).toBeNull();
     expect(line(target)).toMatch(EXPIRES_IN_30_DAYS);
-    expect(text(target.querySelector('.expiry-fold > summary'))).toBe('How long it lasts');
+    expect(text(target.querySelector('.expiry-fold > summary'))).toBe('How long it lasts 30 days');
     expect(target.querySelector('#approval-lease-custom')).toBeNull();
     cleanup();
   });
@@ -208,6 +208,34 @@ describe('the renewal box', () => {
     const { target, cleanup } = render({ leaseMs: null });
     expect(box(target)!.checked).toBe(false);
     expect(line(target)).toMatch(EXPIRES_IN_30_DAYS);
+    cleanup();
+  });
+
+  test('unticked, the box is labelled with what ticking it does, and the access line is plain text above it', () => {
+    for (const sensitive of [false, true]) {
+      const { target, cleanup } = render({ sensitive, leaseMs: null });
+      const label = target.querySelector('label.renewal-line')!;
+      expect(box(target)!.checked).toBe(false);
+      expect(text(label)).toBe('Renew automatically for up to 90 days');
+      expect(text(label.querySelector('[data-testid="approval-expiry-renew-label"]'))).toBe('Renew automatically for up to 90 days');
+      const plain = target.querySelector('p[data-testid="approval-expiry-line"]')!;
+      expect(text(plain)).toMatch(EXPIRES_IN_30_DAYS);
+      expect(label.contains(plain)).toBe(false);
+      expect(plain.compareDocumentPosition(label) & 4).toBe(4);
+      cleanup();
+    }
+  });
+
+  test('the unticked label follows the lease the requester allows', () => {
+    const { target, cleanup } = render({ leaseMs: null, maxLeaseMs: 60 * D });
+    expect(text(target.querySelector('label.renewal-line'))).toBe('Renew automatically for up to 60 days');
+    cleanup();
+  });
+
+  test('ticked, the renewing sentence labels the box and there is no separate plain line', () => {
+    const { target, cleanup } = render();
+    expect(text(target.querySelector('label.renewal-line'))).toBe('This permission renews automatically for up to 90 days');
+    expect(target.querySelector('p[data-testid="approval-expiry-line"]')).toBeNull();
     cleanup();
   });
 
@@ -256,39 +284,18 @@ describe('the renewal box', () => {
   });
 });
 
-describe('renewing secrets or decrypt asks first (spec D7)', () => {
-  test('ticking shows the warning and leaves the box unticked', () => {
+describe('renewing secrets or decrypt turns on directly with the 7-day window', () => {
+  test('ticking reports the lease and the 7-day window immediately without a confirmation dialog', () => {
     const { target, calls, cleanup } = render({ sensitive: true, leaseMs: null });
     toggle(target);
-    expect(calls.lease).toEqual([]);
-    expect(text(target.querySelector('.renewal-confirm-heading'))).toBe('Renew sensitive access?');
-    // The warning names who keeps the access and for how long; its sentences are not pinned (TC-2946).
-    const warning = text(target.querySelector('#renewal-confirm-body'));
-    expect(warning).toContain('courier.tinycloud.xyz');
-    expect(warning).toContain('90 days');
-    expect(box(target)).toBeNull();
-    cleanup();
-  });
-
-  test("Don't renew goes back to the unticked box and reports nothing", () => {
-    const { target, calls, cleanup } = render({ sensitive: true, leaseMs: null });
-    toggle(target);
-    click(buttonNamed(target, "Don't renew"));
-    expect(box(target)!.checked).toBe(false);
-    expect(calls).toEqual({ lease: [], expiry: [], windowWithLease: [] });
-    cleanup();
-  });
-
-  test('Turn on renewal reports the lease and the 7-day window (spec D6 rule 3)', () => {
-    const { target, calls, cleanup } = render({ sensitive: true, leaseMs: null });
-    toggle(target);
-    click(buttonNamed(target, 'Turn on renewal'));
+    expect(target.querySelector('.renewal-confirm')).toBeNull();
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
     // One change carries both, so the preview is prepared once with the lease and the 7-day window.
     expect(calls).toEqual({ lease: [90 * D], expiry: [], windowWithLease: [7 * D] });
     cleanup();
   });
 
-  test('ordinary data turns renewal on without the warning', () => {
+  test('ordinary data turns renewal on without changing the window', () => {
     const { target, calls, cleanup } = render({ leaseMs: null });
     toggle(target);
     expect(target.querySelector('.renewal-confirm')).toBeNull();
