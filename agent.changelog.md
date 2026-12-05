@@ -3,6 +3,11 @@
 Track changes to agent-facing development guidance for OpenKey. Add a concise entry when
 `agent.dev.md` or related agent workflow expectations change.
 
+## 2026-11-29
+
+- `agent.dev.md` notes that the API reaches an owner-typed node only through the own-node
+  egress guard (`own-node-egress.ts`), and that every refusal reads the same (TC-4436).
+
 ## 2026-11-22
 
 - API deploys (deploy-api.yml, tc-492-production-cutover.yml) write the image into the compose only

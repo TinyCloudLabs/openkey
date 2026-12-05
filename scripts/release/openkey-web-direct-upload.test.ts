@@ -163,3 +163,44 @@ test('install, build and audit use one temporary HOME removed on exit', async ()
     expect(await Bun.file(homes[0]).exists()).toBe(false);
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
+
+const wranglerOutput = async (root: string, lines: string[]) => {
+  const path = join(root, 'bin', 'wrangler');
+  await writeFile(path, `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> '${join(root, 'commands.log')}'
+touch '${join(root, 'uploaded')}'
+cat <<'OUT'
+${lines.join('\n')}
+OUT
+`);
+  await chmod(path, 0o755);
+};
+
+test('preview probes the deployment URL that wrangler returns on the account-suffixed Pages domain', async () => {
+  const f = await fixture(project(vars));
+  try {
+    await wranglerOutput(f.root, [
+      '✨ Success! Uploaded 3 files (2.1 sec)',
+      '✨ Deployment complete! Take a peek over at https://592238d0.openkey-49x.pages.dev',
+      '✨ Deployment alias URL: https://preview-aaaaaaaa.openkey-49x.pages.dev',
+    ]);
+    const result = f.run([sha, 'preview']);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toContain('Preview deployment: https://592238d0.openkey-49x.pages.dev');
+    const log = await readFile(join(f.root, 'commands.log'), 'utf8');
+    expect(log).toContain('https://592238d0.openkey-49x.pages.dev/auth/register');
+    expect(log).toContain('https://592238d0.openkey-49x.pages.dev/auth/login');
+    expect(log).not.toContain('https://preview-aaaaaaaa.openkey-49x.pages.dev');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('preview refuses a URL on another Pages project', async () => {
+  const f = await fixture(project(vars));
+  try {
+    await wranglerOutput(f.root, ['✨ Deployment complete! Take a peek over at https://592238d0.other-project.pages.dev']);
+    const result = f.run([sha, 'preview']);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain('Wrangler did not return a unique preview deployment URL');
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});

@@ -1,5 +1,14 @@
 # @openkey/sdk
 
+## 0.13.0-beta.6
+
+### Patch Changes
+
+- 9404fad: Add the merged device approval button label (`DEVICE.approveMerged`).
+- 037d357: The SDK modal puts its handle and close button in a strip above the embedded OpenKey frame, and nothing of the modal overlaps the frame. A sign page inside the modal can use a passkey sign-in as the approval for the request it just signed in for, so the person taps one passkey.
+
+  Details: TC-4234
+
 ## 0.13.0-beta.5
 
 ### Minor Changes

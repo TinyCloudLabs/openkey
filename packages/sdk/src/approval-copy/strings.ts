@@ -89,6 +89,11 @@ export const RECIPIENT_KEY = {
   label: 'Access goes to',
 } as const;
 
+/** The key that signed an approval request, under the "Requested by" line: this label, then the key. */
+export const REQUESTER_KEY = {
+  label: 'Requester key',
+} as const;
+
 /**
  * The owner approves in OpenKey's own page and OpenKey sets up their TinyCloud space as part of it (a signed approval
  * request or a device request). `creates` is for an approval that sets the space up. `requesterText` labels the
@@ -260,6 +265,7 @@ export const DEVICE = {
   sensitive: 'Sensitive',
   yesSignedOut: 'Yes, it matches. Sign in to review',
   yesSignedIn: 'Yes, it matches. Review the request',
+  approveMerged: 'Code matches — Approve',
   no: 'No, it’s different',
   advanced: 'Advanced details',
   /** Inside the fold. */

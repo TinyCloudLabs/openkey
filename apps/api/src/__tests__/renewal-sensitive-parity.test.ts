@@ -4,10 +4,9 @@
 // the web's `renewalNeedsSensitiveConfirm` reads the review model the approval screen shows.
 import { describe, expect, test } from 'bun:test';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
-import { parseCapabilityReview } from '../../../../packages/capability-review/src/index';
+import { parseCapabilityReview, renewalNeedsSensitiveConfirm } from '../../../../packages/capability-review/src/index';
 import { FIXTURE_META } from '../../../../packages/capability-review/test/fixtures/index';
 import { RENEWAL_SENSITIVE_CASES, type RenewalSensitiveCase } from '../../../../packages/capability-review/test/fixtures/renewal-sensitive-grants';
-import { renewalNeedsSensitiveConfirm } from '../../../web/src/lib/renewal-default';
 import { RenewalLeaseError, assertLeaseableGrant, leaseReachesSecrets } from '../services/renewal-lease';
 import { renewalWindowExpiryAt } from '../../../web/src/lib/approval-expiry';
 

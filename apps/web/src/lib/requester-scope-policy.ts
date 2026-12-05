@@ -17,17 +17,26 @@ import { parseCapabilityReview, parseEncryptionResource, type SignerInfo } from 
  * - `encryption-network` rules match an encryption resource on one network: the network itself when `wholeNetwork`
  *   is set, and a key whose path is one of the `keyPrefixes` followed by one name that matches `keyNamePattern`
  *   (validated like a segment pattern). Prefixes and keys elsewhere on the network are outside.
+ * - `exact-path` rules match a resource path equal to one of the listed `paths`, each a whole prefix written as
+ *   `a/b/`: a grant on that prefix and everything under it, with no segment to vary. Nothing else matches, so a
+ *   longer or shorter path, or the same path without its trailing `/`, is outside.
  * Prefixes are written as `a/b/`: letters, digits, `_` and `-` only, each segment non-empty.
  * The owner inside an encryption resource is not compared with anyone here; `signedScopeRequest` refuses a signed
  * grant whose resource is not the signer's own.
  */
 export type RequesterScopeRule =
   | { kind: 'path'; service: string; spaces?: readonly string[]; actions: readonly string[]; pathPrefixes: readonly string[]; segmentPatterns: readonly string[] }
+  | { kind: 'exact-path'; service: string; spaces?: readonly string[]; actions: readonly string[]; paths: readonly string[] }
   | { kind: 'encryption-network'; service: string; spaces?: readonly string[]; actions: readonly string[]; network: string; wholeNetwork: boolean; keyPrefixes: readonly string[]; keyNamePattern: string };
 
 export type RequesterScopePolicy = {
   /** The longest grant the requester may ask for. */
   maxLifetimeSeconds: number;
+  /**
+   * The renewal a request may ask for: a version 1 lease of at most `maxLeaseSeconds`. Absent, any request that
+   * asks for renewal is outside the policy.
+   */
+  renewal?: { maxLeaseSeconds: number };
   /** Every requested permission must fit one rule. */
   rules: readonly RequesterScopeRule[];
 };
@@ -119,10 +128,12 @@ function isSegmentPattern(source: unknown): source is string {
     pattern.test(char) || pattern.test(`${letter}${char}`) || pattern.test(`${char}${letter}`) || pattern.test(`${letter}${char}${letter}`)));
 }
 
-/** Whether a policy is well formed: a bounded lifetime and at least one precise rule. */
+/** Whether a policy is well formed: a bounded lifetime, a bounded renewal when it allows one, and at least one precise rule. */
 export function isRequesterScopePolicy(policy: RequesterScopePolicy | null | undefined): boolean {
   if (!policy || typeof policy !== 'object') return false;
   if (!Number.isSafeInteger(policy.maxLifetimeSeconds) || policy.maxLifetimeSeconds <= 0) return false;
+  if (policy.renewal !== undefined && (typeof policy.renewal !== 'object' || policy.renewal === null ||
+    !Number.isSafeInteger(policy.renewal.maxLeaseSeconds) || policy.renewal.maxLeaseSeconds <= 0)) return false;
   if (!Array.isArray(policy.rules) || policy.rules.length === 0) return false;
   return policy.rules.every((rule) => {
     if (!rule || typeof rule !== 'object') return false;
@@ -132,6 +143,9 @@ export function isRequesterScopePolicy(policy: RequesterScopePolicy | null | und
     if (rule.kind === 'path') {
       return Array.isArray(rule.pathPrefixes) && rule.pathPrefixes.length > 0 && rule.pathPrefixes.every((prefix: unknown) => typeof prefix === 'string' && PREFIX.test(prefix)) &&
         Array.isArray(rule.segmentPatterns) && rule.segmentPatterns.length > 0 && rule.segmentPatterns.every(isSegmentPattern);
+    }
+    if (rule.kind === 'exact-path') {
+      return Array.isArray(rule.paths) && rule.paths.length > 0 && rule.paths.every((path: unknown) => typeof path === 'string' && PREFIX.test(path));
     }
     if (rule.kind === 'encryption-network') {
       return typeof rule.network === 'string' && NETWORK.test(rule.network) && typeof rule.wholeNetwork === 'boolean' &&
@@ -150,6 +164,7 @@ export function isRequesterScopePolicy(policy: RequesterScopePolicy | null | und
 const MAX_PATH_LENGTH = 255;
 
 export function pathFits(rule: RequesterScopeRule, path: string): boolean {
+  if (rule.kind === 'exact-path') return rule.paths.includes(path);
   if (rule.kind === 'path') {
     return rule.pathPrefixes.some((prefix) => {
       if (!path.startsWith(prefix)) return false;
@@ -191,6 +206,14 @@ function permissionRefusal(policy: RequesterScopePolicy, permission: unknown): R
   return null;
 }
 
+/** Whether a renewal request is a version 1 lease the policy allows: no field but those two, and no longer than its maximum. */
+function renewalFits(policy: RequesterScopePolicy, renewal: unknown): boolean {
+  if (!policy.renewal || !renewal || typeof renewal !== 'object' || Array.isArray(renewal)) return false;
+  const { version, leaseLifetimeSeconds, ...rest } = renewal as Record<string, unknown>;
+  return Object.keys(rest).length === 0 && version === 1 && typeof leaseLifetimeSeconds === 'number' &&
+    Number.isSafeInteger(leaseLifetimeSeconds) && leaseLifetimeSeconds > 0 && leaseLifetimeSeconds <= policy.renewal.maxLeaseSeconds;
+}
+
 /**
  * Every reason a request is outside a policy, each once, in the order `checkRequesterScope` finds them: its reason is
  * the first. A request that cannot be read at all returns `malformed` alone. Empty when the request is inside.
@@ -202,7 +225,7 @@ export function requesterScopeRefusals(policy: RequesterScopePolicy, request: Re
     return ['malformed'];
   }
   const found: RequesterScopeRefusal[] = [];
-  if (request.renewal !== undefined) found.push('renewal');
+  if (request.renewal !== undefined && !renewalFits(policy, request.renewal)) found.push('renewal');
   if (request.context !== undefined) found.push('context');
   if (permissions.length === 0) found.push('no-permissions');
   if (grantLifetimeSeconds > policy.maxLifetimeSeconds) found.push('lifetime');

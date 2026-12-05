@@ -71,7 +71,7 @@ test('the Settings entry stays hidden while the API has no deletion step-up', as
   const probed = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/account');
   await page.goto('/dashboard/settings');
   await probed;
-  await expect(page.getByRole('heading', { name: 'Archived Keys' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Apps & Access' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'Delete account' })).toHaveCount(0);
   await page.goto('/dashboard/settings/delete-account');
   await expect(page.getByText("Account deletion isn't available yet.")).toBeVisible();
