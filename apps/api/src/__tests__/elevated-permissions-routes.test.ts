@@ -160,16 +160,16 @@ async function fieldOf(res: Response, name: string): Promise<unknown> {
 
 const SHARE_REFUSED = { error: "This site isn't allowed to request that access.", code: 'app_key_grant_refused' };
 
-// Requests a third-party site may now send: each reaches the warning screen, one card per permission.
+// Requests a third-party site may send with broad/prefix or whole-network grants: each reaches the warning screen.
 const ELEVATED: Array<[string, Record<string, string[]>]> = [
   ['decrypt on the share/ prefix', { [urn('/share/')]: [`${E}decrypt`] }],
+  ['decrypt on the secrets/ prefix', { [urn('/secrets/')]: [`${E}decrypt`] }],
   ['decrypt and key.create on a folder', { [urn('/qa/')]: [`${E}key.create`, `${E}decrypt`] }],
-  ['decrypt on an exact key outside apps/ and outside share/', { [urn('/secrets/x')]: [`${E}decrypt`] }],
   ['decrypt on the whole network (no path)', { [urn('')]: [`${E}decrypt`] }],
   ['decrypt and network.create on the whole network', { [urn('')]: [`${E}decrypt`, `${E}network.create`] }],
   ['key.block on a folder', { [urn('/qa/')]: [`${E}key.block`] }],
   ['key.unblock on the whole network', { [urn('')]: [`${E}key.unblock`] }],
-  ['key.block and key.unblock on an exact key outside apps/', { [urn('/secrets/x')]: [`${E}key.block`, `${E}key.unblock`] }],
+  ['key.block and key.unblock on a prefix outside apps/', { [urn('/secrets/')]: [`${E}key.block`, `${E}key.unblock`] }],
   ['key.create on the whole network', { [urn('')]: [`${E}key.create`] }],
   ['the decrypt ability under a short service name', { [urn('/qa/')]: ['encryption/decrypt'] }],
 ];
@@ -316,6 +316,18 @@ describe('POST /authorize-sign: the owner decides on each extra permission', () 
     const previewApprovalToken = await preview(token, allowed);
     const res = await post('/authorize-sign', { authorizationContextToken: token, previewApprovalToken, selectedActionIds: allowed, protocolVersion: 1 });
     expect(res.status, await res.clone().text()).toBe(200);
+  });
+
+  test.each([
+    ['exact single named secret key', { [urn('/secrets/fireflies_api_key')]: [`${E}decrypt`] }],
+    ['exact single named key at network root', { [urn('/bot_history')]: [`${E}decrypt`] }],
+    ['exact single named key under a folder', { [urn('/qa/k')]: [`${E}decrypt`] }],
+  ])('an %s prepares, previews, and signs without an elevatedDecision', async (_name, raw) => {
+    const { token, allowed } = await prepare(raw);
+    const previewApprovalToken = await preview(token, allowed);
+    const res = await post('/authorize-sign', { authorizationContextToken: token, previewApprovalToken, selectedActionIds: allowed, protocolVersion: 1 });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(signed.length).toBe(1);
   });
 });
 
