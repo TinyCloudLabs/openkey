@@ -283,6 +283,40 @@ if (process.env.OPENKEY_ACCOUNT_SETUP_ROUTES_CHILD !== '1') {
       expect(puts).toHaveLength(0);
       expect(await prisma.tinyCloudBootstrapState.count({ where: { keyId: owner.keyId } })).toBe(0);
     });
+
+    test('a secondary managed key that is not the canonical TinyCloud key is never set up by default', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      const privateKey = tee.generatePrivateKey();
+      const address = tee.getAddressFromPrivateKey(privateKey);
+      const sealingContext = randomBytes(32).toString('base64url');
+      const sealingKey = await tee.createTeeClient().deriveKey(`openkey/key/${sealingContext}`);
+      const secondary = await prisma.ethereumKey.create({ data: {
+        userId: owner.userId, address, publicKey: '0x1', sealedBlob: await tee.seal(privateKey, sealingKey), sealingContext,
+        keyType: 'MANAGED', isCanonicalTinyCloud: false, keyIndex: 1,
+      } });
+      await withDefaultPublisher(async () => {
+        expect(await prepare({ cookie: owner.cookie, keyId: secondary.id })).toMatchObject({ state: 'ready', stepUp: 'passkey' });
+      });
+      expect(bootstrapRuns).toBe(0);
+      expect(puts).toHaveLength(0);
+      expect(await prisma.tinyCloudBootstrapState.count({ where: { userId: owner.userId } })).toBe(0);
+    });
+
+    test('a record the default run finds already there answers present, not published', async () => {
+      const owner = await account();
+      const registry = await import('../services/tinycloud-bootstrap-registry');
+      registry.setTinyCloudBootstrapRegistryPublisherForTests(async () => ({ status: 'present' }));
+      try {
+        expect(await prepare(owner)).toEqual({ state: 'present' });
+      } finally {
+        registry.setTinyCloudBootstrapRegistryPublisherForTests();
+        registry.resetDefaultTinyCloudAccountCacheForTests();
+      }
+      expect(bootstrapRuns).toBe(1);
+      expect(puts).toHaveLength(0);
+      expect(await prisma.accountSetupRequest.count({ where: { userId: owner.userId } })).toBe(0);
+    });
   });
 
   describe('the record', () => {

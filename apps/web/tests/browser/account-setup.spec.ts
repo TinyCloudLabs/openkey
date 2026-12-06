@@ -201,7 +201,7 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
     test('the email code path sends a code only on a tap', async ({ page }) => {
       const calls = await mockApi(page, { stepUp: 'email' });
       const { popup } = await openSetup(page, viewport);
-      await expect(popup.getByText("We'll email a code to n•••@mail.com to confirm setup.")).toBeVisible();
+      await expect(popup.getByText("We'll email a code to n•••@mail.com to confirm.")).toBeVisible();
       expect(calls.emailCodes).toBe(0);
       await popup.getByTestId('account-setup-send-code').click();
       await expect(popup.getByText('We sent a code to n•••@mail.com.')).toBeVisible();
@@ -221,9 +221,9 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await expect(popup.getByRole('link', { name: 'Open TinyCloud One' })).toHaveAttribute('href', 'https://tinycloud.one/?finish-setup=registry');
       await shot(popup, `unavailable-wallet-${name}`);
       const closed = popup.waitForEvent('close');
-      await popup.getByRole('button', { name: 'Close' }).click();
+      await popup.getByRole('button', { name: 'Skip' }).click();
       await closed;
-      expect(await received()).toMatchObject([{ success: false, error: { code: 'ACCOUNT_SETUP_UNAVAILABLE', setupUrl: 'https://tinycloud.one/?finish-setup=registry' } }]);
+      expect(await received()).toMatchObject([{ success: true, outcome: 'skipped' }]);
     });
 
     test('an account without a passkey or a verified email is sent to settings', async ({ page }) => {

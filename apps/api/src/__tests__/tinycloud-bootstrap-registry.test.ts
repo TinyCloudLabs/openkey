@@ -31,7 +31,7 @@ import {
 } from '../services/tinycloud-bootstrap-registry';
 import { sweepTinyCloudBootstrapOnce } from '../services/tinycloud-bootstrap-sweep';
 import { cancelTinyCloudBootstrapBackgroundForTests } from '../services/tinycloud-bootstrap-background';
-import { originProvisionAuthority, ownPageProvisionAuthority, storedProvisionAuthority } from '../services/provision-authority';
+import { OWN_PAGE_APPROVAL_ENABLED, originProvisionAuthority, ownPageProvisionAuthority, storedProvisionAuthority } from '../services/provision-authority';
 
 const PRIVATE_KEY: `0x${string}` = `0x${'22'.repeat(32)}`;
 const ADDRESS = privateKeyToAccount(PRIVATE_KEY).address;
@@ -398,7 +398,7 @@ describe('OpenKey\'s default TinyCloud account', () => {
   const defaultInput = (overrides: Partial<Parameters<typeof ensureDefaultTinyCloudAccount>[0]> = {}) => ({
     prisma: store.prisma,
     userId: 'user-1',
-    key: { id: 'key-1', address: ADDRESS, keyType: 'MANAGED' },
+    key: { id: 'key-1', address: ADDRESS, keyType: 'MANAGED', isCanonicalTinyCloud: true },
     privateKey: lazyKey,
     ...overrides,
   });
@@ -429,7 +429,7 @@ describe('OpenKey\'s default TinyCloud account', () => {
       keys: [{ id: 'key-1', userId: 'user-1', address: ADDRESS, keyType: 'MANAGED', archivedAt: null, sealedBlob: 'sealed', sealingContext: null }],
     });
     expect(await ensureDefaultTinyCloudAccount(defaultInput())).toEqual({ status: 'skipped' });
-    expect(await ensureDefaultTinyCloudAccount(defaultInput({ key: { id: 'key-1', address: ADDRESS, keyType: 'EXTERNAL' } }))).toEqual({ status: 'skipped' });
+    expect(await ensureDefaultTinyCloudAccount(defaultInput({ key: { id: 'key-1', address: ADDRESS, keyType: 'EXTERNAL', isCanonicalTinyCloud: true } }))).toEqual({ status: 'skipped' });
     store = createFakeBootstrapStore({
       users: [{ id: 'user-1', autoSignEnabled: true }],
       keys: [{ id: 'key-1', userId: 'user-1', address: ADDRESS, keyType: 'MANAGED', archivedAt: null, sealedBlob: 'sealed', sealingContext: null }],
@@ -444,6 +444,47 @@ describe('OpenKey\'s default TinyCloud account', () => {
     expect(unseals).toBe(0);
   });
 
+  test('a managed key that is not the owner\'s canonical TinyCloud key is never set up, now or in the background', async () => {
+    wirePublisher();
+    const secondary = defaultInput({ key: { id: 'key-1', address: ADDRESS, keyType: 'MANAGED', isCanonicalTinyCloud: false } });
+    expect(await ensureDefaultTinyCloudAccount(secondary)).toEqual({ status: 'skipped' });
+    expect(scheduleDefaultTinyCloudAccount(secondary)).toBeNull();
+    // Skipped, not tried: the canonical key is still free to run at once.
+    const run = scheduleDefaultTinyCloudAccount(defaultInput());
+    expect(run).not.toBeNull();
+    expect(await run).toEqual({ status: 'published' });
+    expect(published).toHaveLength(1);
+  });
+
+  test('a throw inside the run is a failed result with a safe code and a tinycloud_default_account_failed log', async () => {
+    wirePublisher();
+    const throwing = (error: unknown) =>
+      ({ ...store.prisma, user: { findUnique: async () => { throw error; } } }) as never;
+
+    const plain = await ensureDefaultTinyCloudAccount(defaultInput({ prisma: throwing(new Error('db down at 10.0.0.1')) }));
+    expect(plain).toEqual({ status: 'failed', errorCode: 'tinycloud_default_account_failed' });
+    // A TinyCloud code the log lists is kept; anything else (a database code, a made-up one) is not.
+    const known = await ensureDefaultTinyCloudAccount(defaultInput({
+      prisma: throwing(Object.assign(new Error('timeout'), { code: 'tinycloud_bootstrap_node_timeout' })),
+    }));
+    expect(known).toEqual({ status: 'failed', errorCode: 'tinycloud_bootstrap_node_timeout' });
+    const unknown = await ensureDefaultTinyCloudAccount(defaultInput({ prisma: throwing({ code: 'tinycloud_owner@example.com' }) }));
+    expect(unknown).toEqual({ status: 'failed', errorCode: 'tinycloud_default_account_failed' });
+    const prismaCode = await ensureDefaultTinyCloudAccount(defaultInput({ prisma: throwing({ code: 'P2002' }) }));
+    expect(prismaCode).toEqual({ status: 'failed', errorCode: 'tinycloud_default_account_failed' });
+
+    const events = logEvents('tinycloud_default_account_failed');
+    expect(events.map((event) => event.error_code)).toEqual([
+      'tinycloud_default_account_failed', 'tinycloud_bootstrap_node_timeout',
+      'tinycloud_default_account_failed', 'tinycloud_default_account_failed',
+    ]);
+    expect(events.every((event) => event.level === 'warn')).toBe(true);
+    expect(logEvents('unlisted_event')).toEqual([]);
+    expect(stdout.join('')).not.toContain('10.0.0.1');
+    expect(stdout.join('')).not.toContain('example.com');
+    expect(published).toHaveLength(0);
+  });
+
   test('the kill switches and a test with no registry publisher run nothing', async () => {
     expect(defaultTinyCloudAccountEnabled()).toBe(false);
     expect(await ensureDefaultTinyCloudAccount(defaultInput())).toEqual({ status: 'skipped' });
@@ -454,6 +495,25 @@ describe('OpenKey\'s default TinyCloud account', () => {
       expect(defaultTinyCloudAccountEnabled()).toBe(false);
       expect(await ensureDefaultTinyCloudAccount(defaultInput())).toEqual({ status: 'skipped' });
       delete process.env[name];
+    }
+    expect(store.rows).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+
+  test('turning the openkey-account approval off turns the default off before any key or database read', async () => {
+    wirePublisher();
+    const enabled = OWN_PAGE_APPROVAL_ENABLED as Record<string, boolean>;
+    enabled['openkey-account'] = false;
+    try {
+      let reads = 0;
+      const counting = { ...store.prisma, user: { findUnique: async () => { reads += 1; return { autoSignEnabled: true }; } } } as never;
+      expect(defaultTinyCloudAccountEnabled()).toBe(false);
+      expect(await ensureDefaultTinyCloudAccount(defaultInput({ prisma: counting }))).toEqual({ status: 'skipped' });
+      expect(scheduleDefaultTinyCloudAccount(defaultInput({ prisma: counting }))).toBeNull();
+      expect(reads).toBe(0);
+      expect(unseals).toBe(0);
+    } finally {
+      enabled['openkey-account'] = true;
     }
     expect(store.rows).toEqual([]);
     expect(requests).toEqual([]);
