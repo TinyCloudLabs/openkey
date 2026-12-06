@@ -52,6 +52,7 @@ import { EMAIL_CODE_ALLOWED_ATTEMPTS, emailCodeAtomicVerify } from './services/e
 import { crossSubDomainCookieOptions } from './auth-options';
 import { resolveRequestUri } from './services/native-delegation/par';
 import { EMAIL_OTP_ADDRESS_LIMIT_OFF } from './middleware/email-otp-rate-limit';
+import { CLIENT_ADDRESS_LIMIT_RULES } from './services/auth-rate-limit';
 import { exchangeNativeCode, generateNativeRefreshToken, withNativeTokenGuardErrors } from './services/native-delegation/code-exchange';
 import { providerTokenOptions } from './services/native-delegation/provider-tokens';
 import { emailSignupConfirmation } from './services/email-signup-confirmation';
@@ -347,9 +348,10 @@ export const auth = betterAuth({
   }),
 
   // The email-code endpoints are limited per target email by middleware/email-otp-rate-limit.ts, ahead of this
-  // handler; the address-keyed limit is off for them because the address is caller-chosen or shared.
+  // handler; the address-keyed limit is off for them because the address is caller-chosen or shared. Every other
+  // path is limited per client address only when one is usable (services/auth-rate-limit.ts).
   rateLimit: {
-    customRules: EMAIL_OTP_ADDRESS_LIMIT_OFF,
+    customRules: { ...EMAIL_OTP_ADDRESS_LIMIT_OFF, ...CLIENT_ADDRESS_LIMIT_RULES },
   },
 
   // Passwords stay disabled; email OTP is the default authentication path.
