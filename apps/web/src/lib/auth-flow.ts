@@ -22,6 +22,7 @@ const OAUTH_AUTHORIZE_KEYS = new Set([
   'exp',
   'ba_iat',
   'ba_pl',
+  'ba_param',
   'sig',
 ]);
 
