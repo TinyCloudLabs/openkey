@@ -92,6 +92,14 @@
     secretLifetimeCapApplies,
     SECRET_GRANT_MAX_SECONDS,
     type ElevatedKind,
+    parseLocationRecordV2,
+    REGISTRY_RECORD_COPY,
+    registryRecordEncryptionServer,
+    registryRecordHeadline,
+    registryRecordServerLabel,
+    registryRecordSpacesSummary,
+    registryRecordStepLabel,
+    registryRecordWarnings,
   } from "@openkey/capability-review";
   import { OWN_PAGE_APPROVAL, RECIPIENT_KEY, REQUESTER_KEY } from "@openkey/sdk/approval-copy";
   import { shortRecipientKey } from "$lib/recipient-key";
@@ -420,7 +428,15 @@
   const sensitiveCount = $derived(sensitiveSummaryCount(effectiveStatements));
   const renewalSensitive = $derived(renewalNeedsSensitiveConfirm(selectedWithRenewal));
   const oneSecretShown = $derived(oneSecret !== null && oneNamedSecret(selectedGrants) !== null);
-  const hint = $derived(oneSecretShown ? oneSecret!.hint : PROTOCOL_HINT[model.protocol]);
+  // A v2 location record (TC-4593, TC-3625) signed as exact bytes: explained in plain words. The bytes, the signing
+  // path and the approval's sensitivity are unchanged; a message that does not parse keeps the exact-byte view.
+  const registryRecord = $derived(model.protocol === "legacy-message" ? parseLocationRecordV2(model.rawMessage) : null);
+  const registryRecordCopy = $derived(registryRecord ? registryRecordHeadline(registryRecord) : null);
+  const registryRecordSpaces = $derived(registryRecord ? registryRecordSpacesSummary(registryRecord) : null);
+  const registryRecordAlerts = $derived(registryRecord ? registryRecordWarnings(registryRecord, model.signer.address) : []);
+  const hint = $derived(
+    registryRecordCopy ? registryRecordCopy.hint : oneSecretShown ? oneSecret!.hint : PROTOCOL_HINT[model.protocol],
+  );
 
   // A signed request that can open all secrets or all encrypted data starts as a whole at one hour or less.
   const onceGrants = $derived(shortenOnlyExpiry ? model.permissions : selectedGrants);
@@ -559,7 +575,13 @@
     model.requester.manifestNameProvenance === "verified" ? appDisplayName(model.requester.manifestName) : null,
   );
   const headingApp = $derived(hostsSpace ? null : (verifiedAppName ?? originHost ?? signInApp));
-  const headline = $derived(oneSecretShown ? oneSecret!.headline : protocolHeadline(model.protocol, headingApp));
+  const headline = $derived(
+    registryRecordCopy
+      ? registryRecordCopy.headline
+      : oneSecretShown
+        ? oneSecret!.headline
+        : protocolHeadline(model.protocol, headingApp),
+  );
   // The id on a matched manifest comes from that manifest; an id the app sent beside a matched manifest that names
   // none is the app's own word, which the manifest neither confirms nor contradicts.
   const manifestMatched = $derived(model.metadataTrust.status === "origin-bound" || model.metadataTrust.status === "verified");
@@ -1119,7 +1141,7 @@
     </li>
   {/snippet}
 
-  <section class="summary" aria-label="Requested access">
+  <section class="summary" aria-label={registryRecord ? REGISTRY_RECORD_COPY.sectionLabel : "Requested access"}>
     {#if identity && effectiveStatements.length > 0}
       <p class="summary-lead">{appRequestingLine(identity.name)}</p>
     {/if}
@@ -1160,6 +1182,80 @@
           {/if}
         {/each}
       </ul>
+    {:else if registryRecord}
+      <div class="registry-record-review" data-testid="registry-record-review">
+        {#if registryRecordAlerts.length > 0}
+          <div class="registry-record-warning" role="alert" data-testid="registry-record-warning">
+            <p class="registry-record-warning-heading">{REGISTRY_RECORD_COPY.warningHeading}</p>
+            <ul class="summary-statements summary-not-granted">
+              {#each registryRecordAlerts as warning (warning)}
+                <li class="summary-statement" data-severity="sensitive">
+                  <span class="statement-line"><span class="statement-primary">{warning}</span></span>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+        {#if registryRecord.isClearRecord}
+          <p class="summary-note" data-testid="registry-record-cleared">{REGISTRY_RECORD_COPY.clearedSummary}</p>
+        {/if}
+        <dl class="host-facts">
+          {#if !registryRecord.isClearRecord}
+            <div class="host-fact" data-testid="registry-record-servers">
+              <dt class="host-fact-label">{registryRecordServerLabel(registryRecord.nodes.length)}</dt>
+              <dd class="host-fact-value">
+                {#if registryRecord.nodes.length === 0}
+                  <span class="host-fact-name">{REGISTRY_RECORD_COPY.noServers}</span>
+                {/if}
+                {#each registryRecord.nodes as node (node.did)}
+                  <span class="registry-record-server">
+                    <span class="host-fact-name mono" data-non-https={node.nonHttps ? "true" : undefined}>{node.url}</span>
+                    <code class="mono" title={node.did}>{abbreviateDid(node.did)}</code>
+                    <button
+                      type="button"
+                      class="copy-btn"
+                      aria-label={copiedValue === node.did ? COPIED : REGISTRY_RECORD_COPY.copyServerId}
+                      title={copiedValue === node.did ? COPIED : REGISTRY_RECORD_COPY.copyServerId}
+                      onclick={() => copyValue(node.did)}
+                    >
+                      {copiedValue === node.did ? COPIED : REGISTRY_RECORD_COPY.copyServerId}
+                    </button>
+                  </span>
+                {/each}
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="registry-record-spaces">
+              <dt class="host-fact-label">{REGISTRY_RECORD_COPY.labels.spaces}</dt>
+              <dd class="host-fact-value">
+                {#if registryRecordSpaces?.kind === "per-space"}
+                  <ul class="registry-record-space-rows">
+                    {#each registryRecordSpaces.rows as row, index (index)}
+                      <li><span class="host-fact-name">{row.label}</span>: {row.servers.join(", ")}</li>
+                    {/each}
+                  </ul>
+                {:else if registryRecordSpaces}
+                  <span class="host-fact-name">{registryRecordSpaces.text}</span>
+                {/if}
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="registry-record-encryption">
+              <dt class="host-fact-label">{REGISTRY_RECORD_COPY.labels.encryptionServer}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name mono" title={registryRecord.encryptionNode ?? undefined}>{registryRecordEncryptionServer(registryRecord)}</span>
+              </dd>
+            </div>
+          {/if}
+          <div class="host-fact" data-testid="registry-record-step">
+            <dt class="host-fact-label">{REGISTRY_RECORD_COPY.labels.recordVersion}</dt>
+            <dd class="host-fact-value">
+              <span class="host-fact-name">{registryRecordStepLabel(registryRecord.sequence)}</span>
+            </dd>
+          </div>
+        </dl>
+        <p class="summary-note" data-testid="registry-record-public-note">
+          <strong>{REGISTRY_RECORD_COPY.labels.publicRecord}:</strong> {REGISTRY_RECORD_COPY.publicRecordNote}
+        </p>
+      </div>
     {:else if !isMalformedRecap && effectiveStatements.length === 0}
       <p class="summary-empty">
         {model.permissions.length > 0
@@ -2029,6 +2125,29 @@
     font-size: 13px;
     line-height: 1.45;
   }
+  .registry-record-review {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .registry-record-server {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
+  }
+
+  .registry-record-space-rows {
+    margin: 0;
+    padding-left: 1rem;
+  }
+
+  .registry-record-warning-heading {
+    margin: 0 0 0.25rem;
+    font-weight: 600;
+  }
+
   .summary-note {
     color: #475569;
     font-size: 13px;

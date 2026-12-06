@@ -22,8 +22,8 @@ export const FIRST_PARTY_PROVISION_NATIVE_CLIENTS: readonly { clientId: string; 
 ];
 
 /**
- * The four cases where the owner approves on OpenKey's own page and OpenKey sets their space up with it. One line
- * each: set a case to `false` to turn it off.
+ * The cases where the owner acts on OpenKey's own page (or OpenKey's own account defaults apply) and OpenKey sets
+ * their space up with it. One line each: set a case to `false` to turn it off.
  * - `approval-request`: a signed approval request approved at openkey.so/a/<id>.
  * - `device-approval`: a device authorization approved on OpenKey's page.
  * - `delegate-link-local`: the legacy /delegate link, only when it returns to a loopback address or by paste.
@@ -32,12 +32,19 @@ export const FIRST_PARTY_PROVISION_NATIVE_CLIENTS: readonly { clientId: string; 
  * - `account-setup`: the owner set their account up on TinyCloud hosting on OpenKey's account setup page
  *   (/widget/account-setup), with a fresh passkey answer (or email code) for that one request. Taken only from a
  *   consumed `account_setup_request` row in the approve handler (routes/account-setup.ts), never from a request field.
+ * - `openkey-account`: OpenKey's default for a managed account it holds the key of (TC-4593): the account's default
+ *   spaces on TinyCloud hosting and its location record, set up for a new account at sign-up, and for an account with
+ *   Auto-Sign on that never chose its own node when its owner is signed in to OpenKey (the account setup page's
+ *   prepare, the key list, an approval). Taken only from server state (the user's own `autoSignEnabled`, their own
+ *   managed key, the trusted host), never from a request field or the asking app
+ *   (services/tinycloud-bootstrap-registry.ts, `ensureDefaultTinyCloudAccount`).
  */
 export const OWN_PAGE_APPROVAL_ENABLED = {
   'approval-request': true,
   'device-approval': true,
   'delegate-link-local': true,
   'account-setup': true,
+  'openkey-account': true,
 } as const satisfies Record<string, boolean>;
 
 export type OwnPageApproval = keyof typeof OWN_PAGE_APPROVAL_ENABLED;
@@ -121,6 +128,7 @@ export const STORED_PROVISION_AUTHORITIES = [
   'device-approval',
   'delegate-link-local',
   'account-setup',
+  'openkey-account',
 ] as const;
 
 export type StoredProvisionAuthority = (typeof STORED_PROVISION_AUTHORITIES)[number];

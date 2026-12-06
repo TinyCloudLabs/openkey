@@ -35,6 +35,7 @@ import { kvSpaceRegistryStore, registerMissingBootstrapSpaces } from './tinyclou
 import { hostRequestedSpaceWithinBudget, SWEEP_RETRYABLE_CODES } from './tinycloud-bootstrap-budget';
 import { isTinyCloudSiweForSigner, parseTinyCloudSiwe, requestedOwnSpaceForSiwe } from './tinycloud-siwe';
 import { mayProvision, retryableStoredAuthorities, storedProvisionAuthority, type ProvisionAuthority, type StoredProvisionAuthority } from './provision-authority';
+import { autoBootstrapRegistryPublisher, scheduleAutoBootstrapLocationRecord } from './tinycloud-bootstrap-registry';
 
 // The SIWE reading lives in tinycloud-siwe.ts (the signing route reads it without loading this module).
 export { isTinyCloudSiweForSigner, parseTinyCloudSiwe };
@@ -141,6 +142,8 @@ export interface EnsureTinyCloudBootstrapInputCore {
   requestedSpaces?: TinyCloudBootstrapRequestedSpaces;
   /** Set by the background sweep: the lock is taken only if the row still matches what it observed. */
   sweepClaim?: TinyCloudBootstrapSweepClaim;
+  /** The caller publishes the location record itself and wants its result (OpenKey's default account): none here. */
+  skipLocationRecord?: true;
 }
 
 export interface TinyCloudBootstrapOwnNode {
@@ -234,6 +237,11 @@ let bootstrapProbe: TinyCloudBootstrapProbe = probeTinyCloudBootstrap;
 
 export function setTinyCloudBootstrapExecutorForTests(executor?: TinyCloudBootstrapExecutor): void {
   bootstrapExecutor = executor ?? runTinyCloudBootstrap;
+}
+
+/** True while a test has replaced the executor: the bootstrap then publishes no registry record unless a test set a registry publisher. */
+export function bootstrapExecutorOverridden(): boolean {
+  return bootstrapExecutor !== runTinyCloudBootstrap;
 }
 
 export function setTinyCloudBootstrapProbeForTests(probe?: TinyCloudBootstrapProbe): void {
@@ -483,6 +491,20 @@ export async function ensureTinyCloudBootstrap(
   });
   // An approval for which the node just listed the space as skipped is fresher than a cached `complete`.
   if (state?.status === 'complete' && !input.requestedSpaces?.nodeReportedUnhosted) {
+    // An account set up before OpenKey published location records (TC-4593): publish it in the background. The key is
+    // unsealed only if the registry answers that the owner has no record; the process cache spares later sign-ins.
+    if (!input.ownNode && !input.skipLocationRecord) {
+      const resolveKey = input.privateKey;
+      void scheduleAutoBootstrapLocationRecord({
+        prisma: input.prisma,
+        userId: input.userId,
+        key: input.key,
+        privateKey: () => resolvePrivateKey(resolveKey),
+        tinycloudHost,
+        chainId,
+        authority: input.authority,
+      }, { executorOverridden: bootstrapExecutorOverridden() });
+    }
     return { status: 'complete' };
   }
 
@@ -526,9 +548,12 @@ export async function ensureTinyCloudBootstrap(
   }
   input.sweepClaim?.onClaimed();
 
+  // The key this run resolved, kept only until the location record step below (it never runs for the owner's own node).
+  let runPrivateKey: string | undefined;
   try {
     const work = () => withBootstrapLockHeartbeat(input.prisma, cacheKey, attemptId, async () => {
       const privateKey = await resolvePrivateKey(input.privateKey);
+      if (!input.ownNode && !input.skipLocationRecord) runPrivateKey = privateKey;
       const runInput: TinyCloudBootstrapRunInput = {
         address: ensureEip55(input.key.address),
         chainId,
@@ -563,8 +588,30 @@ export async function ensureTinyCloudBootstrap(
       throw new Error('TinyCloud bootstrap lock was lost before completion');
     }
 
+    // The account is set up: publish its create-only location record (TC-4593). Never fails the run, and runs after
+    // the row is recorded complete, so neither a registry outage nor the run deadline can undo the setup.
+    const publishRecord = input.ownNode || input.skipLocationRecord ? null : autoBootstrapRegistryPublisher(bootstrapExecutorOverridden());
+    const recordKey = runPrivateKey;
+    runPrivateKey = undefined;
+    if (publishRecord && recordKey) {
+      try {
+        await publishRecord({
+          prisma: input.prisma,
+          userId: input.userId,
+          key: input.key,
+          privateKey: recordKey,
+          tinycloudHost,
+          chainId,
+          authority: input.authority,
+        });
+      } catch {
+        log('warn', 'tinycloud_bootstrap_registry_publish_failed', 'tinycloud_bootstrap_registry_publish_failed');
+      }
+    }
+
     return { status: 'complete' };
   } catch (error) {
+    runPrivateKey = undefined;
     const reason = error instanceof Error ? error.message : String(error);
     const errorCode = bootstrapFailureCode(error);
     await input.prisma.tinyCloudBootstrapState.updateMany({
