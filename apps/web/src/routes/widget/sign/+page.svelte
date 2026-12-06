@@ -1057,7 +1057,6 @@
             // TC-2933: where the box is offered, its state is always sealed with the preview.
             ...(renewalMaxLeaseMs === null ? {} : { renewal: renewalChoiceBody() }),
             // The tick on the findable row, sealed with the preview where the key is eligible.
-            publishFindable: findableChecked,
             publishFindable: findableChecked && !externalSignMode,
           }),
         },
