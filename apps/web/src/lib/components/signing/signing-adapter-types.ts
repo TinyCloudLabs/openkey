@@ -151,8 +151,6 @@ export interface WidgetSigningTransport {
 
   /** True while the passkey offer Approve needs is still being fetched: Approve waits, as it does for a preview. */
   passkeyPending?: boolean;
-  /** True when the current offer requires a browser passkey prompt. */
-  passkeyRequired?: boolean;
 
   /** Sign the ready sealed preview, or the original bytes on the legacy path. */
   approveAndSign: () => void | Promise<void>;
@@ -211,17 +209,6 @@ export interface WidgetSigningTransport {
    * "Checking renewal…" instead of a length. Clears when the answer lands (offer or not) or the prepare fails.
    */
   renewalPending?: boolean;
-
-  /**
-   * The warning screen for extra permissions (TC-2927): decrypt, key creation, or blocking and unblocking keys on the
-   * encryption network, or on keys outside the app's own area. Set by the signing pages that carry the owner's decision to the server.
-   * `splittable` is false on the exact-byte path, where the request can only be approved or cancelled whole.
-   * `onDecide` receives the action ids the owner allowed and must make the next preview (or sign) carry them.
-   */
-  elevated?: {
-    splittable: boolean;
-    onDecide: (allowed: string[]) => void;
-  };
 
   /**
    * What the app says about a plain `signMessage()` request, already cleaned and decided by `claimedPresentation`.

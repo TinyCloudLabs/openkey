@@ -1,7 +1,7 @@
 // A decrypt or key creation on `default/secrets` itself, a prefix under `secrets/`, or a path that only reads as
 // one of them once lower-cased and percent-decoded (`Secrets/`, `secrets%2F`), shows the all-secrets card and never the
-// one-secret card, on a screen with the warning (a sign-in popup or frame) and on one without (a link, the command
-// line). One secret's own key still shows the one-secret card. Mounts the production approval view in happy-dom.
+// one-secret card, on the review screen of every surface. One secret's own key still shows the one-secret card.
+// Mounts the production approval view in happy-dom.
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { afterAll, describe, expect, test } from 'bun:test';
 import { dirname, join } from 'node:path';
@@ -158,8 +158,8 @@ const allIds = (m: CapabilityReviewModel) =>
 /** The one-secret words the signed approval request page (`/a/`) passes. */
 const ONE_SECRET_WORDS = { headline: `${SITE} wants to use one secret`, hint: ONE_SECRET.hint, decryptNote: ONE_SECRET.decryptNote };
 
-/** A screen without the warning (a link, the command line); `warning` adds the popup or frame warning screen. */
-function mounted(m: CapabilityReviewModel, options: { warning?: boolean } = {}) {
+/** The review screen, as every surface shows it. */
+function mounted(m: CapabilityReviewModel) {
   const state = new SvelteMap<string, unknown>();
   state.set('expiry', null);
   const calls: Array<number | null> = [];
@@ -175,7 +175,6 @@ function mounted(m: CapabilityReviewModel, options: { warning?: boolean } = {}) 
       onExpiryChange: (ms: number | null) => { calls.push(ms); state.set('expiry', ms); },
       onceExpiryDefault: true,
       oneSecret: ONE_SECRET_WORDS,
-      elevated: options.warning === true ? { splittable: true, onDecide() {} } : null,
     },
   });
   flushSync();
@@ -186,13 +185,6 @@ const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g
 const summaryCard = (t: HTMLElement) => t.querySelector('[data-testid="all-secrets-card"]');
 const headline = (t: HTMLElement) => text(t.querySelector('#signing-approval-headline'));
 const rows = (t: HTMLElement) => [...t.querySelectorAll('.summary-statement .statement-primary')].map(text);
-const warningHeadings = (t: HTMLElement) => [...t.querySelectorAll('.elevated .card h2')].map(text);
-async function openWarning(t: HTMLElement) {
-  t.querySelector<HTMLButtonElement>('button.approve')!.click();
-  flushSync();
-  await tick();
-  flushSync();
-}
 
 /** Every grant OpenKey shows as all secrets: `secrets` itself, a prefix under it, or an unreadable path naming them. */
 const ALL_SECRETS_SHAPES: Array<[string, string]> = [
@@ -211,22 +203,13 @@ const ALL_SECRETS_SHAPES: Array<[string, string]> = [
 ];
 
 describe('a grant on every secret shows the all-secrets card, never the one-secret card', () => {
-  test.each(ALL_SECRETS_SHAPES)('%s, on a screen without the warning', (_name: string, rest: string) => {
+  test.each(ALL_SECRETS_SHAPES)('%s, on the review screen', (_name: string, rest: string) => {
     const { target, calls, cleanup } = mounted(modelOf(request(rest)));
     expect(text(summaryCard(target)?.querySelector('h3'))).toBe(`Let ${SITE} read all your secrets?`);
     expect(headline(target)).not.toBe(ONE_SECRET_WORDS.headline);
     expect(rows(target)).not.toContain('Read the secret OPENAI_API_KEY');
     expect(text(target)).not.toContain(ONE_SECRET.decryptNote);
     expect(calls).toEqual([H]);
-    cleanup();
-  });
-
-  test.each(ALL_SECRETS_SHAPES)('%s, on the warning screen', async (_name: string, rest: string) => {
-    const { target, cleanup } = mounted(modelOf(request(rest)), { warning: true });
-    expect(summaryCard(target)).toBeNull();
-    expect(headline(target)).not.toBe(ONE_SECRET_WORDS.headline);
-    await openWarning(target);
-    expect(warningHeadings(target)[0]).toContain(`Let ${SITE} read all your secrets?`);
     cleanup();
   });
 
@@ -239,22 +222,13 @@ describe('a grant on every secret shows the all-secrets card, never the one-secr
 });
 
 describe('one secret\'s own key still shows the one-secret card', () => {
-  test('on a screen without the warning', () => {
+  test('on the review screen', () => {
     const { target, calls, cleanup } = mounted(modelOf(request('/secrets/openai_api_key')));
     expect(summaryCard(target)).toBeNull();
     expect(headline(target)).toBe(ONE_SECRET_WORDS.headline);
     expect(rows(target)).toEqual(['Read the secret OPENAI_API_KEY']);
     expect(text(target)).toContain(ONE_SECRET.decryptNote);
     expect(calls).toEqual([]);
-    cleanup();
-  });
-
-  test('with warning transport enabled, one secret\'s own key approves directly without opening the extra warning screen', async () => {
-    const { target, cleanup } = mounted(modelOf(request('/secrets/openai_api_key')), { warning: true });
-    expect(headline(target)).toBe(ONE_SECRET_WORDS.headline);
-    await openWarning(target);
-    expect(warningHeadings(target)).toEqual([]);
-    expect(target.querySelector('.elevated')).toBeNull();
     cleanup();
   });
 });
