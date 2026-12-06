@@ -999,6 +999,8 @@ interface StoredPreviewApproval {
   elevatedAllowed: string[];
   /** The owner's renewal choice at this preview, for a sign-in whose app asked for renewal. */
   renewal?: BoundRenewalChoice;
+  /** The owner ticked "Make your TinyCloud findable" at this preview and the key was eligible; sealed with the bytes. */
+  findable?: true;
 }
 
 const previewApprovals = new Map<string, StoredPreviewApproval>();
@@ -1021,6 +1023,8 @@ export interface PreviewApprovalIssueInput {
   elevatedAllowed?: Iterable<string>;
   /** The owner's renewal choice at this preview; sealed with the bytes, so signing uses exactly it. */
   renewal?: BoundRenewalChoice;
+  /** The findable choice at this preview (true only when ticked and eligible); sealed with the bytes. */
+  findable?: boolean;
 }
 
 export interface PreviewApprovalToken {
@@ -1049,6 +1053,7 @@ export function issuePreviewApproval(
     broadOnceExpiryPick: input.broadOnceExpiryPick,
     elevatedAllowed: [...new Set(input.elevatedAllowed ?? [])].sort(),
     renewal: input.renewal,
+    ...(input.findable === true ? { findable: true as const } : {}),
   };
   previewApprovals.set(token, stored);
   return {
@@ -1107,6 +1112,8 @@ export interface PreviewApprovalCheckSuccess {
   elevatedAllowed: Set<string>;
   /** The owner's renewal choice sealed with the preview, if the sign-in asked for renewal. */
   renewal?: BoundRenewalChoice;
+  /** The findable choice sealed with the preview: present only when the owner ticked it and the key was eligible. */
+  findable?: true;
   claim: PreviewApprovalClaim;
 }
 
@@ -1204,6 +1211,7 @@ export function checkPreviewApproval(
     keyAddress: stored.keyAddress,
     elevatedAllowed: new Set(stored.elevatedAllowed),
     renewal: stored.renewal,
+    ...(stored.findable ? { findable: true as const } : {}),
     ...(stored.broadOnceExpiryPick ? { broadOnceExpiryPick: true } : {}),
     claim: { token: input.token, record: stored },
   };

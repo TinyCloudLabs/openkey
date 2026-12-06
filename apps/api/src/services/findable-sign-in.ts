@@ -4,10 +4,10 @@
 // TinyCloud registry: sequence 0, naming exactly `https://node.tinycloud.xyz`, signed by the owner's managed key. The
 // browser and the app never supply the node, the record or the signature; they only say yes or no. Nothing is published
 // unless all of these hold when the owner approves:
-// - the key is OpenKey-managed, and this approval carries a passkey assertion made for this very request WITH the
-//   choice bound into it (`findablePasskeyBinding`), so the same passkey tap confirms the key, the exact sign request
-//   and the publish. An approval that is covered some other way (no passkey asked, a sign-in cover, an unsupported
-//   runtime) publishes nothing;
+// - the key is OpenKey-managed, and the approval confirms the choice for this very request: either its passkey
+//   assertion was made with the choice bound into it (`findablePasskeyBinding`), so the same tap confirms the key, the
+//   exact sign request and the publish, or, where the approval asks for no passkey, a one-use intent the API minted for
+//   this session, key and request is spent with it (`consumeFindableIntent`);
 // - the account is hosted on the default node: a `complete` bootstrap row, then a fresh answer from the node itself;
 // - the registry, read just before the record is signed, answers a canonical 404 for BOTH the v2 owner key and the v1
 //   subject. Any other answer (a record, an error, a redirect, an odd body) publishes nothing.
@@ -29,6 +29,7 @@ import {
   signLocationRecord,
   verifyLocationRecord,
 } from '@tinycloud/sdk-core';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PrismaClient } from '@openkey/db';
 import {
   approvalRequestDigest,
@@ -142,23 +143,99 @@ export interface FindableKey {
   keyType: string;
 }
 
+/** What the ticked row confirms when the approval needs no passkey: a one-use token the API minted for exactly this approval. */
+export type FindableIntentOffer = { intent: string };
+export type FindableOffer = ApprovalPasskeyOffer | FindableIntentOffer;
+
+/** The refusal for a ticked choice this approval does not confirm. Nothing was signed or published. */
+export const FINDABLE_CHOICE_REFUSED = {
+  error: 'This choice is no longer current. Tap Approve to try again.',
+  code: 'findable_choice_invalid',
+} as const;
+
+const INTENT_PREFIX = 'openkey-findable-intent';
+const INTENT_TTL_MS = 5 * 60 * 1000;
+const MAX_LIVE_INTENTS_PER_SESSION = 16;
+const intentHash = (token: string) => createHash('sha256').update(token).digest('base64url');
+const intentIdentifier = (sessionId: string, token: string) => `${INTENT_PREFIX}:${sessionId}:${intentHash(token)}`;
+/** What an intent is bound to besides the session and the account: the key and the exact approval, with the choice. */
+const intentValue = (key: FindableKey, base: ApprovalBinding) =>
+  JSON.stringify({ keyId: key.id, ...findablePasskeyBinding(base, key.address) });
+
+type IntentDb = Pick<PrismaClient, 'verification'>;
+
+async function mintFindableIntent(db: IntentDb, subject: ApprovalSubject, key: FindableKey, base: ApprovalBinding): Promise<FindableIntentOffer | null> {
+  if (subject.sessionId === null) return null;
+  const now = new Date();
+  const prefix = `${INTENT_PREFIX}:${subject.sessionId}:`;
+  await db.verification.deleteMany({ where: { identifier: { startsWith: prefix }, expiresAt: { lte: now } } });
+  const live = await db.verification.findMany({
+    where: { identifier: { startsWith: prefix } }, orderBy: { createdAt: 'desc' }, select: { id: true },
+    skip: MAX_LIVE_INTENTS_PER_SESSION - 1,
+  });
+  if (live.length > 0) await db.verification.deleteMany({ where: { id: { in: live.map((row) => row.id) } } });
+  const intent = randomBytes(32).toString('base64url');
+  await db.verification.create({ data: {
+    id: randomUUID(),
+    identifier: intentIdentifier(subject.sessionId, intent),
+    userId: subject.userId,
+    value: intentValue(key, base),
+    expiresAt: new Date(now.getTime() + INTENT_TTL_MS),
+  } });
+  return { intent };
+}
+
 /**
- * The challenge for the ticked row, or null (no row on the screen). Offered only for a managed key whose account is on
- * the default node and has no record in either registry table, and only once the plain approval already needs the
- * passkey: the caller passes the base binding only then. The checks are cheap first (row), the registry last.
+ * Spends an intent for exactly this approval: this session and account, this key, these request bytes and origin (the
+ * base binding), this choice. Spent whatever the outcome, so a replay, another session, another key or other bytes
+ * never verifies. True only for the one matching, unexpired intent.
  */
-export async function findablePasskeyOffer(input: {
+export async function consumeFindableIntent(
+  db: IntentDb, subject: ApprovalSubject, key: FindableKey, base: ApprovalBinding, token: unknown, now = new Date(),
+): Promise<boolean> {
+  if (typeof token !== 'string' || token.length === 0 || token.length > 128 || subject.sessionId === null) return false;
+  const identifier = intentIdentifier(subject.sessionId, token);
+  const row = await db.verification.findFirst({ where: { identifier, userId: subject.userId, expiresAt: { gt: now } } });
+  if (!row) return false;
+  const spent = await db.verification.deleteMany({ where: { id: row.id, identifier, value: row.value } });
+  return spent.count === 1 && row.value === intentValue(key, base);
+}
+
+/**
+ * May the row be offered for this key? A managed key whose account is on the default node (a `complete` setup row)
+ * and that has no record in either registry table. Cheap checks first, the registry last; any error is "no".
+ */
+export async function findableEligible(input: {
+  db: BootstrapRowDb; key: FindableKey; fetchImpl?: FetchLike;
+}): Promise<boolean> {
+  try {
+    if (input.key.keyType !== 'MANAGED') return false;
+    if (await completeDefaultHostChain(input.db, input.key.id) === null) return false;
+    return await readRegistryAbsence(input.key.address, input.fetchImpl) === 'absent';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What the ticked row confirms on the exact-byte path, or null (no row on the screen). When the plain approval asks
+ * for the passkey the row is confirmed by that same tap (a challenge bound to the choice); otherwise (the account's
+ * setting, a sign-in cover) by a one-use intent minted here for this session, key and exact request, with no passkey
+ * prompt. The prepared path seals the choice in its preview approval instead.
+ */
+export async function findableOffer(input: {
   db: Pick<PrismaClient, 'passkey' | 'verification' | 'tinyCloudBootstrapState' | '$transaction' | 'user'>;
   subject: ApprovalSubject;
   key: FindableKey;
   base: ApprovalBinding;
+  passkeyRequired: boolean;
   fetchImpl?: FetchLike;
-}): Promise<ApprovalPasskeyOffer | null> {
+}): Promise<FindableOffer | null> {
   try {
-    if (input.key.keyType !== 'MANAGED') return null;
-    if (await completeDefaultHostChain(input.db, input.key.id) === null) return null;
-    if (await readRegistryAbsence(input.key.address, input.fetchImpl) !== 'absent') return null;
-    return await createApprovalPasskeyChallenge(input.db, input.subject, findablePasskeyBinding(input.base, input.key.address));
+    if (!await findableEligible(input)) return null;
+    return input.passkeyRequired
+      ? await createApprovalPasskeyChallenge(input.db, input.subject, findablePasskeyBinding(input.base, input.key.address))
+      : await mintFindableIntent(input.db, input.subject, input.key, input.base);
   } catch {
     return null;
   }

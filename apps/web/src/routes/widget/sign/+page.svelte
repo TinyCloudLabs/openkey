@@ -5,7 +5,7 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, findableOfferOf, isPasskeyApprovalRefusal, needForFindableChoice, passkeyApprovalCopy,
+    answerApprovalPasskey, approvalPasskeyGate, findableIntentOf, findableOfferOf, isPasskeyApprovalRefusal, needForFindableChoice, passkeyApprovalCopy,
     resolveApprovalPasskey, type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
   import { ARCHIVED_KEY_MESSAGE, autoSelectKey, signingKeyChoices } from '$lib/delegate-key-selection';
@@ -107,7 +107,7 @@
   let requestSealed = $state(false);
   // Background previews seal the current selection and exact bytes before Approve is enabled. TC-3442: each carries
   // the API's passkey offer for those bytes (null when the reply had none: Approve then goes without an assertion).
-  type HeldPreview = SigningPreview & { passkey: ApprovalPasskeyNeed | null };
+  type HeldPreview = SigningPreview & { passkey: ApprovalPasskeyNeed | null; findable: { checked: boolean } | null };
   let heldPreview = $state<HeldPreview | null>(null);
   // TC-3442: a passkey refusal's text stays on screen while the next preview fetches a new offer.
   let keepPasskeyRefusal = false;
@@ -809,7 +809,7 @@
   const previewInput = $derived.by(() =>
     key && canUseAuthorizeSignFn() && !siweRefusal
       ? JSON.stringify([currentRequestId, key.id, message,
-          requestedActionIds(reviewModel, reviewSelection).sort(), expiryChoiceMs, elevatedAllowed])
+          requestedActionIds(reviewModel, reviewSelection).sort(), expiryChoiceMs, elevatedAllowed, findableChecked])
       : null,
   );
 
@@ -845,11 +845,17 @@
   }));
   // Approve is watched for visibility only while the offer it answers is a flow cover.
   const coverOffered = $derived(offersCover(heldPreview?.passkey) || offersCover(exactBytePasskey?.need));
-  // The "Make your TinyCloud findable" row: shown while the API's passkey offer for the held bytes carries the choice's
-  // own challenge. Ticked by default; the tick is for this approval only.
+  // The "Make your TinyCloud findable" row: shown while the API's offer for the held bytes carries the choice: a
+  // challenge bound to it (where the approval asks for the passkey) or a one-use intent (where it asks for none).
+  // Ticked by default; the tick is for this approval only.
   let findableChecked = $state(true);
+  // Prepared path: the last preview answer said the row is offered (kept while the next preview fetches, so a tick
+  // does not unmount the row). Exact-byte path: the API's offer for the held bytes carries the choice.
+  let previewFindableOffered = $state(false);
   const findableShown = $derived(
-    passkeysSupported && !externalSignMode && (findableOfferOf(heldPreview?.passkey) !== null || findableOfferOf(exactBytePasskey?.need) !== null),
+    !externalSignMode && (canUseAuthorizeSignFn()
+      ? previewFindableOffered
+      : findableIntentOf(exactBytePasskey?.need) !== null || (passkeysSupported && findableOfferOf(exactBytePasskey?.need) !== null)),
   );
   $effect(() => {
     const input = exactBytePasskeyInput;
@@ -1050,6 +1056,8 @@
             ...(requestedExpiry === null ? {} : { expirationTime: requestedExpiry }),
             // TC-2933: where the box is offered, its state is always sealed with the preview.
             ...(renewalMaxLeaseMs === null ? {} : { renewal: renewalChoiceBody() }),
+            // The tick on the findable row, sealed with the preview where the key is eligible.
+            publishFindable: findableChecked,
           }),
         },
       );
@@ -1079,9 +1087,14 @@
         passkey: typeof (previewResult.passkey as { required?: unknown } | null | undefined)?.required === 'boolean'
           ? previewResult.passkey as ApprovalPasskeyNeed
           : null,
+        findable: typeof (previewResult.findable as { checked?: unknown } | null | undefined)?.checked === 'boolean'
+          ? { checked: (previewResult.findable as { checked: boolean }).checked }
+          : null,
       };
+      previewFindableOffered = heldPreview.findable !== null;
     } catch (e: any) {
       if (!isCurrent()) return;
+      previewFindableOffered = false;
       renewalAnswerPending = false;
       if (accountSetupRefusal(e)) { /* the card or the refusal is on screen */ }
       else if (e instanceof ServerRefusalError) refuse(e);
@@ -1128,9 +1141,14 @@
         return;
       }
     }
-    // A ticked row is part of what this tap's passkey confirms: the assertion answers the offer made for that choice.
-    const publishFindable = passkeysSupported && findableChecked && findableOfferOf(passkeyNeed) !== null;
-    passkeyNeed = needForFindableChoice(passkeyNeed, publishFindable);
+    // A ticked row is confirmed by this tap itself: by the passkey assertion answering the offer made for that choice,
+    // or, where the approval asks for no passkey, by the one-use intent that came with the offer.
+    // The prepared path's choice is sealed in its preview, so it only repeats what that preview carries.
+    const findableIntent = !approved && findableChecked ? findableIntentOf(passkeyNeed) : null;
+    const publishFindable = approved
+      ? approved.findable?.checked === true
+      : findableIntent !== null || (passkeysSupported && findableChecked && findableOfferOf(passkeyNeed) !== null);
+    passkeyNeed = needForFindableChoice(passkeyNeed, !approved && publishFindable && findableIntent === null);
     // A covered offer counts only while Approve has been in plain view. Before that, this tap is answered with the
     // passkey: the page stops naming the flow, fetches the offer again and goes on once it lands.
     if (passkeysSupported && coverNotHonoured(passkeyNeed, approveVisibility)) {
@@ -1226,10 +1244,10 @@
       // Legacy exact-byte path: signs the caller's exact `message`. The
       // capabilities in the response are the caller's original set (no
       // narrowing happened server-side).
-      const result = await api.signMessage(
-        key.id, message, origin === '*' ? undefined : origin, elevatedAllowed.length > 0, passkeyAssertion, coverFlowId,
-        ...(publishFindable ? [passkeyUnsupported, true] as const : passkeyUnsupported ? [true] as const : []),
-      );
+      const signArgs = [key.id, message, origin === '*' ? undefined : origin, elevatedAllowed.length > 0, passkeyAssertion, coverFlowId] as const;
+      const result = publishFindable
+        ? await api.signMessage(...signArgs, passkeyUnsupported, true, ...(findableIntent ? [findableIntent] as const : []))
+        : await api.signMessage(...signArgs, ...(passkeyUnsupported ? [true] as const : []));
       const effectivePermissions = reviewModel
         ? reviewModel.permissions.map((grant) => ({
             service: grant.service,
