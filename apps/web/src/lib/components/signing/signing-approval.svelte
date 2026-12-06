@@ -1141,7 +1141,7 @@
     </li>
   {/snippet}
 
-  <section class="summary" aria-label="Requested access">
+  <section class="summary" aria-label={registryRecord ? REGISTRY_RECORD_COPY.sectionLabel : "Requested access"}>
     {#if identity && effectiveStatements.length > 0}
       <p class="summary-lead">{appRequestingLine(identity.name)}</p>
     {/if}
@@ -1196,50 +1196,55 @@
             </ul>
           </div>
         {/if}
+        {#if registryRecord.isClearRecord}
+          <p class="summary-note" data-testid="registry-record-cleared">{REGISTRY_RECORD_COPY.clearedSummary}</p>
+        {/if}
         <dl class="host-facts">
-          <div class="host-fact" data-testid="registry-record-servers">
-            <dt class="host-fact-label">{registryRecordServerLabel(registryRecord.nodes.length)}</dt>
-            <dd class="host-fact-value">
-              {#if registryRecord.nodes.length === 0}
-                <span class="host-fact-name">{REGISTRY_RECORD_COPY.noServers}</span>
-              {/if}
-              {#each registryRecord.nodes as node (node.did)}
-                <span class="registry-record-server">
-                  <span class="host-fact-name mono" data-non-https={node.nonHttps ? "true" : undefined}>{node.url}</span>
-                  <code class="mono" title={node.did}>{abbreviateDid(node.did)}</code>
-                  <button
-                    type="button"
-                    class="copy-btn"
-                    aria-label={copiedValue === node.did ? COPIED : COPY_NODE_ID}
-                    title={copiedValue === node.did ? COPIED : COPY_NODE_ID}
-                    onclick={() => copyValue(node.did)}
-                  >
-                    {copiedValue === node.did ? COPIED : COPY_NODE_ID}
-                  </button>
-                </span>
-              {/each}
-            </dd>
-          </div>
-          <div class="host-fact" data-testid="registry-record-spaces">
-            <dt class="host-fact-label">{REGISTRY_RECORD_COPY.labels.spaces}</dt>
-            <dd class="host-fact-value">
-              {#if registryRecordSpaces?.kind === "per-space"}
-                <ul class="registry-record-space-rows">
-                  {#each registryRecordSpaces.rows as row, index (index)}
-                    <li><span class="host-fact-name">{row.label}</span>: {row.servers.join(", ")}</li>
-                  {/each}
-                </ul>
-              {:else if registryRecordSpaces}
-                <span class="host-fact-name">{registryRecordSpaces.text}</span>
-              {/if}
-            </dd>
-          </div>
-          <div class="host-fact" data-testid="registry-record-encryption">
-            <dt class="host-fact-label">{REGISTRY_RECORD_COPY.labels.encryptionServer}</dt>
-            <dd class="host-fact-value">
-              <span class="host-fact-name mono" title={registryRecord.encryptionNode ?? undefined}>{registryRecordEncryptionServer(registryRecord)}</span>
-            </dd>
-          </div>
+          {#if !registryRecord.isClearRecord}
+            <div class="host-fact" data-testid="registry-record-servers">
+              <dt class="host-fact-label">{registryRecordServerLabel(registryRecord.nodes.length)}</dt>
+              <dd class="host-fact-value">
+                {#if registryRecord.nodes.length === 0}
+                  <span class="host-fact-name">{REGISTRY_RECORD_COPY.noServers}</span>
+                {/if}
+                {#each registryRecord.nodes as node (node.did)}
+                  <span class="registry-record-server">
+                    <span class="host-fact-name mono" data-non-https={node.nonHttps ? "true" : undefined}>{node.url}</span>
+                    <code class="mono" title={node.did}>{abbreviateDid(node.did)}</code>
+                    <button
+                      type="button"
+                      class="copy-btn"
+                      aria-label={copiedValue === node.did ? COPIED : REGISTRY_RECORD_COPY.copyServerId}
+                      title={copiedValue === node.did ? COPIED : REGISTRY_RECORD_COPY.copyServerId}
+                      onclick={() => copyValue(node.did)}
+                    >
+                      {copiedValue === node.did ? COPIED : REGISTRY_RECORD_COPY.copyServerId}
+                    </button>
+                  </span>
+                {/each}
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="registry-record-spaces">
+              <dt class="host-fact-label">{REGISTRY_RECORD_COPY.labels.spaces}</dt>
+              <dd class="host-fact-value">
+                {#if registryRecordSpaces?.kind === "per-space"}
+                  <ul class="registry-record-space-rows">
+                    {#each registryRecordSpaces.rows as row, index (index)}
+                      <li><span class="host-fact-name">{row.label}</span>: {row.servers.join(", ")}</li>
+                    {/each}
+                  </ul>
+                {:else if registryRecordSpaces}
+                  <span class="host-fact-name">{registryRecordSpaces.text}</span>
+                {/if}
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="registry-record-encryption">
+              <dt class="host-fact-label">{REGISTRY_RECORD_COPY.labels.encryptionServer}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name mono" title={registryRecord.encryptionNode ?? undefined}>{registryRecordEncryptionServer(registryRecord)}</span>
+              </dd>
+            </div>
+          {/if}
           <div class="host-fact" data-testid="registry-record-step">
             <dt class="host-fact-label">{REGISTRY_RECORD_COPY.labels.recordVersion}</dt>
             <dd class="host-fact-value">

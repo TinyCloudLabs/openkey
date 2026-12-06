@@ -230,6 +230,21 @@ describe('ensureAutoBootstrapLocationRecord', () => {
     expect(signatures).toHaveLength(0);
   });
 
+  test('a run stopped just before the write is skipped and never fills the cache, even when a record raced in', async () => {
+    publishBehaviour = 'race';
+    // Two checks pass (before and after the unseal); the stop comes at the publication's own check.
+    let checks = 0;
+    const shouldContinue = () => ++checks <= 2;
+    expect(await ensureAutoBootstrapLocationRecord(input({ shouldContinue }))).toEqual({ status: 'skipped' });
+    expect(checks).toBe(3);
+    expect(signatures).toHaveLength(0);
+    // Nothing was cached: the next run reads the registry again.
+    publishBehaviour = 'ok';
+    const before = requests.filter((url) => url === REGISTRY_KEY_URL).length;
+    expect(await ensureAutoBootstrapLocationRecord(input())).toEqual({ status: 'published' });
+    expect(requests.filter((url) => url === REGISTRY_KEY_URL)).toHaveLength(before + 1);
+  });
+
   test('a 409 from the registry is a logged failure, not a throw, and is not cached', async () => {
     publishBehaviour = 'conflict';
     expect(await ensureAutoBootstrapLocationRecord(input())).toEqual({ status: 'failed', errorCode: 'tinycloud_bootstrap_registry_conflict' });

@@ -440,16 +440,18 @@ export const REGISTRY_RECORD_COPY = {
   noServers: "None",
   noSpaces: "None (cleared)",
   noEncryptionServer: "None",
-  unlistedServer: "Server not listed in this record",
   readWrite: "read & write",
   readOnly: "read only",
+  copyServerId: "Copy server ID",
+  clearedSummary: "Removes all listed servers and spaces.",
+  sectionLabel: "Storage location record",
   warningHeading: "Check before you sign",
   warnings: {
     subjectMismatch: "This record is for a different account.",
     nonHttps: "A server uses an unencrypted http:// address.",
-    encryptionNodeUnlisted: "Encryption server isn't a listed storage server.",
+    encryptionNodeUnlisted: "Encryption server isn't one of the listed servers.",
     spaceOwnerMismatch: "Some spaces belong to a different account.",
-    spaceServerUnlisted: "Some spaces name a server not in this record.",
+    spaceServerUnlisted: "Some spaces point to a server not listed here.",
   },
 } as const;
 
@@ -486,15 +488,19 @@ export type RegistryRecordSpacesSummary =
   /** Spaces on different servers or with different modes: one row per space. */
   | { kind: "per-space"; rows: { label: string; servers: string[] }[] };
 
+/**
+ * A space's label. A space id that is not `tinycloud:pkh:eip155:<chain>:<address>:<name>` is shown raw and marked as
+ * unrecognized, so an id such as `Default` cannot pass for the signer's own default space.
+ */
 function spaceLabel(space: ParsedLocationRecordV2["spaces"][number]): string {
-  return space.name === null ? space.space : humanizeSpaceName(space.name);
+  return space.name === null ? `Unrecognized space (${space.space})` : humanizeSpaceName(space.name);
 }
 
 /** The record's spaces in plain words. */
 export function registryRecordSpacesSummary(record: ParsedLocationRecordV2): RegistryRecordSpacesSummary {
   if (record.spaces.length === 0) return { kind: "cleared", text: REGISTRY_RECORD_COPY.noSpaces };
   const first = record.spaces[0]!.nodes[0]!;
-  const uniform = record.nodes.length <= 1 && record.spaces.every(
+  const uniform = record.nodes.length <= 1 && record.spaces.every((space) => space.name !== null) && record.spaces.every(
     (space) => space.nodes.length === 1 && space.nodes[0]!.did === first.did && space.nodes[0]!.mode === first.mode,
   );
   if (uniform) {
@@ -526,7 +532,8 @@ export function registryRecordWarnings(record: ParsedLocationRecordV2, signerAdd
   if (record.nodes.some((node) => node.nonHttps)) warnings.push(REGISTRY_RECORD_COPY.warnings.nonHttps);
   if (!record.encryptionNodeInNodes) warnings.push(REGISTRY_RECORD_COPY.warnings.encryptionNodeUnlisted);
   const owner = record.subjectAddress?.toLowerCase() ?? null;
-  if (record.spaces.some((space) => space.ownerAddress !== null && owner !== null && space.ownerAddress.toLowerCase() !== owner)) {
+  // Fails closed: a space id without an owner address, or a record without an account subject, counts as a mismatch.
+  if (record.spaces.some((space) => space.ownerAddress === null || owner === null || space.ownerAddress.toLowerCase() !== owner)) {
     warnings.push(REGISTRY_RECORD_COPY.warnings.spaceOwnerMismatch);
   }
   if (record.spaces.some((space) => space.nodes.some((node) => node.url === null))) {

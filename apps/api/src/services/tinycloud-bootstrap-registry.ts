@@ -233,14 +233,16 @@ async function publishIfAbsent(
         },
       });
     } catch (error) {
+      // A run stopped before the write (a test cancelled mid-run) never fills the process cache.
+      if (stoppedBeforePut) return { status: 'skipped' };
       // A record appeared between the read and the publication: someone else wrote it, and it is left alone.
       if (existedBeforePut) {
         remember(cacheKey);
         return { status: 'present' };
       }
-      if (stoppedBeforePut) return { status: 'skipped' };
       throw error;
     }
+    if (stoppedBeforePut) return { status: 'skipped' };
     remember(cacheKey);
     log('info', 'tinycloud_bootstrap_registry_published');
     return { status: 'published' };
