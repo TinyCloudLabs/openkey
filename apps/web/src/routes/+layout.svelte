@@ -40,6 +40,7 @@
     // auth sheets; the account chrome must not wrap them.
     $page.url.pathname.startsWith('/oauth/') ||
     $page.url.pathname.startsWith('/delegate') ||
+    $page.url.pathname.startsWith('/biometrics/') ||
     $page.route.id === '/a/[id]' ||
     // The device page draws its own frame, like the other approval pages.
     $page.url.pathname === '/device' ||
