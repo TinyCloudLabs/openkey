@@ -154,7 +154,9 @@ const maskEmail = (email: string) => {
   return at > 0 ? `${email[0]}•••${email.slice(at)}` : '•••';
 };
 
-const SETUP_KEY_SELECT = { id: true, userId: true, address: true, keyType: true, sealedBlob: true, sealingContext: true } as const;
+const SETUP_KEY_SELECT = {
+  id: true, userId: true, address: true, keyType: true, sealedBlob: true, sealingContext: true, isCanonicalTinyCloud: true,
+} as const;
 
 async function hasStepUpPasskey(userId: string): Promise<boolean> {
   return await db().passkey.count({ where: { userId, countsForStepUp: true } }) > 0;
@@ -207,15 +209,16 @@ accountSetupRouter.post('/prepare', async (c) => {
     if (await registryHasRecord(key.address)) return c.json({ state: 'present' });
     // OpenKey's default (TC-4593): an account with Auto-Sign on that never chose its own node is set up on TinyCloud
     // hosting with no screen and no tap; the page shows it done. Anything else (Auto-Sign off, an owner who chose their
-    // own node, a run that failed) gets the confirmation below, which the owner may also skip.
-    if (requested.placement === 'tinycloud' && defaultTinyCloudAccountEnabled()) {
+    // own node, a run that failed, a key other than the owner's canonical TinyCloud key) gets the confirmation below,
+    // which the owner may also skip.
+    if (requested.placement === 'tinycloud' && key.isCanonicalTinyCloud && defaultTinyCloudAccountEnabled()) {
       const blob = key.sealedBlob;
       const auto = await ensureDefaultTinyCloudAccount({
         prisma: db(), userId: user.id,
-        key: { id: key.id, address: key.address, keyType: key.keyType },
+        key: { id: key.id, address: key.address, keyType: key.keyType, isCanonicalTinyCloud: key.isCanonicalTinyCloud },
         privateKey: () => unsealManagedKey(key, blob),
       });
-      if (auto.status === 'published' || auto.status === 'present') return c.json({ state: 'published' });
+      if (auto.status === 'published' || auto.status === 'present') return c.json({ state: auto.status });
     }
     if (requested.placement === 'tinycloud') {
       nodeUrl = trustedTinyCloudBootstrapHost();

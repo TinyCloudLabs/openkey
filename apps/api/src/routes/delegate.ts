@@ -295,6 +295,12 @@ async function bootstrapApprovedManagedSignIn(input: {
     // The cheap refusals come first, so a message the hook would skip does not unseal the key.
     const siwe = parseTinyCloudSiwe(input.message);
     if (siwe === null || !isTinyCloudSiweForSigner(siwe, input.key.address)) return;
+    // An app that may not make OpenKey set up the account on the node asks the node for nothing here. An auto-sign
+    // account still gets OpenKey's own default in the background, under OpenKey's authority, never the app's.
+    if (!mayProvision(input.authority)) {
+      if (input.key.keyType === 'MANAGED') scheduleOpenKeyDefaultAccount(input.userId);
+      return;
+    }
     const { ensureTinyCloudBootstrapForApprovedSign } = await import('../services/tinycloud-bootstrap');
     const sealedBlob = input.key.sealedBlob;
     // A sign-in that names one of the signer's own spaces (and no account-space entry) waits for that space instead,

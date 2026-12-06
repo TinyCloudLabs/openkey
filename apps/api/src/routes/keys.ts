@@ -284,6 +284,10 @@ keysRouter.get('/:keyId', async (c) => {
     return c.json({ error: 'Key not found' }, 404);
   }
 
+  // TC-4593: the owner's canonical managed key gets OpenKey's default account in the background, as on the key list.
+  if (!key.archivedAt && key.keyType === 'MANAGED' && key.isCanonicalTinyCloud) {
+    scheduleDefaultTinyCloudAccountForUser(prisma, user.id);
+  }
   const { isCanonicalTinyCloud, ...publicKey } = key;
   return c.json({ key: { ...publicKey, isPrimary: isPrimaryKey(key) } });
 });

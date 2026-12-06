@@ -18,8 +18,8 @@
 import { getAddress } from 'viem';
 import { BOOTSTRAP_SPACE_NAMES, registryOwnerSubjectV1 } from '@tinycloud/sdk-core';
 import { publishLocationRecordV2 } from '@tinycloud/sdk-core/registry-publication';
-import { log } from '../log';
-import { mayProvision, ownPageProvisionAuthority, type ProvisionAuthority } from './provision-authority';
+import { isListedErrorCode, log } from '../log';
+import { mayProvision, OWN_PAGE_APPROVAL_ENABLED, ownPageProvisionAuthority, type ProvisionAuthority } from './provision-authority';
 import { trackTinyCloudBootstrapBackground } from './tinycloud-bootstrap-background';
 import { TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS } from './tinycloud-hosts';
 import {
@@ -138,16 +138,20 @@ async function resolvePrivateKey(privateKey: string | (() => Promise<string>)): 
 
 class AutoRegistryStopped extends Error {}
 
-/** A code for the log and the result. Never the error's message: it may quote a registry or node answer. */
-function failureCode(error: unknown): string {
+/**
+ * A code for the log and the result. Never the error's message: it may quote a registry or node answer. A TinyCloud
+ * code the log already lists (a `TinyCloudBootstrapError`'s, say) is kept as is; anything else becomes `fallback`.
+ */
+function failureCode(error: unknown, fallback = 'tinycloud_bootstrap_registry_publish_failed'): string {
   const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
   if (code === 'account_setup_registry_unavailable') return 'tinycloud_bootstrap_registry_unavailable';
   if (code === 'account_setup_node_unavailable') return 'tinycloud_bootstrap_registry_node_unavailable';
+  if (typeof code === 'string' && code.startsWith('tinycloud_') && isListedErrorCode(code)) return code;
   const status = error && typeof error === 'object' ? (error as { status?: unknown }).status : undefined;
   if (status === 409) return 'tinycloud_bootstrap_registry_conflict';
   if (typeof status === 'number') return 'tinycloud_bootstrap_registry_rejected';
   if (error instanceof Error && error.message === 'key unseal timed out') return 'tinycloud_bootstrap_registry_unseal_failed';
-  return 'tinycloud_bootstrap_registry_publish_failed';
+  return fallback;
 }
 
 /**
@@ -296,7 +300,8 @@ export type DefaultTinyCloudAccountResult = AutoBootstrapLocationRecordResult;
 export interface DefaultTinyCloudAccountInput {
   prisma: PrismaLike;
   userId: string;
-  key: { id: string; address: string; keyType: string };
+  /** Only the owner's canonical TinyCloud managed key gets OpenKey's default; any other key is skipped. */
+  key: { id: string; address: string; keyType: string; isCanonicalTinyCloud: boolean };
   /** Resolved inside the bootstrap lock and again (only after a registry 404) for the record. */
   privateKey: string | (() => Promise<string>);
 }
@@ -318,6 +323,8 @@ export function resetDefaultTinyCloudAccountCacheForTests(): void {
  */
 function defaultAccountPublisher(): AutoBootstrapLocationRecordPublisher | null {
   if (killSwitchOn()) return null;
+  // The `openkey-account` approval off turns OpenKey's default off before any key or database read.
+  if (!OWN_PAGE_APPROVAL_ENABLED['openkey-account']) return null;
   if (publisherForTests) return publisherForTests;
   if (process.env.NODE_ENV === 'test') return null;
   return autoBootstrapRegistryPublisher(bootstrapExecutorOverridden());
@@ -341,14 +348,15 @@ export async function ensureDefaultTinyCloudAccount(input: DefaultTinyCloudAccou
   try {
     const publisher = defaultAccountPublisher();
     if (!publisher) return { status: 'skipped' };
-    if (input.key.keyType !== 'MANAGED') return { status: 'skipped' };
+    if (input.key.keyType !== 'MANAGED' || !input.key.isCanonicalTinyCloud) return { status: 'skipped' };
     const preference = await input.prisma.user.findUnique({ where: { id: input.userId }, select: { autoSignEnabled: true } });
     if (!preference?.autoSignEnabled) return { status: 'skipped' };
     if (await ownerChoseOwnNode(input.prisma, input.key.id)) return { status: 'skipped' };
     const host = trustedTinyCloudBootstrapHost();
     const authority = ownPageProvisionAuthority('openkey-account');
+    const key = { id: input.key.id, address: input.key.address, keyType: input.key.keyType };
     const bootstrap = await ensureTinyCloudBootstrap({
-      authority, prisma: input.prisma, userId: input.userId, key: input.key, privateKey: input.privateKey, host, chainId: 1,
+      authority, prisma: input.prisma, userId: input.userId, key, privateKey: input.privateKey, host, chainId: 1,
       skipLocationRecord: true,
     });
     if (bootstrap.status === 'skipped') return { status: 'skipped' };
@@ -356,7 +364,7 @@ export async function ensureDefaultTinyCloudAccount(input: DefaultTinyCloudAccou
     if (bootstrap.status !== 'complete') return { status: 'failed', errorCode: 'tinycloud_bootstrap_in_progress' };
     // The record is this call's own step (the bootstrap was told to publish none), so its result is the answer.
     const record = await publisher({
-      prisma: input.prisma, userId: input.userId, key: input.key, privateKey: input.privateKey,
+      prisma: input.prisma, userId: input.userId, key, privateKey: input.privateKey,
       tinycloudHost: host, chainId: 1, authority,
     });
     if (record.status === 'published' || record.status === 'present') {
@@ -370,7 +378,7 @@ export async function ensureDefaultTinyCloudAccount(input: DefaultTinyCloudAccou
     }
     return record;
   } catch (error) {
-    const errorCode = failureCode(error);
+    const errorCode = failureCode(error, 'tinycloud_default_account_failed');
     log('warn', 'tinycloud_default_account_failed', errorCode);
     return { status: 'failed', errorCode };
   }
@@ -382,7 +390,7 @@ export async function ensureDefaultTinyCloudAccount(input: DefaultTinyCloudAccou
  * Returns the run, or null when nothing runs.
  */
 export function scheduleDefaultTinyCloudAccount(input: DefaultTinyCloudAccountInput): Promise<DefaultTinyCloudAccountResult> | null {
-  if (!defaultTinyCloudAccountEnabled() || input.key.keyType !== 'MANAGED') return null;
+  if (!defaultTinyCloudAccountEnabled() || input.key.keyType !== 'MANAGED' || !input.key.isCanonicalTinyCloud) return null;
   if (defaultAccountsDone.has(input.key.id)) return null;
   const now = Date.now();
   const last = defaultAccountTried.get(input.key.id);

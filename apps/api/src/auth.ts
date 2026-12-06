@@ -772,7 +772,7 @@ export const auth = betterAuth({
                 keyIndex: 0,
                 label: 'Key 0',
               },
-              select: { id: true, address: true, keyType: true },
+              select: { id: true, address: true, keyType: true, isCanonicalTinyCloud: true },
             });
             log('info', 'auth_key_generated');
             // TC-4593: a new account gets its default TinyCloud spaces and location record in the background, with no

@@ -190,7 +190,7 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       const send = popup.getByTestId('account-setup-send-code');
       await expect(send).toHaveText('Email me a code');
       await expect(popup.getByTestId('account-setup-public-record')).toHaveCount(0);
-      await expect(popup.getByText("We'll email a code to n•••@mail.com to confirm setup.")).toBeVisible();
+      await expect(popup.getByText("We'll email a code to n•••@mail.com to confirm.")).toBeVisible();
       await expect(popup.getByTestId('account-setup-set-up')).toHaveCount(0);
       expect(calls.emailCodes).toBe(0);
       await shot(popup, `email-${name}`);
