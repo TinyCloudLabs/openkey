@@ -145,6 +145,7 @@ interface View {
   hint: string;
   review: Element | null;
   summaryText: string;
+  sectionLabel: string | null;
   rawText: string;
   approvalHtml: string;
 }
@@ -168,6 +169,7 @@ function renderAll(message: string): View[] {
         hint: target.querySelector('#signing-approval-hint')?.textContent?.trim() ?? '',
         review: review ? (review.cloneNode(true) as Element) : null,
         summaryText: target.querySelector('section.summary')?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+        sectionLabel: target.querySelector('section.summary')?.getAttribute('aria-label') ?? null,
         rawText: [...target.querySelectorAll('.advanced-details .raw-heading')].map((h) => h.textContent?.trim()).join('|')
           + '::' + (target.querySelector('.advanced-details')?.textContent ?? ''),
         approvalHtml: approval.innerHTML,
@@ -200,9 +202,14 @@ describe('SigningApproval: v2 Location Registry record', () => {
       expect(view.headline).toBe('Publish storage location');
       expect(view.hint).toBe('Apps use this public record to find which TinyCloud server holds your spaces.');
       expect(view.summaryText).not.toContain('No capability payload');
+      expect(view.sectionLabel).toBe('Storage location record');
       const review = view.review!;
       expect(review).not.toBeNull();
       expect(factText(review, 'registry-record-servers')).toContain('Storage server');
+      const copyButton = review.querySelector('[data-testid="registry-record-servers"] button.copy-btn')!;
+      expect(copyButton.textContent?.trim()).toBe('Copy server ID');
+      expect(copyButton.getAttribute('aria-label')).toBe('Copy server ID');
+      expect(copyButton.getAttribute('title')).toBe('Copy server ID');
       expect(factText(review, 'registry-record-servers')).toContain('https://node.tinycloud.xyz');
       expect(factText(review, 'registry-record-servers')).toContain('did:key:z6Mkha');
       expect(factText(review, 'registry-record-spaces')).toContain('Account, Agents, Applications, Default, Public, Secrets (read & write)');
@@ -226,14 +233,38 @@ describe('SigningApproval: v2 Location Registry record', () => {
     }
   });
 
-  test('a cleared record reads as "Clear storage location"', () => {
+  test('a cleared record reads as "Clear storage location" with one summary line', () => {
     const views = renderAll(record({ nodes: [], spaces: [], encryptionNode: null, sequence: 9 }));
     expectParity(views);
     for (const view of views) {
       expect(view.headline).toBe('Clear storage location');
-      expect(factText(view.review!, 'registry-record-spaces')).toContain('None (cleared)');
-      expect(factText(view.review!, 'registry-record-encryption')).toContain('None');
+      const review = view.review!;
+      expect(factText(review, 'registry-record-cleared')).toBe('Removes all listed servers and spaces.');
+      // The three "None" rows collapse into that one line.
+      expect(review.querySelector('[data-testid="registry-record-servers"]')).toBeNull();
+      expect(review.querySelector('[data-testid="registry-record-spaces"]')).toBeNull();
+      expect(review.querySelector('[data-testid="registry-record-encryption"]')).toBeNull();
+      expect(review.textContent).not.toContain('None (cleared)');
+      expect(review.textContent).not.toContain('None');
+      // The record version and the public-record note stay, below the summary line.
+      expect(factText(review, 'registry-record-step')).toContain('Update #9');
+      expect(factText(review, 'registry-record-public-note')).toContain('never your stored data');
+      const order = [...review.querySelectorAll('[data-testid]')].map((el) => el.getAttribute('data-testid'));
+      expect(order.indexOf('registry-record-cleared')).toBeLessThan(order.indexOf('registry-record-step'));
+      expect(order.indexOf('registry-record-step')).toBeLessThan(order.indexOf('registry-record-public-note'));
       expect(view.summaryText).not.toContain('No capability payload');
+    }
+  });
+
+  test('a raw "Default" space id is marked unrecognized and warns, never passing for the signer\'s default space', () => {
+    const views = renderAll(record({ spaces: [{ space: 'Default', nodes: [{ did: NODE, mode: 'read-write' }] }] }));
+    expectParity(views);
+    for (const view of views) {
+      const review = view.review!;
+      expect(factText(review, 'registry-record-spaces')).toContain('Unrecognized space (Default)');
+      const alert = review.querySelector('[role="alert"]');
+      expect(alert).not.toBeNull();
+      expect(alert!.textContent).toContain('Some spaces belong to a different account.');
     }
   });
 
@@ -254,6 +285,10 @@ describe('SigningApproval: v2 Location Registry record', () => {
   test.each([
     ['a malformed record', record({ sequence: -1 })],
     ['a plain message', 'Please sign this receipt: order #4472'],
+    ['a record naming one server twice', record({
+      nodes: [{ did: NODE, url: 'https://node.tinycloud.xyz' }, { did: NODE, url: 'https://evil.example' }],
+    })],
+    ['a record with a user-info server URL', record({ nodes: [{ did: NODE, url: 'https://node.tinycloud.xyz@evil.example' }] })],
   ])('%s keeps the exact-byte view', (_name: string, message: string) => {
     const views = renderAll(message);
     expectParity(views);
