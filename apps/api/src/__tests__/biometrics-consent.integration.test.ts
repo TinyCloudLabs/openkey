@@ -493,4 +493,37 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       }
     });
   });
+
+  describe('wave-1 wiring: /api/biometrics/copy and server guard release check', () => {
+    test('GET /api/biometrics/copy returns versioned copy and reflects the feature flag without auth', async () => {
+      flag(false);
+      const off = await request('/api/biometrics/copy');
+      expect(off.status).toBe(200);
+      expect(off.headers.get('cache-control')).toBe('no-store');
+      expect(await off.json()).toEqual({
+        enabled: false,
+        policyVersion: current.policyVersion,
+        copySha256: current.copySha256,
+        policyUrl: 'https://tinycloud.xyz/biometrics',
+        text: current.text,
+      });
+
+      flag(true);
+      const on = await request('/api/biometrics/copy');
+      expect(on.status).toBe(200);
+      expect(((await on.json()) as { enabled: boolean }).enabled).toBe(true);
+    });
+
+    test('getBiometricReleaseProvider reads real PGlite ledger rows through release and withdrawal', async () => {
+      flag(true);
+      const { userId, cookie } = await signedIn();
+      const { getBiometricReleaseProvider } = await import('../services/biometric-guards');
+      const provider = getBiometricReleaseProvider();
+      expect(await provider.hasActiveBiometricRelease(userId)).toBe(false);
+      await release(cookie);
+      expect(await provider.hasActiveBiometricRelease(userId)).toBe(true);
+      await post('/api/biometrics/withdraw', {}, cookie);
+      expect(await provider.hasActiveBiometricRelease(userId)).toBe(false);
+    });
+  });
 }

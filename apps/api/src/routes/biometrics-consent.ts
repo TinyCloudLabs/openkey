@@ -16,6 +16,7 @@ import {
   WITHDRAWAL_SIGNATURE_METHOD,
   type RequestContext,
 } from '../services/biometrics-consent';
+import { biometricPolicyUrl, currentBiometricConsentCopy } from '../services/biometrics-consent-copy';
 
 const NO_STORE = { 'Cache-Control': 'no-store' } as const;
 const RECEIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -30,12 +31,25 @@ const RECEIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
  */
 export function createBiometricsConsentRouter(database: PrismaClient) {
   const router = new Hono<SessionContext>();
-  router.use('*', requireAccountOriginForBearer);
-  router.use('*', requireSession);
   router.use('*', async (c, next) => {
     await next();
     for (const [name, value] of Object.entries(NO_STORE)) c.header(name, value);
   });
+
+  // Published copy, version and digest so the release screen reads copy from server config (TC-4607).
+  router.get('/copy', (c) => {
+    const copy = currentBiometricConsentCopy();
+    return c.json({
+      enabled: biometricsEnabled(),
+      policyVersion: copy.policyVersion,
+      copySha256: copy.copySha256,
+      policyUrl: biometricPolicyUrl(copy),
+      text: copy.text,
+    });
+  });
+
+  router.use('*', requireAccountOriginForBearer);
+  router.use('*', requireSession);
 
   router.get('/status', async (c) => c.json(await biometricStatus(database, c.get('user').id)));
 
