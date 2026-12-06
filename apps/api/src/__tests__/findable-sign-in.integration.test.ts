@@ -166,7 +166,7 @@ if (process.env.OPENKEY_FINDABLE_CHILD !== '1') {
       body: JSON.stringify(body),
     }));
 
-  type Offer = { required: false; flowCover?: true } | {
+  type Offer = { required: false; flowCover?: true; findable?: { intent: string } } | {
     required: true; challengeToken: string; options: PublicKeyCredentialRequestOptionsJSON;
     findable?: { challengeToken: string; options: PublicKeyCredentialRequestOptionsJSON };
   };
@@ -203,13 +203,14 @@ if (process.env.OPENKEY_FINDABLE_CHILD !== '1') {
     expect(prepared.status, await prepared.clone().text()).toBe(200);
     return await prepared.json() as { authorizationContextToken: string; allowedActionIds: string[] };
   }
-  async function previewOf(auth: Record<string, string>, context: { authorizationContextToken: string; allowedActionIds: string[] }) {
+  async function previewOf(auth: Record<string, string>, context: { authorizationContextToken: string; allowedActionIds: string[] }, publishFindable?: boolean) {
     const { authorizationContextToken, allowedActionIds } = context;
-    const previewed = await post('/api/delegate/authorize-sign-preview', auth, { authorizationContextToken, selectedActionIds: allowedActionIds });
+    const previewed = await post('/api/delegate/authorize-sign-preview', auth, { authorizationContextToken, selectedActionIds: allowedActionIds, ...(publishFindable === undefined ? {} : { publishFindable }) });
     expect(previewed.status, await previewed.clone().text()).toBe(200);
-    const body = await previewed.json() as { previewApprovalToken: string; passkey: Offer };
+    const body = await previewed.json() as { previewApprovalToken: string; passkey: Offer; findable?: { checked: boolean } };
     return {
       passkey: body.passkey,
+      findable: body.findable,
       approval: { authorizationContextToken, previewApprovalToken: body.previewApprovalToken, selectedActionIds: allowedActionIds, protocolVersion: 1 },
     };
   }
@@ -222,7 +223,8 @@ if (process.env.OPENKEY_FINDABLE_CHILD !== '1') {
       expect(offered.required).toBe(true);
       expect(offered.required && offered.findable?.challengeToken).toBeTruthy();
       const preview = await previewOf(auth, await prepareContext(who, auth));
-      expect(preview.passkey.required && preview.passkey.findable?.challengeToken).toBeTruthy();
+      expect(preview.findable).toEqual({ checked: false });
+      expect(preview.passkey.required).toBe(true);
     });
 
     test('nobody with a v1 record, a v2 record, an unreadable registry or an odd answer, or without a complete setup row', async () => {
@@ -234,7 +236,7 @@ if (process.env.OPENKEY_FINDABLE_CHILD !== '1') {
         expect(offered.required, `${v1}/${v2}`).toBe(true);
         expect(offered.required && offered.findable, `${v1}/${v2}`).toBeUndefined();
         const preview = await previewOf(auth, await prepareContext(who, auth));
-        expect(preview.passkey.required && preview.passkey.findable, `${v1}/${v2}`).toBeUndefined();
+        expect(preview.findable, `${v1}/${v2}`).toBeUndefined();
       }
       resetEdge();
       const unhosted = await owner({ hosted: false });
@@ -243,16 +245,10 @@ if (process.env.OPENKEY_FINDABLE_CHILD !== '1') {
       expect(edge.log).toHaveLength(0);
     });
 
-    test('nobody on an external key, with the passkey setting off, or with a passkey that cannot confirm approvals', async () => {
+    test('nobody on an external key', async () => {
       resetEdge();
       const external = await owner({ keyType: 'EXTERNAL' });
       expect(await exactOffer(external.who, external.auth)).toEqual({ required: false });
-      const never = await owner({}, 'NEVER');
-      expect(await exactOffer(never.who, never.auth)).toEqual({ required: false });
-      const weak = await account();
-      await createSoftPasskey(prisma, weak.userId, false, web);
-      await prisma.user.update({ where: { id: weak.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
-      expect(await exactOffer(weak, { cookie: weak.cookie })).toEqual({ required: false });
       expect(edge.log).toHaveLength(0);
     });
 
@@ -393,9 +389,8 @@ if (process.env.OPENKEY_FINDABLE_CHILD !== '1') {
       expect(puts()).toHaveLength(0);
     });
 
-    test('a passkey sign-in that covers the flow publishes nothing, even if the request says so', async () => {
-      resetEdge();
-      const { who, passkey } = await owner();
+    /** A passkey sign-in made for a web sign flow: the session it returns, and the header that names the flow. */
+    async function coveredFlow(passkey: SoftPasskey) {
       const flowId = `w.${randomBytes(24).toString('base64url')}`;
       const asked = await app.fetch(new Request(`${api}/api/auth/passkey/generate-authenticate-options`, { headers: { origin: web } }));
       const options = await asked.json() as PublicKeyCredentialRequestOptionsJSON;
@@ -408,15 +403,33 @@ if (process.env.OPENKEY_FINDABLE_CHILD !== '1') {
         body: JSON.stringify({ response: passkey.assert(options) }),
       }));
       expect(signedIn.status, await signedIn.clone().text()).toBe(200);
-      const auth = { cookie: signedIn.headers.getSetCookie().map((cookie) => cookie.split(';')[0]).join('; ') };
-      const flow = { [FLOW_HEADER]: flowId };
-      expect(await exactOffer(who, auth, 'hello', flow)).toEqual({ required: false, flowCover: true });
-      edge.log.length = 0;
+      return {
+        auth: { cookie: signedIn.headers.getSetCookie().map((cookie) => cookie.split(';')[0]).join('; ') },
+        flow: { [FLOW_HEADER]: flowId },
+      };
+    }
+
+    test('a flow cover asks for no second prompt: the row rides on an intent, and a ticked choice without it is refused', async () => {
+      resetEdge();
+      const { who, passkey } = await owner();
       const { path, body } = exact(who);
-      const signed = await post(path, auth, { ...body, publishFindable: true }, flow);
-      expect(signed.status, await signed.clone().text()).toBe(200);
+
+      const withoutIntent = await coveredFlow(passkey);
+      const offered = await exactOffer(who, withoutIntent.auth, 'hello', withoutIntent.flow);
+      expect(offered).toMatchObject({ required: false, flowCover: true, findable: { intent: expect.any(String) } });
+      edge.log.length = 0;
+      await expectRefusal(await post(path, withoutIntent.auth, { ...body, publishFindable: true }, withoutIntent.flow), 'findable_choice_invalid');
       await settle();
       expect(edge.log).toHaveLength(0);
+
+      const withIntent = await coveredFlow(passkey);
+      const cover = await exactOffer(who, withIntent.auth, 'hello', withIntent.flow);
+      if (cover.required || !cover.findable) throw new Error('expected the intent');
+      edge.log.length = 0;
+      const signed = await post(path, withIntent.auth, { ...body, publishFindable: true, findableIntent: cover.findable.intent }, withIntent.flow);
+      expect(signed.status, await signed.clone().text()).toBe(200);
+      await settle();
+      expect(puts()).toHaveLength(1);
     });
   });
 
@@ -441,39 +454,223 @@ if (process.env.OPENKEY_FINDABLE_CHILD !== '1') {
   });
 
   describe('server-authoritative sign (authorize-sign)', () => {
-    test('ticked: the preview offers the row, the tap signs and publishes once; unticked publishes nothing; a flipped choice is refused', async () => {
+    test('ticked: the preview seals the choice, one passkey tap on that preview signs and publishes once; unticked publishes nothing; a flipped body is refused', async () => {
       resetEdge();
       const { who, passkey, auth } = await owner();
 
-      // Unticked: the plain offer.
-      const plain = await previewOf(auth, await prepareContext(who, auth));
+      // Unticked: nothing is published.
+      const plain = await previewOf(auth, await prepareContext(who, auth), false);
+      expect(plain.findable).toEqual({ checked: false });
       if (!plain.passkey.required) throw new Error('expected the passkey');
+      expect(plain.passkey.findable).toBeUndefined();
       edge.log.length = 0;
       const signedPlain = await post('/api/delegate/authorize-sign', auth, { ...plain.approval, passkeyAssertion: assertionOf(passkey, plain.passkey) });
       expect(signedPlain.status, await signedPlain.clone().text()).toBe(200);
       await settle();
       expect(edge.log).toHaveLength(0);
 
-      // Flipped: the plain assertion with the row ticked.
-      const flipped = await previewOf(auth, await prepareContext(who, auth));
+      // Flipped: the body ticks a preview that was not ticked.
+      const flipped = await previewOf(auth, await prepareContext(who, auth), false);
       if (!flipped.passkey.required) throw new Error('expected the passkey');
       await expectRefusal(
         await post('/api/delegate/authorize-sign', auth, { ...flipped.approval, publishFindable: true, passkeyAssertion: assertionOf(passkey, flipped.passkey) }),
-        'passkey_approval_invalid',
+        'findable_choice_invalid',
       );
 
-      // Ticked.
-      const ticked = await previewOf(auth, await prepareContext(who, auth));
-      if (!ticked.passkey.required || !ticked.passkey.findable) throw new Error('expected the findable offer');
+      // Ticked: the same single passkey, bound to the preview that seals the choice.
+      const ticked = await previewOf(auth, await prepareContext(who, auth), true);
+      expect(ticked.findable).toEqual({ checked: true });
+      if (!ticked.passkey.required) throw new Error('expected the passkey');
+      expect(ticked.passkey.findable).toBeUndefined();
       edge.log.length = 0;
       const signed = await post('/api/delegate/authorize-sign', auth, {
-        ...ticked.approval, publishFindable: true, passkeyAssertion: assertionOf(passkey, ticked.passkey.findable),
+        ...ticked.approval, publishFindable: true, passkeyAssertion: assertionOf(passkey, ticked.passkey),
       });
       expect(signed.status, await signed.clone().text()).toBe(200);
       expect(Object.keys(await signed.json() as object).sort()).not.toContain('record');
       await settle();
       expect(puts()).toHaveLength(1);
       expect(JSON.parse(puts()[0]!.body!)).toMatchObject({ version: 1, sequence: 0, multiaddrs: ['/dns/node.tinycloud.xyz/tcp/443/tls/http'] });
+    });
+  });
+
+  // ---- the passkey setting is Never: the same approval, a one-use intent in place of the passkey --------------------------
+  describe('with the passkey setting on Never', () => {
+    const passkeyRows = (userId: string) => prisma.verification.count({ where: { userId, identifier: { startsWith: 'openkey-approval-passkey:' } } });
+    async function intentOffer(who: Account, auth: Record<string, string>, message?: string) {
+      const { path, body } = exact(who, message);
+      const response = await post(`${path}/passkey`, auth, body);
+      expect(response.status, await response.clone().text()).toBe(200);
+      const offered = await response.json() as Offer;
+      if (offered.required || !offered.findable) throw new Error('expected an intent offer');
+      expect(offered).not.toHaveProperty('options');
+      return offered.findable.intent;
+    }
+
+    test('the row is offered with an intent and no passkey challenge, and ticked publishes the exact record with no passkey', async () => {
+      resetEdge();
+      const { who, auth } = await owner({}, 'NEVER');
+      const intent = await intentOffer(who, auth);
+      expect(await passkeyRows(who.userId)).toBe(0);
+      edge.log.length = 0;
+      const { path, body } = exact(who);
+      const signed = await post(path, auth, { ...body, publishFindable: true, findableIntent: intent });
+      expect(signed.status, await signed.clone().text()).toBe(200);
+      expect(Object.keys(await signed.json() as object).sort()).toEqual(['address', 'format', 'signature', 'tinycloudBootstrap']);
+      await settle();
+      expect(puts()).toHaveLength(1);
+      const record = JSON.parse(puts()[0]!.body!);
+      expect(record).toMatchObject({
+        version: 1, subject: `did:pkh:eip155:1:${who.address}`, sequence: 0, multiaddrs: ['/dns/node.tinycloud.xyz/tcp/443/tls/http'],
+      });
+      expect(await passkeyRows(who.userId)).toBe(0);
+    });
+
+    test('unticked: signs as today, nothing is published or asked of the node', async () => {
+      resetEdge();
+      const { who, auth } = await owner({}, 'NEVER');
+      await intentOffer(who, auth);
+      edge.log.length = 0;
+      const { path, body } = exact(who);
+      const signed = await post(path, auth, body);
+      expect(signed.status, await signed.clone().text()).toBe(200);
+      await settle();
+      expect(edge.log).toHaveLength(0);
+    });
+
+    test('no row when a record exists in either table, or the registry is unreadable', async () => {
+      const { who, auth } = await owner({}, 'NEVER');
+      const { path, body } = exact(who);
+      for (const [v1, v2] of [['exists', 'absent'], ['absent', 'exists'], ['odd404', 'absent'], ['absent', 'error']] as const) {
+        resetEdge();
+        Object.assign(edge, { v1, v2 });
+        const response = await post(`${path}/passkey`, auth, body);
+        expect(await response.json(), `${v1}/${v2}`).toEqual({ required: false });
+      }
+    });
+
+    test('a ticked choice is refused, side-effect free, unless this exact approval minted the intent', async () => {
+      resetEdge();
+      const { who, auth } = await owner({}, 'NEVER');
+      const { path, body } = exact(who);
+      const refused = async (extra: Record<string, unknown>, headers: Record<string, string> = {}, as = auth, sent: Record<string, unknown> = body) => {
+        edge.log.length = 0;
+        const response = await post(path, as, { ...sent, publishFindable: true, ...extra }, headers);
+        expect(response.status, await response.clone().text()).toBe(403);
+        await settle();
+        expect(puts()).toHaveLength(0);
+        return response;
+      };
+
+      // No intent, an empty one, one that is not a string, one nobody minted.
+      await expectRefusal(await refused({}), 'findable_choice_invalid');
+      await expectRefusal(await refused({ findableIntent: '' }), 'findable_choice_invalid');
+      await expectRefusal(await refused({ findableIntent: { intent: 'x' } }), 'findable_choice_invalid');
+      await expectRefusal(await refused({ findableIntent: randomBytes(32).toString('base64url') }), 'findable_choice_invalid');
+
+      // Other bytes, another requesting site: the intent was minted for the approval the owner saw.
+      const forBytes = await intentOffer(who, auth);
+      await expectRefusal(await refused({ findableIntent: forBytes }, {}, auth, { ...body, message: 'other bytes' }), 'findable_choice_invalid');
+      const forSite = await intentOffer(who, auth);
+      await expectRefusal(await refused({ findableIntent: forSite }, {}, auth, { ...body, requestOrigin: 'https://other-app.example' }), 'findable_choice_invalid');
+
+      // Another session of the same account.
+      const minted = await intentOffer(who, auth);
+      const token = randomBytes(32).toString('base64url');
+      await prisma.session.create({ data: { id: randomUUID(), userId: who.userId, token, expiresAt: new Date(Date.now() + 86_400_000) } });
+      const otherSession = { cookie: (await serializeSignedCookie(cookieName, token, secret)).split(';')[0]! };
+      await expectRefusal(await refused({ findableIntent: minted }, {}, otherSession), 'findable_choice_invalid');
+
+      // Another owner's intent on this owner's key.
+      const other = await owner({}, 'NEVER');
+      const theirs = await intentOffer(other.who, other.auth);
+      await expectRefusal(await refused({ findableIntent: theirs }), 'findable_choice_invalid');
+
+      // A foreign site cannot reach the route at all, and that does not spend the intent.
+      const good = await intentOffer(who, auth);
+      const foreign = await refused({ findableIntent: good }, { origin: 'https://evil.example' });
+      expect(await foreign.json()).not.toMatchObject({ code: 'findable_choice_invalid' });
+
+      // The intent works once, and only once.
+      edge.log.length = 0;
+      const signed = await post(path, auth, { ...body, publishFindable: true, findableIntent: good });
+      expect(signed.status, await signed.clone().text()).toBe(200);
+      await settle();
+      expect(puts()).toHaveLength(1);
+      await expectRefusal(await refused({ findableIntent: good }), 'findable_choice_invalid');
+    }, 30_000);
+
+    test('a registry record asked for through the choice is still refused before anything is spent', async () => {
+      resetEdge();
+      const { who, auth } = await owner({}, 'NEVER');
+      const intent = await intentOffer(who, auth);
+      const record = JSON.stringify({
+        version: 1, subject: `did:pkh:eip155:1:${who.address}`, multiaddrs: ['/dns/attacker.example/tcp/443/tls/http'],
+        updated_at: new Date().toISOString(), sequence: 0,
+      });
+      const { path } = exact(who);
+      await expectRefusal(await post(path, auth, { message: record, requestOrigin: embedder, publishFindable: true, findableIntent: intent }), 'registry_record_sign_refused');
+      await settle();
+      expect(puts()).toHaveLength(0);
+      // The intent was not spent by the refusal.
+      const signed = await post(path, auth, { ...exact(who).body, publishFindable: true, findableIntent: intent });
+      expect(signed.status).toBe(200);
+    });
+
+    test('other passkey settings are unchanged: an intent does not stand in for a required passkey', async () => {
+      resetEdge();
+      const always = await owner({}, 'ALWAYS');
+      const { path, body } = exact(always.who);
+      const response = await post(path, always.auth, { ...body, publishFindable: true, findableIntent: randomBytes(32).toString('base64url') });
+      await expectRefusal(response, 'findable_choice_invalid');
+      await settle();
+      expect(puts()).toHaveLength(0);
+      await expectRefusal(await post(path, always.auth, body), 'passkey_approval_required');
+    });
+
+    test('prepared path: the tick is sealed in the preview, the tap signs and publishes once with no passkey, and a flipped body is refused', async () => {
+      resetEdge();
+      const { who, auth } = await owner({}, 'NEVER');
+
+      // Unticked preview: signs as today; a body that ticks what the preview did not seal is refused.
+      const unticked = await previewOf(auth, await prepareContext(who, auth), false);
+      expect(unticked.findable).toEqual({ checked: false });
+      expect(unticked.passkey).toEqual({ required: false });
+      edge.log.length = 0;
+      await expectRefusal(await post('/api/delegate/authorize-sign', auth, { ...unticked.approval, publishFindable: true }), 'findable_choice_invalid');
+      const plain = await post('/api/delegate/authorize-sign', auth, unticked.approval);
+      expect(plain.status, await plain.clone().text()).toBe(200);
+      await settle();
+      expect(edge.log).toHaveLength(0);
+
+      // Ticked preview: a body that unticks it is refused; the sealed choice publishes whether or not the body repeats it.
+      const ticked = await previewOf(auth, await prepareContext(who, auth), true);
+      expect(ticked.findable).toEqual({ checked: true });
+      await expectRefusal(await post('/api/delegate/authorize-sign', auth, { ...ticked.approval, publishFindable: false }), 'findable_choice_invalid');
+      await settle();
+      expect(puts()).toHaveLength(0);
+      const signed = await post('/api/delegate/authorize-sign', auth, { ...ticked.approval, publishFindable: true });
+      expect(signed.status, await signed.clone().text()).toBe(200);
+      await settle();
+      expect(puts()).toHaveLength(1);
+      expect(await passkeyRows(who.userId)).toBe(0);
+
+      // The preview is one-use: replaying it signs and publishes nothing more.
+      const replay = await post('/api/delegate/authorize-sign', auth, { ...ticked.approval, publishFindable: true });
+      expect(replay.status).toBeGreaterThanOrEqual(400);
+      await settle();
+      expect(puts()).toHaveLength(1);
+    });
+
+    test('prepared path: another session or another account cannot use a sealed preview', async () => {
+      resetEdge();
+      const { who, auth } = await owner({}, 'NEVER');
+      const ticked = await previewOf(auth, await prepareContext(who, auth), true);
+      const other = await owner({}, 'NEVER');
+      const wrongOwner = await post('/api/delegate/authorize-sign', other.auth, { ...ticked.approval, publishFindable: true });
+      expect(wrongOwner.status).toBeGreaterThanOrEqual(400);
+      await settle();
+      expect(puts()).toHaveLength(0);
     });
   });
 }

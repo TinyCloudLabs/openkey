@@ -308,4 +308,37 @@ describe("the popup page's findable choice", () => {
       expect(shared().signCalls[0]).not.toContain(true);
     });
   });
+
+  const WITH_INTENT = { required: false, findable: { intent: 'intent-1' } } as unknown as ApprovalPasskeyNeed;
+
+  test('no passkey needed: the row is shown ticked, and a tap signs with the one-use intent and no passkey prompt', async () => {
+    await withPage('popup', async () => WITH_INTENT, async ({ approve, tap }) => {
+      await until(() => !approve().disabled, 'Approve to be ready');
+      expect(row()!.textContent).toContain(COPY_TITLE);
+      expect(box()!.checked).toBe(true);
+
+      tap();
+      await until(() => shared().signCalls.length === 1, 'the sign request');
+
+      expect(shared().prompts.filter((need) => (need as { required: boolean }).required)).toEqual([]);
+      expect(shared().signCalls[0]!.at(-1)).toBe('intent-1');
+      expect(shared().signCalls[0]).toContain(true);
+    });
+  });
+
+  test('no passkey needed, unticked: signs as today, sending neither the choice nor the intent, with no prompt', async () => {
+    await withPage('popup', async () => WITH_INTENT, async ({ approve, tap }) => {
+      await until(() => !approve().disabled, 'Approve to be ready');
+      box()!.click();
+      flushSync();
+      expect(box()!.checked).toBe(false);
+
+      tap();
+      await until(() => shared().signCalls.length === 1, 'the sign request');
+
+      expect(shared().prompts.filter((need) => (need as { required: boolean }).required)).toEqual([]);
+      expect(shared().signCalls[0]).not.toContain(true);
+      expect(shared().signCalls[0]).not.toContain('intent-1');
+    });
+  });
 });
