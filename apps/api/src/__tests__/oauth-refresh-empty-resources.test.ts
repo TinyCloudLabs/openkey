@@ -176,6 +176,21 @@ if (process.env.OPENKEY_REFRESH_EMPTY_RESOURCES_TEST_CHILD !== '1') {
       expect((await second.json() as { refresh_token: string }).refresh_token).toBeTruthy();
     });
 
+    test('an empty stored list refreshes with no resource named and the rotated row records none', async () => {
+      const { clientId, tokens } = await issue('openid email offline_access', undefined);
+      await prisma.oauthRefreshToken.updateMany({ where: { clientId }, data: { resources: [] } });
+      const response = await call('/oauth2/token', {
+        method: 'POST', headers: form,
+        body: new URLSearchParams({ client_id: clientId, grant_type: 'refresh_token', refresh_token: tokens.refresh_token! }),
+      });
+      expect(response.status, await response.clone().text()).toBe(200);
+      const renewed = await response.json() as { refresh_token: string };
+      expect(renewed.refresh_token).toBeTruthy();
+      const rows = await prisma.oauthRefreshToken.findMany({ where: { clientId, revoked: null } });
+      expect(rows.length).toBe(1);
+      expect(rows[0]!.resources).toEqual([]);
+    });
+
     test('a non-empty stored list that contains the requested resource refreshes and keeps its list', async () => {
       const { clientId, tokens } = await issue(SCOPE, MCP);
       await prisma.oauthRefreshToken.updateMany({ where: { clientId }, data: { resources: [MCP, MCP_RESOURCES[1]] } });
