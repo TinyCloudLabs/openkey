@@ -2,7 +2,7 @@
 import { generateOAuthClientSecret, hasOAuthClientId, hashOAuthClientSecret } from './services/oauth-client-secrets';
 // Auth flow: email OTP by default, with optional passkey enrollment and sign-in.
 import { betterAuth, type BetterAuthPlugin } from 'better-auth';
-import { APIError, createAuthEndpoint, sensitiveSessionMiddleware } from 'better-auth/api';
+import { APIError, createAuthEndpoint, createAuthMiddleware, sensitiveSessionMiddleware } from 'better-auth/api';
 import type { AuthMiddleware } from '@better-auth/core/api';
 import { defineRequestState, getCurrentAuthContext, getCurrentAuthContextAsyncLocalStorage } from '@better-auth/core/context';
 import { prismaAdapter } from 'better-auth/adapters/prisma';
@@ -52,6 +52,7 @@ import { EMAIL_CODE_ALLOWED_ATTEMPTS, emailCodeAtomicVerify } from './services/e
 import { crossSubDomainCookieOptions } from './auth-options';
 import { resolveRequestUri } from './services/native-delegation/par';
 import { EMAIL_OTP_ADDRESS_LIMIT_OFF } from './middleware/email-otp-rate-limit';
+import { CLIENT_ADDRESS_LIMIT_RULES } from './services/auth-rate-limit';
 import { exchangeNativeCode, generateNativeRefreshToken, withNativeTokenGuardErrors } from './services/native-delegation/code-exchange';
 import { providerTokenOptions } from './services/native-delegation/provider-tokens';
 import { emailSignupConfirmation } from './services/email-signup-confirmation';
@@ -66,7 +67,7 @@ import { withReviewerDatabase } from './services/reviewer-database';
 import { reviewerAuth } from './services/reviewer-auth';
 import { REVIEWER_MAX_SECONDS, capturedReviewer, reviewerActive, reviewerForUser } from './services/reviewer-accounts';
 import { hasAcceptedTerms, termsRequired } from './services/terms';
-import { capSessionRefresh } from './services/session-cap';
+import { capSessionRefresh, sessionCookieCapPlugin } from './services/session-cap';
 import { SESSION_EXPIRES_IN_SECONDS, SESSION_UPDATE_AGE_SECONDS } from './services/session-lifetime';
 import { signInLeaseSignOutPlugin } from './services/signin-lease-sign-out';
 
@@ -254,18 +255,9 @@ const accountLinkingStepUpPlugin = {
   },
 } satisfies BetterAuthPlugin;
 
-// Better Auth's authorize endpoint otherwise strips extension query keys
-// before the OAuth handler sees them. PAR's resolver and the full-query guard
-// establish the native bindings; extending the schema keeps them signed.
-function withNativeAuthorizeQuery<T extends ReturnType<typeof oauthProvider>>(plugin: T): T {
-  const endpoint = plugin.endpoints.oauth2Authorize;
-  endpoint.options.query = endpoint.options.query.extend({
-    tinycloud_request: endpoint.options.query.shape.client_id.optional(),
-    resource: endpoint.options.query.shape.client_id.optional(),
-    login_method: endpoint.options.query.shape.client_id.optional(),
-  });
-  return plugin;
-}
+// @better-auth/oauth-provider >=1.7.29 passes all authorize query parameters
+// through `ctx.query` without a stripping Zod schema, so native extension keys
+// (`tinycloud_request`, `resource`, `login_method`) stay preserved and signed.
 
 // The provider reads `accessTokenExpiresIn` from one options object for every token request, and has no hook for a
 // per-audience value. The request's own `resource` (the audience the token is issued for) is in the endpoint context
@@ -312,6 +304,53 @@ function withMcpAccessTokenLifetime<T extends ReturnType<typeof oauthProvider>>(
   Object.defineProperty(plugin.options, 'refreshTokenExpiresIn', {
     enumerable: true, get: () => cappedLifetime(7 * 24 * 3600, 'refresh'),
   });
+  // @better-auth/oauth-provider 1.7.29 quirks guarded at the plugin boundary:
+  // 1. Its `after` hook resumes `oAuthState` whenever `set-cookie` carries a session token,
+  //    even on OAuth endpoints that already ran `runOAuth2Authorize` (when sliding session
+  //    refresh sets a cookie), which would emit a second orphaned authorization code.
+  // 2. Dynamic client registration (`POST /oauth2/register`) persists the union of
+  //    `clientRegistrationDefaultScopes` and `clientRegistrationAllowedScopes` instead of
+  //    the client's requested (or default) scopes, and leaves legacy `public`/`type` columns
+  //    at their DB defaults. Narrow the newly created client back to its requested/default
+  //    scopes and sync `public`/`type` before returning the 201 response.
+  const OAUTH_CONTINUATION_PATHS = new Set(['/oauth2/authorize', '/oauth2/consent', '/oauth2/continue']);
+  if (plugin.hooks?.after) {
+    for (const hook of plugin.hooks.after) {
+      const originalMatcher = hook.matcher;
+      hook.matcher = (ctx) => !OAUTH_CONTINUATION_PATHS.has(ctx.path ?? '') && originalMatcher(ctx);
+    }
+    (plugin.hooks.after as unknown as Array<{ matcher: (ctx: { path?: string }) => boolean; handler: AuthMiddleware }>).push({
+      matcher: (ctx) => ctx.path === '/oauth2/register',
+      handler: createAuthMiddleware(async (ctx) => {
+        const returned = ctx.context.returned;
+        if (!returned || returned instanceof APIError) return;
+        const isResponse = returned instanceof Response;
+        if (isResponse && !returned.ok) return;
+        const payload = isResponse
+          ? await returned.clone().json().catch(() => null) as Record<string, unknown> | null
+          : (typeof returned === 'object' ? returned as Record<string, unknown> : null);
+        const clientId = typeof payload?.client_id === 'string' ? payload.client_id : null;
+        if (!clientId) return;
+        const rawScope = (ctx.body as { scope?: unknown } | undefined)?.scope;
+        const allowedDynamicScopes = new Set<string>(DYNAMIC_CLIENT_REGISTRATION_ALLOWED_SCOPES);
+        const requestedScopes = typeof rawScope === 'string' && rawScope.trim().length > 0
+          ? [...new Set(rawScope.trim().split(/\s+/))].filter((scope) => allowedDynamicScopes.has(scope))
+          : [];
+        const scopes = requestedScopes.length > 0 ? requestedScopes : [...DEFAULT_OAUTH_SCOPES];
+        const isPublic = payload?.token_endpoint_auth_method === 'none';
+        const clientType = typeof payload?.application_type === 'string' ? payload.application_type : 'web';
+        await prisma.oauthClient.update({
+          where: { clientId },
+          data: { scopes, public: isPublic, type: clientType },
+        });
+        const updatedPayload = { ...payload, scope: scopes.join(' ') };
+        if (isResponse) {
+          return Response.json(updatedPayload, { status: returned.status, headers: returned.headers });
+        }
+        return updatedPayload;
+      }) as AuthMiddleware,
+    });
+  }
   return plugin;
 }
 
@@ -348,8 +387,13 @@ export const auth = betterAuth({
 
   // The email-code endpoints are limited per target email by middleware/email-otp-rate-limit.ts, ahead of this
   // handler; the address-keyed limit is off for them because the address is caller-chosen or shared.
+  // For all other paths, keep the 1.6.10 behavior of skipping the limit when no usable client address is present
+  // so requests without a client-address header are not pooled into one shared bucket per path.
   rateLimit: {
-    customRules: EMAIL_OTP_ADDRESS_LIMIT_OFF,
+    customRules: {
+      ...EMAIL_OTP_ADDRESS_LIMIT_OFF,
+      ...CLIENT_ADDRESS_LIMIT_RULES,
+    },
   },
 
   // Passwords stay disabled; email OTP is the default authentication path.
@@ -406,6 +450,7 @@ export const auth = betterAuth({
     },
     // An app signing out of its OpenKey session stops that sign-in's own renewal lease, and nothing else.
     signInLeaseSignOutPlugin(prisma),
+    sessionCookieCapPlugin(),
     passkeyFreshnessPlugin,
     // TC-1198: passkey enrolment and removal need a fresh step-up.
     passkeyEnrolmentPlugin(prisma, (headers): Promise<ResolvedSession | null> => auth.api.getSession({ headers })),
@@ -461,7 +506,7 @@ export const auth = betterAuth({
 
     // OAuth 2.1 Provider - enables third-party apps to authenticate users
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    withMcpAccessTokenLifetime(withNativeAuthorizeQuery(oauthProvider({
+    withMcpAccessTokenLifetime(oauthProvider({
       clientPrivileges: async ({ action }) => {
         if (action === 'create' || action === 'list') return true;
         const request = await getCurrentAuthContext();
@@ -486,7 +531,13 @@ export const auth = betterAuth({
       },
       allowDynamicClientRegistration: dynamicClientRegistrationEnabled(),
       allowUnauthenticatedClientRegistration: dynamicClientRegistrationEnabled(),
-      validAudiences: oauthValidAudiences(baseURL),
+      resources: oauthValidAudiences(baseURL).map((identifier) => ({
+        identifier,
+        allowedScopes: [...OAUTH_SCOPES],
+      })),
+      // Dynamically registered MCP clients (ChatGPT, Claude, etc.) request hosted resource
+      // audiences without pre-linking oauth_client_resource rows.
+      enforcePerClientResources: false,
       scopes: [...OAUTH_SCOPES],
       clientRegistrationDefaultScopes: [...DEFAULT_OAUTH_SCOPES],
       clientRegistrationAllowedScopes: [...DYNAMIC_CLIENT_REGISTRATION_ALLOWED_SCOPES],
@@ -615,7 +666,7 @@ export const auth = betterAuth({
         if (canonicalIdentity) claims[TINYCLOUD_CANONICAL_IDENTITY_CLAIM] = canonicalIdentity;
         return claims;
       },
-    }))) as any,
+    })) as any,
     reviewerAuth(prisma, origin),
     // Last: reviewer sign-in answers its own paths before a code is graded, and every other hook that
     // can refuse one of the code endpoints runs first, so no code is spent on a request that is refused.

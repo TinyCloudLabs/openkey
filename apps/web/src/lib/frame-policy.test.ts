@@ -27,6 +27,20 @@ describe('which pages refuse framing', () => {
   });
 });
 
+describe('key export pages refuse framing (TC-1441)', () => {
+  test('the export ceremony, the email cancel page and settings', () => {
+    for (const path of ['/export/cancel', '/export/cancel/', '/dashboard/settings', '/dashboard/keys/abc123/export', '/dashboard/keys/abc123/export/']) {
+      expect(framePolicyFor(path), path).toBe(POLICY);
+    }
+  });
+
+  test('nearby pages keep their headers', () => {
+    for (const path of ['/dashboard/keys', '/dashboard/keys/abc123', '/dashboard/keys/a/b/export', '/export', '/dashboard/keys/abc123/export/extra']) {
+      expect(framePolicyFor(path), path).toBeNull();
+    }
+  });
+});
+
 describe('the response', () => {
   test('gets the policy on the login page and keeps everything else', async () => {
     for (const path of ['/auth/login']) {
