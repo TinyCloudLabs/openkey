@@ -34,10 +34,10 @@ function setupLease(rawAbilities: Record<string, string[]>, windowSeconds: numbe
 
   return {
     nodeCalls,
-    prepare: (sensitiveConfirmed: boolean) => prepareRenewalStage({
+    prepare: (sensitiveConfirmed: boolean, leaseLifetimeSeconds = 30 * daySeconds) => prepareRenewalStage({
       userId: 'owner',
       host: 'http://127.0.0.1:8000',
-      leaseLifetimeSeconds: 90 * daySeconds,
+      leaseLifetimeSeconds,
       delegation: {
         delegationHeader: { Authorization: 'Bearer original' },
         delegationCid: 'bafyreigdmqpykrgxyaxtlafqpqhzrb7qy2rh75nldvfd4tucqmqqme5yse',
@@ -59,23 +59,35 @@ const onceTierGrants: Record<string, Record<string, string[]>> = {
 };
 
 for (const [name, abilities] of Object.entries(onceTierGrants)) {
-  test(`${name} accepts a seven-day grant window without extra confirmation`, async () => {
-    const lease = setupLease(abilities, 7 * daySeconds);
-    expect((await lease.prepare(false)).approvedLeaseLifetimeSeconds).toBe(90 * daySeconds);
-    expect(lease.nodeCalls.sort()).toEqual(['/.well-known/tinycloud/node-keys', '/info']);
+  test(`${name} accepts a seven-day or 30-day grant window with a 30-day lease without extra confirmation`, async () => {
+    for (const window of [7 * daySeconds, 30 * daySeconds]) {
+      const lease = setupLease(abilities, window);
+      expect((await lease.prepare(false)).approvedLeaseLifetimeSeconds).toBe(30 * daySeconds);
+      expect(lease.nodeCalls.sort()).toEqual(['/.well-known/tinycloud/node-keys', '/info']);
+    }
   });
 
-  test(`${name} refuses a 30-day grant window`, async () => {
-    const lease = setupLease(abilities, 30 * daySeconds);
+  test(`${name} refuses a grant window over 30 days`, async () => {
+    const lease = setupLease(abilities, 30 * daySeconds + 1);
     await expect(lease.prepare(false)).rejects.toMatchObject({
-      code: 'renewal_refused', status: 400, message: expect.stringContaining('at most 7 days'),
+      code: 'renewal_refused', status: 400, message: expect.stringContaining('at most 30 days'),
     });
     expect(lease.nodeCalls).toEqual([]);
   });
 
+  test(`${name} refuses a lease over 30 days, confirmed or not`, async () => {
+    for (const confirmed of [false, true]) {
+      const lease = setupLease(abilities, 7 * daySeconds);
+      await expect(lease.prepare(confirmed, 90 * daySeconds)).rejects.toMatchObject({
+        code: 'renewal_refused', status: 400, message: expect.stringContaining('at most 30 days'),
+      });
+      expect(lease.nodeCalls).toEqual([]);
+    }
+  });
+
   test(`${name} with legacy sensitiveConfirmed accepts a seven-day grant window`, async () => {
     const lease = setupLease(abilities, 7 * daySeconds);
-    expect((await lease.prepare(true)).approvedLeaseLifetimeSeconds).toBe(90 * daySeconds);
+    expect((await lease.prepare(true)).approvedLeaseLifetimeSeconds).toBe(30 * daySeconds);
     expect(lease.nodeCalls.sort()).toEqual(['/.well-known/tinycloud/node-keys', '/info']);
   });
 }
@@ -86,12 +98,12 @@ test("Courier's scoped agents KV and hooks accept an unconfirmed 30-day grant wi
     verbs.map((verb) => `${service}/${verb}`),
   ]));
   const lease = setupLease(abilities, 30 * daySeconds);
-  expect((await lease.prepare(false)).approvedLeaseLifetimeSeconds).toBe(90 * daySeconds);
+  expect((await lease.prepare(false, 90 * daySeconds)).approvedLeaseLifetimeSeconds).toBe(90 * daySeconds);
 });
 
 test("Share's own default/share/ library accepts an unconfirmed 30-day grant window", async () => {
   const lease = setupLease({
     [`${network}/share/`]: ['tinycloud.encryption/decrypt', 'tinycloud.encryption/key.create'],
   }, 30 * daySeconds);
-  expect((await lease.prepare(false)).approvedLeaseLifetimeSeconds).toBe(90 * daySeconds);
+  expect((await lease.prepare(false, 90 * daySeconds)).approvedLeaseLifetimeSeconds).toBe(90 * daySeconds);
 });

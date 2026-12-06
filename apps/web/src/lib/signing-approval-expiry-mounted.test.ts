@@ -723,6 +723,135 @@ describe('one-time approvals start at one hour (TC-3111)', () => {
     cleanup();
   });
 
+  // TC-4599: a signed request for one named secret (held to the 7-day secret cap, not the one-time tier) also starts
+  // at one hour when the app asked for longer, and the owner can still pick the app's own ask, up to the cap.
+  test('a signed request for one named secret that asks for 24 hours starts at one hour; the owner can pick the 24 hours', () => {
+    const { target, calls, cleanup } = mounted(modelOf([namedSecret]), signed(24 * H, 24 * H));
+    expect(calls).toEqual([H]);
+    expect(line(target)).toContain('1 hour');
+    open(target);
+    expect(presets(target).map((button) => button.textContent?.trim())).toEqual(['1 hour', '24 hours']);
+    preset(target, '24 hours').click();
+    flushSync();
+    expect(calls).toEqual([H, 24 * H]);
+    expect(line(target)).toContain('1 day');
+    cleanup();
+  });
+
+  test('a signed request for one named secret capped to 7 days starts at one hour and may be lengthened to 7 days', () => {
+    const { target, calls, cleanup } = mounted(modelOf([namedSecret]), signed(7 * D, 30 * D));
+    expect(calls).toEqual([H]);
+    open(target);
+    expect(presets(target).map((button) => button.textContent?.trim())).toEqual(['1 hour', '24 hours', '7 days']);
+    preset(target, '7 days').click();
+    flushSync();
+    expect(calls).toEqual([H, 7 * D]);
+    cleanup();
+  });
+
+  test('a signed request for one named secret that asks for an hour or less keeps it', () => {
+    const { calls, cleanup } = mounted(modelOf([namedSecret], SOON), signed(30 * M, 30 * M));
+    expect(calls).toEqual([]);
+    cleanup();
+  });
+
+  test('a signed request for one app\'s own keys (no secret) keeps what the app asked for', () => {
+    const { calls, cleanup } = mounted(modelOf([appKeys]), signed(24 * H, 24 * H));
+    expect(calls).toEqual([]);
+    cleanup();
+  });
+
+  test('ticking and unticking renewal on a signed secretStartTier 7-day request keeps Approve and expiry controls working (TC-4599)', () => {
+    const state = new SvelteMap<string, unknown>();
+    const m = modelOf([namedSecret]);
+    state.set('expiry', null);
+    state.set('lease', null);
+    state.set('selection', allIds(m));
+    const expiryCalls: Array<number | null> = [];
+    const renewalCalls: Array<{ leaseMs: number | null; windowMs?: number | null }> = [];
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const app = mount(Approval, {
+      target,
+      props: {
+        model: m,
+        get selection() { return state.get('selection') as Set<string>; },
+        get expiryMs() { return state.get('expiry') as number | null; },
+        editing: false, onApprove() {}, onCancel() {}, onSelectionChange() {}, onEditingChange() {},
+        onExpiryChange: (ms: number | null) => { expiryCalls.push(ms); state.set('expiry', ms); },
+        onceExpiryDefault: true,
+        shortenOnlyExpiry: {
+          startMs: 7 * D,
+          askedMs: 7 * D,
+          limitNote: () => '',
+          lengthNote: (startMs: number, maxMs: number) => `This request starts at ${startMs}, as the app asked. Max ${maxMs}.`,
+        },
+        get renewal() {
+          return {
+            leaseMs: (state.get('lease') as number | null) ?? null,
+            maxLeaseMs: 365 * D,
+            onChange: (leaseMs: number | null, windowMs?: number | null) => {
+              renewalCalls.push({ leaseMs, windowMs });
+              state.set('lease', leaseMs);
+              if (windowMs !== undefined) state.set('expiry', windowMs);
+            },
+          };
+        },
+      },
+    });
+    flushSync();
+    expect(expiryCalls).toEqual([H]);
+    const box = target.querySelector<HTMLInputElement>('input.renewal-box')!;
+    expect(box.checked).toBe(false);
+    expect(approveButton(target)!.disabled).toBe(false);
+
+    box.checked = true;
+    box.dispatchEvent(new win.Event('change', { bubbles: true }) as unknown as Event);
+    flushSync();
+    expect(renewalCalls).toEqual([{ leaseMs: 30 * D, windowMs: 7 * D }]);
+    expect(approveButton(target)!.disabled).toBe(false);
+    expect(target.querySelector('[data-testid="approval-expiry-line"]')).not.toBeNull();
+    expect(target.querySelector('details.expiry-fold')).not.toBeNull();
+
+    box.checked = false;
+    box.dispatchEvent(new win.Event('change', { bubbles: true }) as unknown as Event);
+    flushSync();
+    expect(renewalCalls).toEqual([
+      { leaseMs: 30 * D, windowMs: 7 * D },
+      { leaseMs: null, windowMs: undefined },
+    ]);
+    expect(approveButton(target)!.disabled).toBe(false);
+    expect(target.querySelector('[data-testid="approval-expiry-line"]')).not.toBeNull();
+    expect(target.querySelector('details.expiry-fold')).not.toBeNull();
+    unmount(app);
+    target.remove();
+  });
+
+  test('non-compact signed secret request does not claim OpenKey 1-hour default was "as the app asked" (TC-4599)', () => {
+    const secretKeyDecrypt = { [urn('/secrets/scoped/calendar/token')]: { [`${E}decrypt`]: [{}] } };
+    const lengthNoteCopy = {
+      limitNote: () => '',
+      lengthNote: (startMs: number, maxMs: number) =>
+        `This request starts at ${Math.round(startMs / H)} hour, as the app asked. You can choose up to ${Math.round(maxMs / D)} days.`,
+    };
+    const imposed = mounted(modelOf([secretKeyDecrypt]), {
+      expiryMaxMs: 7 * D,
+      shortenOnlyExpiry: { startMs: 7 * D, askedMs: 7 * D, ...lengthNoteCopy },
+    });
+    const imposedText = imposed.target.querySelector('[data-testid="approval-expiry-length-note"]')?.textContent ?? '';
+    expect(imposedText).toBe('Requests for secret keys start at 1 hour. You can choose up to 7 days.');
+    expect(imposedText).not.toContain('as the app asked');
+    imposed.cleanup();
+
+    const suggested = mounted(modelOf([secretKeyDecrypt], SOON), {
+      expiryMaxMs: 7 * D,
+      shortenOnlyExpiry: { startMs: H, askedMs: 7 * D, ...lengthNoteCopy },
+    });
+    const suggestedText = suggested.target.querySelector('[data-testid="approval-expiry-length-note"]')?.textContent ?? '';
+    expect(suggestedText).toBe('This request starts at 1 hour, as the app asked. You can choose up to 7 days.');
+    suggested.cleanup();
+  });
+
   // The signed /a/<id> page disables the choice while it prepares the new length, and on a failed prepare keeps the
   // old length as the one that will be signed.
   test('a pick that could not be prepared leaves the radios on the length that will be signed', () => {
