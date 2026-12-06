@@ -766,9 +766,12 @@ if (!child) {
     }
     const flow = await approvedCode(key);
     expect((await redeem(key, flow.code)).status).toBe(200);
-    expect((await redeem(key, flow.code)).status).toBeGreaterThanOrEqual(400);
     expect(await prisma.tinyCloudNativeStepUp.count()).toBe(1);
     expect(await prisma.oauthAccessToken.count()).toBe(1);
+    // RFC 6749 §4.1.2: replaying a redeemed authorization code fails and revokes the access token it issued.
+    expect((await redeem(key, flow.code)).status).toBeGreaterThanOrEqual(400);
+    expect(await prisma.tinyCloudNativeStepUp.count()).toBe(1);
+    expect(await prisma.oauthAccessToken.count()).toBe(0);
   });
 
   test('every gate is re-checked at exchange: the code is spent, no step-up row, no token', async () => {
