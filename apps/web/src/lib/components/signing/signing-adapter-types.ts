@@ -211,6 +211,11 @@ export interface WidgetSigningTransport {
    * "Checking renewal…" instead of a length. Clears when the answer lands (offer or not) or the prepare fails.
    */
   renewalPending?: boolean;
+  /**
+   * The "Make your TinyCloud findable" row; set only on the popup sign page, where the API offered it for this request.
+   * Ticking is the owner's choice for this approval only.
+   */
+  findable?: { checked: boolean; onChange: (checked: boolean) => void };
 
   /**
    * The warning screen for extra permissions (TC-2927): decrypt, key creation, or blocking and unblocking keys on the

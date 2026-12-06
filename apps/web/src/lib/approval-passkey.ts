@@ -45,7 +45,31 @@ export async function confirmWithPasskey(offer: ApprovalPasskeyOffer): Promise<A
  * What an approval screen gets from the API before Approve: whether the tap needs the passkey, with its challenge.
  * `flowCover` marks an offer that asks for none because this sign flow's own passkey sign-in covers it.
  */
-export type ApprovalPasskeyNeed = { required: false; flowCover?: true } | ({ required: true } & ApprovalPasskeyOffer);
+export type ApprovalPasskeyNeed =
+  | { required: false; flowCover?: true; findable?: { intent: string } }
+  | ({ required: true; findable?: ApprovalPasskeyOffer } & ApprovalPasskeyOffer);
+
+/**
+ * The "Make your TinyCloud findable" offer the API attached to a passkey offer, or null: the approval itself asks for
+ * the passkey and the API said the choice can be confirmed with it (a challenge bound to the choice).
+ */
+export function findableOfferOf(need: ApprovalPasskeyNeed | null | undefined): ApprovalPasskeyOffer | null {
+  return need?.required === true && need.findable ? need.findable : null;
+}
+
+/**
+ * The one-use intent the API attached to an offer that asks for no passkey, or null: it confirms the ticked row for
+ * exactly this approval, with no passkey prompt.
+ */
+export function findableIntentOf(need: ApprovalPasskeyNeed | null | undefined): string | null {
+  return need?.required === false && need.findable ? need.findable.intent : null;
+}
+
+/** The offer the Approve tap answers: the one bound to the ticked row when ticked, else the plain one. */
+export function needForFindableChoice(need: ApprovalPasskeyNeed | null, ticked: boolean): ApprovalPasskeyNeed | null {
+  const findable = ticked ? findableOfferOf(need) : null;
+  return findable ? { required: true, ...findable } : need;
+}
 
 /** The browser's passkey prompt was dismissed or failed. Nothing reached the API, so the same offer can be tried again. */
 export class PasskeyPromptError extends Error {
@@ -199,6 +223,7 @@ const PASSKEY_REFUSAL_CODES: Record<string, true> = {
   passkey_approval_required: true,
   passkey_approval_invalid: true,
   passkey_not_step_up_capable: true,
+  findable_choice_invalid: true,
 };
 
 /** What Settings shows when a change is refused: the API's words for its other refusals, else `cancelled`. */

@@ -104,6 +104,7 @@
   onExpiryChange={transport.expiry?.onChange}
   renewal={transport.renewal ?? null}
   renewalPending={transport.renewalPending ?? false}
+  findable={transport.findable ?? null}
   onceExpiryDefault={transport.expiry?.onceDefault ?? false}
   oncePickCapped={transport.expiry?.oncePickCapped ?? false}
   elevated={transport.elevated ?? null}
