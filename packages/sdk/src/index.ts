@@ -125,11 +125,12 @@ export interface AuthResult {
 
 /**
  * What {@link OpenKey.setupAccount} resolves with. `published`: OpenKey set the account up on TinyCloud hosting and
- * published its location record. `present`: the account has a location record; nothing was written.
- * Neither carries the account's address or node: the app reads the registry itself.
+ * published its location record. `present`: the account has a location record; nothing was written. `skipped`: the
+ * owner chose Skip and went on without setting the account up; nothing was written, and the app continues without it.
+ * None carries the account's address or node: the app reads the registry itself.
  */
 export interface AccountSetupResult {
-  outcome: 'published' | 'present';
+  outcome: 'published' | 'present' | 'skipped';
 }
 
 /**
@@ -152,8 +153,11 @@ export interface SignOutAcknowledgement {
  * `APP_KEY_GRANT_REFUSED`: the request asks for an encryption key this website may not be granted.
  * `ACCOUNT_SETUP_COMPLETED`: the owner set the account up from the sign widget and the request is refused a second
  * time: setup created the account's spaces, so the app asks without hosting them.
+ * `ACCOUNT_SETUP_SKIPPED`: the owner chose Skip on the sign widget's setup step: the account is not set up, so the app
+ * asks without hosting the account's spaces (or continues without them).
  */
-export type OpenKeyRefusalCode = 'APP_KEY_GRANT_REFUSED' | 'KEY_DELETE_NOT_GRANTABLE' | 'INVALID_SIWE_RECAP' | 'ACCOUNT_SETUP_COMPLETED';
+export type OpenKeyRefusalCode =
+  | 'APP_KEY_GRANT_REFUSED' | 'KEY_DELETE_NOT_GRANTABLE' | 'INVALID_SIWE_RECAP' | 'ACCOUNT_SETUP_COMPLETED' | 'ACCOUNT_SETUP_SKIPPED';
 
 export interface OpenKeyError {
   code:
@@ -168,7 +172,7 @@ export interface OpenKeyError {
 
 /** The widget reports a definite refusal as `{ code: 'UNKNOWN', message: <refusal code> }`. */
 const REFUSAL_CODES: ReadonlySet<string> = new Set<OpenKeyRefusalCode>([
-  'APP_KEY_GRANT_REFUSED', 'KEY_DELETE_NOT_GRANTABLE', 'INVALID_SIWE_RECAP', 'ACCOUNT_SETUP_COMPLETED',
+  'APP_KEY_GRANT_REFUSED', 'KEY_DELETE_NOT_GRANTABLE', 'INVALID_SIWE_RECAP', 'ACCOUNT_SETUP_COMPLETED', 'ACCOUNT_SETUP_SKIPPED',
 ]);
 
 // ======= OAuth 2.1 Types =======
@@ -442,7 +446,7 @@ type MessageType =
   | { type: 'openkey:sign-out:response'; success: true; requestId: string; protocolVersion: 1; revoked: boolean }
   | { type: 'openkey:sign-out:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
   | { type: 'openkey:account-setup:request'; requestId: string; protocolVersion: 1; keyId?: string }
-  | { type: 'openkey:account-setup:response'; success: true; requestId: string; protocolVersion: 1; outcome: 'published' | 'present' }
+  | { type: 'openkey:account-setup:response'; success: true; requestId: string; protocolVersion: 1; outcome: 'published' | 'present' | 'skipped' }
   | { type: 'openkey:account-setup:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
   | { type: 'openkey:resize'; height: number; requestId?: string; protocolVersion?: number; layoutId?: number }
   | { type: 'openkey:layout-applied'; height: number; requestId: string; protocolVersion: 2; layoutId: number }
@@ -1279,7 +1283,7 @@ export class OpenKey {
    * one approval. Call it from a user gesture: it opens a popup. When the popup is blocked, an embedded card opens and
    * its button opens the same page.
    *
-   * Resolves with the outcome only. Rejects with `USER_CANCELLED`, `POPUP_BLOCKED` (an app WebView that cannot open
+   * Resolves with the outcome only (`skipped` when the owner chose Skip). Rejects with `USER_CANCELLED`, `POPUP_BLOCKED` (an app WebView that cannot open
    * popups), `ACCOUNT_SETUP_FAILED` or `ACCOUNT_SETUP_UNAVAILABLE` (with `setupUrl`, where the owner finishes setup).
    */
   async setupAccount(opts?: { keyId?: string }): Promise<AccountSetupResult> {
@@ -1298,7 +1302,7 @@ export class OpenKey {
       if (failure?.code !== 'POPUP_BLOCKED' || failure.reason === 'embedded-webview') throw error;
       result = await this.openFlow<AccountSetupResult>('account-setup', message, 'iframe');
     }
-    if (result.outcome !== 'published' && result.outcome !== 'present') {
+    if (result.outcome !== 'published' && result.outcome !== 'present' && result.outcome !== 'skipped') {
       throw { code: 'ACCOUNT_SETUP_FAILED', message: 'OpenKey answered account setup with an unknown outcome.' } satisfies OpenKeyError;
     }
     return { outcome: result.outcome };

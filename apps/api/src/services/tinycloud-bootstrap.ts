@@ -142,6 +142,8 @@ export interface EnsureTinyCloudBootstrapInputCore {
   requestedSpaces?: TinyCloudBootstrapRequestedSpaces;
   /** Set by the background sweep: the lock is taken only if the row still matches what it observed. */
   sweepClaim?: TinyCloudBootstrapSweepClaim;
+  /** The caller publishes the location record itself and wants its result (OpenKey's default account): none here. */
+  skipLocationRecord?: true;
 }
 
 export interface TinyCloudBootstrapOwnNode {
@@ -238,7 +240,7 @@ export function setTinyCloudBootstrapExecutorForTests(executor?: TinyCloudBootst
 }
 
 /** True while a test has replaced the executor: the bootstrap then publishes no registry record unless a test set a registry publisher. */
-function bootstrapExecutorOverridden(): boolean {
+export function bootstrapExecutorOverridden(): boolean {
   return bootstrapExecutor !== runTinyCloudBootstrap;
 }
 
@@ -491,7 +493,7 @@ export async function ensureTinyCloudBootstrap(
   if (state?.status === 'complete' && !input.requestedSpaces?.nodeReportedUnhosted) {
     // An account set up before OpenKey published location records (TC-4593): publish it in the background. The key is
     // unsealed only if the registry answers that the owner has no record; the process cache spares later sign-ins.
-    if (!input.ownNode) {
+    if (!input.ownNode && !input.skipLocationRecord) {
       const resolveKey = input.privateKey;
       void scheduleAutoBootstrapLocationRecord({
         prisma: input.prisma,
@@ -551,7 +553,7 @@ export async function ensureTinyCloudBootstrap(
   try {
     const work = () => withBootstrapLockHeartbeat(input.prisma, cacheKey, attemptId, async () => {
       const privateKey = await resolvePrivateKey(input.privateKey);
-      if (!input.ownNode) runPrivateKey = privateKey;
+      if (!input.ownNode && !input.skipLocationRecord) runPrivateKey = privateKey;
       const runInput: TinyCloudBootstrapRunInput = {
         address: ensureEip55(input.key.address),
         chainId,
@@ -588,7 +590,7 @@ export async function ensureTinyCloudBootstrap(
 
     // The account is set up: publish its create-only location record (TC-4593). Never fails the run, and runs after
     // the row is recorded complete, so neither a registry outage nor the run deadline can undo the setup.
-    const publishRecord = input.ownNode ? null : autoBootstrapRegistryPublisher(bootstrapExecutorOverridden());
+    const publishRecord = input.ownNode || input.skipLocationRecord ? null : autoBootstrapRegistryPublisher(bootstrapExecutorOverridden());
     const recordKey = runPrivateKey;
     runPrivateKey = undefined;
     if (publishRecord && recordKey) {

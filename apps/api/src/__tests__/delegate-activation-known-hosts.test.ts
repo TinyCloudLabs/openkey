@@ -16,7 +16,7 @@ import { mockModules, replaceModules } from './mock-module';
 // Never touch a real home: HOME and every tool home point at a private temp dir.
 const tempHome = mkdtempSync('/var/tmp/tc1949.');
 const savedEnv: Record<string, string | undefined> = {};
-for (const name of ['HOME', 'BUN_INSTALL_CACHE_DIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'NODE_ENV', 'TEE_MODE', 'TINYCLOUD_BOOTSTRAP_HOST', 'TINYCLOUD_BOOTSTRAP_RETRY_DELAYS_MS']) {
+for (const name of ['HOME', 'BUN_INSTALL_CACHE_DIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'NODE_ENV', 'TEE_MODE', 'TINYCLOUD_BOOTSTRAP_HOST', 'TINYCLOUD_BOOTSTRAP_RETRY_DELAYS_MS', 'TINYCLOUD_BOOTSTRAP_AUTO_REGISTRY']) {
   savedEnv[name] = process.env[name];
 }
 afterAll(() => {
@@ -128,21 +128,25 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const name of ['NODE_ENV', 'TEE_MODE']) {
+  for (const name of ['NODE_ENV', 'TEE_MODE', 'TINYCLOUD_BOOTSTRAP_AUTO_REGISTRY']) {
     const value = savedEnv[name];
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
   }
 });
 
+// Outside `test`, OpenKey's default for an auto-sign owner (TC-4593, its own `openkey-account` authority) could start in
+// the background after an approval and add its own bootstrap call to these counts: its kill switch keeps it out.
 function setProduction() {
   process.env.NODE_ENV = 'production';
   process.env.TEE_MODE = 'production';
+  process.env.TINYCLOUD_BOOTSTRAP_AUTO_REGISTRY = 'off';
 }
 
 function setDevelopment() {
   process.env.NODE_ENV = 'development';
   delete process.env.TEE_MODE;
+  process.env.TINYCLOUD_BOOTSTRAP_AUTO_REGISTRY = 'off';
 }
 
 type PostResult = { status: number; body: Record<string, any> };

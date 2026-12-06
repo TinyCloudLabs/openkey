@@ -13,7 +13,9 @@
 // OWN_NODE_REFUSAL_MIN_MS.
 //
 // prepare   the setup page asks on load, with no tap (TinyCloud hosting), or when the owner continues with a typed node:
-//           the request row with the exact record text, or `present` (no row). A row made without a tap gives nothing
+//           the request row with the exact record text, or `present` (no row). For an account with Auto-Sign on that
+//           never chose its own node, TinyCloud hosting is set up right here by OpenKey's default and the answer is
+//           `published` (no row, no step-up; services/tinycloud-bootstrap-registry.ts). A row made without a tap gives nothing
 //           by itself: approve needs the owner's step-up. The key row lock keeps one live row per key, a repeat call
 //           with the same node returns that row, and the row ends at its expiry (ACCOUNT_SETUP_TTL_MS).
 // passkey   a passkey challenge bound to the row id and the stored record digest; without a step-up passkey, the
@@ -55,6 +57,8 @@ import {
 import { gradeAccountSetupCode, sendAccountSetupCode } from '../services/account-setup-step-up';
 import { refundAccountSetupBudget, spendAccountSetupBudget } from '../services/account-setup-budget';
 import { trustedTinyCloudBootstrapHost } from '../services/tinycloud-bootstrap';
+import { defaultTinyCloudAccountEnabled, ensureDefaultTinyCloudAccount } from '../services/tinycloud-bootstrap-registry';
+import { unsealManagedKey } from '../services/managed-key-signing';
 import { canonicalTrustedTinyCloudHost } from '../services/tinycloud-hosts';
 import { canonicalOwnNodeOrigin, takeOwnNodeAttempt } from '../services/own-node-egress';
 
@@ -201,6 +205,18 @@ accountSetupRouter.post('/prepare', async (c) => {
   let nodeDid: string;
   try {
     if (await registryHasRecord(key.address)) return c.json({ state: 'present' });
+    // OpenKey's default (TC-4593): an account with Auto-Sign on that never chose its own node is set up on TinyCloud
+    // hosting with no screen and no tap; the page shows it done. Anything else (Auto-Sign off, an owner who chose their
+    // own node, a run that failed) gets the confirmation below, which the owner may also skip.
+    if (requested.placement === 'tinycloud' && defaultTinyCloudAccountEnabled()) {
+      const blob = key.sealedBlob;
+      const auto = await ensureDefaultTinyCloudAccount({
+        prisma: db(), userId: user.id,
+        key: { id: key.id, address: key.address, keyType: key.keyType },
+        privateKey: () => unsealManagedKey(key, blob),
+      });
+      if (auto.status === 'published' || auto.status === 'present') return c.json({ state: 'published' });
+    }
     if (requested.placement === 'tinycloud') {
       nodeUrl = trustedTinyCloudBootstrapHost();
       nodeDid = await readNodeDid(nodeUrl);

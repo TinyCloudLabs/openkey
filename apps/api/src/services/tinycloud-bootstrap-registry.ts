@@ -19,10 +19,17 @@ import { getAddress } from 'viem';
 import { BOOTSTRAP_SPACE_NAMES, registryOwnerSubjectV1 } from '@tinycloud/sdk-core';
 import { publishLocationRecordV2 } from '@tinycloud/sdk-core/registry-publication';
 import { log } from '../log';
-import { mayProvision, type ProvisionAuthority } from './provision-authority';
+import { mayProvision, ownPageProvisionAuthority, type ProvisionAuthority } from './provision-authority';
 import { trackTinyCloudBootstrapBackground } from './tinycloud-bootstrap-background';
 import { TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS } from './tinycloud-hosts';
-import { ownerChoseOwnNode, trustedTinyCloudBootstrapHost, type PrismaLike, type TinyCloudBootstrapOwnNode } from './tinycloud-bootstrap';
+import {
+  bootstrapExecutorOverridden,
+  ensureTinyCloudBootstrap,
+  ownerChoseOwnNode,
+  trustedTinyCloudBootstrapHost,
+  type PrismaLike,
+  type TinyCloudBootstrapOwnNode,
+} from './tinycloud-bootstrap';
 
 type RegistryFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -273,5 +280,126 @@ export function scheduleAutoBootstrapLocationRecord(
   return Promise.resolve()
     .then(() => (cancelled ? { status: 'skipped' as const } : publisher({ ...input, shouldContinue })))
     .catch((): AutoBootstrapLocationRecordResult => ({ status: 'failed', errorCode: 'tinycloud_bootstrap_registry_publish_failed' }))
+    .finally(untrack);
+}
+
+// OpenKey's default for a managed account (TC-4593): the account's default spaces on TinyCloud hosting and its
+// location record, with no screen. For a new account at sign-up, and for an account with Auto-Sign on that never chose
+// its own node whenever its owner is signed in to OpenKey (the account setup page's prepare, the key list, an
+// approval from any app). Never for an account with Auto-Sign off, an owner who chose their own node, a wallet key or
+// a host off the allowlist: those owners confirm on OpenKey's page (or skip). The authority is OpenKey's own
+// (`openkey-account`), taken from the user's own server state, never from the asking app, so a third-party app still
+// gets no host message signed before this run has set the account up (space-host-signing.ts is unchanged).
+
+export type DefaultTinyCloudAccountResult = AutoBootstrapLocationRecordResult;
+
+export interface DefaultTinyCloudAccountInput {
+  prisma: PrismaLike;
+  userId: string;
+  key: { id: string; address: string; keyType: string };
+  /** Resolved inside the bootstrap lock and again (only after a registry 404) for the record. */
+  privateKey: string | (() => Promise<string>);
+}
+
+/** Keys whose default account this process already saw set up with a record. Oldest first. */
+const defaultAccountsDone = new Set<string>();
+/** Keys whose default account a background run tried lately: one try per key per DEFAULT_ACCOUNT_RETRY_MS. */
+const defaultAccountTried = new Map<string, number>();
+const DEFAULT_ACCOUNT_RETRY_MS = 5 * 60 * 1000;
+
+export function resetDefaultTinyCloudAccountCacheForTests(): void {
+  defaultAccountsDone.clear();
+  defaultAccountTried.clear();
+}
+
+/**
+ * The publisher OpenKey's default would use, or null when the default runs nothing: the kill switch is on, or a test
+ * (`bun test`, or a replaced bootstrap executor) set no registry publisher. Same rule as the bootstrap's own wiring.
+ */
+function defaultAccountPublisher(): AutoBootstrapLocationRecordPublisher | null {
+  if (killSwitchOn()) return null;
+  if (publisherForTests) return publisherForTests;
+  if (process.env.NODE_ENV === 'test') return null;
+  return autoBootstrapRegistryPublisher(bootstrapExecutorOverridden());
+}
+
+/** Does OpenKey's default run in this process? False under the kill switch and in tests without a publisher seam. */
+export function defaultTinyCloudAccountEnabled(): boolean {
+  try {
+    return defaultAccountPublisher() !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sets up the default account of an auto-sign managed key on TinyCloud hosting and publishes its create-only location
+ * record. Never throws. `published`: this call (or the setup it ran) wrote the record; `present`: the owner already
+ * had one; `skipped`: OpenKey's default does not apply (see above); `failed`: try again later or confirm on the page.
+ */
+export async function ensureDefaultTinyCloudAccount(input: DefaultTinyCloudAccountInput): Promise<DefaultTinyCloudAccountResult> {
+  try {
+    const publisher = defaultAccountPublisher();
+    if (!publisher) return { status: 'skipped' };
+    if (input.key.keyType !== 'MANAGED') return { status: 'skipped' };
+    const preference = await input.prisma.user.findUnique({ where: { id: input.userId }, select: { autoSignEnabled: true } });
+    if (!preference?.autoSignEnabled) return { status: 'skipped' };
+    if (await ownerChoseOwnNode(input.prisma, input.key.id)) return { status: 'skipped' };
+    const host = trustedTinyCloudBootstrapHost();
+    const authority = ownPageProvisionAuthority('openkey-account');
+    const bootstrap = await ensureTinyCloudBootstrap({
+      authority, prisma: input.prisma, userId: input.userId, key: input.key, privateKey: input.privateKey, host, chainId: 1,
+      skipLocationRecord: true,
+    });
+    if (bootstrap.status === 'skipped') return { status: 'skipped' };
+    if (bootstrap.status === 'failed') return { status: 'failed', errorCode: bootstrap.errorCode };
+    if (bootstrap.status !== 'complete') return { status: 'failed', errorCode: 'tinycloud_bootstrap_in_progress' };
+    // The record is this call's own step (the bootstrap was told to publish none), so its result is the answer.
+    const record = await publisher({
+      prisma: input.prisma, userId: input.userId, key: input.key, privateKey: input.privateKey,
+      tinycloudHost: host, chainId: 1, authority,
+    });
+    if (record.status === 'published' || record.status === 'present') {
+      defaultAccountsDone.delete(input.key.id);
+      defaultAccountsDone.add(input.key.id);
+      while (defaultAccountsDone.size > MAX_CACHED_KEYS) {
+        const oldest = defaultAccountsDone.values().next().value;
+        if (oldest === undefined) break;
+        defaultAccountsDone.delete(oldest);
+      }
+    }
+    return record;
+  } catch (error) {
+    const errorCode = failureCode(error);
+    log('warn', 'tinycloud_default_account_failed', errorCode);
+    return { status: 'failed', errorCode };
+  }
+}
+
+/**
+ * OpenKey's default in the background: a sign-up, a key list or an approval answers without waiting. At most one try
+ * per key every five minutes per process, none once the account is set up. Tracked, so the API test preload ends it.
+ * Returns the run, or null when nothing runs.
+ */
+export function scheduleDefaultTinyCloudAccount(input: DefaultTinyCloudAccountInput): Promise<DefaultTinyCloudAccountResult> | null {
+  if (!defaultTinyCloudAccountEnabled() || input.key.keyType !== 'MANAGED') return null;
+  if (defaultAccountsDone.has(input.key.id)) return null;
+  const now = Date.now();
+  const last = defaultAccountTried.get(input.key.id);
+  if (last !== undefined && now - last < DEFAULT_ACCOUNT_RETRY_MS) return null;
+  defaultAccountTried.delete(input.key.id);
+  defaultAccountTried.set(input.key.id, now);
+  while (defaultAccountTried.size > MAX_CACHED_KEYS) {
+    const oldest = defaultAccountTried.keys().next().value;
+    if (oldest === undefined) break;
+    defaultAccountTried.delete(oldest);
+  }
+  let cancelled = false;
+  const untrack = trackTinyCloudBootstrapBackground(() => {
+    cancelled = true;
+  });
+  return Promise.resolve()
+    .then(() => (cancelled ? { status: 'skipped' as const } : ensureDefaultTinyCloudAccount(input)))
+    .catch((): DefaultTinyCloudAccountResult => ({ status: 'failed', errorCode: 'tinycloud_default_account_failed' }))
     .finally(untrack);
 }
