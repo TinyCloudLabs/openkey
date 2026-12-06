@@ -1,0 +1,380 @@
+// Browser side of the biometric consent link: API calls, the in-memory 16 kHz WAV encoder for the enrollment
+// sample, buffer zeroing, and callback handling.
+//
+// Enrollment audio lives only in memory (Float32Array / Int16 / Uint8Array buffers) for as long as it takes to
+// encode and post it, and every buffer is zeroed in `finally` once the server answers. Nothing here touches
+// localStorage, sessionStorage, IndexedDB or the Cache API.
+// Details: TC-4610
+
+const API_URL = import.meta.env?.VITE_API_URL || '';
+
+export const ENROLLMENT_SAMPLE_RATE = 16_000;
+export const ENROLLMENT_MIN_SECONDS = 10;
+export const ENROLLMENT_MAX_SECONDS = 15;
+export const MAX_DISPLAY_NAME = 100;
+export const POLICY_URL = 'https://tinycloud.xyz/biometrics';
+
+/** Read aloud during enrollment: about 12 seconds of ordinary speech. */
+export const ENROLLMENT_PASSPHRASE =
+  'My voice is my own, and I choose when it is used. Today I am setting up voice recognition so the people ' +
+  'I meet with can label what I say. I can change my mind at any time in my OpenKey settings.';
+
+export type ConsentLinkPurpose = 'voiceprint_peer_match' | 'voiceprint_app_match';
+export type ConsentLinkSurface = 'attested_tee' | 'on_device';
+
+export type ConsentLinkInvite = {
+  linkId: string;
+  requesterDid: string;
+  requesterName: string;
+  requesterLegalEntity: string;
+  purpose: ConsentLinkPurpose;
+  processingSurface: ConsentLinkSurface;
+  scopePreset: 'this_meeting' | 'recurring_calls' | 'annual_max' | 'custom';
+  durationSeconds: number;
+  meetingId: string | null;
+  groupName: string | null;
+  hasCallback: boolean;
+  status: 'pending' | 'approved' | 'declined';
+  expiresAt: string;
+};
+
+export type EnrolledMetadata = {
+  modelId: string;
+  modelVersion?: string;
+  channelType: string;
+  processingSurface: ConsentLinkSurface;
+  enrolledSpeechSecs: number;
+  consentRecordId: string;
+  enrolledAt?: string;
+};
+
+export type ConsentLinkView = {
+  invite: ConsentLinkInvite;
+  signedIn: boolean;
+  hasActiveRelease?: boolean;
+  hasEnrolledVoiceprint?: boolean;
+  enrolledMetadata?: EnrolledMetadata;
+};
+
+export type BiometricCopy = { enabled: boolean; policyVersion: string; copySha256: string; policyUrl: string; text: string };
+
+export type BiometricConsentLinkCallback = {
+  delegationCid: string;
+  delegation: string;
+  ownerDid: string;
+  optionalDisplayName: string | null;
+  purpose: ConsentLinkPurpose;
+  expiresAt: string;
+  biometricOnly: true;
+  linkId: string;
+};
+
+export const CALLBACK_FIELDS = [
+  'delegationCid', 'delegation', 'ownerDid', 'optionalDisplayName', 'purpose', 'expiresAt', 'biometricOnly', 'linkId',
+] as const;
+
+export class ConsentLinkApiError extends Error {
+  constructor(readonly status: number, readonly code: string, readonly body: Record<string, unknown>) {
+    super(code);
+    this.name = 'ConsentLinkApiError';
+  }
+}
+
+type Fetcher = typeof fetch;
+
+async function call<T>(path: string, init: RequestInit = {}, fetcher: Fetcher = fetch): Promise<T> {
+  const response = await fetcher(`${API_URL}${path}`, {
+    ...init,
+    credentials: 'include',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', ...(init.headers as Record<string, string> | undefined) },
+  });
+  const body = await response.json().catch(() => ({})) as Record<string, unknown>;
+  if (!response.ok) {
+    const code = typeof body.code === 'string' ? body.code : typeof body.error === 'string' ? body.error : `http_${response.status}`;
+    throw new ConsentLinkApiError(response.status, code, body);
+  }
+  return body as T;
+}
+
+const linkPath = (linkId: string) => `/api/biometrics/consent-links/${encodeURIComponent(linkId)}`;
+
+export const consentLinkApi = {
+  read: (linkId: string, fetcher?: Fetcher) => call<ConsentLinkView>(linkPath(linkId), {}, fetcher),
+  copy: (fetcher?: Fetcher) => call<BiometricCopy>('/api/biometrics/copy', {}, fetcher),
+  release: (input: { copy: BiometricCopy; invite: ConsentLinkInvite }, fetcher?: Fetcher) => call<{ record: { id: string } }>(
+    '/api/biometrics/release',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ageVerified18Plus: true,
+        policyVersion: input.copy.policyVersion,
+        copySha256: input.copy.copySha256,
+        signatureMethod: 'openkey_esign_checkbox',
+        purpose: input.invite.purpose,
+        processingSurface: input.invite.processingSurface,
+        requesterDid: input.invite.requesterDid,
+        requesterName: input.invite.requesterName,
+        requesterLegalEntity: input.invite.requesterLegalEntity,
+      }),
+    },
+    fetcher,
+  ),
+  approve: (linkId: string, input: { expiresInSeconds: number; optionalDisplayName: string | null }, fetcher?: Fetcher) =>
+    call<{ callback: BiometricConsentLinkCallback; redirectUrl: string | null }>(`${linkPath(linkId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ consentConfirmed: true, ageAndExplicitConfirmed: true, ...input }),
+    }, fetcher),
+  decline: (linkId: string, fetcher?: Fetcher) =>
+    call<{ declined: true; redirectUrl: string | null }>(`${linkPath(linkId)}/decline`, { method: 'POST', body: '{}' }, fetcher),
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Audio: encoding and zeroing
+// ---------------------------------------------------------------------------------------------------------------
+
+type AudioBuffer = Float32Array | Int16Array | Uint8Array;
+
+/** Overwrites every sample/byte with zero. Safe on null and detached buffers. */
+export function zeroAudioBuffer(buffer: AudioBuffer | null | undefined): void {
+  if (!buffer) return;
+  try {
+    buffer.fill(0);
+  } catch {
+    // A detached buffer holds nothing to clear.
+  }
+}
+
+/** Linear resampling to 16 kHz. Returns the input itself when it is already 16 kHz. */
+export function resampleTo16k(input: Float32Array, inputRate: number): Float32Array {
+  if (inputRate === ENROLLMENT_SAMPLE_RATE) return input;
+  const ratio = inputRate / ENROLLMENT_SAMPLE_RATE;
+  const length = Math.floor(input.length / ratio);
+  const out = new Float32Array(length);
+  for (let i = 0; i < length; i++) {
+    const position = i * ratio;
+    const index = Math.floor(position);
+    const fraction = position - index;
+    const a = input[index] ?? 0;
+    const b = input[index + 1] ?? a;
+    out[i] = a + (b - a) * fraction;
+  }
+  return out;
+}
+
+/** 16 kHz mono 16-bit PCM WAV of `samples` (already at 16 kHz). The caller zeroes the result. */
+export function encodeWav16k(samples: Float32Array): Uint8Array {
+  const bytes = new Uint8Array(44 + samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  const ascii = (offset: number, text: string) => { for (let i = 0; i < text.length; i++) bytes[offset + i] = text.charCodeAt(i); };
+  ascii(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); ascii(8, 'WAVE');
+  ascii(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, ENROLLMENT_SAMPLE_RATE, true); view.setUint32(28, ENROLLMENT_SAMPLE_RATE * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  ascii(36, 'data'); view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]!));
+    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return bytes;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/** Joins recorded chunks into one buffer and zeroes the chunks. */
+export function concatAndZero(chunks: Float32Array[]): Float32Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+    zeroAudioBuffer(chunk);
+  }
+  chunks.length = 0;
+  return out;
+}
+
+export type EnrollResult = {
+  enrolled: true;
+  metadata: { modelId: string; processingSurface: ConsentLinkSurface; channelType: string; enrolledSpeechSecs: number; consentRecordId: string };
+};
+
+/**
+ * Encodes the recorded samples as a 16 kHz WAV, posts it to `/enroll`, and zeroes the samples, the resampled
+ * copy and the WAV bytes in `finally`, whatever the answer.
+ */
+export async function submitEnrollmentClip(
+  linkId: string,
+  samples: Float32Array,
+  sampleRate: number,
+  fetcher: Fetcher = fetch,
+): Promise<EnrollResult> {
+  let resampled: Float32Array | null = null;
+  let wav: Uint8Array | null = null;
+  try {
+    resampled = resampleTo16k(samples, sampleRate);
+    wav = encodeWav16k(resampled);
+    const body = JSON.stringify({
+      clip: { encoding: 'wav', sample_rate: ENROLLMENT_SAMPLE_RATE, channel_type: 'close_talk', audio_b64: bytesToBase64(wav) },
+    });
+    return await call<EnrollResult>(`${linkPath(linkId)}/enroll`, { method: 'POST', body }, fetcher);
+  } finally {
+    zeroAudioBuffer(wav);
+    zeroAudioBuffer(resampled);
+    zeroAudioBuffer(samples);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Recorder (WebAudio, in memory only)
+// ---------------------------------------------------------------------------------------------------------------
+
+export type Recorder = {
+  sampleRate: number;
+  /** Stops capture and returns the joined samples; the internal chunks are zeroed. */
+  stop(): Float32Array;
+  /** Stops capture and zeroes everything without returning it. */
+  discard(): void;
+};
+
+export async function startRecorder(): Promise<Recorder> {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  const AudioContextClass = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const context = new AudioContextClass();
+  const source = context.createMediaStreamSource(stream);
+  // ScriptProcessor keeps the capture on the main thread with no module to load; samples stay in this closure.
+  const processor = context.createScriptProcessor(4096, 1, 1);
+  const chunks: Float32Array[] = [];
+  processor.onaudioprocess = (event) => {
+    chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+  };
+  source.connect(processor);
+  processor.connect(context.destination);
+  const close = () => {
+    processor.onaudioprocess = null;
+    try { source.disconnect(); processor.disconnect(); } catch { /* already disconnected */ }
+    for (const track of stream.getTracks()) track.stop();
+    void context.close().catch(() => undefined);
+  };
+  return {
+    sampleRate: context.sampleRate,
+    stop() {
+      close();
+      return concatAndZero(chunks);
+    },
+    discard() {
+      close();
+      for (const chunk of chunks) zeroAudioBuffer(chunk);
+      chunks.length = 0;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Durations, labels and the callback
+// ---------------------------------------------------------------------------------------------------------------
+
+const DAY = 86_400;
+export const DURATION_PRESETS = [
+  { seconds: DAY, label: '24 hours' },
+  { seconds: 90 * DAY, label: '90 days' },
+  { seconds: 365 * DAY, label: '1 year (maximum)' },
+] as const;
+
+/** The duration choices for an invite: presets up to the invite's own duration, plus that duration when custom. */
+export function durationChoices(inviteSeconds: number): Array<{ seconds: number; label: string }> {
+  const cap = Math.min(inviteSeconds, 365 * DAY);
+  const choices: Array<{ seconds: number; label: string }> = DURATION_PRESETS.filter((preset) => preset.seconds <= cap)
+    .map((preset) => ({ ...preset }));
+  if (!choices.some((choice) => choice.seconds === cap)) choices.push({ seconds: cap, label: durationLabel(cap) });
+  return choices.sort((a, b) => a.seconds - b.seconds);
+}
+
+export function durationLabel(seconds: number): string {
+  if (seconds % DAY === 0) {
+    const days = seconds / DAY;
+    return days === 1 ? '24 hours' : `${days} days`;
+  }
+  if (seconds % 3600 === 0) return seconds === 3600 ? '1 hour' : `${seconds / 3600} hours`;
+  return `${Math.ceil(seconds / 60)} minutes`;
+}
+
+export function purposeLabel(purpose: ConsentLinkPurpose): string {
+  return purpose === 'voiceprint_peer_match'
+    ? 'Label your voice in meetings you share with this requester (match only)'
+    : 'Let this app check whether a speaker is you (match only)';
+}
+
+export function surfaceLabel(surface: ConsentLinkSurface): string {
+  return surface === 'attested_tee' ? 'Processed in an attested secure enclave' : 'Processed on your device';
+}
+
+/** `00:07 / 00:15` */
+export function formatClock(seconds: number, max = ENROLLMENT_MAX_SECONDS): string {
+  const two = (n: number) => String(Math.max(0, Math.floor(n))).padStart(2, '0');
+  return `00:${two(seconds)} / 00:${two(max)}`;
+}
+
+/** Trims and bounds the display name; null when empty. Throws when too long. */
+export function normalizeDisplayName(value: string): string | null {
+  const trimmed = value.trim();
+  if (trimmed.length > MAX_DISPLAY_NAME) throw new Error(`Display name must be at most ${MAX_DISPLAY_NAME} characters`);
+  return trimmed || null;
+}
+
+/** Only the callback fields, in order: anything else the server might have added is dropped. */
+export function sanitizeCallback(value: unknown): BiometricConsentLinkCallback {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('callback is not an object');
+  const source = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const field of CALLBACK_FIELDS) out[field] = source[field];
+  if (out.biometricOnly !== true) throw new Error('callback is not biometric-only');
+  if (typeof out.delegationCid !== 'string' || typeof out.ownerDid !== 'string') throw new Error('callback is incomplete');
+  if (out.optionalDisplayName === undefined) out.optionalDisplayName = null;
+  return out as BiometricConsentLinkCallback;
+}
+
+/** The requester redirect, only when it is an https URL (or a loopback URL in development). */
+export function safeRedirectUrl(value: string | null | undefined, allowLoopback = false): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:') return url.toString();
+    if (allowLoopback && url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return url.toString();
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Plain words for an API refusal. */
+export function consentLinkErrorMessage(error: unknown): string {
+  const code = error instanceof ConsentLinkApiError ? error.code : '';
+  switch (code) {
+    case 'biometrics_disabled': return 'Voice recognition is not available right now.';
+    case 'not_found': return 'This link does not exist. Ask the requester for a new one.';
+    case 'consent_link_expired': return 'This link has expired. Ask the requester for a new one.';
+    case 'consent_link_already_answered': return 'This link has already been answered.';
+    case 'biometric_release_required': return 'Please agree to the biometric release first.';
+    case 'enrollment_required': return 'Please record your voice sample first.';
+    case 'terms_required': return 'Please accept the OpenKey Terms in your account first, then come back to this link.';
+    case 'voiceprint_extract_unavailable':
+    case 'template_storage_unavailable': return 'Voice enrollment is not available right now. Nothing was kept. Please try again later.';
+    case 'voiceprint_extract_failed': return 'We could not read that sample. Nothing was kept. Please record again.';
+    case 'managed_key_required': return 'Your account needs an OpenKey key first. Finish setting up your account, then open this link again.';
+    case 'biometric_expiry_exceeds_limit': return 'That duration is longer than this request allows.';
+    default: return error instanceof Error && error.message && !/^[a-z_]+$/.test(error.message)
+      ? error.message
+      : 'Something went wrong. Please try again.';
+  }
+}
