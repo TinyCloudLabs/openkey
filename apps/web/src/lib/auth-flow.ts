@@ -27,6 +27,7 @@ const OAUTH_AUTHORIZE_KEYS = new Set([
 ]);
 
 const SAFE_RETURN_PREFIXES = [
+  '/biometrics/',
   '/console',
   '/dashboard',
   '/delegate',
