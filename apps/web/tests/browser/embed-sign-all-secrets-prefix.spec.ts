@@ -1,7 +1,7 @@
 // On the embedded sign-in frame, decrypt on `default/secrets` itself, a prefix under `secrets/`, or a path that
-// only reads as one of them once lower-cased and percent-decoded (`Secrets/`, `secrets%2F`), opens the warning screen
-// on the all-secrets card; one secret's own key does not. The frame's API (/authorize-sign-prepare takes each of these)
-// is answered by `page.route`.
+// only reads as one of them once lower-cased and percent-decoded (`Secrets/`, `secrets%2F`), shows the all-secrets card
+// on the review screen and opens no second screen; one secret's own key shows its own row. The frame's API
+// (/authorize-sign-prepare takes each of these) is answered by `page.route`.
 
 import { test, expect, type Page } from '@playwright/test';
 import { HOST, ORIGIN } from './e2e-port';
@@ -70,12 +70,13 @@ for (const rest of [
   '/secrets/', '/secrets', '/secrets/scoped/work/', '/secrets/scoped/', '/Secrets/', '/SECRETS/', '/SECRETS/x',
   '/Secrets/openai_api_key', '/secrets%2F', '/secrets%2f', '/secrets%2Fopenai_api_key', '/secrets%2fx',
 ]) {
-  test(`decrypt on default${rest} opens the warning on the all-secrets card`, async ({ page }) => {
+  test(`decrypt on default${rest} shows the all-secrets card on the review screen`, async ({ page }) => {
     const frame = await open(page, rest);
     await expect(frame.getByRole('dialog')).not.toContainText('Read the secret OPENAI_API_KEY');
+    await expect(frame.locator('.all-secrets-heading')).toContainText(/read all your secrets\?/);
     await frame.locator('button.approve').click();
-    await expect(frame.locator('#elevated-title')).toContainText('is asking for more access');
-    await expect(frame.locator('.elevated .card h2').first()).toContainText(/read all your secrets\?/);
+    await expect(frame.locator('#elevated-title')).toHaveCount(0);
+    await expect(frame.locator('.elevated')).toHaveCount(0);
   });
 }
 

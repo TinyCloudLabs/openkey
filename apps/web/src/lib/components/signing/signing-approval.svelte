@@ -40,7 +40,7 @@
   // `showSigner` when the user picked one of several keys. Surfaces must not
   // render their own copy of `error`: it is shown once, above the buttons.
 
-  import { tick, type Snippet } from "svelte";
+  import type { Snippet } from "svelte";
   import type {
     CapabilityAction,
     CapabilityGrant,
@@ -75,14 +75,6 @@
     readSpaceHostFacts,
     renderSiweLiteral,
     splitStatementCode,
-    elevatedAbilityVerb,
-    elevatedCard,
-    elevatedKindOf,
-    elevatedNotApprovedRow,
-    elevatedRejectedCountAnnouncement,
-    elevatedWhere,
-    elevatedWhereText,
-    allSecretsAbility,
     allSecretsCard,
     allSecretsReach,
     grantDecryptsOneSecret,
@@ -91,7 +83,6 @@
     isScopedSecretGrant,
     secretLifetimeCapApplies,
     SECRET_GRANT_MAX_SECONDS,
-    type ElevatedKind,
   } from "@openkey/capability-review";
   import { OWN_PAGE_APPROVAL, RECIPIENT_KEY, REQUESTER_KEY } from "@openkey/sdk/approval-copy";
   import { shortRecipientKey } from "$lib/recipient-key";
@@ -99,7 +90,6 @@
   import { NETWORK_DECRYPT_CAP } from "$lib/network-decrypt-cap";
   import ApprovalExpiryChooser from "$lib/components/signing/approval-expiry-chooser.svelte";
   import ApprovalExpiryControl from "$lib/components/signing/approval-expiry-control.svelte";
-  import ElevatedWarning from "$lib/components/signing/elevated-warning.svelte";
   import ClaimedPresentation from "$lib/components/signing/claimed-presentation.svelte";
   import type { ClaimedPresentationView } from "$lib/claimed-presentation";
   import type { RenewalChoice, ShortenOnlyExpiry } from "$lib/components/signing/signing-adapter-types";
@@ -142,7 +132,6 @@
     refused?: boolean;
     /** Disable only Approve while the route prepares the current preview. */
     previewPending?: boolean;
-    passkeyRequired?: boolean;
     approveText?: string;
     cancelText?: string;
     /**
@@ -196,13 +185,6 @@
     renewal?: RenewalChoice | null;
     /** The app asked for renewal and the server has not answered yet; the access line reads "Checking renewal…". */
     renewalPending?: boolean;
-    /**
-     * The warning screen for extra permissions (TC-2927): decrypt, key creation, or blocking and unblocking keys on the
-     * encryption network, or on keys outside the app's own area. Set only by the signing pages that carry the owner's decision to the server.
-     * Approve opens the screen first when the selection carries one; `splittable` is false where the request cannot be
-     * narrowed (exact bytes): approve or cancel it whole. `onDecide` gets the action ids the owner allowed.
-     */
-    elevated?: { splittable: boolean; onDecide: (allowed: string[]) => void } | null;
     /** Reports whether the Approve button is in plain view; see `approve-visibility.ts`. */
     approveVisibility?: ApproveVisibility | null;
     /** The app's own words about a plain `signMessage()` request (name, who it is for, reason); shown under the requester line. */
@@ -253,7 +235,6 @@
     stickyActions = false,
     refused = false,
     previewPending = false,
-    passkeyRequired = false,
     approveText = "Approve",
     cancelText = "Cancel",
     onDecline,
@@ -272,7 +253,6 @@
     oncePickCapped = false,
     renewal = null,
     renewalPending = false,
-    elevated = null,
     approveVisibility = null,
     claimed = null,
     oneSecret = null,
@@ -803,156 +783,13 @@
   // a script clears the `disabled` attribute.
   function handleApproveClick() {
     if (approveButtonDisabled) return;
-    // An extra permission (TC-2927) is approved only after its own decision: the screen opens first.
-    if (elevated && pendingElevatedGroups.length > 0) {
-      warningOpen = true;
-      return;
-    }
     onApprove();
   }
 
-  // --- The warning screen for extra permissions (TC-2927) ---------------------------------------------------------
-  interface ElevatedGroup {
-    id: string;
-    kind: ElevatedKind;
-    actionIds: string[];
-    decrypt: boolean;
-    create: boolean;
-    block: boolean;
-    unblock: boolean;
-    where: string | null;
-    /** The all-secrets card: decrypt on a whole network, decrypt or key creation on `secrets/`. */
-    allSecrets: boolean;
-  }
-  // What the request reaches across all secrets: the all-secrets card on the warning screen, or above the summary on
-  // a screen without one (a link, the command line).
+  // What the request reaches across all secrets: the all-secrets card above the summary (decrypt on a whole network,
+  // decrypt or key creation on `secrets/`). A whole-network decrypt alone is the master-key card.
   const allSecrets = $derived(allSecretsReach(selectedGrants));
-  // One group per selected grant that carries decrypt, key creation, or blocking or unblocking of keys on the
-  // encryption network, or on keys outside the app's own `apps/` area. The same `elevatedKindOf` decides on the
-  // server, so both see the same permissions. Every action that can open all secrets goes on one card of its own,
-  // first, whichever grant carries it.
-  const elevatedGroups = $derived.by((): ElevatedGroup[] => {
-    if (!elevated) return [];
-    const allSecretsActionIds: string[] = [];
-    const groups = selectedGrants.flatMap((grant): ElevatedGroup[] => {
-      const entry = { service: grant.service, space: grant.space, path: grant.path };
-      const picked = grant.actions.flatMap((action) => {
-        const kind = elevatedKindOf(entry, action.ability);
-        if (kind === null) return [];
-        if (allSecrets !== null && allSecretsAbility(entry, action.ability) !== null) {
-          allSecretsActionIds.push(action.id);
-          return [];
-        }
-        return [{ action, kind }];
-      });
-      if (picked.length === 0) return [];
-      const has = (verb: string) => picked.some(({ action }) => elevatedAbilityVerb(action.ability) === verb);
-      return [
-        {
-          id: grant.id,
-          kind: picked[0]!.kind,
-          actionIds: picked.map(({ action }) => action.id),
-          decrypt: has("decrypt"),
-          create: has("key.create"),
-          block: has("key.block"),
-          unblock: has("key.unblock"),
-          where: elevatedWhere(entry),
-          allSecrets: false,
-        },
-      ];
-    });
-    if (allSecretsActionIds.length === 0) return groups;
-    return [
-      {
-        id: "all-secrets",
-        kind: "encryption-network",
-        actionIds: allSecretsActionIds,
-        decrypt: true,
-        create: false,
-        block: false,
-        unblock: false,
-        where: null,
-        allSecrets: true,
-      },
-      ...groups,
-    ];
-  });
-  let allowedElevated = $state<Set<string>>(new Set());
-  let rejectedCards = $state<Array<{ heading: string; actionIds: string[] }>>([]);
-  let warningOpen = $state(false);
-  let awaitingApprove = $state(false);
-  const pendingElevatedGroups = $derived(
-    elevatedGroups.filter((group) => !group.actionIds.every((id) => allowedElevated.has(id))),
-  );
-  // The site named on the cards: the browser-verified origin (for an embedded sign-in, the page that embeds it),
-  // never a name the app supplies; "This request" where nothing is verified.
-  const elevatedSite = $derived(originHost ?? null);
-  const elevatedCards = $derived(
-    pendingElevatedGroups.map((group) => {
-      if (group.allSecrets && allSecrets !== null) {
-        const card = allSecretsCard(allSecrets, elevatedSite);
-        return { id: group.id, heading: card.heading, body: card.cue === null ? card.body : `${card.body} ${card.cue}` };
-      }
-      return {
-        id: group.id,
-        ...elevatedCard(
-          group.kind,
-          { decrypt: group.decrypt, create: group.create, block: group.block, unblock: group.unblock },
-          elevatedSite,
-          elevatedWhereText(group.where),
-        ),
-      };
-    }),
-  );
-  const allSecretsSummaryCard = $derived(!elevated && allSecrets !== null ? allSecretsCard(allSecrets, originHost ?? null) : null);
-  const notApprovedRows = $derived(
-    rejectedCards.filter((card) => card.actionIds.every((id) => !selection.has(id))).map((card) => elevatedNotApprovedRow(card.heading)),
-  );
-
-  async function resolveElevated(allowedCardIds: string[]) {
-    const allowedGroups = pendingElevatedGroups.filter((group) => allowedCardIds.includes(group.id));
-    const rejectedGroups = pendingElevatedGroups.filter((group) => !allowedCardIds.includes(group.id));
-    const nextAllowed = new Set(allowedElevated);
-    for (const group of allowedGroups) for (const id of group.actionIds) nextAllowed.add(id);
-    allowedElevated = nextAllowed;
-    if (rejectedGroups.length > 0) {
-      const headings = new Map(elevatedCards.map((card) => [card.id, card.heading]));
-      rejectedCards = [
-        ...rejectedCards,
-        ...rejectedGroups.map((group) => ({ heading: headings.get(group.id) ?? "", actionIds: group.actionIds })),
-      ];
-      const next = new Set(selection);
-      for (const group of rejectedGroups) for (const id of group.actionIds) next.delete(id);
-      onSelectionChange(next);
-    }
-    // The allowed ids go into the next preview (or the exact-byte sign). Complete the approval when it is ready.
-    elevated?.onDecide([...nextAllowed]);
-    warningOpen = false;
-    await tick();
-    awaitingApprove = true;
-    document.getElementById("signing-approval-headline")?.focus();
-  }
-
-  async function allowWholeElevated() {
-    const nextAllowed = new Set(allowedElevated);
-    for (const group of pendingElevatedGroups) for (const id of group.actionIds) nextAllowed.add(id);
-    allowedElevated = nextAllowed;
-    elevated?.onDecide([...nextAllowed]);
-    warningOpen = false;
-    await tick();
-    awaitingApprove = true;
-  }
-
-  $effect(() => {
-    if (!awaitingApprove || warningOpen || previewPending || approving || approveButtonDisabled) return;
-    awaitingApprove = false;
-    // The preview can take longer than the gesture that started it. A passkey prompt needs a fresh tap in that case.
-    if (passkeyRequired && !navigator.userActivation?.isActive) {
-      approveButton?.focus();
-      return;
-    }
-    handleApproveClick();
-  });
+  const allSecretsSummaryCard = $derived(allSecrets !== null ? allSecretsCard(allSecrets, originHost ?? null) : null);
 
   const nodeChecking = $derived(peerRecognition?.state === "checking");
   const approveDisabled = $derived(approving || isMalformedRecap);
@@ -983,16 +820,6 @@
   );
 </script>
 
-{#if warningOpen && elevated}
-  <ElevatedWarning
-    cards={elevatedCards}
-    site={elevatedSite}
-    splittable={elevated.splittable}
-    onResolve={resolveElevated}
-    onAllowWhole={allowWholeElevated}
-    onCancel={onCancel}
-  />
-{:else}
 <div
   class="signing-approval"
   class:sticky-actions={stickyActions}
@@ -1647,14 +1474,6 @@
       {cancelText}
     </button>
   {/if}
-  {#if notApprovedRows.length > 0}
-    <ul class="not-approved" data-testid="elevated-not-approved">
-      {#each notApprovedRows as row (row)}
-        <li>{row}</li>
-      {/each}
-    </ul>
-    <p class="visually-hidden" role="status" aria-live="polite">{elevatedRejectedCountAnnouncement(notApprovedRows.length)}</p>
-  {/if}
   <footer class="actions">
     {#if onDecline}
       <button
@@ -1694,7 +1513,6 @@
   </footer>
   </div>
 </div>
-{/if}
 
 <style>
   .signing-approval {
@@ -1751,7 +1569,7 @@
     unicode-bidi: isolate;
     overflow-wrap: anywhere;
   }
-  /* The all-secrets card on a screen without the warning screen: the same colours as the Sensitive callout. */
+  /* The all-secrets card above the summary: the same colours as the Sensitive callout. */
   .all-secrets {
     background: #fff7ed;
     border: 1px solid #fdba74;
@@ -1933,25 +1751,6 @@
     font-size: 10px;
     font-weight: 700;
     line-height: 1.3;
-  }
-  .not-approved {
-    margin: 0;
-    padding: 0 0 0 18px;
-    font-size: 13px;
-    line-height: 1.45;
-    color: #9f2424;
-    overflow-wrap: anywhere;
-  }
-  .visually-hidden {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    padding: 0;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
   }
   .summary-empty {
     color: #475569;

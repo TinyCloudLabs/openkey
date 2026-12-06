@@ -24,8 +24,7 @@
   import PopupSigningAdapter from '$lib/components/signing/popup-signing-adapter.svelte';
   import { claimedPresentation, claimedPresentationView } from '$lib/claimed-presentation';
   import { originAuthority, requesterDisplayName } from '$lib/requester-display';
-  import { requestedActionIds, selectionFromPreview } from '$lib/widget-selection';
-  import { serverActionId } from '$lib/delegate-review-selection';
+  import { elevatedAllowedIds, requestedActionIds, selectionFromPreview } from '$lib/widget-selection';
   import { expiryAt, renewalWindowExpiryAt } from '$lib/approval-expiry';
   import { MAX_LEASE_MS, defaultLeaseMs } from '$lib/approval-expiry';
   import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
@@ -119,10 +118,6 @@
   let previewing = $state(false);
   // TC-2272: how long from approval the user chose; null keeps the app's own expiry.
   let expiryChoiceMs = $state<number | null>(null);
-  // TC-2927: the extra permissions (decrypt, key creation, or blocking and unblocking keys on the encryption network
-  // or on keys outside the app's own area) the owner allowed on the warning screen. The preview records them and
-  // signing refuses an undecided one.
-  let elevatedAllowed = $state<string[]>([]);
   // Sol MAJOR-3 (continuation): when the SDK passes `externalSign: true`
   // on the sign request, the widget MUST NOT call /authorize-sign at
   // approval time. Instead it emits an `openkey:externalSign:approve`
@@ -186,6 +181,10 @@
   // hour when the owner picks nothing.
   const onceTierRequest = $derived(reviewModel !== null && isOnceTier(reviewModel.permissions));
   let reviewSelection = $state(new Set<string>());
+  // TC-2927: the extra permissions (decrypt, key creation, or blocking and unblocking keys on the encryption network
+  // or on keys outside the app's own area) the request carries. Approve on the review screen allows them, so every
+  // preview records them from the start and signing refuses an undecided one.
+  const elevatedAllowed = $derived(elevatedAllowedIds(reviewModel, reviewSelection));
   let reviewEditing = $state(false);
   // Presentation envelope forwarded by the SDK. Display-only. The widget
   // NEVER treats it as verified — trust is decided by the server prepare
@@ -1595,8 +1594,6 @@
         approving: signing,
         approveVisibility: coverOffered ? approveVisibility : undefined,
         passkeyPending: exactByteGate.action === 'wait',
-        passkeyRequired: currentPreview()?.passkey?.required === true
-          || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
         host: messageHost,
         error: error || offerFailure,
         approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
@@ -1628,16 +1625,6 @@
           ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
           : undefined,
         renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
-        // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
-        // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
-        // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.
-        elevated: {
-          splittable: canUseAuthorizeSignFn(),
-          onDecide: (allowed) => {
-            elevatedAllowed = allowed.map(serverActionId).sort();
-            invalidatePreviewForSelectionEdit();
-          },
-        },
         invalidatePreview: invalidatePreviewForSelectionEdit,
         claimedPresentation: claimedView,
       }}

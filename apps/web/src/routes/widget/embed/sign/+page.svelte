@@ -26,8 +26,7 @@
   import IframeSigningAdapter from '$lib/components/signing/iframe-signing-adapter.svelte';
   import { claimedPresentation, claimedPresentationView } from '$lib/claimed-presentation';
   import { originAuthority, requesterDisplayName } from '$lib/requester-display';
-  import { requestedActionIds, selectionFromPreview } from '$lib/widget-selection';
-  import { serverActionId } from '$lib/delegate-review-selection';
+  import { elevatedAllowedIds, requestedActionIds, selectionFromPreview } from '$lib/widget-selection';
   import { expiryAt, renewalWindowExpiryAt } from '$lib/approval-expiry';
   import { MAX_LEASE_MS, defaultLeaseMs } from '$lib/approval-expiry';
   import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
@@ -204,9 +203,9 @@
     invalidatePreviewForSelectionEdit();
   }
   // TC-2927: the extra permissions (decrypt, key creation, or blocking and unblocking keys on the encryption network
-  // or on keys outside the app's own area) the owner allowed on the warning screen. The preview records them and
-  // signing refuses an undecided one.
-  let elevatedAllowed = $state<string[]>([]);
+  // or on keys outside the app's own area) the request carries. Approve on the review screen allows them, so every
+  // preview records them from the start and signing refuses an undecided one.
+  const elevatedAllowed = $derived(elevatedAllowedIds(reviewModel, reviewSelection));
   // Sol MAJOR-3 (continuation): external-key review mode. See widget/sign.
   let externalSignMode = $state(false);
   let expiryChangeable = $state(false);
@@ -1728,8 +1727,6 @@
           approving: signing,
           approveVisibility: coverOffered ? approveVisibility : undefined,
           passkeyPending: exactByteGate.action === 'wait',
-          passkeyRequired: currentPreview()?.passkey?.required === true
-            || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
           host: messageHost,
           error: error || offerFailure,
           approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
@@ -1759,16 +1756,6 @@
             ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
             : undefined,
           renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
-          // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
-          // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
-          // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.
-          elevated: {
-            splittable: canUseAuthorizeSignFn(),
-            onDecide: (allowed) => {
-              elevatedAllowed = allowed.map(serverActionId).sort();
-              invalidatePreviewForSelectionEdit();
-            },
-          },
           invalidatePreview: invalidatePreviewForSelectionEdit,
           claimedPresentation: claimedView,
         }}
