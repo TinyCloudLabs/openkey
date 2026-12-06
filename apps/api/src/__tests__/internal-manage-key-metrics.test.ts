@@ -27,6 +27,8 @@ test('internal metrics expose aggregate manage-key health without identity mater
     tinyCloudManageKeyAppPreference: { count: async () => preferenceCounts.shift() },
   };
   const { collectInternalMetrics } = await import('../routes/internal-metrics?tc492-metrics' as string);
+  // This stub has no account rows, so the users block (and, with it, accounts.real/excluded,
+  // TC-4561) fails closed to null; the manage-key figures are unaffected.
   const result = await collectInternalMetrics(
     database as unknown as Parameters<typeof collectInternalMetrics>[0],
     new Date('2026-08-05T21:00:00.000Z'),
@@ -34,7 +36,8 @@ test('internal metrics expose aggregate manage-key health without identity mater
   expect(result).toEqual({
     generatedAt: '2026-08-05T21:00:00.000Z',
     originRefusals: { since: expect.any(String), counts: expect.any(Array) },
-    accounts: { total: 10, new24h: 2, real: 10, excluded: 0, excludedDomainOnly: 0, exclusionCriteria: expect.any(String) },
+    users: null,
+    accounts: { total: 10, new24h: 2, real: null, excluded: null, excludedDomainOnly: 0, exclusionCriteria: expect.any(String) },
     keys: { total: 12, active: 10, new24h: 3 },
     tinyCloudManageKey: {
       canonicalResolution: { eligibleUsers: 8, canonicalKeys: 8, missingCanonicalUsers: 1 },

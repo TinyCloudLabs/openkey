@@ -12,21 +12,23 @@ const { countAppUsers, countProtocolUsers, fetchNodeOwners, resetScoreboardRateL
   '../routes/scoreboard-metrics?tc1483' as string
 );
 
-type Row = { userId: string; createdAt?: Date; day?: Date; clientId?: string };
+type Row = { userId: string; at: Date; clientId?: string; origin?: string };
+type Source = 'access' | 'refresh' | 'consent' | 'signIn' | 'grant' | 'decision' | 'device' | 'session';
+type Person = { id: string; email: string; reviewerHoldAt?: Date | null };
 
-// Evaluates the subset of the Prisma where-clauses the metrics code issues.
-function table(rows: Row[]) {
+// groupBy over activity rows: one row per distinct `by` tuple, with the latest `at` under `field`.
+function grouped(rows: Row[], field: string, userKey = 'userId') {
   return {
-    async findMany({ where }: { where: any }) {
-      const seen = new Set<string>();
+    async groupBy({ by }: { by: string[] }) {
+      const latest = new Map<string, Record<string, unknown> & { _max: Record<string, Date> }>();
       for (const row of rows) {
-        if (where.userId?.notIn?.includes(row.userId)) continue;
-        if (row.clientId !== undefined && where.clientId?.notIn?.includes(row.clientId)) continue;
-        if (where.createdAt && !(row.createdAt! >= where.createdAt.gte)) continue;
-        if (where.day && !(row.day! >= where.day.gte)) continue;
-        seen.add(row.userId);
+        const values: Record<string, unknown> = { [userKey]: row.userId, clientId: row.clientId, origin: row.origin };
+        const key = by.map((column) => String(values[column])).join('|');
+        const seen = latest.get(key);
+        if (seen && seen._max[field]! >= row.at) continue;
+        latest.set(key, { ...Object.fromEntries(by.map((column) => [column, values[column]])), _max: { [field]: row.at } });
       }
-      return [...seen].map((userId) => ({ userId }));
+      return [...latest.values()];
     },
   };
 }
@@ -35,18 +37,34 @@ const now = new Date('2026-10-19T12:00:00Z');
 const daysAgo = (n: number) => new Date(now.getTime() - n * 86_400_000);
 const none = { userIds: new Set<string>(), clientIds: new Set<string>() };
 
-function database(parts: Partial<Record<'access' | 'refresh' | 'consent' | 'signIn', Row[]>>, keyRows: Array<{ userId: string; address: string }> = []) {
+/** Every person has a key, so none is never_completed_signup; activity only from `parts`. */
+function database(
+  parts: Partial<Record<Source, Row[]>>,
+  keyRows: Array<{ userId: string; address: string }> = [],
+  options: { people?: Person[]; clients?: Array<{ clientId: string; name: string }>; reviewers?: Array<{ userId: string | null; email: string }> } = {},
+) {
+  const people = options.people ?? [];
   return {
-    async $queryRaw(_q: TemplateStringsArray, ...values: unknown[]) {
+    async $queryRaw(q: TemplateStringsArray, ...values: unknown[]) {
+      if (!q.join('').includes('ethereum_keys')) return []; // the bot_like query
       const wanted = new Set(values[0] as string[]);
       return keyRows.filter((k) => wanted.has(k.address.toLowerCase())).map((k) => ({ userId: k.userId }));
     },
-    oauthAccessToken: table(parts.access ?? []),
-    oauthRefreshToken: table(parts.refresh ?? []),
-    oauthConsent: table(parts.consent ?? []),
-    appSignInDay: table(parts.signIn ?? []),
+    user: { findMany: async () => people.map((p) => ({ createdAt: daysAgo(100), ethereumKeys: [], ...p })) },
+    ethereumKey: { findMany: async () => people.map((p) => ({ userId: p.id })) },
+    session: { groupBy: async () => (parts.session ?? []).map((r) => ({ userId: r.userId, _max: { updatedAt: r.at } })) },
+    oauthClient: { findMany: async () => options.clients ?? [] },
+    reviewerAccount: { findMany: async () => options.reviewers ?? [] },
+    oauthAccessToken: grouped(parts.access ?? [], 'createdAt'),
+    oauthRefreshToken: grouped(parts.refresh ?? [], 'createdAt'),
+    oauthConsent: grouped(parts.consent ?? [], 'updatedAt'),
+    appSignInDay: grouped(parts.signIn ?? [], 'day'),
+    tinyCloudNativeGrant: grouped(parts.grant ?? [], 'lastRenewedAt'),
+    tinyCloudManageKeySigningDecision: grouped(parts.decision ?? [], 'createdAt'),
+    deviceAuthorization: grouped(parts.device ?? [], 'updatedAt', 'approvedByUserId'),
   };
 }
+const person = (id: string, email = `${id}@acme.io`): Person => ({ id, email });
 
 test('protocol users: distinct accounts across keys and address casing, excluded accounts removed', async () => {
   const keys = [
@@ -69,25 +87,70 @@ test('protocol users: distinct accounts across keys and address casing, excluded
   expect(await countProtocolUsers(db as any, [], none)).toBe(0);
 });
 
-test('app users: union across OAuth tokens, consents and sign-in rows, deduplicated, with 7-day activity', async () => {
+test('app users: real accounts across all 8 activity sources, deduplicated, with 1, 7 and 30-day activity', async () => {
+  const people = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'quiet'].map((id) => person(`user${id}`));
+  const id = (x: string) => `user${x}`;
   const db = database({
-    access: [{ userId: 'a', clientId: 'c1', createdAt: daysAgo(1) }, { userId: 'b', clientId: 'c1', createdAt: daysAgo(30) }],
-    refresh: [{ userId: 'a', clientId: 'c1', createdAt: daysAgo(2) }],
-    consent: [{ userId: 'c', clientId: 'c1', createdAt: daysAgo(40) }],
-    signIn: [{ userId: 'd', day: daysAgo(3) }, { userId: 'a', day: daysAgo(3) }, { userId: 'e', day: daysAgo(20) }],
-  });
-  expect(await countAppUsers(db as any, none, now)).toEqual({ total: 5, active7d: 2 });
+    session: [{ userId: id('a'), at: daysAgo(0.5) }],
+    access: [{ userId: id('a'), clientId: 'c1', at: daysAgo(1.5) }, { userId: id('b'), clientId: 'c1', at: daysAgo(30.5) }],
+    refresh: [{ userId: id('c'), clientId: 'c1', at: daysAgo(2) }],
+    consent: [{ userId: id('d'), clientId: 'c1', at: daysAgo(40) }],
+    signIn: [{ userId: id('e'), origin: 'unknown', at: new Date(Date.UTC(2026, 9, 19)) }],
+    grant: [{ userId: id('f'), clientId: 'c1', at: daysAgo(10) }],
+    decision: [{ userId: id('g'), clientId: 'c1', at: daysAgo(0.2) }],
+    device: [{ userId: id('h'), at: daysAgo(6) }],
+  }, [], { people, clients: [{ clientId: 'c1', name: 'Notes' }] });
+  // a (session 12h), e (sign-in today) and g (decision ~5h) are 1-day; c and h within 7 days; f within 30; b and d older.
+  expect(await countAppUsers(db as any, {}, now)).toEqual({ total: 8, active1d: 3, active7d: 5, active30d: 6 });
 });
 
-test('app users: excluded accounts and excluded OAuth clients are removed', async () => {
+test('app users: the 12-bucket classifier, the shared list and SCOREBOARD_EXCLUDE_CLIENT_IDS all apply', async () => {
+  const people = [
+    person('real'), person('listed'), person('clientonly'),
+    person('bot', 'worker@bot.tinycloud.xyz'), person('sub', 'x@deep.qa-mail.tinycloud.xyz'),
+    person('heldreviewer'), person('boundreviewer'), person('crew', 'drummer@acme.io'),
+  ];
+  people.find((p) => p.id === 'heldreviewer')!.reviewerHoldAt = daysAgo(3);
+  const recent = (userId: string, clientId = 'c1') => ({ userId, clientId, at: daysAgo(1) });
   const db = database({
-    access: [{ userId: 'a', clientId: 'qa-client', createdAt: daysAgo(1) }, { userId: 'b', clientId: 'real', createdAt: daysAgo(1) }],
-    signIn: [{ userId: 'team', day: daysAgo(1) }, { userId: 'f', day: daysAgo(1) }],
-  });
-  const result = await countAppUsers(db as any, { userIds: new Set(['team']), clientIds: new Set(['qa-client']) }, now);
-  expect(result).toEqual({ total: 2, active7d: 2 });
+    access: people.map((p) => recent(p.id, p.id === 'clientonly' ? 'qa-client' : 'c1')),
+  }, [], { people, reviewers: [{ userId: 'boundreviewer', email: 'store@review.example' }] });
+  const env = {
+    SCOREBOARD_EXCLUSIONS: JSON.stringify([{ kind: 'user_id', value: 'listed' }]),
+    SCOREBOARD_EXCLUDE_CLIENT_IDS: 'qa-client',
+  };
+  expect(await countAppUsers(db as any, env, now)).toEqual({ total: 1, active1d: 1, active7d: 1, active30d: 1 });
 });
 
+test('app users: probe and preview OAuth clients and internal or preview origins are not activity; unknown origins are', async () => {
+  const clients = [
+    { clientId: 'p1', name: 'OpenKey Test Probe' }, { clientId: 'p2', name: 'qa-smoke-client' },
+    { clientId: 'p3', name: 'share-probe' }, { clientId: 'p4', name: 'Share-ReAuth check' },
+    { clientId: 'p5', name: 'Deploy Smoke' }, { clientId: 'p6', name: 'Notes (Test)' }, { clientId: 'p7', name: 'Notes (Preview)' },
+    { clientId: 'ok', name: 'Notes' },
+  ];
+  const origins = [
+    'https://abc.notes.pages.dev', 'https://x.y.workers.dev', 'https://sitrep.gbafa.com', 'https://GK.gbafa.com',
+    'https://lightning-node-1.example.net', 'http://localhost:5173', 'http://localhost',
+  ];
+  const probePeople = clients.slice(0, 7).map((c) => person(`probe${c.clientId}`));
+  const originPeople = origins.map((_, i) => person(`origin${i}`));
+  const kept = [person('viaok'), person('viaunknown'), person('vianonurl'), person('viareal')];
+  const people = [...probePeople, ...originPeople, ...kept];
+  const at = daysAgo(1);
+  const db = database({
+    access: probePeople.map((p, i) => ({ userId: p.id, clientId: clients[i]!.clientId, at })),
+    refresh: probePeople.map((p, i) => ({ userId: p.id, clientId: clients[i]!.clientId, at })),
+    consent: [...probePeople.map((p, i) => ({ userId: p.id, clientId: clients[i]!.clientId, at })), { userId: 'viaok', clientId: 'ok', at }],
+    signIn: [
+      ...originPeople.map((p, i) => ({ userId: p.id, origin: origins[i]!, at: new Date(Date.UTC(2026, 9, 18)) })),
+      { userId: 'viaunknown', origin: 'unknown', at: new Date(Date.UTC(2026, 9, 18)) },
+      { userId: 'vianonurl', origin: 'not a url', at: new Date(Date.UTC(2026, 9, 18)) },
+      { userId: 'viareal', origin: 'https://notes.acme.io', at: new Date(Date.UTC(2026, 9, 18)) },
+    ],
+  }, [], { people, clients });
+  expect(await countAppUsers(db as any, {}, now)).toEqual({ total: 4, active1d: 4, active7d: 4, active30d: 4 });
+});
 
 const envKeys = ['SCOREBOARD_EXCLUSIONS', 'SCOREBOARD_EXCLUDE_CLIENT_IDS', 'SCOREBOARD_EXCLUDE_EMAIL_PREFIXES', 'SCOREBOARD_EXCLUDE_USER_IDS', 'OPENKEY_METRICS_READ_TOKEN', 'INTERNAL_METRICS_TOKEN', 'NODE_STATS_URL', 'NODE_STATS_READ_TOKEN'] as const;
 const savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
@@ -237,32 +300,31 @@ test('protocol-users is capped at 30 calls a minute per process (429), and each 
   expect(lines.join('')).not.toContain('read-token');
 });
 
-const accounts = [
-  { id: 'u1', email: 'one@example.com', ethereumKeys: [] },
-  { id: 'u2', email: 'two@example.com', ethereumKeys: [] },
-  { id: 'qa', email: 'qa@example.org', ethereumKeys: [] },
-];
+const accounts = [person('u1', 'one@acme.io'), person('u2', 'two@acme.io'), person('zed', 'zed@acme.io')];
 const useRouteDatabase = (db: ReturnType<typeof database>) =>
-  Object.assign(routeDatabase, db, { user: { findMany: async () => accounts } });
+  Object.assign(routeDatabase, db, { user: { findMany: async () => accounts.map((a) => ({ ...a, createdAt: daysAgo(100), ethereumKeys: [] })) } });
 
-test('app-users route: the configured exclusions drop the excluded account and client from the count', async () => {
-  process.env.SCOREBOARD_EXCLUSIONS = JSON.stringify([{ kind: 'email', value: 'QA@example.org' }]);
+test('app-users route: the configured exclusions drop the excluded account and client, and the shape is backward compatible', async () => {
+  process.env.SCOREBOARD_EXCLUSIONS = JSON.stringify([{ kind: 'email', value: 'ZED@acme.io' }]);
   process.env.SCOREBOARD_EXCLUDE_CLIENT_IDS = 'qa-client';
+  const recent = new Date(Date.now() - 3_600_000);
   useRouteDatabase(database({
-    access: [{ userId: 'u1', clientId: 'real', createdAt: daysAgo(1) }, { userId: 'u2', clientId: 'qa-client', createdAt: daysAgo(1) }],
-    signIn: [{ userId: 'qa', day: daysAgo(1) }, { userId: 'u1', day: daysAgo(1) }],
-  }));
+    access: [{ userId: 'u1', clientId: 'real', at: recent }, { userId: 'u2', clientId: 'qa-client', at: recent }],
+    signIn: [{ userId: 'zed', origin: 'unknown', at: recent }, { userId: 'u1', origin: 'unknown', at: recent }],
+  }, [], { people: accounts }));
   const res = await scoreboardMetricsRouter.request('/app-users', { headers: { Authorization: 'Bearer read-token' } });
   expect(res.status).toBe(200);
-  // u1, u2 and qa touched the app; qa is excluded by email and u2 only used the excluded client.
-  expect(await res.json()).toMatchObject({ total: 1 });
+  // u1, u2 and zed touched an app; zed is excluded by email and u2 only used the excluded client.
+  expect(await res.json()).toEqual({
+    total: 1, active1d: 1, active7d: 1, active30d: 1, exclusionCriteria: expect.any(String),
+  });
 });
 
 test('protocol-users route: the configured exclusions drop the excluded account from the count', async () => {
-  process.env.SCOREBOARD_EXCLUSIONS = JSON.stringify([{ kind: 'email', value: 'qa@example.org' }]);
+  process.env.SCOREBOARD_EXCLUSIONS = JSON.stringify([{ kind: 'email', value: 'zed@acme.io' }]);
   const keys = [
     { userId: 'u1', address: '0x0000000000000000000000000000000000000001' },
-    { userId: 'qa', address: '0x0000000000000000000000000000000000000002' },
+    { userId: 'zed', address: '0x0000000000000000000000000000000000000002' },
   ];
   useRouteDatabase(database({}, keys));
   stubNode(() => Response.json({ owners: keys.map((key) => key.address) }));
@@ -290,31 +352,53 @@ test('the scoreboard routes fail closed, without echoing the list, when the excl
 
 test('scoreboard routes exclude built-in and configured email prefixes alongside shared identities', async () => {
   process.env.SCOREBOARD_EXCLUSIONS = JSON.stringify([{ kind: 'user_id', value: 'shared' }]);
-  process.env.SCOREBOARD_EXCLUDE_EMAIL_PREFIXES = ' QA-Extra- , , unused- ';
+  process.env.SCOREBOARD_EXCLUDE_EMAIL_PREFIXES = ' Xtra- , , unused- ';
   process.env.SCOREBOARD_EXCLUDE_USER_IDS = 'real';
   const users = [
-    { id: 'smoke', email: 'QA-SM-SMOKE-run@example.com', ethereumKeys: [] },
-    { id: 'configured', email: 'qa-extra-run@example.com', ethereumKeys: [] },
-    { id: 'shared', email: 'shared@example.com', ethereumKeys: [] },
-    { id: 'real', email: 'real-qa-sm-smoke-run@example.com', ethereumKeys: [] },
+    { id: 'smoke', email: 'QA-SM-SMOKE-run@acme.io', ethereumKeys: [] },
+    { id: 'configured', email: 'xtra-run@acme.io', ethereumKeys: [] },
+    { id: 'shared', email: 'shared@acme.io', ethereumKeys: [] },
+    { id: 'real', email: 'realperson@acme.io', ethereumKeys: [] },
   ];
   const keys = users.map(({ id: userId }, index) => ({
     userId, address: '0x' + String(index + 1).padStart(40, '0'),
   }));
   const recent = new Date();
   useRouteDatabase(database({
-    access: [{ userId: 'smoke', createdAt: recent }, { userId: 'real', createdAt: recent }],
-    refresh: [{ userId: 'configured', createdAt: recent }],
-    consent: [{ userId: 'shared', createdAt: recent }],
-    signIn: [{ userId: 'smoke', day: recent }],
-  }, keys));
-  routeDatabase.user = { findMany: async () => users };
+    access: [{ userId: 'smoke', at: recent }, { userId: 'real', at: recent }],
+    refresh: [{ userId: 'configured', at: recent }],
+    consent: [{ userId: 'shared', at: recent }],
+    signIn: [{ userId: 'smoke', origin: 'unknown', at: recent }],
+  }, keys, { people: users }));
+  routeDatabase.user = { findMany: async () => users.map((u) => ({ ...u, createdAt: daysAgo(100) })) };
   stubNode(() => Response.json({ owners: keys.map((key) => key.address) }));
 
   const app = await scoreboardMetricsRouter.request('/app-users', { headers: { Authorization: 'Bearer read-token' } });
   expect(app.status).toBe(200);
-  expect(await app.json()).toMatchObject({ total: 1, active7d: 1 });
+  // The legacy SCOREBOARD_EXCLUDE_USER_IDS is an explicit exclusion in the shared classifier, so
+  // `real` is out too; the scoreboard prefixes and the shared list drop the rest.
+  expect(await app.json()).toMatchObject({ total: 0, active7d: 0 });
+  delete process.env.SCOREBOARD_EXCLUDE_USER_IDS;
+  expect(await (await scoreboardMetricsRouter.request('/app-users', { headers: { Authorization: 'Bearer read-token' } })).json())
+    .toMatchObject({ total: 1, active1d: 1, active7d: 1, active30d: 1 });
   const protocol = await getProtocolUsers();
   expect(protocol.status).toBe(200);
   expect(await protocol.json()).toEqual({ count: 1 });
+});
+
+test('protocol-users also drops *.tinycloud.xyz mail and reviewer accounts (bound or held)', async () => {
+  const people = [
+    { id: 'u1', email: 'one@acme.io', ethereumKeys: [] },
+    { id: 'bot', email: 'worker@bot.tinycloud.xyz', ethereumKeys: [] },
+    { id: 'held', email: 'held@acme.io', ethereumKeys: [], reviewerHoldAt: daysAgo(1) },
+    { id: 'bound', email: 'bound@acme.io', ethereumKeys: [] },
+    { id: 'byemail', email: 'Review@Acme.io', ethereumKeys: [] },
+  ];
+  const keys = people.map(({ id: userId }, index) => ({ userId, address: '0x' + String(index + 1).padStart(40, '0') }));
+  useRouteDatabase(database({}, keys, { reviewers: [{ userId: 'bound', email: 'store-a@acme.io' }, { userId: null, email: 'review@acme.io' }] }));
+  routeDatabase.user = { findMany: async () => people };
+  stubNode(() => Response.json({ owners: keys.map((key) => key.address) }));
+  const res = await getProtocolUsers();
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ count: 1 });
 });
