@@ -25,6 +25,9 @@
     deviceRelayFailureText,
     DeviceRelayDeliveryError,
     OwnerMessageError,
+    biometricRefusalText,
+    biometricReleaseHref,
+    isBiometricRefusalCode,
   } from '$lib/delegate-failure-text';
   import { apiBusyOrEndedMessage } from '$lib/api-busy-or-ended';
   import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
@@ -32,6 +35,8 @@
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import SiweMessage from '$lib/components/ui/siwe-message.svelte';
   import CliSigningAdapter from '$lib/components/signing/cli-signing-adapter.svelte';
+  import BiometricPermissionView from '$lib/components/biometrics/BiometricPermissionView.svelte';
+  import { biometricDelegateDurations, biometricExpiryNeedsPrepare } from '$lib/biometrics-consent';
   import PreparedHandoff from './PreparedHandoff.svelte';
   import OwnerRevocationHandoff from './OwnerRevocationHandoff.svelte';
   import DeviceRequestNotice from '$lib/components/device/device-request-notice.svelte';
@@ -51,6 +56,7 @@
   } from '$lib/device-authorization';
   import DelegateLinkNotice from '$lib/components/delegate/delegate-link-notice.svelte';
   import {
+    CLI_REQUESTER,
     KNOWN_NODE_ORIGINS,
     REGISTERED_CALLBACK_ENDPOINTS,
     checkDelegateCallback,
@@ -83,6 +89,8 @@
   import { ownFolderOnlyLine } from '$lib/delegate-own-folder';
   import {
     approvalLifetimeCapSeconds,
+    biometricEntryOfGrant,
+    classifyBiometricCapabilities,
     parseCapabilityReview,
     defaultSelection,
     siweExpirationTime,
@@ -180,6 +188,13 @@
     // TC-3442: a dismissed passkey prompt and the API's passkey refusals each carry the words to show.
     if (cause instanceof PasskeyPromptError) return cause.message;
     if (cause instanceof DelegateResponseError && isPasskeyApprovalRefusal(cause)) return cause.message;
+    // TC-4607: a biometric guard refusal (403 `biometric_*`) is the request's answer, not a crash: it is shown
+    // inline (on the biometric screen when there is one), and a missing release links to the release page.
+    if (cause instanceof DelegateResponseError && isBiometricRefusalCode(cause.code)) {
+      const message = biometricRefusalText(cause.code, cause.serverMessage);
+      biometricRefusal = { code: cause.code, message };
+      return message;
+    }
     if (cause instanceof DelegateResponseError) {
       if (isDeviceRenewalSetupFailure(cause.code) && cause.serverMessage) return cause.serverMessage;
       const refusedOwner = cause.requestedSpaceOwner ? shortWallet(cause.requestedSpaceOwner) : '';
@@ -224,6 +239,8 @@
   let selectedKey = $state<EthereumKey | null>(null);
   let error = $state('');
   let failure = $state<{ view: StopView; retry?: () => void | Promise<void>; wantedWallet?: string } | null>(null);
+  // TC-4607: the last biometric guard refusal; its notice shows while its words are the error on screen.
+  let biometricRefusal = $state<{ code: string; message: string } | null>(null);
   let requestExpired = $state(false);
   let approveBlockedByFailure = $state(false);
   let keysLoaded = $state(false);
@@ -297,6 +314,8 @@
   // disappear from the review UI. `reviewSelection` is the effective
   // subset the user picked; only that changes when the user narrows.
   let reviewModel = $state<CapabilityReviewModel | null>(null);
+  // TC-4607: a request that touches biometric data is reviewed on its own biometric screen, never the shared card.
+  const biometricClassification = $derived(reviewModel ? classifyBiometricCapabilities(reviewModel.permissions.map(biometricEntryOfGrant)) : null);
   let baselineSiweForReview = $state<string | null>(null);
   let reviewSelection = $state(new Set<string>());
   let reviewEditing = $state(false);
@@ -305,10 +324,19 @@
     requestedExpiryMs(reviewModel.immutable?.issuedAt, reviewModel.immutable?.expirationTime) !== null,
   );
   const approvalRequestMode = $page.route.id === '/a/[id]';
+  // TC-4607: the length the signed message carries as prepared (what SigningApproval shows as requested).
+  const immutableRequestedMs = $derived(
+    reviewModel?.immutable ? requestedExpiryMs(reviewModel.immutable.issuedAt, reviewModel.immutable.expirationTime) : null,
+  );
   const approvalRequestId = approvalRequestMode ? $page.params.id || '' : '';
   const delegateReturnTo = $derived(approvalRequestMode ? $page.url.pathname : $page.url.pathname + $page.url.search + $page.url.hash);
   const registerHref = $derived(`/auth/register?returnTo=${encodeURIComponent(delegateReturnTo)}`);
   const emailSignInHref = $derived(`/auth/login?redirect=${encodeURIComponent(delegateReturnTo)}`);
+  const biometricReleaseLink = $derived(
+    biometricRefusal?.code === 'biometric_release_required' && error === biometricRefusal.message
+      ? biometricReleaseHref(delegateReturnTo)
+      : null,
+  );
   let actionRow: HTMLDivElement | null = $state(null);
   let showScrollToApprove = $state(false);
 
@@ -463,7 +491,8 @@
   $effect(() => {
     if (renewalDefaulted || renewalMaxLeaseMs === null || !reviewModel) return;
     renewalDefaulted = true;
-    const shouldTick = renewalStartsTicked(renewalPurpose, reviewModel.permissions);
+    // Biometric access never renews on its own (TC-4607).
+    const shouldTick = renewalStartsTicked(renewalPurpose, reviewModel.permissions) && !biometricClassification?.hasBiometric;
     if (shouldTick && renewalLeaseMs === null) {
       void changeRenewal(defaultLeaseMs(renewalMaxLeaseMs));
     } else if (!shouldTick && renewalLeaseMs !== null) {
@@ -540,6 +569,18 @@
   const deviceUserCode = deviceRecord ? formatDeviceUserCode(deviceRecord.userCode) : ($page.url.searchParams.get('deviceUserCode') || '');
   const deviceCodeFormatted = $derived(deviceUserCode ? formatDeviceUserCode(deviceUserCode) : '');
   const deviceMerged = $derived(Boolean(deviceTransactionId && deviceCodeFormatted));
+  // TC-4607: the biometric screen's starting length and its cap. A signed approval request starts on its
+  // (possibly cut) start length; any other request on the owner's pick, the signed cap, or the length the
+  // prepared message carries. A plain link whose CLI accepts a longer delegation has no cap here (the screen
+  // still caps at 12 months); every other request is bounded by what was signed or prepared.
+  const biometricDurations = $derived(biometricDelegateDurations({
+    approvalRequestStartMs,
+    approvalRequestAskedMs,
+    expiryChoiceMs,
+    expiryMaxMs,
+    immutableRequestedMs,
+    bounded: approvalRequestMode || Boolean(deviceTransactionId) || !linkExpiryChangeable,
+  }));
   const relayJwkB64 = $page.url.searchParams.get('relayJwk') || '';
 
   // Decode JWK from base64url (or use the verified device record directly).
@@ -1380,6 +1421,23 @@
   function getSigningProvider(): any {
     if (signingWallet) return signingWallet.provider;
     return (window as any).ethereum;
+  }
+
+  // TC-4607: Allow on the biometric screen. Renewal is turned off and the chosen length is prepared into the
+  // message before it is signed, so what is signed is exactly what was shown.
+  async function allowBiometricAccess(durationMs: number) {
+    if (renewalLeaseMs !== null) {
+      await changeRenewal(null);
+      if (error || renewalLeaseMs !== null) return;
+    }
+    // A fixed plain link already carries the requested length: picking that same length is not a change, and
+    // must not re-prepare it as an owner's pick (`expiryChosen`).
+    const fixedPlainLink = !linkExpiryChangeable && !approvalRequestMode && !deviceTransactionId;
+    if (biometricExpiryNeedsPrepare({ durationMs, expiryChoiceMs, immutableRequestedMs, fixedPlainLink })) {
+      await changeApprovalExpiry(durationMs);
+      if (error || expiryChoiceMs !== durationMs) return;
+    }
+    approveDelegate();
   }
 
   function approveDelegate() {
@@ -2229,6 +2287,9 @@
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
+            {#if biometricReleaseLink}
+              <a class="ml-1 font-medium underline" href={biometricReleaseLink} data-testid="biometric-release-link">Sign the voiceprint release</a>
+            {/if}
           </div>
         {/if}
 
@@ -2278,6 +2339,9 @@
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
+            {#if biometricReleaseLink}
+              <a class="ml-1 font-medium underline" href={biometricReleaseLink} data-testid="biometric-release-link">Sign the voiceprint release</a>
+            {/if}
           </div>
         {/if}
 
@@ -2390,7 +2454,29 @@
         {/if}
         {/snippet}
 
-        {#if reviewModel}
+        {#if reviewModel && biometricClassification?.hasBiometric}
+          <!-- TC-4607: biometric access has its own screen: match-only, unbundled, at most 12 months, no renewal. -->
+          <!-- The same link, node and wallet facts as the shared card, including the node acknowledgment. -->
+          {#if deviceMerged}
+            <div class="mb-4">{@render deviceCodeBanner()}</div>
+          {/if}
+          <div class="mb-4 flex flex-col gap-3">{@render cliContext()}</div>
+          <div bind:this={actionRow}>
+            <BiometricPermissionView
+              reviewModel={reviewModelShown ?? reviewModel}
+              requester={requester ? { displayName: requester.displayName } : null}
+              verifiedRequester={Boolean(requester) && requester?.displayName !== CLI_REQUESTER.displayName}
+              requestedDurationMs={biometricDurations.requestedMs}
+              maxDurationMs={biometricDurations.maxMs}
+              approving={delegating || updatingPermissions}
+              {declining}
+              error={error || null}
+              releaseHref={biometricReleaseLink}
+              onallow={(choice) => void allowBiometricAccess(choice.durationMs)}
+              ondeny={() => (approvalRequestMode ? void declineRequest() : deviceMerged ? handleDeviceCodeMismatch() : goBack())}
+            />
+          </div>
+        {:else if reviewModel}
           <!--
             Shared authorization view: the same SigningApproval content as the
             widget popup and iframe. CliSigningAdapter owns the review
@@ -2483,6 +2569,9 @@
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
+            {#if biometricReleaseLink}
+              <a class="ml-1 font-medium underline" href={biometricReleaseLink} data-testid="biometric-release-link">Sign the voiceprint release</a>
+            {/if}
           </div>
         {/if}
 
@@ -2566,6 +2655,9 @@
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
+            {#if biometricReleaseLink}
+              <a class="ml-1 font-medium underline" href={biometricReleaseLink} data-testid="biometric-release-link">Sign the voiceprint release</a>
+            {/if}
           </div>
         {/if}
 
