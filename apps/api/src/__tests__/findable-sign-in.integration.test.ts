@@ -662,7 +662,47 @@ if (process.env.OPENKEY_FINDABLE_CHILD !== '1') {
       expect(puts()).toHaveLength(1);
     });
 
-    test('prepared path: another session or another account cannot use a sealed preview', async () => {
+    /** A second, real session of the same account. */
+    async function secondSession(userId: string) {
+      const token = randomBytes(32).toString('base64url');
+      await prisma.session.create({ data: { id: randomUUID(), userId, token, expiresAt: new Date(Date.now() + 86_400_000) } });
+      return { cookie: (await serializeSignedCookie(cookieName, token, secret)).split(';')[0]! };
+    }
+
+    for (const mode of ['NEVER', 'ALWAYS'] as const) {
+      test(`prepared path, ${mode}: a ticked preview is redeemed only by the session that minted it, and the refusal spends nothing`, async () => {
+        resetEdge();
+        const { who, passkey, auth } = await owner({}, mode);
+        const ticked = await previewOf(auth, await prepareContext(who, auth), true);
+        const assertion = ticked.passkey.required ? { passkeyAssertion: assertionOf(passkey, ticked.passkey) } : {};
+        const elsewhere = await secondSession(who.userId);
+        edge.log.length = 0;
+        await expectRefusal(
+          await post('/api/delegate/authorize-sign', elsewhere, { ...ticked.approval, publishFindable: true, ...assertion }),
+          'findable_choice_invalid',
+        );
+        await settle();
+        expect(puts()).toHaveLength(0);
+        // Nothing was spent: the minting session still redeems the same preview, with one tap and one publish.
+        const signed = await post('/api/delegate/authorize-sign', auth, { ...ticked.approval, publishFindable: true, ...assertion });
+        expect(signed.status, await signed.clone().text()).toBe(200);
+        await settle();
+        expect(puts()).toHaveLength(1);
+      }, 30_000);
+    }
+
+    test('prepared path: an unticked preview behaves as before in another session of the same account', async () => {
+      resetEdge();
+      const { who, auth } = await owner({}, 'NEVER');
+      const unticked = await previewOf(auth, await prepareContext(who, auth), false);
+      const elsewhere = await secondSession(who.userId);
+      const signed = await post('/api/delegate/authorize-sign', elsewhere, unticked.approval);
+      expect(signed.status, await signed.clone().text()).toBe(200);
+      await settle();
+      expect(puts()).toHaveLength(0);
+    });
+
+    test('prepared path: another account cannot use a sealed preview', async () => {
       resetEdge();
       const { who, auth } = await owner({}, 'NEVER');
       const ticked = await previewOf(auth, await prepareContext(who, auth), true);

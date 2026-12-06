@@ -1001,6 +1001,8 @@ interface StoredPreviewApproval {
   renewal?: BoundRenewalChoice;
   /** The owner ticked "Make your TinyCloud findable" at this preview and the key was eligible; sealed with the bytes. */
   findable?: true;
+  /** The authenticated session that minted a ticked findable preview; only it may redeem the tick. */
+  findableSessionId?: string;
 }
 
 const previewApprovals = new Map<string, StoredPreviewApproval>();
@@ -1025,6 +1027,8 @@ export interface PreviewApprovalIssueInput {
   renewal?: BoundRenewalChoice;
   /** The findable choice at this preview (true only when ticked and eligible); sealed with the bytes. */
   findable?: boolean;
+  /** The session the ticked choice is keyed to. Required for a ticked choice. */
+  findableSessionId?: string;
 }
 
 export interface PreviewApprovalToken {
@@ -1053,7 +1057,7 @@ export function issuePreviewApproval(
     broadOnceExpiryPick: input.broadOnceExpiryPick,
     elevatedAllowed: [...new Set(input.elevatedAllowed ?? [])].sort(),
     renewal: input.renewal,
-    ...(input.findable === true ? { findable: true as const } : {}),
+    ...(input.findable === true && input.findableSessionId ? { findable: true as const, findableSessionId: input.findableSessionId } : {}),
   };
   previewApprovals.set(token, stored);
   return {
@@ -1114,6 +1118,8 @@ export interface PreviewApprovalCheckSuccess {
   renewal?: BoundRenewalChoice;
   /** The findable choice sealed with the preview: present only when the owner ticked it and the key was eligible. */
   findable?: true;
+  /** The session that minted the ticked choice. */
+  findableSessionId?: string;
   claim: PreviewApprovalClaim;
 }
 
@@ -1211,7 +1217,7 @@ export function checkPreviewApproval(
     keyAddress: stored.keyAddress,
     elevatedAllowed: new Set(stored.elevatedAllowed),
     renewal: stored.renewal,
-    ...(stored.findable ? { findable: true as const } : {}),
+    ...(stored.findable ? { findable: true as const, findableSessionId: stored.findableSessionId } : {}),
     ...(stored.broadOnceExpiryPick ? { broadOnceExpiryPick: true } : {}),
     claim: { token: input.token, record: stored },
   };

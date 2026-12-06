@@ -9,7 +9,7 @@
 <script lang="ts">
   /**
    * The optional "findable" row on the sign approval: one native checkbox, ticked by default, shown only when the API
-   * offered it for this request. The tick travels with Approve and is confirmed by the same passkey tap.
+   * offered it for this request. The tick travels with Approve and is confirmed by that same Approve tap (its passkey, where the account asks for one).
    */
   interface Props {
     checked: boolean;

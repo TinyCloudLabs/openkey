@@ -1058,6 +1058,7 @@
             ...(renewalMaxLeaseMs === null ? {} : { renewal: renewalChoiceBody() }),
             // The tick on the findable row, sealed with the preview where the key is eligible.
             publishFindable: findableChecked,
+            publishFindable: findableChecked && !externalSignMode,
           }),
         },
       );

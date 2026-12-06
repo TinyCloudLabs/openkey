@@ -3995,6 +3995,11 @@ delegateRouter.post('/authorize-sign', async (c) => {
   if (body.publishFindable !== undefined && body.publishFindable !== sealedFindable) {
     return c.json(FINDABLE_CHOICE_REFUSED, 403);
   }
+  // A ticked choice is keyed to the session that minted the preview: another session of the same account is refused
+  // here, before the gate, the unseal or any spend. Unticked previews are unchanged.
+  if (sealedFindable && previewCheck.findableSessionId !== c.get('session')?.id) {
+    return c.json(FINDABLE_CHOICE_REFUSED, 403);
+  }
 
   // External signatures must recover to the bound signer over these exact
   // bytes before either single-use token is consumed.
@@ -4552,7 +4557,8 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
   // sealed with this preview, like renewal, so signing can only use what the owner saw here.
   const findableOffered = !ticket && boundKey?.keyType === 'MANAGED'
     && await findableEligible({ db: prisma, key: { id: bound.keyId, address: ensureEip55(bound.keyAddress), keyType: boundKey.keyType } });
-  const findableSealed = findableOffered && body.publishFindable === true;
+  const previewSessionId = c.get('session')?.id ?? null;
+  const findableSealed = findableOffered && body.publishFindable === true && previewSessionId !== null;
   const previewApproval = issuePreviewApproval({
     authorizationContextToken: body.authorizationContextToken!,
     userId: user.id,
@@ -4563,6 +4569,7 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
     elevatedAllowed,
     renewal: renewalChoice,
     findable: findableSealed,
+    findableSessionId: previewSessionId ?? undefined,
   });
   const previewSubject = { userId: user.id, sessionId: c.get('session')?.id ?? null };
   const previewBinding = authorizeSignPasskeyBinding(

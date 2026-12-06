@@ -51,12 +51,13 @@ async function mockApi(page: Page, withChoice: boolean, never = false) {
   await page.context().addInitScript(() => {
     const credentials = navigator.credentials;
     if (!credentials) return;
+    const patched = credentials as unknown as Record<'get' | 'create', (options?: unknown) => Promise<unknown>>;
     for (const method of ['get', 'create'] as const) {
-      const original = credentials[method].bind(credentials);
-      credentials[method] = ((...args: Parameters<typeof original>) => {
+      const original = patched[method].bind(credentials);
+      patched[method] = (options?: unknown) => {
         void (window as unknown as { __countWebauthn: () => void }).__countWebauthn();
-        return original(...args);
-      }) as typeof original;
+        return original(options);
+      };
     }
   });
   await page.context().route('**/api/**', async (route) => {
