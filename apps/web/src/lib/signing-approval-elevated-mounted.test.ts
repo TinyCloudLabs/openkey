@@ -238,6 +238,28 @@ describe('Approve with an extra permission in the request', () => {
   });
 });
 
+describe('every extra permission is marked Sensitive on the review screen', () => {
+  const EXTRA: Array<[string, Array<Record<string, Record<string, unknown[]>>>]> = [
+    ['decrypt on a folder prefix', [sharePrefix]],
+    ['key creation on the whole network', [{ [urn('')]: { [`${E}key.create`]: [{}] } }]],
+    ['block keys on the whole network', [{ [urn('')]: { [`${E}key.block`]: [{}] } }]],
+    ['unblock keys on the whole network', [{ [urn('')]: { [`${E}key.unblock`]: [{}] } }]],
+    ['block keys on a folder outside the app\'s own keys', [{ [urn('/Shared/')]: { [`${E}key.block`]: [{}] } }]],
+    ['unblock keys on a folder outside the app\'s own keys', [{ [urn('/Shared/')]: { [`${E}key.unblock`]: [{}] } }]],
+  ];
+  test.each(EXTRA)('%s', async (_name: string, resources: Array<Record<string, Record<string, unknown[]>>>) => {
+    const m = modelOf(resources);
+    const { target, events, cleanup } = mounted(m);
+    const rows = [...target.querySelectorAll('.summary-statement')].map((row) => text(row) ?? '');
+    expect(rows.some((row) => row.includes('Sensitive'))).toBe(true);
+    expect(elevatedAllowedIds(m, allIds(m)).length).toBeGreaterThan(0);
+    await click(approve(target));
+    expect(target.querySelector('.elevated')).toBeNull();
+    expect(events.approved).toBe(1);
+    cleanup();
+  });
+});
+
 describe('no extra permission', () => {
   const NO_EXTRA: Array<[string, Array<Record<string, Record<string, unknown[]>>>]> = [
     ['ordinary data', [kvGet]],
