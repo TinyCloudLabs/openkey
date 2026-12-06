@@ -6,7 +6,7 @@ import { TERMS_ACCEPTED } from './terms-fixtures';
 
 // The account setup window prepares the TinyCloud hosting request by itself once it knows the key. A set-up account
 // answers `present` and the window closes with no screen. Any other account gets one screen with one button, whose
-// tap is the passkey approval (or the email code). The public-record sentence ships empty, so no screen shows it. The
+// tap is the passkey approval (or the email code). The public-record line shows above the button. The
 // own-node path under "Advanced options" keeps its own confirm screen and its Back.
 // An obviously made-up account: these screenshots go into briefs and the PR.
 const address = '0x1234567890123456789012345678901234567890';
