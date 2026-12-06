@@ -76,6 +76,13 @@ import {
   evaluateBootstrapSigningScope,
 } from './delegate-autosign';
 import {
+  BIOMETRIC_GUARD_MESSAGES,
+  BIOMETRIC_REFUSAL_STATUS,
+  biometricRefusalBody,
+  enforceBiometricGuards,
+  requestTouchesBiometrics,
+} from '../services/biometric-guards';
+import {
   checkAuthorizationContext,
   consumeCheckedAuthorizationContext,
   checkPreviewApproval,
@@ -93,7 +100,7 @@ import {
   type AuthorizationContextClaim,
   type BoundRenewalChoice,
 } from '../services/authorization-signing';
-import { MIN_DELEGATION_EXPIRY_MS, MIN_EXPIRATION_LEAD_MS, siweBroadOnceTier, validateExpirationOverride, withExpirationTime } from '../services/approval-expiry';
+import { MIN_DELEGATION_EXPIRY_MS, MIN_EXPIRATION_LEAD_MS, exceedsBiometricExpiryCap, siweBroadOnceTier, validateExpirationOverride, withExpirationTime } from '../services/approval-expiry';
 import { narrowSiwePreservingImmutable } from '../services/siwe-narrow';
 import { checkSignedSubset, parseStrictSiwe, SIGNED_SUBSET_REFUSAL_CODE } from '../services/signed-subset';
 import { checkSiweOrigin } from '../services/siwe-origin';
@@ -1313,6 +1320,10 @@ delegateRouter.post('/sign', async (c) => {
         if (appKeyRefusal) throw new Error(`message_rejected:${appKeyRefusalMessage(appKeyRefusal, 'non_browser')}`);
         const lifetimeReach = exceedsSecretLifetime(candidate.message as string, Date.now());
         if (lifetimeReach) throw new Error(`message_rejected:${secretLifetimeMessage(lifetimeReach)}`);
+        // Signed by policy, with no approval screen: biometric access is never signed this way (TC-4606).
+        if (requestTouchesBiometrics({ siwe: candidate.message as string })) {
+          throw new Error(`message_rejected:${BIOMETRIC_GUARD_MESSAGES.biometric_explicit_consent_required}`);
+        }
         // The policy above lets an `applications` host message through. Hosting a space for a client that is not
         // TinyCloud's own is signed only once the owner's primary space is hosted (a complete stored bootstrap row).
         if (await refusesThirdPartySpaceHost({
@@ -1416,7 +1427,8 @@ delegateRouter.post('/sign', async (c) => {
     // A message that names an app key or key.delete, or asks for more than 7 days on secret keys, is outside
     // the approved storage records: it is denied and recorded like every other denial.
     if (typeof candidate.message === 'string' &&
-      (appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now()))) {
+      (appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now()) ||
+        requestTouchesBiometrics({ siwe: candidate.message }))) {
       return auditDenial('wrong_capability', policy.evidence);
     }
     if (!key || !key.sealedBlob || !policy.evidence.nonceDigest) {
@@ -1542,6 +1554,13 @@ delegateRouter.post('/sign', async (c) => {
   const signLifetimeReach = exceedsSecretLifetime(body.message, Date.now());
   if (signLifetimeReach) {
     return c.json({ approved: false, code: SECRET_LIFETIME_CODE, reason: secretLifetimeMessage(signLifetimeReach) }, 400);
+  }
+  // Auto-Sign never signs biometric access, whatever the account's setting: it goes to the approval screen (TC-4606).
+  if (requestTouchesBiometrics({ siwe: body.message })) {
+    return c.json(openKeyApprovalRequired(
+      BIOMETRIC_GUARD_MESSAGES.biometric_explicit_consent_required,
+      'biometric_explicit_consent_required',
+    ));
   }
 
   let address: string;
@@ -2060,6 +2079,10 @@ delegateRouter.post('/', async (c) => {
     if (tokenAppKeyRefusal) return c.json(appKeyRefusalBody(tokenAppKeyRefusal, 'non_browser'), appKeyRefusalStatus(tokenAppKeyRefusal));
     const tokenLifetimeReach = exceedsSecretLifetime(bound.originalSiwe, Date.now());
     if (tokenLifetimeReach) return c.json(secretLifetimeBody(tokenLifetimeReach), 400);
+    const tokenBiometric = await enforceBiometricGuards({
+      siwe: bound.originalSiwe, entries: preparedEntries, userId: user.id, silentRenewal: bound.renewal?.choice === 'leased',
+    });
+    if (tokenBiometric) return c.json(biometricRefusalBody(tokenBiometric), BIOMETRIC_REFUSAL_STATUS);
     // The stored SIWE was built from the permissions and may host a space: the rule of POST /api/keys/:id/sign applies,
     // from the authority the context was bound with (a checked origin, a still-valid approval or device request, or a
     // loopback or paste link), before the context is spent. Any other link is another site.
@@ -2264,6 +2287,8 @@ delegateRouter.post('/', async (c) => {
 
   const legacyAppKeyRefusal = appKeyRefusalForSiwe(preparedResult.prepared.siwe);
   if (legacyAppKeyRefusal) return c.json(appKeyRefusalBody(legacyAppKeyRefusal, 'non_browser'), appKeyRefusalStatus(legacyAppKeyRefusal));
+  const legacyBiometric = await enforceBiometricGuards({ siwe: preparedResult.prepared.siwe, userId: user.id });
+  if (legacyBiometric) return c.json(biometricRefusalBody(legacyBiometric), BIOMETRIC_REFUSAL_STATUS);
   // The SIWE was built from the permissions and may host a space. No origin is bound to this token-less request, so it
   // is another site: the rule of POST /api/keys/:id/sign signs only the owner's non-default spaces, once the owner's
   // primary space is hosted. A `default` target is refused: this request binds no context to check a row against.
@@ -3101,6 +3126,10 @@ delegateRouter.post('/complete', async (c) => {
     return c.json({ error: 'Approval requests require the consent preview context' }, 400);
   }
   await checkApprovalDelegation(body, { signedSiwe: body.prepared.siwe });
+  const completeBiometric = await enforceBiometricGuards({
+    siwe: body.prepared.siwe, userId: user.id, silentRenewal: boundRenewal?.choice === 'leased',
+  });
+  if (completeBiometric) return c.json(biometricRefusalBody(completeBiometric), BIOMETRIC_REFUSAL_STATUS);
 
   // Token-less legacy callers still pass the echoed prepared block (with
   // the caller's JWK, a proper object with kty for WASM deserialization).
@@ -3378,6 +3407,13 @@ delegateRouter.post('/authorize-sign-prepare', async (c) => {
       400,
     );
   }
+  // TC-4606: biometric access is match-only, requested on its own, at most 12 months long, and needs an active
+  // biometric release. Refused before a context and a review screen are issued. When the app lets the owner pick the
+  // expiry, the lifetime is checked at the preview, against the bytes about to be signed.
+  const prepareBiometric = await enforceBiometricGuards({
+    siwe: body.siwe, userId: user.id, expiryPickedLater: body.expiryChangeable === true && !ticket,
+  });
+  if (prepareBiometric) return c.json(biometricRefusalBody(prepareBiometric), BIOMETRIC_REFUSAL_STATUS);
   // Messages that name key.delete, an unreadable recap or an unparsable
   // `apps/` key are refused here. A well-formed `apps/` grant from a browser
   // request is admitted or refused after the manifest bind below; a ticket
@@ -4196,6 +4232,12 @@ delegateRouter.post('/authorize-sign', async (c) => {
   if (sealedRenewal?.choice === 'leased' && !renewalLeasesEnabled()) {
     return c.json({ error: renewalUnavailableMessage('sign-in', 'before-signing'), code: 'renewal_disabled' }, 400);
   }
+  // TC-4606: biometric access is approved on its own, match-only, for at most 12 months, never renewed silently,
+  // and only while the account holds an active biometric release.
+  const signedBiometric = await enforceBiometricGuards({
+    siwe: signedMessage, userId: user.id, silentRenewal: sealedRenewal?.choice === 'leased',
+  });
+  if (signedBiometric) return c.json(biometricRefusalBody(signedBiometric), BIOMETRIC_REFUSAL_STATUS);
 
   // External signatures must recover to the bound signer over these exact
   // bytes before either single-use token is consumed.
@@ -4538,6 +4580,12 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
         400,
       );
     }
+    // TC-4606: a biometric grant lasts at most 12 months, whoever picks the time.
+    if (exceedsBiometricExpiryCap(bound.originalSiwe, checked.value)) {
+      return c.json(biometricRefusalBody({
+        code: 'biometric_expiry_exceeds_limit', message: BIOMETRIC_GUARD_MESSAGES.biometric_expiry_exceeds_limit,
+      }), BIOMETRIC_REFUSAL_STATUS);
+    }
     // A prepared handoff's CLI refuses a grant longer than it asked for: that time is the ceiling.
     if (ticket && Date.parse(checked.value) > Date.parse(immutable.expirationTime)) {
       return c.json(
@@ -4718,6 +4766,12 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
   if (previewEncryptionRefusal) {
     return c.json(appKeyRefusalBody(previewEncryptionRefusal, 'browser'), appKeyRefusalStatus(previewEncryptionRefusal));
   }
+  // TC-4606: the exact bytes of this preview (with the expiry the owner picked) and the renewal choice, before the
+  // owner is shown them.
+  const previewBiometric = await enforceBiometricGuards({
+    siwe: preparedSignedMessage, userId: user.id, silentRenewal: renewalChoice?.choice === 'leased',
+  });
+  if (previewBiometric) return c.json(biometricRefusalBody(previewBiometric), BIOMETRIC_REFUSAL_STATUS);
   // The extra permissions of the warning screen (TC-2927) are decided after this preview is first fetched, so the
   // preview records which ones the owner allowed and /authorize-sign refuses to sign any the preview did not
   // record as allowed. A rejected one is not in these bytes, so it needs nothing.
