@@ -46,10 +46,10 @@ async function virtualAuthenticator(page: Page) {
 async function mockApi(page: Page, opts: {
   required: boolean;
   refuseFirst: boolean;
-  elevated?: { message: string; releasePreview: Promise<void> };
+  signedMessage?: string;
 }) {
   const calls = { offers: [] as Body[], signs: [] as Body[], previews: 0 };
-  const signedMessage = opts.elevated?.message ?? recapSiwe;
+  const signedMessage = opts.signedMessage ?? recapSiwe;
   const offerFor = (n: number) => (opts.required ? offer(`token-${n}`) : { required: false });
   await page.context().addInitScript(() => sessionStorage.setItem('openkey_session_token', 'test-session'));
   await page.context().route('**/api/**', async (route) => {
@@ -66,8 +66,7 @@ async function mockApi(page: Page, opts: {
     }
     if (path === '/api/delegate/authorize-sign-preview') {
       const n = ++calls.previews;
-      const body = request.postDataJSON() as { selectedActionIds: string[]; elevatedDecision?: unknown };
-      if (body.elevatedDecision && opts.elevated) await opts.elevated.releasePreview;
+      const body = request.postDataJSON() as { selectedActionIds: string[] };
       return json(route, {
         authorizationContextToken: 'context', previewApprovalToken: `preview-${n}`,
         previewApprovalExpiresAt: new Date(Date.now() + 60_000).toISOString(),
@@ -217,17 +216,12 @@ test('a browser passkey failure records a safe diagnostic before sending an appr
   expect(calls.signs).toHaveLength(0);
 });
 
-test('elevated approval waits for a fresh tap when its preview outlasts user activation', async ({ page }) => {
+test('a framed approval with a network decrypt signs in one tap with one passkey prompt', async ({ page }) => {
   const owner = `did:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}`;
   const message = siweWithResources([makeRecapResource({
     [`urn:tinycloud:encryption:${owner}:default`]: { 'tinycloud.encryption/decrypt': [{}] },
   })], { domain: HOST, uri: ORIGIN });
-  const preview = Promise.withResolvers<void>();
-  const calls = await mockApi(page, {
-    required: true,
-    refuseFirst: false,
-    elevated: { message, releasePreview: preview.promise },
-  });
+  const calls = await mockApi(page, { required: true, refuseFirst: false, signedMessage: message });
   // The host and iframe share an origin in this harness. Enforce the gesture requirement of a cross-origin embed.
   await page.context().addInitScript(() => {
     const getCredential = navigator.credentials.get.bind(navigator.credentials);
@@ -242,39 +236,14 @@ test('elevated approval waits for a fresh tap when its preview outlasts user act
     });
   });
   const h = await openSigning(page, 'iframe', message);
-  const cdp = await page.context().newCDPSession(page);
-  try {
-    await h.ready();
-    await h.approve.click();
-    await h.view.getByRole('button', { name: 'Allow this permission' }).click();
-    await h.view.getByRole('button', { name: 'Continue', exact: true }).click();
-    await expect.poll(() => calls.previews).toBeGreaterThan(1);
-    // Playwright evaluations refresh user activation. Read the browser state without creating a gesture.
-    await expect.poll(async () => (await cdp.send('Runtime.evaluate', {
-      expression: 'document.querySelector("#sign").contentWindow.navigator.userActivation.isActive',
-      userGesture: false,
-    })).result.value, { timeout: 10000 }).toBe(false);
-    preview.resolve();
-
-    await expect.poll(async () => (await cdp.send('Runtime.evaluate', {
-      expression: `(() => {
-        const doc = document.querySelector('#sign').contentDocument;
-        return {
-          focused: doc.activeElement?.matches('button.approve') === true,
-          premature: doc.documentElement.dataset.approvalWithoutGesture === 'true',
-        };
-      })()`,
-      returnByValue: true,
-      userGesture: false,
-    })).result.value, { timeout: 8000 }).toEqual({ focused: true, premature: false });
-    expect(calls.signs).toHaveLength(0);
-
-    await h.approve.click();
-    await expect.poll(() => calls.signs.length).toBe(1);
-    expect(calls.signs[0]!.passkeyAssertion).toMatchObject({ challengeToken: `token-${calls.previews}` });
-  } finally {
-    preview.resolve();
-  }
+  await h.ready();
+  expect(calls.signs).toHaveLength(0);
+  await h.approve.click();
+  await expect.poll(() => calls.signs.length).toBe(1);
+  expect(calls.signs[0]!.passkeyAssertion).toMatchObject({ challengeToken: `token-${calls.previews}` });
+  await expect.poll(h.succeeded).toBe(1);
+  expect(await page.evaluate(() => document.querySelector<HTMLIFrameElement>('#sign')!.contentDocument!.documentElement.dataset.approvalWithoutGesture)).toBeUndefined();
+  expect(calls.signs).toHaveLength(1);
 });
 
 test.describe('dashboard key page', () => {

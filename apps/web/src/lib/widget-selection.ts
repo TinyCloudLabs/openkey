@@ -1,5 +1,5 @@
-import type { CapabilityReviewModel } from '@openkey/capability-review';
-import { reviewActionId, selectedServerActionIds } from './delegate-review-selection';
+import { elevatedKindOf, type CapabilityReviewModel } from '@openkey/capability-review';
+import { reviewActionId, selectedServerActionIds, serverActionId } from './delegate-review-selection';
 import { validatePreviewSelection } from './preview-review';
 
 // The two translations every signing page (popup and embedded) makes between
@@ -18,6 +18,23 @@ export function requestedActionIds(
     permissions: model.permissions.filter((grant) => !grant.renewalOnly),
   };
   return selectedServerActionIds(review, selection);
+}
+
+/**
+ * The server action ids of the selected actions that need an explicit allow (TC-2927): decrypt, key creation, or
+ * blocking and unblocking keys on the encryption network or on keys outside the app's own area. The review screen's
+ * Approve is that allow, so the page sends these with every preview and the sign. `elevatedKindOf` is the function
+ * the server decides with, so both see the same set.
+ */
+export function elevatedAllowedIds(model: CapabilityReviewModel | null, selection: ReadonlySet<string>): string[] {
+  if (!model) return [];
+  return model.permissions
+    .flatMap((grant) =>
+      grant.actions
+        .filter((action) => selection.has(action.id) && elevatedKindOf(grant, action.ability) !== null)
+        .map((action) => serverActionId(action.id)),
+    )
+    .sort();
 }
 
 /** The review selection a preview describes, after the preview has been checked against the request. */

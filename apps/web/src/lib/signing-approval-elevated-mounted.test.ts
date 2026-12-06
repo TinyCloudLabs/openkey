@@ -1,8 +1,7 @@
-// The warning screen for extra permissions (TC-2927), mounted on the production approval component in happy-dom with
-// the shared review model. It checks the state machine an owner goes through, not the sentences (Monica's wording is
-// pinned in capability-review): the screen opens on Approve only when the selection carries decrypt or key creation on
-// the encryption network or outside the app's own keys, neither choice is made for the owner, rejecting narrows the
-// request and still approves the rest, allowing sends the decision, and a request that cannot be split is all or nothing.
+// Extra permissions (TC-2927), mounted on the production approval component in happy-dom with the shared review
+// model. The review screen is the only screen: Approve on it is the owner's allow for decrypt or key creation on the
+// encryption network or outside the app's own keys, so it approves at once and names those permissions as Sensitive.
+// The pages send the allow with every preview from `elevatedAllowedIds`; the sentences are pinned in capability-review.
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { afterAll, describe, expect, test } from 'bun:test';
 import { tick } from 'svelte';
@@ -14,6 +13,7 @@ import { Window } from 'happy-dom';
 import { compile } from 'svelte/compiler';
 import { parseCapabilityReview } from '../../../../packages/capability-review/src/index';
 import type { CapabilityReviewModel } from '../../../../packages/capability-review/src/index';
+import { elevatedAllowedIds } from './widget-selection';
 import {
   FIXTURE_META,
   REAL_RECAP_WITH_PATH,
@@ -154,11 +154,11 @@ const allIds = (m: CapabilityReviewModel) =>
   new Set(m.permissions.flatMap((grant) => grant.actions.filter((action) => action.selected).map((action) => action.id)));
 const isElevatedId = (id: string) => /encryption\/(decrypt|key\.create)$/.test(id) && !id.includes('/apps/');
 
-function mounted(m: CapabilityReviewModel, options: { splittable?: boolean; withTransport?: boolean; previewPending?: boolean } = {}) {
+function mounted(m: CapabilityReviewModel, options: { previewPending?: boolean } = {}) {
   const state = new SvelteMap<string, unknown>();
   state.set('selection', allIds(m));
   state.set('previewPending', options.previewPending ?? false);
-  const events = { approved: 0, cancelled: 0, decided: [] as string[][], selections: [] as string[][] };
+  const events = { approved: 0, cancelled: 0, selections: [] as string[][] };
   const target = document.createElement('div');
   document.body.appendChild(target);
   const app = mount(Approval, {
@@ -172,10 +172,6 @@ function mounted(m: CapabilityReviewModel, options: { splittable?: boolean; with
       onCancel() { events.cancelled += 1; },
       onSelectionChange(next: Set<string>) { events.selections.push([...next]); state.set('selection', next); },
       onEditingChange() {},
-      elevated: options.withTransport === false ? null : {
-        splittable: options.splittable ?? true,
-        onDecide(allowed: string[]) { events.decided.push([...allowed]); },
-      },
     },
   });
   flushSync();
@@ -183,11 +179,7 @@ function mounted(m: CapabilityReviewModel, options: { splittable?: boolean; with
 }
 
 const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, ' ').trim() ?? null;
-const screen = (t: HTMLElement) => t.querySelector('.elevated');
-const cards = (t: HTMLElement) => [...t.querySelectorAll<HTMLElement>('.elevated .card')];
-const cardButton = (card: HTMLElement, name: string) => [...card.querySelectorAll<HTMLButtonElement>('button')].find((b) => text(b) === name)!;
 const approve = (t: HTMLElement) => t.querySelector<HTMLButtonElement>('button.approve')!;
-const continueButton = (t: HTMLElement) => t.querySelector<HTMLButtonElement>('.elevated button.continue')!;
 async function click(el: HTMLElement) {
   el.click();
   flushSync();
@@ -196,157 +188,58 @@ async function click(el: HTMLElement) {
 }
 
 describe('Approve with an extra permission in the request', () => {
-  test('opens the warning screen first and does not approve', async () => {
-    const { target, events, cleanup } = mounted(modelOf([network]));
+  test('one tap approves the whole request and no second screen opens', async () => {
+    const { target, events, cleanup } = mounted(modelOf([network, sharePrefix, kvGet]));
     await click(approve(target));
-    expect(screen(target)).not.toBeNull();
-    expect(events.approved).toBe(0);
-    expect(text(target.querySelector('.elevated h1'))).toBe('gk.gbafa.com is asking for more access');
-    cleanup();
-  });
-
-  test('one card per permission, marked Sensitive, with Reject first and neither chosen', async () => {
-    const { target, cleanup } = mounted(modelOf([network, sharePrefix]));
-    await click(approve(target));
-    const found = cards(target);
-    expect(found).toHaveLength(2);
-    expect(text(found[0]!.querySelector('h2'))).toContain('Use your master key to decrypt?');
-    expect(text(found[0])).toContain("gk.gbafa.com is asking to use your master key, which can open all your encrypted data. Some apps do this because they don't have app-specific keys.");
-    expect(text(found[0]!.querySelector('h2'))).toContain('Sensitive');
-    expect(text(found[1]!.querySelector('h2'))).toContain('Unlock encrypted items in a folder named share');
-    for (const card of found) {
-      const labels = [...card.querySelectorAll('button')].map((b) => text(b));
-      expect(labels).toEqual(['Reject this permission', 'Allow this permission']);
-    }
-    expect(target.querySelectorAll('.elevated .status')).toHaveLength(0);
-    cleanup();
-  });
-
-  test('the whole-network card is a master-key question, with the site in the body or the cue when no site is verified', async () => {
-    const asked = "is asking to use your master key, which can open all your encrypted data. Some apps do this because they don't have app-specific keys.";
-    const verified = mounted(modelOf([network]));
-    await click(approve(verified.target));
-    expect(text(cards(verified.target)[0])).toContain(`gk.gbafa.com ${asked}`);
-    expect(text(cards(verified.target)[0])).not.toContain("OpenKey can't confirm");
-    verified.cleanup();
-    const unverified = mounted(modelOf([network], null));
-    await click(approve(unverified.target));
-    expect(text(cards(unverified.target)[0]!.querySelector('h2'))).toContain('Use your master key to decrypt?');
-    expect(text(cards(unverified.target)[0])).toContain(`This app ${asked} OpenKey can't confirm the site.`);
-    unverified.cleanup();
-  });
-
-  test('Continue stays disabled until every card has a choice, and a hint says why', async () => {
-    const { target, cleanup } = mounted(modelOf([network, sharePrefix]));
-    await click(approve(target));
-    expect(continueButton(target).disabled).toBe(true);
-    expect(continueButton(target).getAttribute('aria-describedby')).toBe('elevated-continue-hint');
-    expect(text(target.querySelector('#elevated-continue-hint'))).toBe('Decide on each permission to continue.');
-    await click(cardButton(cards(target)[0]!, 'Allow this permission'));
-    expect(continueButton(target).disabled).toBe(true);
-    await click(cardButton(cards(target)[1]!, 'Reject this permission'));
-    expect(continueButton(target).disabled).toBe(false);
-    expect(target.querySelector('#elevated-continue-hint')).toBeNull();
-    cleanup();
-  });
-
-  test('a decided card shows a status line and Change brings the pair back', async () => {
-    const { target, cleanup } = mounted(modelOf([network]));
-    await click(approve(target));
-    await click(cardButton(cards(target)[0]!, 'Reject this permission'));
-    expect(text(cards(target)[0]!.querySelector('.status'))).toContain('You rejected this permission.');
-    await click(cardButton(cards(target)[0]!, 'Change'));
-    expect(cards(target)[0]!.querySelector('.reject')).not.toBeNull();
-    expect(cards(target)[0]!.querySelector('.status')).toBeNull();
-    cleanup();
-  });
-
-  test('allowing everything sends the decision with every extra action id and keeps the whole selection', async () => {
-    const m = modelOf([network, sharePrefix, kvGet]);
-    const { target, events, cleanup } = mounted(m);
-    await click(approve(target));
-    for (const card of cards(target)) await click(cardButton(card, 'Allow this permission'));
-    await click(continueButton(target));
+    expect(target.querySelector('.elevated')).toBeNull();
+    expect(events.approved).toBe(1);
+    expect(events.cancelled).toBe(0);
     expect(events.selections).toEqual([]);
-    expect(events.decided).toHaveLength(1);
-    expect(events.decided[0]!.length).toBeGreaterThan(0);
-    expect(events.decided[0]!.every(isElevatedId)).toBe(true);
-    expect(events.decided[0]!.filter((id) => id.includes('/share/'))).toHaveLength(1);
-    expect(screen(target)).toBeNull();
     cleanup();
   });
 
-  test('rejecting removes only those actions, tells the server nothing was allowed for them, and the rest is approved', async () => {
+  test('the master-key row is marked Sensitive on the review screen, with the line that it can open all encrypted data', () => {
+    const { target, cleanup } = mounted(modelOf([network]));
+    const rows = [...target.querySelectorAll('.summary-statement')].map((row) => text(row) ?? '');
+    expect(rows.some((row) => row.includes('Sensitive'))).toBe(true);
+    expect(text(target.querySelector('.all-secrets-heading'))).toBe('Use your master key to decrypt?');
+    expect(text(target.querySelector('.all-secrets-body'))).toBe(
+      "gk.gbafa.com is asking to use your master key, which can open all your encrypted data. Some apps do this because they don't have app-specific keys.",
+    );
+    cleanup();
+  });
+
+  test('with no verified site the card says so', () => {
+    const { target, cleanup } = mounted(modelOf([network], null));
+    expect(text(target.querySelector('.all-secrets'))).toContain("OpenKey can't confirm the site.");
+    cleanup();
+  });
+
+  test('the allow for the request lists every extra action id and keeps the whole selection', () => {
     const m = modelOf([network, sharePrefix, kvGet]);
-    const { target, events, cleanup } = mounted(m);
-    await click(approve(target));
-    const [first, second] = cards(target);
-    await click(cardButton(first!, 'Reject this permission'));
-    await click(cardButton(second!, 'Allow this permission'));
-    await click(continueButton(target));
-    expect(events.selections).toHaveLength(1);
-    const kept = events.selections[0]!;
-    expect(kept.some((id) => id.includes('network.create'))).toBe(true);
-    expect(kept.some((id) => id.includes('tinycloud.kv'))).toBe(true);
-    expect(kept.filter(isElevatedId).every((id) => id.includes('/share/'))).toBe(true);
-    expect(events.decided[0]!.every((id) => id.includes('/share/'))).toBe(true);
-    // The tap on Approve continues on its own once the next preview is ready: here nothing is pending.
-    await tick();
-    expect(events.approved).toBe(1);
-    cleanup();
+    const allowed = elevatedAllowedIds(m, allIds(m));
+    expect(allowed.length).toBeGreaterThan(0);
+    expect(allowed.every(isElevatedId)).toBe(true);
+    expect(allowed.filter((id) => id.includes('/share/'))).toHaveLength(1);
+    expect(allowed.some((id) => id.includes('tinycloud.kv'))).toBe(false);
   });
 
-  test('after a rejection the review says which permission was not approved', async () => {
-    const { target, cleanup } = mounted(modelOf([network, kvGet]));
-    await click(approve(target));
-    await click(cardButton(cards(target)[0]!, 'Reject this permission'));
-    await click(continueButton(target));
-    const rows = [...target.querySelectorAll('[data-testid="elevated-not-approved"] li')].map((li) => text(li));
-    expect(rows).toEqual(['Not approved: Use your master key to decrypt']);
-    expect(text(target.querySelector('.not-approved + [role="status"]'))).toBe('1 permission not approved.');
-    cleanup();
+  test('a permission the owner unticked in Advanced details is not in the allow', () => {
+    const m = modelOf([network, sharePrefix, kvGet]);
+    const withoutShare = new Set([...allIds(m)].filter((id) => !id.includes('/share/')));
+    const allowed = elevatedAllowedIds(m, withoutShare);
+    expect(allowed.filter((id) => id.includes('/share/'))).toEqual([]);
+    expect(allowed.length).toBeGreaterThan(0);
   });
 
-  test('waits for the next preview before approving, and does not approve while it is pending', async () => {
-    const { target, events, state, cleanup } = mounted(modelOf([network]));
-    await click(approve(target));
-    await click(cardButton(cards(target)[0]!, 'Allow this permission'));
-    state.set('previewPending', true);
-    await click(continueButton(target));
-    expect(events.approved).toBe(0);
-    state.set('previewPending', false);
-    flushSync();
-    await tick();
-    flushSync();
-    expect(events.approved).toBe(1);
-    cleanup();
-  });
-
-  test('is asked again when a rejected permission is added back, and not again for one already allowed', async () => {
-    const m = modelOf([network, sharePrefix]);
-    const { target, events, state, cleanup } = mounted(m);
-    await click(approve(target));
-    await click(cardButton(cards(target)[0]!, 'Reject this permission'));
-    await click(cardButton(cards(target)[1]!, 'Allow this permission'));
-    await click(continueButton(target));
-    expect(events.approved).toBe(1);
-    // Approve again with the same selection: everything left was already allowed, so no screen.
-    await click(approve(target));
-    expect(screen(target)).toBeNull();
-    expect(events.approved).toBe(2);
-    // The owner adds the rejected permission back in Advanced details: it needs its own decision.
-    state.set('selection', allIds(m));
-    flushSync();
-    await click(approve(target));
-    expect(cards(target)).toHaveLength(1);
-    expect(text(cards(target)[0]!.querySelector('h2'))).toContain('Use your master key to decrypt?');
-    expect(events.approved).toBe(2);
-    cleanup();
+  test('a request with no extra permission has an empty allow', () => {
+    const m = modelOf([kvGet, ownKeys]);
+    expect(elevatedAllowedIds(m, allIds(m))).toEqual([]);
   });
 });
 
-describe('no screen where none applies', () => {
-  const NO_SCREEN: Array<[string, Array<Record<string, Record<string, unknown[]>>>]> = [
+describe('no extra permission', () => {
+  const NO_EXTRA: Array<[string, Array<Record<string, Record<string, unknown[]>>>]> = [
     ['ordinary data', [kvGet]],
     ['the app\'s own keys', [ownKeys]],
     ['network.create alone', [{ [urn('')]: { [`${E}network.create`]: [{}] } }]],
@@ -354,12 +247,11 @@ describe('no screen where none applies', () => {
     ['an exact single named key at network root', [{ [urn('/bot_history')]: { [`${E}decrypt`]: [{}] } }]],
     ['an exact single named key under a folder', [{ [urn('/qa/k')]: { [`${E}decrypt`]: [{}] } }]],
   ];
-  test.each(NO_SCREEN)('%s approves at once', async (_name: string, resources: Array<Record<string, Record<string, unknown[]>>>) => {
+  test.each(NO_EXTRA)('%s approves at once', async (_name: string, resources: Array<Record<string, Record<string, unknown[]>>>) => {
     const { target, events, cleanup } = mounted(modelOf(resources));
     await click(approve(target));
-    expect(screen(target)).toBeNull();
     expect(events.approved).toBe(1);
-    expect(events.decided).toEqual([]);
+    expect(elevatedAllowedIds(modelOf(resources), allIds(modelOf(resources)))).toEqual([]);
     cleanup();
   });
 
@@ -367,86 +259,7 @@ describe('no screen where none applies', () => {
     const { target, events, cleanup } = mounted(modelOf([{ [urn('/secrets/fireflies_api_key')]: { [`${E}decrypt`]: [{}] } }]));
     expect(text(target.querySelector('.summary-statement'))).toContain('Sensitive');
     await click(approve(target));
-    expect(screen(target)).toBeNull();
     expect(events.approved).toBe(1);
-    expect(events.decided).toEqual([]);
-    cleanup();
-  });
-
-  test('a surface that does not carry the decision (the command-line page) approves at once', async () => {
-    const { target, events, cleanup } = mounted(modelOf([network]), { withTransport: false });
-    await click(approve(target));
-    expect(screen(target)).toBeNull();
-    expect(events.approved).toBe(1);
-    cleanup();
-  });
-
-  test('a permission the owner unticked in Advanced details is not asked about', async () => {
-    const m = modelOf([network, sharePrefix, kvGet]);
-    const { target, state, cleanup } = mounted(m);
-    const withoutShare = new Set([...allIds(m)].filter((id) => !id.includes('/share/')));
-    state.set('selection', withoutShare);
-    flushSync();
-    await click(approve(target));
-    expect(cards(target)).toHaveLength(1);
-    cleanup();
-  });
-});
-
-describe('a request that cannot be split (exact bytes)', () => {
-  test('offers only the whole request, in Monica\'s words, and cancel does not approve', async () => {
-    const { target, events, cleanup } = mounted(modelOf([network]), { splittable: false });
-    await click(approve(target));
-    expect(text(target.querySelector('.elevated .sub'))).toBe('gk.gbafa.com sent this as one request, so you can approve all of it or none of it.');
-    const labels = [...target.querySelectorAll('.elevated .finish button')].map((b) => text(b));
-    expect(labels).toEqual(['Cancel the whole request', 'Allow and approve']);
-    expect(target.querySelector('.elevated .pair')).toBeNull();
-    await click(cardlessButton(target, 'Cancel the whole request'));
-    expect(events.cancelled).toBe(1);
-    expect(events.approved).toBe(0);
-    cleanup();
-  });
-
-  test('Allow and approve sends the decision and approves the whole request', async () => {
-    const { target, events, cleanup } = mounted(modelOf([network]), { splittable: false });
-    await click(approve(target));
-    await click(cardlessButton(target, 'Allow and approve'));
-    expect(events.decided).toHaveLength(1);
-    expect(events.selections).toEqual([]);
-    await tick();
-    expect(events.approved).toBe(1);
-    cleanup();
-  });
-});
-
-function cardlessButton(t: HTMLElement, name: string): HTMLElement {
-  return [...t.querySelectorAll<HTMLButtonElement>('.elevated button')].find((b) => text(b) === name)!;
-}
-
-describe('accessibility', () => {
-  test('the screen is a labelled dialog whose title takes focus, and no alert is used', async () => {
-    const { target, cleanup } = mounted(modelOf([network]));
-    await click(approve(target));
-    const dialog = target.querySelector('.elevated')!;
-    expect(dialog.getAttribute('role')).toBe('dialog');
-    expect(dialog.getAttribute('aria-labelledby')).toBe('elevated-title');
-    expect(target.querySelector('.elevated [role="alert"]')).toBeNull();
-    expect(target.querySelector('#elevated-title')?.getAttribute('tabindex')).toBe('-1');
-    cleanup();
-  });
-
-  test('each card is a group named by its heading, and a polite region announces each decision', async () => {
-    const { target, cleanup } = mounted(modelOf([network, sharePrefix]));
-    await click(approve(target));
-    for (const card of cards(target)) {
-      expect(card.getAttribute('role')).toBe('group');
-      const id = card.getAttribute('aria-labelledby')!;
-      expect(card.querySelector(`#${id}`)).not.toBeNull();
-    }
-    await click(cardButton(cards(target)[0]!, 'Reject this permission'));
-    const region = target.querySelector('.elevated [role="status"]')!;
-    expect(region.getAttribute('aria-live')).toBe('polite');
-    expect(text(region)).toBe('Rejected: Use your master key to decrypt. 1 left to decide.');
     cleanup();
   });
 });
