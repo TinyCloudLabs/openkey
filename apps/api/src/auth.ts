@@ -369,6 +369,25 @@ function withLockedUserFilter(db: PrismaClient): PrismaClient {
   }) as unknown as PrismaClient;
 }
 
+// Refresh token rows created before the resources column existed read `resources = []` from the column default. The
+// provider checks a requested resource against a stored list only when one is recorded, so an empty list reads as
+// none recorded. A non-empty list is returned as stored. Only reads of that one column on that one model change; writes
+// and every other model pass through.
+function withEmptyRefreshResourcesAsNone(db: PrismaClient): PrismaClient {
+  const asNone = (row: unknown) => {
+    const resources = (row as { resources?: unknown } | null)?.resources;
+    return Array.isArray(resources) && resources.length === 0 ? { ...(row as object), resources: null } : row;
+  };
+  const one = async ({ args, query }: { args: unknown; query: (args: unknown) => Promise<unknown> }) => asNone(await query(args));
+  const many = async ({ args, query }: { args: unknown; query: (args: unknown) => Promise<unknown> }) => {
+    const rows = await query(args);
+    return Array.isArray(rows) ? rows.map(asNone) : rows;
+  };
+  return db.$extends({
+    query: { oauthRefreshToken: { findFirst: one, findUnique: one, findMany: many } },
+  }) as unknown as PrismaClient;
+}
+
 export const auth = betterAuth({
   baseURL,
   basePath: '/api/auth',
@@ -380,7 +399,7 @@ export const auth = betterAuth({
     log: betterAuthLog,
   },
 
-  database: prismaAdapter(withReviewerDatabase(withLockedUserFilter(withNativeTokenGuardErrors(prisma))), {
+  database: prismaAdapter(withEmptyRefreshResourcesAsNone(withReviewerDatabase(withLockedUserFilter(withNativeTokenGuardErrors(prisma)))), {
     provider: 'postgresql',
     transaction: true,
   }),
