@@ -57,22 +57,22 @@
   },
   "packageManager": "bun@1.2.0",
   "dependencies": {
-    "@better-auth/cli": "1.5.0-beta.13",
-    "@better-auth/core": "^1.6.9",
-    "@better-auth/oauth-provider": "1.6.10",
-    "@better-auth/passkey": "^1.6.9",
-    "better-auth": "^1.6.9",
+    "@better-auth/core": "~1.6.35",
+    "@better-auth/oauth-provider": "1.6.35",
+    "@better-auth/passkey": "~1.6.35",
+    "better-auth": "~1.6.35",
     "bits-ui": "^2.15.2",
     "clsx": "^2.1.1",
     "dotenv": "^18.0.0",
     "hono": "^4.11.3",
-    "nanostores": "^1.2.0",
+    "nanostores": "^1.5.5",
     "resend": "^6.6.0",
     "tailwind-merge": "^3.4.0",
     "tailwind-variants": "^3.2.2",
     "viem": "^2.43.5"
   },
   "overrides": {
+    "esbuild": "0.27.2",
     "undici": "7.29.1",
     "ws": "8.23.0"
   }

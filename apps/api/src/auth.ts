@@ -52,6 +52,7 @@ import { EMAIL_CODE_ALLOWED_ATTEMPTS, emailCodeAtomicVerify } from './services/e
 import { crossSubDomainCookieOptions } from './auth-options';
 import { resolveRequestUri } from './services/native-delegation/par';
 import { EMAIL_OTP_ADDRESS_LIMIT_OFF } from './middleware/email-otp-rate-limit';
+import { CLIENT_ADDRESS_LIMIT_RULES } from './services/auth-rate-limit';
 import { exchangeNativeCode, generateNativeRefreshToken, withNativeTokenGuardErrors } from './services/native-delegation/code-exchange';
 import { providerTokenOptions } from './services/native-delegation/provider-tokens';
 import { emailSignupConfirmation } from './services/email-signup-confirmation';
@@ -66,7 +67,7 @@ import { withReviewerDatabase } from './services/reviewer-database';
 import { reviewerAuth } from './services/reviewer-auth';
 import { REVIEWER_MAX_SECONDS, capturedReviewer, reviewerActive, reviewerForUser } from './services/reviewer-accounts';
 import { hasAcceptedTerms, termsRequired } from './services/terms';
-import { capSessionRefresh } from './services/session-cap';
+import { capSessionRefresh, sessionCookieCapPlugin } from './services/session-cap';
 import { SESSION_EXPIRES_IN_SECONDS, SESSION_UPDATE_AGE_SECONDS } from './services/session-lifetime';
 import { signInLeaseSignOutPlugin } from './services/signin-lease-sign-out';
 
@@ -347,9 +348,10 @@ export const auth = betterAuth({
   }),
 
   // The email-code endpoints are limited per target email by middleware/email-otp-rate-limit.ts, ahead of this
-  // handler; the address-keyed limit is off for them because the address is caller-chosen or shared.
+  // handler; the address-keyed limit is off for them because the address is caller-chosen or shared. Every other
+  // path is limited per client address only when one is usable (services/auth-rate-limit.ts).
   rateLimit: {
-    customRules: EMAIL_OTP_ADDRESS_LIMIT_OFF,
+    customRules: { ...EMAIL_OTP_ADDRESS_LIMIT_OFF, ...CLIENT_ADDRESS_LIMIT_RULES },
   },
 
   // Passwords stay disabled; email OTP is the default authentication path.
@@ -389,6 +391,7 @@ export const auth = betterAuth({
     },
   },
 
+  // No magicLink plugin, which keeps CVE-2026-114607 unreachable. Adding magicLink before better-auth 1.7.7 makes it account takeover; revisit with the 1.7 migration.
   plugins: [
     {
       id: 'revoke-other-sessions',
@@ -406,6 +409,7 @@ export const auth = betterAuth({
     },
     // An app signing out of its OpenKey session stops that sign-in's own renewal lease, and nothing else.
     signInLeaseSignOutPlugin(prisma),
+    sessionCookieCapPlugin(),
     passkeyFreshnessPlugin,
     // TC-1198: passkey enrolment and removal need a fresh step-up.
     passkeyEnrolmentPlugin(prisma, (headers): Promise<ResolvedSession | null> => auth.api.getSession({ headers })),
