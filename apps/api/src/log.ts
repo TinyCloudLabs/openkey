@@ -89,6 +89,12 @@ const EVENTS = {
   legacy_reseal_done: true, legacy_reseal_failed: true, legacy_reseal_progress: true, legacy_reseal_quarantined: true,
   sign_origin_refused: true,
   approval_passkey_verified: true, approval_passkey_refused: true, approval_passkey_flow_covered: true, approval_passkey_flow_record_failed: true, approval_passkey_unsupported_runtime: true,
+  // TC-1441 key export. Outcome and reason code only: never keys, tokens, codes, emails or IPs.
+  key_export_requested: true, key_export_2fa_failed: true, key_export_claimed: true, key_export_cancelled: true,
+  key_export_panic_locked: true, key_export_expired: true, key_export_receipt_tampered: true,
+  key_export_alert_failed: true, key_export_sweep_tick: true, key_export_sweep_failed: true, key_export_unlocked: true,
+  key_export_webhook_rejected: true, key_export_bounce_cancelled: true, key_export_claim_failed: true,
+  totp_enrolled: true, totp_removed: true,
   unlisted_event: true,
 } as const satisfies Record<string, true>;
 type EventName = keyof typeof EVENTS;
@@ -107,6 +113,10 @@ const ERROR_CODES: Record<string, true> = {
   canary_failed: true, reseal_config: true, reseal_canary_missing: true, reseal_canary_mismatch: true,
   reseal_canary_not_pending: true, reseal_row_unreadable: true, reseal_row_mismatch: true,
   reseal_old_unseal_failed: true, reseal_swap_failed: true, reseal_verify_failed: true, reseal_quarantine_limit: true,
+  key_export_timelock_not_elapsed: true, key_export_not_claimable: true, key_export_2fa_required: true,
+  key_export_2fa_invalid: true, key_custody_mismatch: true, timelock_integrity_failed: true,
+  notification_delivery_failed: true, alert_email_bounced: true, signature_mismatch: true, totp_invalid: true,
+  totp_locked: true,
 };
 const LEVELS: Record<string, true> = { debug: true, info: true, warn: true, error: true };
 const METHODS: Record<string, true> = {

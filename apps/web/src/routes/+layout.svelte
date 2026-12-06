@@ -44,6 +44,8 @@
     // The device page draws its own frame, like the other approval pages.
     $page.url.pathname === '/device' ||
     $page.url.pathname.startsWith('/console') ||
+    // TC-1441: the key export cancel link draws its own page, signed in or not.
+    $page.url.pathname === '/export/cancel' ||
     // The dev-only parity harness route hosts a bare adapter mount so
     // Playwright tests can drive it without surrounding chrome
     // interfering with focus order.
