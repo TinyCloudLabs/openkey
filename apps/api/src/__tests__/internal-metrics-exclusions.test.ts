@@ -64,12 +64,12 @@ test('a listed domain excludes its accounts from both blocks', async () => {
   expect(body.users.real).toBe(0);
 });
 
-test('the legacy user-id env still feeds explicit_exclusions beside the shared list', async () => {
+test('the legacy user-id env feeds explicit_exclusions beside the shared list, in both blocks', async () => {
   process.env.SCOREBOARD_EXCLUSIONS = JSON.stringify([{ kind: 'user_id', value: 'list-1' }]);
   process.env.SCOREBOARD_EXCLUDE_USER_IDS = 'list-2';
   const body = await (await getMetrics()).json();
-  // accounts.* ignores the legacy env; users.* applies both.
-  expect(body.accounts).toMatchObject({ real: 9, excluded: 1 });
+  // accounts.real/excluded come from the users block (TC-4561), so both apply both lists.
+  expect(body.accounts).toMatchObject({ real: 8, excluded: 2 });
   expect(body.users.buckets.explicit_exclusions).toBe(2);
   expect(body.users.real).toBe(8);
 });

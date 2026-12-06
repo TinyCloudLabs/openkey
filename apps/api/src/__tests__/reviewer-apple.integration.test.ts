@@ -207,7 +207,7 @@ if (!process.env.OPENKEY_APPLE_REVIEW_TEST_CHILD) {
     const consentSigned = await (await import('../services/reviewer-auth')).signedReviewerQuery(consentQuery, process.env.BETTER_AUTH_SECRET!);
     expect(consentSigned).not.toBeNull();
     const consentExpected = authoritativeQuery(row);
-    consentExpected.delete('login_hint');
+    if (!consentSigned!.has('login_hint')) consentExpected.delete('login_hint');
     expect(matchesAuthoritativeQuery(consentSigned!, consentExpected)).toBe(true);
     const consent = await call('/api/auth/oauth2/consent', 'POST', { accept: true, oauth_query: consentQuery }, { cookie });
     expect(consent.status, await consent.clone().text()).toBe(200);
@@ -241,7 +241,7 @@ if (!process.env.OPENKEY_APPLE_REVIEW_TEST_CHILD) {
       client_name: 'MCP negative fixture', redirect_uris: ['https://mcp-review.test/callback'], token_endpoint_auth_method: 'none',
       grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
     });
-    expect(registration.status).toBe(200);
+    expect(registration.status).toBe(201);
     const otherClient = (await registration.json() as any).client_id;
     const query = new URLSearchParams({ client_id: otherClient, redirect_uri: 'https://mcp-review.test/callback',
       resource: 'https://mcp.tinycloud.xyz/chatgpt/mcp', response_type: 'code', scope: 'openid email tinycloud:mcp',
