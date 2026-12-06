@@ -97,6 +97,11 @@ export function onceDefaultExpiryMs(onceTier: boolean, requestedMs: number | nul
   return onceTier && requestedMs !== null && requestedMs > ONCE_DEFAULT_EXPIRY_MS ? ONCE_DEFAULT_EXPIRY_MS : null;
 }
 
+/** Note on a signed secret-key request that OpenKey starts at 1 hour even though the app asked for longer. */
+export function secretDefaultLengthNote(startMs: number, maxMs: number): string {
+  return `Requests for secret keys start at ${formatDuration(startMs)}. You can choose up to ${formatDuration(maxMs)}.`;
+}
+
 /** The longer length the one-time choice offers next to 1 hour, and how its label says where the length comes from. */
 export interface OnceLongerChoice {
   ms: number;
