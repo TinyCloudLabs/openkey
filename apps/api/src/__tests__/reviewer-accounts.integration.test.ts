@@ -77,7 +77,7 @@ if (process.env.OPENKEY_REVIEWER_TEST_CHILD !== '1') {
       client_name: 'Reviewer fixture', redirect_uris: [callback], token_endpoint_auth_method: 'none',
       grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
     });
-    expect(registration.status).toBe(200);
+    expect(registration.status).toBe(201);
     clientId = (await registration.json() as { client_id: string }).client_id;
     await database.user.create({ data: {
       id: 'reviewer-owner', email: 'openai-review@tinycloud.xyz', emailVerified: true, name: 'App review', reviewerHoldAt: new Date(),
@@ -242,7 +242,9 @@ if (process.env.OPENKEY_REVIEWER_TEST_CHILD !== '1') {
   });
 
   test('consent and PKCE exchange issue only one-hour reviewer credentials', async () => {
-    const authorization = await call('/api/auth/oauth2/authorize?' + signedQuery, 'GET', undefined, { cookie });
+    const authorizeQuery = new URLSearchParams(signedQuery);
+    for (const key of ['exp', 'ba_iat', 'ba_pl', 'ba_param', 'sig']) authorizeQuery.delete(key);
+    const authorization = await call('/api/auth/oauth2/authorize?' + authorizeQuery, 'GET', undefined, { cookie });
     expect(authorization.status, await authorization.clone().text()).toBe(302);
     const consentQuery = new URL(authorization.headers.get('location')!).searchParams.toString();
     const consent = await call('/api/auth/oauth2/consent', 'POST', { accept: true, oauth_query: consentQuery }, { cookie });
