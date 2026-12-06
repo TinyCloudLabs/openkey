@@ -6,29 +6,29 @@
 # so the same CVE in another package or version still fails. Remove an entry when its upgrade lands.
 # Entries whose statement starts "reviewed" are the exception: a finding in the current version that
 # was checked and is unreachable with our configuration, for the reason given.
-# Owner: Bobbie's better-auth/OpenSSL triage (worker 6972d51e); upgrade due before expired_at (2026-12-06 for the 4 CRITICALs, 2026-12-22 for the rest), after which an entry stops suppressing.
+# Owner: Bobbie's better-auth/OpenSSL triage (worker 6972d51e); upgrade due before expired_at (2026-12-13 for the 4 CRITICALs, re-expired once after the 2026-12-06 review; 2026-12-22 for the rest), after which an entry stops suppressing.
 vulnerabilities:
   - id: CVE-2025-68121
-    expired_at: 2026-12-06
-    statement: "baseline 2026-11-22, CRITICAL: stdlib v1.23.12"
+    expired_at: 2026-12-13
+    statement: "reviewed 2026-12-06, CRITICAL: stdlib v1.23.12; owner Naomi; not reachable: the Go binary is esbuild, copied in with node_modules and never executed. The runner stage runs `bun run apps/api/src/index.ts` with no bundling, and apps/api/src, packages/tee/src, db/src and capability-review/src call no esbuild, vite, child_process or Bun.spawn. Upgrade due before 2026-12-13"
     purls:
       - "pkg:golang/stdlib@v1.23.12"
   - id: CVE-2026-114607
-    expired_at: 2026-12-06
-    statement: "reviewed 2026-11-22, CRITICAL: better-auth 1.5.0-beta.13, 1.6.10 (baseline), 1.6.35; unreachable: no magicLink plugin (auth.ts:10). Adding magicLink before better-auth 1.7.7 makes this account takeover; revisit with the 1.7 migration"
+    expired_at: 2026-12-13
+    statement: "reviewed 2026-12-06, CRITICAL: better-auth 1.5.0-beta.13, 1.6.10, 1.6.35; owner Naomi; not reachable: needs the magicLink plugin; the only better-auth plugins are bearer, emailOTP and jwt (auth.ts:10), plus @better-auth/oauth-provider and passkey, with no magicLink or genericOAuth in apps/ or packages/. Adding magicLink before better-auth 1.7.7 makes this account takeover; fix needs better-auth 1.7 + additive schema migration (TC-4560)"
     purls:
       - "pkg:npm/better-auth@1.5.0-beta.13"
       - "pkg:npm/better-auth@1.6.10"
       - "pkg:npm/better-auth@1.6.35"
   - id: CVE-2026-31789
-    expired_at: 2026-12-06
-    statement: "baseline 2026-11-22, CRITICAL: libcrypto3 3.3.4-r0, libssl3 3.3.4-r0"
+    expired_at: 2026-12-13
+    statement: "reviewed 2026-12-06, CRITICAL: libcrypto3 3.3.4-r0, libssl3 3.3.4-r0; owner Naomi; not reachable: the bug needs a 32-bit build, and the image is linux/amd64 (no build workflow sets platforms). Bun uses its statically linked BoringSSL and Prisma runs through @prisma/adapter-pg (packages/db/src/index.ts:3), so no native engine links libssl. Upgrade due before 2026-12-13"
     purls:
       - "pkg:apk/alpine/libcrypto3@3.3.4-r0"
       - "pkg:apk/alpine/libssl3@3.3.4-r0"
   - id: CVE-2026-53512
-    expired_at: 2026-12-06
-    statement: "baseline 2026-11-22, CRITICAL: better-auth 1.5.0-beta.13, better-auth 1.6.10"
+    expired_at: 2026-12-13
+    statement: "reviewed 2026-12-06, CRITICAL: better-auth 1.5.0-beta.13, 1.6.10; owner Naomi; not reachable: the advisory needs oidcProvider() or mcp() from better-auth/plugins and says apps using only @better-auth/oauth-provider are not affected; auth.ts:10-11 uses oauthProvider from @better-auth/oauth-provider. The 1.5.0-beta.13 copy is the unused @better-auth/cli nested dependency, never imported. Upgrade due before 2026-12-13"
     purls:
       - "pkg:npm/better-auth@1.5.0-beta.13"
       - "pkg:npm/better-auth@1.6.10"
