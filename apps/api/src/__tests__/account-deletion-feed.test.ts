@@ -99,12 +99,12 @@ test('pages by id: page size, `next` is the last id, an empty page returns the `
   expect(((await (await get('?after=0042')).json()) as { next: string }).next).toBe('42');
 });
 
-test('events carry exactly id, addresses and deletedAt; ids are strings and keep 64-bit precision', async () => {
+test('events carry exactly id, addresses, address_kind and deletedAt; ids are strings and keep 64-bit precision', async () => {
   const big = 9_007_199_254_740_993n; // beyond Number.MAX_SAFE_INTEGER
   rows.push({ id: big, addresses: ['0xAbCdEf0123456789aBcDeF0123456789AbCdEf01', address(7)], deletedAt: new Date('2026-11-01T00:00:00.123Z') });
   const page = await (await get(`?after=${big - 1n}`)).json() as { events: Array<Record<string, unknown>>; next: string };
-  expect(page.events).toEqual([{ id: '9007199254740993', addresses: ['0xAbCdEf0123456789aBcDeF0123456789AbCdEf01', address(7)], deletedAt: '2026-11-01T00:00:00.123Z' }]);
-  expect(Object.keys(page.events[0]!)).toEqual(['id', 'addresses', 'deletedAt']);
+  expect(page.events).toEqual([{ id: '9007199254740993', addresses: ['0xAbCdEf0123456789aBcDeF0123456789AbCdEf01', address(7)], address_kind: ['external', 'external'], deletedAt: '2026-11-01T00:00:00.123Z' }]);
+  expect(Object.keys(page.events[0]!)).toEqual(['id', 'addresses', 'address_kind', 'deletedAt']);
   expect(Object.keys(page)).toEqual(['environment', 'events', 'next']);
   expect(page.next).toBe('9007199254740993');
   expect(queries.at(-1)!.gt).toBe(big - 1n);

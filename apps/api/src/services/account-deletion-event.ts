@@ -38,14 +38,25 @@ export const ACCOUNT_DELETION_EVENT_LOCK_ID = BigInt.asIntN(
 export type AccountDeletionEventTransaction = Pick<Prisma.TransactionClient, 'ethereumKey' | 'accountDeletionEvent' | '$queryRaw'>;
 
 /**
+ * 'generated': OpenKey made the key inside the TEE (a MANAGED key; the database refuses a MANAGED key without sealed
+ * material and refuses a change of key type), so nobody else holds it and it can never return under another account.
+ * 'external': the account linked a wallet it holds itself, which outlives the account. Anything that is not certainly
+ * MANAGED is 'external': a consumer erases only 'generated' addresses, so doubt fails toward not erasing.
+ */
+export type AccountDeletionAddressKind = 'generated' | 'external';
+export const accountDeletionAddressKind = (keyType: string | null | undefined): AccountDeletionAddressKind =>
+  keyType === 'MANAGED' ? 'generated' : 'external';
+
+/**
  * Records that `userId`'s account is being deleted: every `EthereumKey.address` the user holds (managed, archived and
- * external, no filter), exactly as stored. Call inside the deletion's transaction, under the user-row lock and before
- * the keys are deleted; a refused or rolled-back deletion then leaves no event. Stores no user id, email or name.
- * A user with no key address inserts nothing: an event with an empty address list would name nobody.
+ * external, no filter), exactly as stored, with the kind of each in the same order. Call inside the deletion's
+ * transaction, under the user-row lock and before the keys are deleted; a refused or rolled-back deletion then leaves
+ * no event. Stores no user id, email or name. A user with no key address inserts nothing: an event with an empty
+ * address list would name nobody.
  */
 export async function recordAccountDeletionEvent(transaction: AccountDeletionEventTransaction, userId: string): Promise<void> {
-  const keys = await transaction.ethereumKey.findMany({ where: { userId }, select: { address: true }, orderBy: [{ keyIndex: 'asc' }, { id: 'asc' }] });
+  const keys = await transaction.ethereumKey.findMany({ where: { userId }, select: { address: true, keyType: true }, orderBy: [{ keyIndex: 'asc' }, { id: 'asc' }] });
   if (keys.length === 0) return;
   await transaction.$queryRaw`SELECT pg_advisory_xact_lock(${ACCOUNT_DELETION_EVENT_LOCK_ID})::text`;
-  await transaction.accountDeletionEvent.create({ data: { addresses: keys.map((key) => key.address), deletedAt: new Date() } });
+  await transaction.accountDeletionEvent.create({ data: { addresses: keys.map((key) => key.address), addressKinds: keys.map((key) => accountDeletionAddressKind(key.keyType)), deletedAt: new Date() } });
 }
