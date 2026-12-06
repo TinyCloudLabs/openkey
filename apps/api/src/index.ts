@@ -25,6 +25,7 @@ import { createAccountBootstrapRouter } from './routes/account-bootstrap';
 import { accountSetupRouter } from './routes/account-setup';
 import { createAccountTermsRouter } from './routes/account-terms';
 import { createBiometricsConsentRouter } from './routes/biometrics-consent';
+import { createBiometricsSettingsRouter } from './routes/biometrics-settings';
 import { biometricAuditLog, deriveBiometricState } from './services/biometrics-consent';
 import { setBiometricReleaseProvider } from './services/biometric-guards';
 import { termsRelease } from './services/terms';
@@ -398,6 +399,10 @@ const WAYS_OUT: Array<['GET' | 'POST' | 'DELETE', string, MiddlewareHandler?]> =
   ['GET', '/api/biometrics/audit-log', allowBrowserBeforeTerms],
   ['GET', '/api/biometrics/receipt/:id', allowBrowserBeforeTerms],
   ['POST', '/api/biometrics/withdraw'],
+  // TC-4608: Settings -> Biometrics: the overview, 1-tap revocation of a delegation, and deleting the voiceprint.
+  ['GET', '/api/biometrics/manage/overview', allowBrowserBeforeTerms],
+  ['POST', '/api/biometrics/manage/delegations/:cid/revoke'],
+  ['POST', '/api/biometrics/manage/delete-voiceprint'],
 ];
 for (const [method, path, marker = allowBeforeTerms] of WAYS_OUT) app.on(method, path, marker);
 
@@ -441,6 +446,8 @@ setBiometricReleaseProvider({
   hasActiveBiometricRelease: async (userId) =>
     deriveBiometricState(await biometricAuditLog(authPrisma, userId)).activeRelease !== null,
 });
+// Settings -> Biometrics (TC-4608): overview, delegation revocation, voiceprint deletion, webhook receivers.
+app.route('/api/biometrics/manage', createBiometricsSettingsRouter(authPrisma));
 app.route('/api/biometrics', createBiometricsConsentRouter(authPrisma));
 
 // Passkey proxy routes (for iframe embed mode)
