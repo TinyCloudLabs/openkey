@@ -106,7 +106,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
         response_types: ['code'], ...(scope === undefined ? {} : { scope }),
       }),
     });
-    expect(response.status, await response.clone().text()).toBe(200);
+    expect(response.status, await response.clone().text()).toBe(201);
     return (await response.json() as { client_id: string }).client_id;
   }
 

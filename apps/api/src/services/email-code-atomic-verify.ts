@@ -124,7 +124,7 @@ export function emailCodeAtomicVerify(database: PrismaClient) {
     id: 'openkey-email-code-atomic-verify',
     hooks: {
       before: [{
-        matcher: (ctx) => Object.hasOwn(VERIFYING_PATHS, ctx.path),
+        matcher: (ctx) => typeof ctx.path === 'string' && Object.hasOwn(VERIFYING_PATHS, ctx.path),
         handler: createAuthMiddleware(async (ctx) => {
           const route = VERIFYING_PATHS[ctx.path];
           const body = ctx.body as { email?: unknown; otp?: unknown; type?: unknown } | undefined;
