@@ -76,6 +76,8 @@ export const requiredRuntimeMigrationChecksums = new Map<string, string>([
   ['20261204_0001_passkey_approval_default_never', 'f8fd5bd541a4a727e8d502609f8920cc9663f845b2072fb905a098b6b3f8356e'],
   ['20261206_0001_better_auth_1_7_oauth_schema', 'f9795f8363adf2ed7e8f576a973dc4de0093ea790532397433a484be111cd46d'],
   ['20261206_0002_key_export_timelock_2fa', '70aa305da002823b595138d1dcc8096843ec3a96e1d5c9ebc0c1df5668c0f0bb'],
+  ['20261206_0004_oauth_access_token_authorization_code_index', '6635038f6703b856edfbea5f058419842f1258b607a1cdb28c1b97f5b8d7cf51'],
+  ['20261206_0005_oauth_refresh_token_authorization_code_index', 'dc2503a231e9a710efc038ae342de19a4471ec3419b7b18a6a1620cd3a043e7d'],
 ]);
 
 export type SchemaContractDatabase = {
