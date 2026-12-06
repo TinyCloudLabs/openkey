@@ -81,6 +81,11 @@ accountRouter.post('/step-up/email-otp/send', async (c) => {
   if (purpose === 'delete_account' && await prisma.passkey.count({ where: { userId, countsForStepUp: true } }) > 0) {
     return c.json(ACCOUNT_PASSKEY_STEP_UP_REQUIRED, 403);
   }
+  // TC-1441: an authenticator app is added or removed under the passkey when the user has one that counts.
+  if ((purpose === 'totp_register' || purpose === 'totp_remove')
+    && await prisma.passkey.count({ where: { userId, countsForStepUp: true } }) > 0) {
+    return c.json(ACCOUNT_PASSKEY_STEP_UP_REQUIRED, 403);
+  }
   if (purpose === 'passkey_remove' && await prisma.passkey.count({ where: { userId, countsForStepUp: false } }) === 0) {
     return c.json(ACCOUNT_PASSKEY_STEP_UP_REQUIRED, 403);
   }
