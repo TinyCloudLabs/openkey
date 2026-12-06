@@ -56,6 +56,10 @@ model User {
   tinyCloudNativeGrants          TinyCloudNativeGrant[]
   termsAcceptances               TermsAcceptance[]
   accountSetupRequests           AccountSetupRequest[]
+  // TC-1441: TOTP second factor and key export (24-hour timelock + mandatory 2FA)
+  totpFactor                     UserTotpFactor?
+  keyExportRequests              KeyExportRequest[]
+  keyExportAuditEvents           KeyExportAuditEvent[]
 
   @@map("user")
 }
@@ -417,6 +421,10 @@ model EthereumKey {
   label          String?
   archivedAt     DateTime? // Soft delete - archived keys are hidden but not deleted
   createdAt      DateTime   @default(now())
+  // TC-1441: when the key was last exported out of the TEE, and how many times. An exported key also exists
+  // outside OpenKey's custody for good.
+  lastExportedAt DateTime?  @db.Timestamptz(3)
+  exportCount    Int        @default(0)
 
   user                    User?                     @relation(fields: [userId], references: [id], onDelete: SetNull)
   tinyCloudBootstrapState TinyCloudBootstrapState[]
@@ -568,10 +576,13 @@ model TinyCloudBootstrapState {
 
 // better-auth JWKS (required by JWT plugin)
 model Jwks {
-  id         String   @id
+  id         String    @id
   publicKey  String
   privateKey String
-  createdAt  DateTime @default(now())
+  createdAt  DateTime  @default(now())
+  expiresAt  DateTime?
+  alg        String?
+  crv        String?
 
   @@map("jwks")
 }
@@ -659,18 +670,30 @@ model OauthClient {
   softwareId              String?
   softwareVersion         String?
   softwareStatement       String?
-  metadata                Json?
-  userId                  String? // Owner of the client (admin who registered it)
-  referenceId             String?
-  organizationId          String?
-  createdAt               DateTime @default(now())
-  updatedAt               DateTime @updatedAt
+  metadata                         Json?
+  clientDiscoveryId                String?
+  subjectType                      String?
+  clientCredentialsScopes          String[] @default([])
+  postLogoutRedirectUris           String[] @default([])
+  backchannelLogoutUri             String?
+  backchannelLogoutSessionRequired Boolean?
+  applicationType                  String?
+  jwks                             String?
+  jwksUri                          String?
+  requirePKCE                      Boolean?
+  dpopBoundAccessTokens            Boolean? @default(false)
+  userId                           String? // Owner of the client (admin who registered it)
+  referenceId                      String?
+  organizationId                   String?
+  createdAt                        DateTime @default(now())
+  updatedAt                        DateTime @updatedAt
 
-  user                User?                @relation(fields: [userId], references: [id], onDelete: SetNull)
-  organization        Organization?        @relation(fields: [organizationId], references: [id], onDelete: SetNull, map: "oauth_client_org_fkey")
+  user                             User?                             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  organization                     Organization?                     @relation(fields: [organizationId], references: [id], onDelete: SetNull, map: "oauth_client_org_fkey")
+  oauthClientResources             OauthClientResource[]
   tinyCloudManageKeyAppPreferences TinyCloudManageKeyAppPreference[]
-  tinyCloudNativeRequests TinyCloudNativeRequest[]
-  tinyCloudNativeGrants TinyCloudNativeGrant[]
+  tinyCloudNativeRequests          TinyCloudNativeRequest[]
+  tinyCloudNativeGrants            TinyCloudNativeGrant[]
 
   @@unique([clientId, organizationId], map: "oauth_client_clientId_organizationId_key")
   @@index([organizationId], map: "oauth_client_organizationId_idx")
@@ -679,16 +702,21 @@ model OauthClient {
 
 // OAuth access tokens
 model OauthAccessToken {
-  id          String   @id
-  token       String   @unique
-  clientId    String
-  userId      String
-  sessionId   String?
-  refreshId   String? // Associated refresh token
-  referenceId String?
-  scopes      String[]
-  createdAt   DateTime @default(now())
-  expiresAt   DateTime
+  id                      String    @id
+  token                   String    @unique
+  clientId                String
+  userId                  String
+  sessionId               String?
+  refreshId               String? // Associated refresh token
+  referenceId             String?
+  authorizationCodeId     String?
+  resources               String[]  @default([])
+  requestedUserInfoClaims String[]  @default([])
+  revoked                 DateTime?
+  confirmation            Json?
+  scopes                  String[]
+  createdAt               DateTime  @default(now())
+  expiresAt               DateTime
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -748,17 +776,24 @@ model CoordinationosSigningDecision {
 
 // OAuth refresh tokens
 model OauthRefreshToken {
-  id          String   @id
-  token       String   @unique
-  clientId    String
-  userId      String
-  sessionId   String?
-  referenceId String?
-  scopes      String[]
-  revoked     DateTime?
-  authTime    DateTime?
-  createdAt   DateTime @default(now())
-  expiresAt   DateTime
+  id                      String    @id
+  token                   String    @unique
+  clientId                String
+  userId                  String
+  sessionId               String?
+  referenceId             String?
+  authorizationCodeId     String?
+  resources               String[]  @default([])
+  requestedUserInfoClaims String[]  @default([])
+  scopes                  String[]
+  revoked                 DateTime?
+  rotatedAt               DateTime?
+  rotationReplayResponse  String?
+  rotationReplayExpiresAt DateTime?
+  authTime                DateTime?
+  confirmation            Json?
+  createdAt               DateTime  @default(now())
+  expiresAt               DateTime
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -769,19 +804,67 @@ model OauthRefreshToken {
 
 // User consent records
 model OauthConsent {
-  reviewerEpoch Int?
-  id          String   @id
-  userId      String
-  clientId    String
-  referenceId String?
-  scopes      String[]
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  reviewerEpoch           Int?
+  id                      String   @id
+  userId                  String
+  clientId                String
+  referenceId             String?
+  resources               String[] @default([])
+  requestedUserInfoClaims String[] @default([])
+  scopes                  String[]
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, clientId])
   @@map("oauth_consent")
+}
+
+// Better Auth 1.7 OAuth 2.1 protected resources and client assertions
+model OauthResource {
+  id                            String    @id
+  identifier                    String    @unique
+  name                          String
+  accessTokenTtl                Int?
+  refreshTokenTtl               Int?
+  signingAlgorithm              String?
+  signingKeyId                  String?
+  allowedScopes                 String[]  @default([])
+  customClaims                  Json?
+  dpopBoundAccessTokensRequired Boolean?  @default(false)
+  disabled                      Boolean?  @default(false)
+  createdAt                     DateTime? @default(now())
+  updatedAt                     DateTime? @updatedAt
+  policyVersion                 Int?      @default(1)
+  metadata                      Json?
+
+  oauthClientResources OauthClientResource[]
+
+  @@map("oauth_resource")
+}
+
+model OauthClientResource {
+  id         String    @id
+  clientId   String
+  resourceId String
+  metadata   Json?
+  createdAt  DateTime? @default(now())
+
+  client   OauthClient   @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  resource OauthResource @relation(fields: [resourceId], references: [identifier], onDelete: Cascade)
+
+  @@index([clientId])
+  @@index([resourceId])
+  @@map("oauth_client_resource")
+}
+
+model OauthClientAssertion {
+  id        String   @id
+  expiresAt DateTime
+
+  @@index([expiresAt])
+  @@map("oauth_client_assertion")
 }
 
 // TC-773 native TinyCloud delegation. A pushed authorization request from a
@@ -1189,4 +1272,117 @@ model ReviewerCleanup {
   attempts Int @default(0)
   @@index([retryAt, completedAt], map: "reviewer_cleanup_due")
   @@map("reviewer_cleanup")
+}
+
+// TC-1441: an authenticator-app (RFC 6238) second factor. The seed is sealed in the TEE under
+// openkey/totp/<sealingContext>; Postgres never holds it in the clear. Failure counters persist so a restart
+// never resets a lockout.
+model UserTotpFactor {
+  id                String    @id
+  userId            String    @unique
+  sealedSecret      String
+  sealingContext    String    @unique
+  label             String?
+  // NULL until the first valid code confirms enrolment. A factor counts for key export 24 hours after this.
+  verifiedAt        DateTime? @db.Timestamptz(3)
+  // RFC 6238 time step (floor(unix / 30)) of the last accepted code; a code must be strictly newer.
+  lastUsedStep      BigInt    @default(0)
+  failedAttempts    Int       @default(0)
+  failedWindowStart DateTime? @db.Timestamptz(3)
+  lockedUntil       DateTime? @db.Timestamptz(3)
+  // 'passkey_step_up' | 'email_step_up'
+  enrolledVia       String
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_totp_factor")
+}
+
+// TC-1441: one request to export a managed key. Created only after both request-time factors verify, as
+// NOTIFYING; it becomes PENDING_TIMELOCK only once the T+0 alert email is accepted, and can be claimed (with fresh
+// 2FA) only 24 hours after that. The migration adds CHECKs, a one-active-per-user index and an invariants trigger.
+// `keyId` is a validated snapshot with no foreign key, so deleting keys never cascades into this append-only table.
+model KeyExportRequest {
+  id                     String    @id
+  userId                 String
+  keyId                  String
+  assetType              String    @default("ETHEREUM")
+  keyAddress             String
+  status                 String    @default("NOTIFYING")
+  requestedAt            DateTime  @db.Timestamptz(3)
+  unlockAt               DateTime  @db.Timestamptz(3)
+  claimExpiresAt         DateTime  @db.Timestamptz(3)
+  requestSessionId       String?
+  requestIpMasked        String?
+  requestUserAgent       String?
+  requestFactor1         String
+  requestFactor2         String
+  timelockReceiptPayload String?
+  timelockReceiptMac     String?
+  initialAlertSentAt     DateTime? @db.Timestamptz(3)
+  initialAlertMessageId  String?
+  reminder12hSentAt      DateTime? @db.Timestamptz(3)
+  reminder12hMessageId   String?
+  unlockAlertSentAt      DateTime? @db.Timestamptz(3)
+  unlockAlertMessageId   String?
+  completionAlertSentAt  DateTime? @db.Timestamptz(3)
+  failed2faCount         Int       @default(0)
+  failed2faWindowStart   DateTime? @db.Timestamptz(3)
+  failed2faLockedUntil   DateTime? @db.Timestamptz(3)
+  claimedAt              DateTime? @db.Timestamptz(3)
+  claimSessionId         String?
+  claimFactor1           String?
+  claimFactor2           String?
+  claimEphemeralPubHash  String?
+  cancelledAt            DateTime? @db.Timestamptz(3)
+  cancelledReason        String?
+  expiredAt              DateTime? @db.Timestamptz(3)
+  updatedAt              DateTime  @updatedAt @db.Timestamptz(3)
+
+  user         User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cancelTokens KeyExportCancelToken[]
+
+  @@index([userId, requestedAt])
+  @@index([status, unlockAt])
+  @@index([status, claimExpiresAt])
+  @@map("key_export_request")
+}
+
+// TC-1441: the signed, single-use cancel links mailed with each export alert. Only an HMAC of the token is stored.
+model KeyExportCancelToken {
+  tokenHash  String    @id
+  exportId   String
+  userId     String
+  // 'initial' | 'reminder_12h' | 'unlock_24h'
+  purpose    String
+  expiresAt  DateTime  @db.Timestamptz(3)
+  consumedAt DateTime? @db.Timestamptz(3)
+  createdAt  DateTime  @default(now()) @db.Timestamptz(3)
+
+  exportRequest KeyExportRequest @relation(fields: [exportId], references: [id], onDelete: Cascade)
+
+  @@index([exportId])
+  @@index([expiresAt])
+  @@map("key_export_cancel_token")
+}
+
+// TC-1441: append-only export audit log. No key material, tokens, codes, emails or IPs. `exportId` and `keyId` are
+// snapshots with no foreign key, so no cascade ever updates a row.
+model KeyExportAuditEvent {
+  id         String   @id
+  occurredAt DateTime @default(now()) @db.Timestamptz(3)
+  userId     String
+  exportId   String?
+  keyId      String?
+  eventType  String
+  actor      String
+  metadata   Json?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, occurredAt])
+  @@index([exportId, occurredAt])
+  @@map("key_export_audit_event")
 }
