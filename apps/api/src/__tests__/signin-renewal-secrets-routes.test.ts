@@ -1,6 +1,6 @@
 // TC-3821: renewal at an app sign-in on a grant that reaches secrets. The app's renewal ask alone, or a bare leased
-// choice, never sets up a lease: the preview refuses it unless the owner confirmed "Renew sensitive access?" and the
-// grant's window is at most 7 days, and approving cannot add the confirm the preview did not seal. The delegate routes
+// choice, sets up a lease only when the grant's window is at most 30 days and the lease at most 30 days (TC-4599; the
+// window was 7 days), and approving cannot add the confirm the preview did not seal. The delegate routes
 // run in-process with a managed key that really signs, and a loopback stand-in node that only answers who its renewer is.
 import { beforeAll, afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { createMiddleware } from 'hono/factory';
@@ -144,17 +144,20 @@ async function sign(p: Prepared, previewBody: Record<string, any>, extra: Record
   });
 }
 
-const LEASED = { choice: 'leased', leaseLifetimeSeconds: 90 * DAY };
+const LEASED = { choice: 'leased', leaseLifetimeSeconds: 30 * DAY };
 const CONFIRMED = { ...LEASED, sensitiveConfirmed: true };
+/** The app's own 90-day ask: over the 30-day lease cap on a sensitive grant (TC-4599). */
+const LEASED_90 = { choice: 'leased', leaseLifetimeSeconds: 90 * DAY };
 const SECRET_DECRYPT = { [`${network}/secrets/openai_api_key`]: ['tinycloud.encryption/decrypt'] };
 const NETWORK_DECRYPT = { [network]: ['tinycloud.encryption/decrypt'] };
 
 describe('an app-asked lease on a grant that reaches secrets', () => {
   for (const [name, abilities] of [['a secrets/ key', SECRET_DECRYPT], ['the whole network', NETWORK_DECRYPT]] as const) {
-    test(`decrypt on ${name}: a bare leased choice is accepted within the 7-day window and refused past 7 days`, async () => {
+    test(`decrypt on ${name}: a bare 30-day lease is accepted on a 7-day window; a 90-day lease is refused`, async () => {
       const asked = await prepare(abilities);
-      const overCap = await preview(asked, LEASED);
+      const overCap = await preview(asked, LEASED_90, 7 * DAY);
       expect(overCap).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
+      expect(overCap.body.error).toContain('at most 30 days');
       expect(overCap.body).not.toHaveProperty('previewApprovalToken');
 
       const shown = await preview(asked, LEASED, 7 * DAY);
@@ -164,7 +167,7 @@ describe('an app-asked lease on a grant that reaches secrets', () => {
       expect(signed.status).toBe(200);
       const message = new SiweMessage(signed.body.signedMessage);
       expect(Date.parse(message.expirationTime!) - Date.parse(message.issuedAt!)).toBe(7 * DAY * 1000);
-      expect(signed.body.renewal.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
+      expect(signed.body.renewal.approvedLeaseLifetimeSeconds).toBe(30 * DAY);
     });
   }
 
@@ -189,15 +192,15 @@ describe('legacy sensitiveConfirmed remains accepted for in-flight clients', () 
     expect(signed.status).toBe(200);
     const message = new SiweMessage(signed.body.signedMessage);
     expect(Date.parse(message.expirationTime!) - Date.parse(message.issuedAt!)).toBe(7 * DAY * 1000);
-    expect(signed.body.renewal.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
-    expect(Date.parse(signed.body.renewal.receipt.leaseExpiresAt) - Date.parse(signed.body.renewal.approvedAt)).toBe(90 * DAY * 1000);
+    expect(signed.body.renewal.approvedLeaseLifetimeSeconds).toBe(30 * DAY);
+    expect(Date.parse(signed.body.renewal.receipt.leaseExpiresAt) - Date.parse(signed.body.renewal.approvedAt)).toBe(30 * DAY * 1000);
     expect(reserveRenewalLease).toHaveBeenCalledTimes(1);
   });
 
-  test("a window over 7 days is refused, the app's own 30 days included", async () => {
+  test('a lease over 30 days is refused, confirmed or not, whatever the window', async () => {
     const asked = await prepare(NETWORK_DECRYPT);
-    for (const choice of [LEASED, CONFIRMED]) {
-      for (const window of [undefined, 7 * DAY + 1, 8 * DAY]) {
+    for (const choice of [LEASED_90, { ...LEASED_90, sensitiveConfirmed: true }]) {
+      for (const window of [undefined, DAY, 7 * DAY]) {
         expect(await preview(asked, choice, window)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
       }
     }
@@ -205,13 +208,13 @@ describe('legacy sensitiveConfirmed remains accepted for in-flight clients', () 
   });
 });
 
-describe('decrypt on a key outside secrets/ (TC-3821: 7-day cap parity)', () => {
+describe('decrypt on a key outside secrets/ (TC-3821, TC-4599: 30-day cap parity)', () => {
   const NOTES_DECRYPT = { [`${network}/notes/a`]: ['tinycloud.encryption/decrypt'] };
 
-  test('a leased window over 7 days is refused at preview; a 7-day window signs with the lease without extra confirmation', async () => {
+  test('a lease over 30 days is refused at preview; a 7-day window signs with a 30-day lease without extra confirmation', async () => {
     const asked = await prepare(NOTES_DECRYPT);
-    expect(await preview(asked, LEASED, 7 * DAY + 1)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
-    expect(await preview(asked, CONFIRMED, 7 * DAY + 1)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
+    expect(await preview(asked, LEASED_90, 7 * DAY)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
+    expect(await preview(asked, { ...LEASED_90, sensitiveConfirmed: true }, 7 * DAY)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
     expect(signManagedMessage).not.toHaveBeenCalled();
     expect(reserveRenewalLease).not.toHaveBeenCalled();
 
@@ -221,7 +224,16 @@ describe('decrypt on a key outside secrets/ (TC-3821: 7-day cap parity)', () => 
     expect(signed.status).toBe(200);
     const message = new SiweMessage(signed.body.signedMessage);
     expect(Date.parse(message.expirationTime!) - Date.parse(message.issuedAt!)).toBe(7 * DAY * 1000);
-    expect(signed.body.renewal.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
+    expect(signed.body.renewal.approvedLeaseLifetimeSeconds).toBe(30 * DAY);
+  });
+
+  test("the app's own 30-day window is now within the sensitive window cap and signs with a 30-day lease", async () => {
+    const asked = await prepare(NOTES_DECRYPT);
+    const shown = await preview(asked, LEASED);
+    expect(shown.status).toBe(200);
+    const signed = await sign(asked, shown.body);
+    expect(signed.status).toBe(200);
+    expect(signed.body.renewal.approvedLeaseLifetimeSeconds).toBe(30 * DAY);
   });
 });
 
@@ -238,9 +250,9 @@ describe('approving cannot add the confirm the preview did not seal', () => {
 });
 
 describe('an ordinary grant is unchanged', () => {
-  test('a KV-only lease needs no confirm and keeps its 30-day window', async () => {
+  test('a KV-only lease needs no confirm and keeps its 30-day window and 90-day lease', async () => {
     const asked = await prepare({});
-    const shown = await preview(asked, LEASED);
+    const shown = await preview(asked, LEASED_90);
     expect(shown.status).toBe(200);
     const signed = await sign(asked, shown.body);
     expect(signed.status).toBe(200);

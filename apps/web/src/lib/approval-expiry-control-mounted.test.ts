@@ -247,7 +247,8 @@ describe('ApprovalExpiryControl single duration control invariant', () => {
     // Toggle renewal ON (no confirmation dialog; immediately enables lease and switches to expiry-fold).
     toggleRenewal(target, true);
     expect(renewalCalls).toHaveLength(1);
-    expect(renewalCalls[0]!.leaseMs).toBe(NINETY_DAYS);
+    // TC-4599: a sensitive grant proposes its 30-day maximum lease.
+    expect(renewalCalls[0]!.leaseMs).toBe(THIRTY_DAYS);
     expect(target.querySelector('[role="dialog"]')).toBeNull();
     expect(onceChoiceEl(target)).toBeNull();
     expect(compactToggleEl(target)).toBeNull();
@@ -335,7 +336,7 @@ describe('ApprovalExpiryControl single duration control invariant', () => {
     expect(target.querySelector('[data-testid="approval-expiry-announcement"]')).toBeNull();
     expect(text(target.querySelector('[data-testid="approval-expiry-length-line"]'))).toContain('Access lasts 7 days');
     expect(text(target.querySelector('[data-testid="approval-expiry-compact-caution"]'))).toBe(SAMPLE_COMPACT.caution);
-    expect(text(target.querySelector('[data-testid="approval-expiry-line"]'))).toContain('renews automatically for up to 90 days');
+    expect(text(target.querySelector('[data-testid="approval-expiry-line"]'))).toContain('renews automatically for up to 30 days');
 
     // Toggle renewal back OFF -> compact length toggle returns and expiry-fold hides again.
     toggleRenewal(target, false);

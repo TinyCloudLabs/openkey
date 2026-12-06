@@ -14,9 +14,11 @@
     RENEWAL_CHECKING_LINE,
     SECRET_BLOCK_COPY,
     splitAroundName,
+    SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS,
     SENSITIVE_RENEWAL_WINDOW_MS,
     accessLastsLine,
     defaultLeaseMs,
+    leaseCapMs,
     formatDuration,
     formatEndAt,
     formatLengthWithEnd,
@@ -42,7 +44,10 @@
     renewal?: RenewalChoice | null;
     /** The app asked for renewal and the server has not answered yet: the line reads "Checking renewal…" until it does. */
     renewalPending?: boolean;
-    /** The approval includes secrets or decrypt: renewing caps each renewed window at 7 days. */
+    /**
+     * The approval includes secrets or decrypt: renewal starts off, ticking it proposes a 7-day window (each renewed
+     * window at most 30 days), and the lease lasts at most 30 days (TC-4599).
+     */
     sensitive?: boolean;
     /** The exact end of the window, shown inside the open fold after the choice; omitted where the screen shows it elsewhere. */
     endsAt?: string | null;
@@ -137,7 +142,7 @@
   // The app's own hour has nothing to choose between and no end named; any other length shown as a line was picked by the owner.
   const askedHourLine = $derived(shownMs !== null && shownMs <= ONCE_DEFAULT_EXPIRY_MS && (chosenMs === null || shownMs === ONCE_DEFAULT_EXPIRY_MS));
   const accessLine = $derived(shownMs === null ? "" : accessLastsLine(renewal?.deviceSignIn ? "device" : holder, shownMs));
-  const leaseMaxMs = $derived(renewal ? Math.min(renewal.maxLeaseMs, MAX_LEASE_MS) : MAX_LEASE_MS);
+  const leaseMaxMs = $derived(renewal ? leaseCapMs(renewal.maxLeaseMs, sensitive) : MAX_LEASE_MS);
   const proposedLeaseMs = $derived(renewal ? defaultLeaseMs(leaseMaxMs) : 0);
   // Spec D6 rule 4: a lease no longer than the window never renews, so the line says it expires.
   const renews = $derived(ticked && shownMs !== null && renewal!.leaseMs! > shownMs);
@@ -150,9 +155,10 @@
       return;
     }
     if (sensitive) {
-      // D6 rule 3: renewing secrets or decrypt uses a 7-day window, within what the requester signed.
-      // One change, so the preview is prepared once with both the lease and the window.
+      // D6 rule 3: renewing secrets or decrypt proposes a 7-day window (never over the 30-day cap), within what the
+      // requester signed, so the 30-day lease really renews. One change, so the preview is prepared once with both.
       const window = Math.min(
+        SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS,
         SENSITIVE_RENEWAL_WINDOW_MS,
         maxMs ?? Infinity,
         renewal?.deviceSignIn ? shownMs ?? Infinity : Infinity,
@@ -283,7 +289,7 @@
     {#if showChooserFold}
       <details class="expiry-fold">
         <summary><span>How long it lasts</span> <span class="fold-current" data-testid="approval-expiry-fold-current">{formatDuration(shownMs!)}</span></summary>
-        <ApprovalExpiryChooser {requestedMs} {chosenMs} {maxMs} {disabled} {onChange} {renewal} {endsAt} />
+        <ApprovalExpiryChooser {requestedMs} {chosenMs} {maxMs} {disabled} {onChange} {renewal} {endsAt} {sensitive} />
       </details>
     {/if}
     {#if showWarning}
