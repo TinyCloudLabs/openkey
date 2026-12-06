@@ -74,8 +74,12 @@ describe('normalizeAuthReturnTo', () => {
 });
 
 test('native login re-entry keeps tinycloud_request and the signed provider envelope', () => {
-  const source = new URLSearchParams({ client_id: 'native', tinycloud_request: 'request-1', prompt: 'consent', login_hint: 'user@example.test', login_method: 'email',
-    exp: '123', ba_iat: '100', ba_pl: 'session', sig: 'signature', ignored: 'value' });
+  const source = new URLSearchParams([
+    ['client_id', 'native'], ['tinycloud_request', 'request-1'], ['prompt', 'consent'],
+    ['login_hint', 'user@example.test'], ['login_method', 'email'],
+    ['exp', '123'], ['ba_iat', '100'], ['ba_pl', 'session'],
+    ['ba_param', 'ba_iat'], ['ba_param', 'client_id'], ['sig', 'signature'], ['ignored', 'value'],
+  ]);
   const query = new URLSearchParams(safeOAuthAuthorizeQuery(source));
   expect(query.get('tinycloud_request')).toBe('request-1');
   expect(query.get('prompt')).toBe('consent');
@@ -85,5 +89,6 @@ test('native login re-entry keeps tinycloud_request and the signed provider enve
   expect(query.get('exp')).toBe('123');
   expect(query.get('ba_iat')).toBe('100');
   expect(query.get('ba_pl')).toBe('session');
+  expect(query.getAll('ba_param')).toEqual(['ba_iat', 'client_id']);
   expect(query.has('ignored')).toBe(false);
 });
