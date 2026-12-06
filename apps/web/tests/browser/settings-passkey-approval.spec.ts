@@ -65,7 +65,7 @@ test('asking on more approvals saves at once; asking on fewer sends a passkey as
   const calls = await setup(page, { mode: 'SENSITIVE', stepUpPasskeys: 1 });
   await page.goto('/dashboard/settings');
   const card = page.locator('#passkey-approvals');
-  await expect(card.getByRole('radio', { name: 'Only for sensitive access (recommended)' })).toBeChecked();
+  await expect(card.getByRole('radio', { name: 'Only for sensitive access' })).toBeChecked();
 
   await card.getByRole('radio', { name: 'Every approval' }).check();
   await expect.poll(() => calls.patches.length).toBe(1);
@@ -86,7 +86,7 @@ test('without a passkey that can confirm approvals the choices are disabled', as
   await page.goto('/dashboard/settings');
   const card = page.locator('#passkey-approvals');
   await expect(card.getByText('Add a passkey to use this.')).toBeVisible();
-  for (const name of ['Every approval', 'Only for sensitive access (recommended)', 'Never']) {
+  for (const name of ['Every approval', 'Only for sensitive access', 'Never']) {
     await expect(card.getByRole('radio', { name })).toBeDisabled();
   }
 });
