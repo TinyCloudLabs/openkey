@@ -45,7 +45,23 @@ export async function confirmWithPasskey(offer: ApprovalPasskeyOffer): Promise<A
  * What an approval screen gets from the API before Approve: whether the tap needs the passkey, with its challenge.
  * `flowCover` marks an offer that asks for none because this sign flow's own passkey sign-in covers it.
  */
-export type ApprovalPasskeyNeed = { required: false; flowCover?: true } | ({ required: true } & ApprovalPasskeyOffer);
+export type ApprovalPasskeyNeed =
+  | { required: false; flowCover?: true }
+  | ({ required: true; findable?: ApprovalPasskeyOffer } & ApprovalPasskeyOffer);
+
+/**
+ * The "Make your TinyCloud findable" offer the API attached to a passkey offer, or null: the row shows only when the
+ * approval itself asks for the passkey and the API said the choice can be confirmed with it.
+ */
+export function findableOfferOf(need: ApprovalPasskeyNeed | null | undefined): ApprovalPasskeyOffer | null {
+  return need?.required === true && need.findable ? need.findable : null;
+}
+
+/** The offer the Approve tap answers: the one bound to the ticked row when ticked, else the plain one. */
+export function needForFindableChoice(need: ApprovalPasskeyNeed | null, ticked: boolean): ApprovalPasskeyNeed | null {
+  const findable = ticked ? findableOfferOf(need) : null;
+  return findable ? { required: true, ...findable } : need;
+}
 
 /** The browser's passkey prompt was dismissed or failed. Nothing reached the API, so the same offer can be tried again. */
 export class PasskeyPromptError extends Error {

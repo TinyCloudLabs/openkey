@@ -155,6 +155,7 @@ import {
   type ProvisionAuthority,
 } from '../services/provision-authority';
 import { classifyDelegateLinkDelivery, type DelegateLinkDelivery } from '../services/delegate-link-delivery';
+import { findablePasskeyBinding, findablePasskeyOffer, publishFindableInBackground } from '../services/findable-sign-in';
 import { checkDeviceDelegationWindow, deviceDelegationWindowError, deviceTransactionUnsupportedError } from './device-delegation-window';
 import { isPrimaryKey, primaryKeyWhere } from '../services/primary-key';
 import { PreparedHandoffError } from '../services/prepared-handoff';
@@ -3623,6 +3624,8 @@ delegateRouter.post('/authorize-sign', async (c) => {
     passkeyAssertion?: unknown;
     /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
     passkeyUnsupported?: boolean;
+    /** The owner left the "Make your TinyCloud findable" row ticked. Only the boolean `true` counts; the passkey assertion must be issued for it. */
+    publishFindable?: boolean;
     ticket?: string;
     transportVersion?: number;
     callback?: unknown;
@@ -4063,11 +4066,16 @@ delegateRouter.post('/authorize-sign', async (c) => {
   // own signature is its confirmation. A passkey sign-in this web sign flow was opened with covers the check for
   // five minutes; the cover is spent the moment this approval passes the gate.
   const webFlow = webFlowIdFromHeader(c.req.header(FLOW_PASSKEY_HEADER));
+  // The owner's choice on the findable row is part of what the passkey confirms: a ticked choice verifies only against
+  // an assertion issued for it, and only a passkey assertion made for this request counts (not a cover, not a setting).
+  const publishFindableChoice = body.publishFindable === true && !ticket;
+  let findableConfirmed = false;
   if (!isExternal) {
+    const signBinding = authorizeSignPasskeyBinding(body.authorizationContextToken, body.previewApprovalToken!, boundAddress, signedMessage);
     const gate = await checkApprovalPasskeySpendingFlow(
       prisma,
       { userId: user.id, sessionId: c.get('session')?.id ?? null },
-      authorizeSignPasskeyBinding(body.authorizationContextToken, body.previewApprovalToken!, boundAddress, signedMessage),
+      publishFindableChoice ? findablePasskeyBinding(signBinding, boundAddress) : signBinding,
       messageApprovalSensitivity(signedMessage, boundAddress),
       body.passkeyAssertion,
       webFlow,
@@ -4076,6 +4084,7 @@ delegateRouter.post('/authorize-sign', async (c) => {
       { passkeyUnsupported: body.passkeyUnsupported === true },
     );
     if (gate.refusal) return c.json(gate.refusal, 403);
+    findableConfirmed = publishFindableChoice && gate.method === 'REQUEST_PASSKEY';
   }
   await clearFlowPasskey(prisma, webFlow);
   // Both checked claims still have to reference the stored records. This
@@ -4150,6 +4159,11 @@ delegateRouter.post('/authorize-sign', async (c) => {
   // refused or failed sign hosts nothing. An external wallet's account is the wallet's to host.
   if (!isExternal) {
     await bootstrapApprovedManagedSignIn({ userId: user.id, key, message: signedMessage, authority: originProvisionAuthority(bound.requestOrigin) });
+    if (findableConfirmed) {
+      publishFindableInBackground({
+        address: boundAddress, db: prisma, keyId: key.id, signMessage: (message) => signManagedKey(key, key.sealedBlob!, message),
+      });
+    }
   }
 
   const handoffDelivery = ticket
@@ -4540,15 +4554,27 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
     where: { id: bound.keyId, userId: user.id, archivedAt: null },
     select: { keyType: true },
   });
-  const passkey = !boundKey || boundKey.keyType === 'EXTERNAL'
+  const previewSubject = { userId: user.id, sessionId: c.get('session')?.id ?? null };
+  const previewBinding = authorizeSignPasskeyBinding(
+    body.authorizationContextToken!, previewApproval.token, ensureEip55(bound.keyAddress), preparedSignedMessage,
+  );
+  const plainPasskey = !boundKey || boundKey.keyType === 'EXTERNAL'
     ? { required: false as const }
     : await approvalPasskeyOfferInFlow(
       prisma,
-      { userId: user.id, sessionId: c.get('session')?.id ?? null },
-      authorizeSignPasskeyBinding(body.authorizationContextToken!, previewApproval.token, ensureEip55(bound.keyAddress), preparedSignedMessage),
+      previewSubject,
+      previewBinding,
       messageApprovalSensitivity(preparedSignedMessage, bound.keyAddress),
       webFlowIdFromHeader(c.req.header(FLOW_PASSKEY_HEADER)),
     );
+  // The findable row is offered only where this approval already asks for a passkey: its tap then also confirms the choice.
+  const findable = boundKey && plainPasskey.required
+    ? await findablePasskeyOffer({
+      db: prisma, subject: previewSubject, base: previewBinding,
+      key: { id: bound.keyId, address: ensureEip55(bound.keyAddress), keyType: boundKey.keyType },
+    })
+    : null;
+  const passkey = findable && plainPasskey.required ? { ...plainPasskey, findable } : plainPasskey;
 
   return c.json({
     protocolVersion: 1,

@@ -99,6 +99,7 @@
   import { NETWORK_DECRYPT_CAP } from "$lib/network-decrypt-cap";
   import ApprovalExpiryChooser from "$lib/components/signing/approval-expiry-chooser.svelte";
   import ApprovalExpiryControl from "$lib/components/signing/approval-expiry-control.svelte";
+  import FindableRow from "$lib/components/signing/findable-row.svelte";
   import ElevatedWarning from "$lib/components/signing/elevated-warning.svelte";
   import ClaimedPresentation from "$lib/components/signing/claimed-presentation.svelte";
   import type { ClaimedPresentationView } from "$lib/claimed-presentation";
@@ -196,6 +197,8 @@
     renewal?: RenewalChoice | null;
     /** The app asked for renewal and the server has not answered yet; the access line reads "Checking renewal…". */
     renewalPending?: boolean;
+    /** The "Make your TinyCloud findable" row: shown only where the API offered it for this request. */
+    findable?: { checked: boolean; onChange: (checked: boolean) => void } | null;
     /**
      * The warning screen for extra permissions (TC-2927): decrypt, key creation, or blocking and unblocking keys on the
      * encryption network, or on keys outside the app's own area. Set only by the signing pages that carry the owner's decision to the server.
@@ -272,6 +275,7 @@
     oncePickCapped = false,
     renewal = null,
     renewalPending = false,
+    findable = null,
     elevated = null,
     approveVisibility = null,
     claimed = null,
@@ -1213,6 +1217,10 @@
       />
     {:else if !onExpiryChange && signedAsWrittenMs !== null}
       <p class="summary-note" data-testid="approval-access-line">{accessLastsLine("app", signedAsWrittenMs)}</p>
+    {/if}
+
+    {#if findable}
+      <FindableRow checked={findable.checked} disabled={approving} onChange={findable.onChange} />
     {/if}
 
     {#if hostFacts}
