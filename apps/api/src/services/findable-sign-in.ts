@@ -259,7 +259,8 @@ export interface PublishFindableInput {
 
 /**
  * Publishes the owner's v1 location record (sequence 0, naming exactly the default node), create-only. Call it only for
- * an approval whose passkey assertion verified against `findablePasskeyBinding`. Resolves with an outcome code and never
+ * an approval whose choice was confirmed: by a passkey assertion verified against `findablePasskeyBinding`, a spent
+ * intent, or a preview approval that sealed the tick. Resolves with an outcome code and never
  * throws; every non-affirmative or unclear answer skips, and a failed PUT is final (no retry, no append).
  */
 export async function publishFindableRecord(input: PublishFindableInput): Promise<FindableOutcome> {
