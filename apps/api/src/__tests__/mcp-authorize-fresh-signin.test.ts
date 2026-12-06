@@ -263,6 +263,28 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       });
     });
 
+    test('a continue on an old sign-in issues a code that the token request refuses and spends', async () => {
+      // /oauth2/continue is outside the interceptor guards, so the token-time check is what holds here.
+      const { cookie, userId } = await signedIn(24 * DAY);
+      const clientId = await register(MCP_SCOPES);
+      await prisma.oauthConsent.create({ data: { id: `continue-consent-${userId}`, userId, clientId, scopes: MCP_SCOPES.split(' '), resources: [resource] } });
+      const before = await codes();
+      const signedOut = await authorize(undefined, clientId, MCP_SCOPES);
+      expect(isLoginPage(signedOut)).toBe(true);
+      expect(signedOut.searchParams.get('sig')).toBeTruthy();
+      const resumed = await json('/oauth2/continue', { postLogin: true, oauth_query: signedOut.search.slice(1) }, cookie);
+      expect(resumed.status, await resumed.clone().text()).toBe(200);
+      const target = new URL((await resumed.json() as { url: string }).url);
+      const code = target.searchParams.get('code');
+      expect(code).toBeTruthy();
+      const redeemed = await form('/oauth2/token', {
+        grant_type: 'authorization_code', code: code!, redirect_uri: callback, client_id: clientId, code_verifier: verifier, resource,
+      });
+      expect(redeemed.status).toBe(400);
+      expect(await redeemed.json()).toMatchObject({ error: 'invalid_grant' });
+      expect(await codes()).toBe(before);
+    });
+
     describe('the other ways a request is resumed on the sign-in the browser holds', () => {
       const exchange = (clientId: string, code: string, audience: string | null = resource) => form('/oauth2/token', {
         client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: verifier,
