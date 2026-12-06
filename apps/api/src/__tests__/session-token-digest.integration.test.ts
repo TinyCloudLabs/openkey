@@ -133,8 +133,22 @@ if (!process.env.TC_SESSION_DIGEST_CHILD) {
     const second = await signIn('test@openkey.dev');
     expect((await storedFor(userId)).length).toBe(2);
 
-    // A use past updateAge refreshes the session; the refreshed cookie still carries the token.
+    // The listing and the revoke need a fresh session, so they run before the clock moves.
     const cookie = await cookieFor(first.token);
+    const listed = await request(`${api}/api/auth/list-sessions`, { headers: { origin: OPENKEY, cookie } });
+    expect(listed.status).toBe(200);
+    const items = (await listed.json()) as Record<string, unknown>[];
+    expect(items.length).toBe(2);
+    for (const item of items) expect('token' in item).toBe(false);
+
+    // OpenKey's /revoke-other-sessions ends every session but this one.
+    const revoked = await request(`${api}/api/auth/revoke-other-sessions`, { method: 'POST', headers: { origin: OPENKEY, cookie } });
+    expect(revoked.status).toBe(200);
+    const left = await storedFor(userId);
+    expect(left.map((row) => row.token)).toEqual([digestOf(first.token)]);
+    expect(left.map((row) => row.token)).not.toContain(digestOf(second.token));
+
+    // A use past updateAge refreshes the session; the refreshed cookie still carries the token.
     try {
       setSystemTime(new Date(Date.now() + 2 * 86_400_000));
       const refreshed = await request(`${api}/api/auth/get-session`, { headers: { origin: OPENKEY, cookie } });
@@ -144,19 +158,7 @@ if (!process.env.TC_SESSION_DIGEST_CHILD) {
       expect(setCookie).not.toContain(digestOf(first.token));
       const again = await request(`${api}/api/auth/get-session?disableRefresh=true`, { headers: { origin: OPENKEY, cookie } });
       expect(((await again.json()) as { user?: { id: string } } | null)?.user?.id).toBe(userId);
-
-      const listed = await request(`${api}/api/auth/list-sessions`, { headers: { origin: OPENKEY, cookie } });
-      expect(listed.status).toBe(200);
-      const items = (await listed.json()) as Record<string, unknown>[];
-      expect(items.length).toBe(2);
-      for (const item of items) expect('token' in item).toBe(false);
-
-      // OpenKey's /revoke-other-sessions ends every session but this one.
-      const revoked = await request(`${api}/api/auth/revoke-other-sessions`, { method: 'POST', headers: { origin: OPENKEY, cookie } });
-      expect(revoked.status).toBe(200);
-      const left = await storedFor(userId);
-      expect(left.map((row) => row.token)).toEqual([digestOf(first.token)]);
-      expect(left.map((row) => row.token)).not.toContain(digestOf(second.token));
+      expect((await storedFor(userId)).map((row) => row.token)).toEqual([digestOf(first.token)]);
     } finally {
       setSystemTime();
     }
