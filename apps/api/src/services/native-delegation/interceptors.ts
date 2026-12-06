@@ -45,7 +45,7 @@ const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9
 
 export type ProviderInterceptorDatabase = Pick<PrismaClient, 'oauthClient' | 'oauthRefreshToken' | 'oauthAccessToken' | 'oauthConsent' | 'tinyCloudNativeGrant' | 'tinyCloudNativeRequest' | 'session' | '$queryRaw' | '$executeRaw' | 'reviewerAccount' | 'user' | 'termsAcceptance'>;
 
-type Refusal = { status: 400 | 401 | 429 | 503; error: string; description: string; retryAfter?: number };
+type Refusal = { status: 400 | 401 | 405 | 429 | 503; error: string; description: string; retryAfter?: number };
 /**
  * Send this request to the provider instead, then answer RFC 7009's 200 if
  * it reports the token unknown.
@@ -643,6 +643,12 @@ export function createProviderInterceptors({ database, tokens, provider, getSess
     const path = providerPath(c.req.url);
     const post = c.req.method === 'POST';
     if (post && path === '/oauth2/consent') return keepConsentForStepUp(c, next);
+    // The provider (>= 1.7) reads the parameters of a POST authorize request from its form body, while every guard
+    // below and the reviewer hook read the URL query. OpenKey's clients authorize with GET, so a POST is refused
+    // instead of being guarded twice. The provider's own continue and consent steps do not pass through here.
+    if (post && path === '/oauth2/authorize') {
+      return Promise.resolve(refuse(c, { status: 405, error: 'invalid_request', description: 'authorize requests use GET' }));
+    }
     const guard: ((c: Context) => Promise<Decision>) | null = path === '/oauth2/authorize' ? guardAuthorize
       : post && path === '/sign-in/social' ? guardSocialSignIn
       : post && path === '/oauth2/token' ? guardToken
