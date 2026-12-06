@@ -566,10 +566,13 @@ model TinyCloudBootstrapState {
 
 // better-auth JWKS (required by JWT plugin)
 model Jwks {
-  id         String   @id
+  id         String    @id
   publicKey  String
   privateKey String
-  createdAt  DateTime @default(now())
+  createdAt  DateTime  @default(now())
+  expiresAt  DateTime?
+  alg        String?
+  crv        String?
 
   @@map("jwks")
 }
@@ -657,18 +660,30 @@ model OauthClient {
   softwareId              String?
   softwareVersion         String?
   softwareStatement       String?
-  metadata                Json?
-  userId                  String? // Owner of the client (admin who registered it)
-  referenceId             String?
-  organizationId          String?
-  createdAt               DateTime @default(now())
-  updatedAt               DateTime @updatedAt
+  metadata                         Json?
+  clientDiscoveryId                String?
+  subjectType                      String?
+  clientCredentialsScopes          String[] @default([])
+  postLogoutRedirectUris           String[] @default([])
+  backchannelLogoutUri             String?
+  backchannelLogoutSessionRequired Boolean?
+  applicationType                  String?
+  jwks                             String?
+  jwksUri                          String?
+  requirePKCE                      Boolean?
+  dpopBoundAccessTokens            Boolean? @default(false)
+  userId                           String? // Owner of the client (admin who registered it)
+  referenceId                      String?
+  organizationId                   String?
+  createdAt                        DateTime @default(now())
+  updatedAt                        DateTime @updatedAt
 
-  user                User?                @relation(fields: [userId], references: [id], onDelete: SetNull)
-  organization        Organization?        @relation(fields: [organizationId], references: [id], onDelete: SetNull, map: "oauth_client_org_fkey")
+  user                             User?                             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  organization                     Organization?                     @relation(fields: [organizationId], references: [id], onDelete: SetNull, map: "oauth_client_org_fkey")
+  oauthClientResources             OauthClientResource[]
   tinyCloudManageKeyAppPreferences TinyCloudManageKeyAppPreference[]
-  tinyCloudNativeRequests TinyCloudNativeRequest[]
-  tinyCloudNativeGrants TinyCloudNativeGrant[]
+  tinyCloudNativeRequests          TinyCloudNativeRequest[]
+  tinyCloudNativeGrants            TinyCloudNativeGrant[]
 
   @@unique([clientId, organizationId], map: "oauth_client_clientId_organizationId_key")
   @@index([organizationId], map: "oauth_client_organizationId_idx")
@@ -677,16 +692,21 @@ model OauthClient {
 
 // OAuth access tokens
 model OauthAccessToken {
-  id          String   @id
-  token       String   @unique
-  clientId    String
-  userId      String
-  sessionId   String?
-  refreshId   String? // Associated refresh token
-  referenceId String?
-  scopes      String[]
-  createdAt   DateTime @default(now())
-  expiresAt   DateTime
+  id                      String    @id
+  token                   String    @unique
+  clientId                String
+  userId                  String
+  sessionId               String?
+  refreshId               String? // Associated refresh token
+  referenceId             String?
+  authorizationCodeId     String?
+  resources               String[]  @default([])
+  requestedUserInfoClaims String[]  @default([])
+  revoked                 DateTime?
+  confirmation            Json?
+  scopes                  String[]
+  createdAt               DateTime  @default(now())
+  expiresAt               DateTime
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -746,17 +766,24 @@ model CoordinationosSigningDecision {
 
 // OAuth refresh tokens
 model OauthRefreshToken {
-  id          String   @id
-  token       String   @unique
-  clientId    String
-  userId      String
-  sessionId   String?
-  referenceId String?
-  scopes      String[]
-  revoked     DateTime?
-  authTime    DateTime?
-  createdAt   DateTime @default(now())
-  expiresAt   DateTime
+  id                      String    @id
+  token                   String    @unique
+  clientId                String
+  userId                  String
+  sessionId               String?
+  referenceId             String?
+  authorizationCodeId     String?
+  resources               String[]  @default([])
+  requestedUserInfoClaims String[]  @default([])
+  scopes                  String[]
+  revoked                 DateTime?
+  rotatedAt               DateTime?
+  rotationReplayResponse  String?
+  rotationReplayExpiresAt DateTime?
+  authTime                DateTime?
+  confirmation            Json?
+  createdAt               DateTime  @default(now())
+  expiresAt               DateTime
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -767,19 +794,67 @@ model OauthRefreshToken {
 
 // User consent records
 model OauthConsent {
-  reviewerEpoch Int?
-  id          String   @id
-  userId      String
-  clientId    String
-  referenceId String?
-  scopes      String[]
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  reviewerEpoch           Int?
+  id                      String   @id
+  userId                  String
+  clientId                String
+  referenceId             String?
+  resources               String[] @default([])
+  requestedUserInfoClaims String[] @default([])
+  scopes                  String[]
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, clientId])
   @@map("oauth_consent")
+}
+
+// Better Auth 1.7 OAuth 2.1 protected resources and client assertions
+model OauthResource {
+  id                            String    @id
+  identifier                    String    @unique
+  name                          String
+  accessTokenTtl                Int?
+  refreshTokenTtl               Int?
+  signingAlgorithm              String?
+  signingKeyId                  String?
+  allowedScopes                 String[]  @default([])
+  customClaims                  Json?
+  dpopBoundAccessTokensRequired Boolean?  @default(false)
+  disabled                      Boolean?  @default(false)
+  createdAt                     DateTime? @default(now())
+  updatedAt                     DateTime? @updatedAt
+  policyVersion                 Int?      @default(1)
+  metadata                      Json?
+
+  oauthClientResources OauthClientResource[]
+
+  @@map("oauth_resource")
+}
+
+model OauthClientResource {
+  id         String    @id
+  clientId   String
+  resourceId String
+  metadata   Json?
+  createdAt  DateTime? @default(now())
+
+  client   OauthClient   @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  resource OauthResource @relation(fields: [resourceId], references: [identifier], onDelete: Cascade)
+
+  @@index([clientId])
+  @@index([resourceId])
+  @@map("oauth_client_resource")
+}
+
+model OauthClientAssertion {
+  id        String   @id
+  expiresAt DateTime
+
+  @@index([expiresAt])
+  @@map("oauth_client_assertion")
 }
 
 // TC-773 native TinyCloud delegation. A pushed authorization request from a
