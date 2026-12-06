@@ -19,7 +19,11 @@ import {
 } from '../services/tinycloud-bootstrap';
 import {
   ensureAutoBootstrapLocationRecord,
+  ensureDefaultTinyCloudAccount,
+  defaultTinyCloudAccountEnabled,
   resetAutoPublishedRegistryCacheForTests,
+  resetDefaultTinyCloudAccountCacheForTests,
+  scheduleDefaultTinyCloudAccount,
   scheduleAutoBootstrapLocationRecord,
   setTinyCloudBootstrapRegistryPublisherForTests,
   type AutoBootstrapLocationRecordInput,
@@ -124,6 +128,7 @@ beforeEach(() => {
   signatures = [];
   unseals = 0;
   resetAutoPublishedRegistryCacheForTests();
+  resetDefaultTinyCloudAccountCacheForTests();
   setTinyCloudBootstrapExecutorForTests(async () => undefined);
   setTinyCloudBootstrapProbeForTests(async () => undefined);
   stdout = [];
@@ -383,5 +388,101 @@ describe('the bootstrap publishes the record', () => {
     expect(await setUp()).toEqual({ status: 'complete' });
     expect(requests).toEqual([]);
     expect(published).toHaveLength(0);
+  });
+});
+
+// OpenKey's default (TC-4593): a new account, or an account with Auto-Sign on that never chose its own node, gets its
+// default spaces on TinyCloud hosting and its record with no screen, under OpenKey's own authority, whichever app the
+// owner came from. Auto-Sign off, an owner's own node and a wallet key are never set up here.
+describe('OpenKey\'s default TinyCloud account', () => {
+  const defaultInput = (overrides: Partial<Parameters<typeof ensureDefaultTinyCloudAccount>[0]> = {}) => ({
+    prisma: store.prisma,
+    userId: 'user-1',
+    key: { id: 'key-1', address: ADDRESS, keyType: 'MANAGED' },
+    privateKey: lazyKey,
+    ...overrides,
+  });
+
+  test('an auto-sign account is set up on TinyCloud hosting and its record published, under openkey-account', async () => {
+    wirePublisher();
+    expect(defaultTinyCloudAccountEnabled()).toBe(true);
+    expect(await ensureDefaultTinyCloudAccount(defaultInput())).toEqual({ status: 'published' });
+    expect(bootstrapRow()).toMatchObject({ status: 'complete', tinycloudHost: HOST, chainId: 1, authority: 'openkey-account' });
+    expect(published).toHaveLength(1);
+    expect(published[0]!.memberships.map((membership) => membership.space.split(':').at(-1))).toEqual([...BOOTSTRAP_SPACE_NAMES]);
+    // Set up with a record: a later call publishes nothing more.
+    expect((await ensureDefaultTinyCloudAccount(defaultInput())).status).toBe('present');
+    expect(published).toHaveLength(1);
+  });
+
+  test('an account already set up with a record: present, nothing written, the key never unsealed for the record', async () => {
+    wirePublisher();
+    registryState = 'present';
+    expect(await ensureDefaultTinyCloudAccount(defaultInput({ privateKey: PRIVATE_KEY }))).toEqual({ status: 'present' });
+    expect(published).toHaveLength(0);
+  });
+
+  test('Auto-Sign off, a wallet key or an owner who chose their own node: nothing is set up or published', async () => {
+    wirePublisher();
+    store = createFakeBootstrapStore({
+      users: [{ id: 'user-1', autoSignEnabled: false }],
+      keys: [{ id: 'key-1', userId: 'user-1', address: ADDRESS, keyType: 'MANAGED', archivedAt: null, sealedBlob: 'sealed', sealingContext: null }],
+    });
+    expect(await ensureDefaultTinyCloudAccount(defaultInput())).toEqual({ status: 'skipped' });
+    expect(await ensureDefaultTinyCloudAccount(defaultInput({ key: { id: 'key-1', address: ADDRESS, keyType: 'EXTERNAL' } }))).toEqual({ status: 'skipped' });
+    store = createFakeBootstrapStore({
+      users: [{ id: 'user-1', autoSignEnabled: true }],
+      keys: [{ id: 'key-1', userId: 'user-1', address: ADDRESS, keyType: 'MANAGED', archivedAt: null, sealedBlob: 'sealed', sealingContext: null }],
+    });
+    const ownNode = { ...store.prisma, accountSetupRequest: { findFirst: async () => ({ placement: 'custom' }) } } as never;
+    expect(await ensureDefaultTinyCloudAccount(defaultInput({ prisma: ownNode }))).toEqual({ status: 'skipped' });
+    const lookupFails = { ...store.prisma, accountSetupRequest: { findFirst: async () => { throw new Error('db down'); } } } as never;
+    expect(await ensureDefaultTinyCloudAccount(defaultInput({ prisma: lookupFails }))).toEqual({ status: 'skipped' });
+    expect(store.rows).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(published).toHaveLength(0);
+    expect(unseals).toBe(0);
+  });
+
+  test('the kill switches and a test with no registry publisher run nothing', async () => {
+    expect(defaultTinyCloudAccountEnabled()).toBe(false);
+    expect(await ensureDefaultTinyCloudAccount(defaultInput())).toEqual({ status: 'skipped' });
+    expect(scheduleDefaultTinyCloudAccount(defaultInput())).toBeNull();
+    wirePublisher();
+    for (const name of ['TINYCLOUD_BOOTSTRAP_AUTO_REGISTRY', 'TINYCLOUD_BOOTSTRAP_ON_SIGN']) {
+      process.env[name] = 'off';
+      expect(defaultTinyCloudAccountEnabled()).toBe(false);
+      expect(await ensureDefaultTinyCloudAccount(defaultInput())).toEqual({ status: 'skipped' });
+      delete process.env[name];
+    }
+    expect(store.rows).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+
+  test('a failed setup is a result, not a throw, and leaves the confirmation to the owner', async () => {
+    wirePublisher();
+    setTinyCloudBootstrapExecutorForTests(async () => { throw new Error('node down'); });
+    const result = await ensureDefaultTinyCloudAccount(defaultInput());
+    expect(result.status).toBe('failed');
+    expect(published).toHaveLength(0);
+  });
+
+  test('in the background: one try per key at a time, none once the account is set up', async () => {
+    wirePublisher();
+    const run = scheduleDefaultTinyCloudAccount(defaultInput());
+    expect(run).not.toBeNull();
+    expect(scheduleDefaultTinyCloudAccount(defaultInput())).toBeNull();
+    expect(await run).toEqual({ status: 'published' });
+    resetAutoPublishedRegistryCacheForTests();
+    expect(scheduleDefaultTinyCloudAccount(defaultInput())).toBeNull();
+    expect(published).toHaveLength(1);
+  });
+
+  test('a background run cancelled before it starts sets nothing up', async () => {
+    wirePublisher();
+    const run = scheduleDefaultTinyCloudAccount(defaultInput());
+    cancelTinyCloudBootstrapBackgroundForTests();
+    expect(await run).toEqual({ status: 'skipped' });
+    expect(store.rows).toEqual([]);
   });
 });

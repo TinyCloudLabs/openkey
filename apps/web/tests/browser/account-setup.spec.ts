@@ -138,11 +138,11 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
         finish: () => ({ body: { state: 'published' } }),
       });
       const { popup, received } = await openSetup(page, viewport);
-      await expect(popup.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
+      await expect(popup.getByRole('heading', { name: 'Register where your TinyCloud lives' })).toBeVisible();
       await expect(popup.getByTestId('account-setup-requester')).toContainText(`Requested by ${HOST}`);
       await expect(popup.getByTestId('account-setup-account')).toHaveText(`Account: ${address}`);
-      await expect(popup.getByText('You set up your account once, for all your apps.')).toBeVisible();
-      const advanced = popup.getByRole('button', { name: 'Advanced options' });
+      await expect(popup.getByText('Continue using TinyCloud hosting so apps can find your account.')).toBeVisible();
+      const advanced = popup.getByRole('button', { name: 'More options' });
       await expect(advanced).toHaveAttribute('aria-expanded', 'false');
       await advanced.click();
       await expect(advanced).toHaveAttribute('aria-expanded', 'true');
@@ -152,10 +152,10 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await expect(extraSetup.getByRole('link', { name: 'TinyCloud One', exact: true })).toHaveAttribute('href', 'https://tinycloud.one/?finish-setup=registry');
       await shot(popup, `default-${name}`);
 
-      await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
+      await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Approve');
       await expect(popup.getByTestId('account-setup-set-up')).toBeEnabled();
       expect(calls.prepare[0]).toEqual({ keyId: 'selected-key', placement: 'tinycloud', requestOrigin: ORIGIN });
-      // "Advanced options" was opened at the top of this test and stays open: the record details show above the own-node choice.
+      // "More options" was opened at the top of this test and stays open: the record details show above the own-node choice.
       await expect(advanced).toHaveAttribute('aria-expanded', 'true');
       await expect(popup.getByTestId('account-setup-details')).toBeVisible();
       await expect(popup.getByTestId('account-setup-details')).toContainText('node.tinycloud.xyz');
@@ -208,7 +208,7 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       expect(calls.emailCodes).toBe(1);
       await popup.getByLabel('Code').fill('123456');
       await shot(popup, `confirm-email-${name}`);
-      await popup.getByRole('button', { name: 'Set up your account', exact: true }).click();
+      await popup.getByRole('button', { name: 'Approve', exact: true }).click();
       await expect(popup.getByRole('heading', { name: 'Your TinyCloud account is set up', exact: true })).toBeVisible();
       expect(calls.approve[0]).toEqual({ emailCode: '123456' });
     });
@@ -241,13 +241,13 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
 test('opened on its own, the page prepares by itself and shows the one screen', async ({ page }) => {
   const calls = await mockApi(page, {});
   await page.goto('/widget/account-setup');
-  await expect(page.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Register where your TinyCloud lives' })).toBeVisible();
   await expect(page.getByTestId('account-setup-account')).toHaveText(`Account: ${address}`);
   await expect(page.getByTestId('account-setup-requester')).toHaveCount(0);
   await expect(page.getByTestId('account-setup-card')).toHaveAttribute('data-phase', 'confirm');
   expect(calls.prepare).toEqual([{ keyId: 'selected-key', placement: 'tinycloud' }]);
   await shot(page, 'standalone-desktop');
-  await expect(page.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
+  await expect(page.getByTestId('account-setup-set-up')).toHaveText('Approve');
   expect(calls.approve).toEqual([]);
 });
 
@@ -327,8 +327,8 @@ test('the sign widget completes account setup inline without opening a second po
     }, location.origin);
   }, siwe);
   await expect(signWindow.getByTestId('account-setup-card')).toBeVisible();
-  await expect(signWindow.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
-  await expect(signWindow.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
+  await expect(signWindow.getByRole('heading', { name: 'Register where your TinyCloud lives' })).toBeVisible();
+  await expect(signWindow.getByTestId('account-setup-set-up')).toHaveText('Approve');
   await expect(signWindow.getByTestId('account-setup-set-up')).toBeEnabled();
   await expect.poll(() => calls.prepare[0]).toEqual({ keyId: 'selected-key', placement: 'tinycloud', requestOrigin: ORIGIN });
   await shot(signWindow, 'sign-card-mobile');
@@ -346,7 +346,7 @@ test('the sign widget completes account setup inline without opening a second po
     .toMatchObject([{ success: false, error: { code: 'UNKNOWN', message: 'ACCOUNT_SETUP_COMPLETED' } }]);
 });
 
-test('the embedded sign widget falls back to the top-level account setup window when iframe WebAuthn requires a top-level context', async ({ page }) => {
+test('the embedded sign widget never opens a second window when iframe WebAuthn requires a top-level context: Skip goes on', async ({ page }) => {
   const siwe = siweWithResources([makeRecapResource({
     [`tinycloud:pkh:eip155:1:${address}:default/space`]: { 'tinycloud.space/host': [{}] },
   })], { domain: HOST, uri: `http://${HOST}` });
@@ -387,20 +387,19 @@ test('the embedded sign widget falls back to the top-level account setup window 
   }, siwe);
 
   const frame = page.frameLocator('#sign-embed');
-  await expect(frame.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
+  await expect(frame.getByTestId('account-setup-set-up')).toHaveText('Approve');
   await expect(frame.getByTestId('account-setup-set-up')).toBeEnabled();
 
-  const opened = page.waitForEvent('popup');
+  let popups = 0;
+  page.on('popup', () => { popups += 1; });
   await frame.getByTestId('account-setup-set-up').click();
-  const popup = await opened;
-  await virtualAuthenticator(popup);
-  expect(popup.url()).toContain('/widget/account-setup?via=embed');
-  await expect(popup.getByTestId('account-setup-set-up')).toBeEnabled();
-  const closed = popup.waitForEvent('close');
-  await popup.getByTestId('account-setup-set-up').click();
-  await closed;
+  await expect(frame.getByRole('alert')).toContainText("Your passkey can't open inside this app.");
+  expect(popups).toBe(0);
 
-  await expect.poll(() => calls.signPrepare).toBe(2);
+  await frame.getByTestId('account-setup-skip').click();
   await expect.poll(() => page.evaluate(() => (window as unknown as HostWindow).received.filter((m) => m.type === 'openkey:sign:response')))
-    .toMatchObject([{ success: false, error: { code: 'UNKNOWN', message: 'ACCOUNT_SETUP_COMPLETED' } }]);
+    .toMatchObject([{ success: false, error: { code: 'UNKNOWN', message: 'ACCOUNT_SETUP_SKIPPED' } }]);
+  expect(calls.signPrepare).toBe(1);
+  expect(calls.approve).toHaveLength(0);
+  expect(popups).toBe(0);
 });

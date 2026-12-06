@@ -101,8 +101,8 @@ for (const surface of ['popup', 'iframe'] as const) {
 
     await expect.poll(() => calls.signs).toBe(1);
     await expect(view.getByTestId('account-setup-card')).toBeVisible();
-    await expect(view.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
-    await expect(view.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
+    await expect(view.getByRole('heading', { name: 'Register where your TinyCloud lives' })).toBeVisible();
+    await expect(view.getByTestId('account-setup-set-up')).toHaveText('Approve');
     expect(calls.authorizeSign).toBe(0);
   });
 }

@@ -7,7 +7,7 @@ import { TERMS_ACCEPTED } from './terms-fixtures';
 // The account setup window prepares the TinyCloud hosting request by itself once it knows the key. A set-up account
 // answers `present` and the window closes with no screen. Any other account gets one screen with one button, whose
 // tap is the passkey approval (or the email code). The public-record sentence ships empty, so no screen shows it. The
-// own-node path under "Advanced options" keeps its own confirm screen and its Back.
+// own-node path under "More options" keeps its own confirm screen and its Back.
 // An obviously made-up account: these screenshots go into briefs and the PR.
 const address = '0x1234567890123456789012345678901234567890';
 const tinycloudNode = 'https://node.tinycloud.xyz';
@@ -158,18 +158,18 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       const calls = await mockApi(page);
       const { popup, received, answers } = await openSetup(page, viewport);
       const button = popup.getByTestId('account-setup-set-up');
-      await expect(button).toHaveText('Set up with your passkey');
+      await expect(button).toHaveText('Approve');
       await expect(button).toBeEnabled();
       // The request was prepared before any tap, once, for TinyCloud hosting.
       expect(calls.prepare).toEqual([{ keyId: 'selected-key', placement: 'tinycloud', requestOrigin: ORIGIN }]);
-      await expect(popup.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
+      await expect(popup.getByRole('heading', { name: 'Register where your TinyCloud lives' })).toBeVisible();
       await expect(popup.getByTestId('account-setup-requester')).toContainText(`Requested by ${HOST}`);
       await expect(popup.getByTestId('account-setup-account')).toHaveText(`Account: ${address}`);
-      await expect(popup.getByText('You set up your account once, for all your apps.')).toBeVisible();
+      await expect(popup.getByText('Continue using TinyCloud hosting so apps can find your account.')).toBeVisible();
       // The public-record sentence ships empty: no screen shows it.
       await expect(popup.getByTestId('account-setup-public-record')).toHaveCount(0);
-      await expect(popup.getByRole('button', { name: 'Cancel' })).toBeVisible();
-      await expect(popup.getByRole('button', { name: 'Advanced options' })).toHaveAttribute('aria-expanded', 'false');
+      await expect(popup.getByRole('button', { name: 'Skip' })).toBeVisible();
+      await expect(popup.getByRole('button', { name: 'More options' })).toHaveAttribute('aria-expanded', 'false');
       await expect(popup.getByRole('heading', { name: 'Confirm setup' })).toHaveCount(0);
       expect(calls.approve).toEqual([]);
       await shot(popup, `passkey-${name}`);
@@ -198,10 +198,10 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await send.click();
       await expect(popup.getByText('We sent a code to n•••@mail.com.')).toBeVisible();
       expect(calls.emailCodes).toBe(1);
-      await expect(popup.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
+      await expect(popup.getByRole('heading', { name: 'Register where your TinyCloud lives' })).toBeVisible();
       await popup.getByLabel('Code').fill('123456');
       await shot(popup, `email-code-${name}`);
-      await popup.getByRole('button', { name: 'Set up your account', exact: true }).click();
+      await popup.getByRole('button', { name: 'Approve', exact: true }).click();
       await expect(popup.getByRole('heading', { name: 'Your TinyCloud account is set up', exact: true })).toBeVisible();
       expect(calls.approve).toEqual([{ id: 'setup-1', body: { emailCode: '123456' } }]);
       await expect.poll(answers).toEqual([PUBLISHED]);
@@ -226,7 +226,7 @@ test('the own-node path keeps its confirm screen and Back, and the one screen ke
   const { popup, answers } = await openSetup(page, VIEWPORTS.mobile);
   await expect(popup.getByTestId('account-setup-set-up')).toBeEnabled();
 
-  await popup.getByRole('button', { name: 'Advanced options' }).click();
+  await popup.getByRole('button', { name: 'More options' }).click();
   // The request the one button approves sits above the own-node choice.
   const details = popup.getByTestId('account-setup-details');
   await expect(details.getByRole('heading', { name: 'Your public record' })).toBeVisible();
@@ -250,7 +250,7 @@ test('the own-node path keeps its confirm screen and Back, and the one screen ke
   await popup.getByTestId('account-setup-back').click();
   await expect(popup.getByLabel('Node address')).toHaveValue(ownNode);
   // Back prepares TinyCloud hosting again, so the one button works from the same screen.
-  await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
+  await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Approve');
   await expect(popup.getByTestId('account-setup-set-up')).toBeEnabled();
   expect(calls.prepare.map((body) => body.placement)).toEqual(['tinycloud', 'custom', 'custom', 'tinycloud']);
 

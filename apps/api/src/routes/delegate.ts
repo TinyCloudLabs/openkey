@@ -439,6 +439,17 @@ async function refusesSpaceHost(input: {
  * service checks the rest (auto-sign, own node, allowlisted host, the registry) and unseals the key only when the
  * registry has no record. Never fails the approval.
  */
+/**
+ * OpenKey's default for the approving owner (TC-4593): an account with Auto-Sign on that never chose its own node gets
+ * its default TinyCloud spaces and location record in the background, whichever app asked, under OpenKey's own
+ * authority (`openkey-account`), never the app's. Never fails the approval.
+ */
+function scheduleOpenKeyDefaultAccount(userId: string): void {
+  void import('../services/default-tinycloud-account')
+    .then(({ scheduleDefaultTinyCloudAccountForUser }) => scheduleDefaultTinyCloudAccountForUser(prisma, userId))
+    .catch(() => undefined);
+}
+
 async function scheduleApprovedLocationRecord(input: {
   userId: string;
   key: { id: string; userId: string | null; address: string; keyType: string; sealedBlob: string | null; sealingContext?: string | null };
@@ -447,7 +458,11 @@ async function scheduleApprovedLocationRecord(input: {
   chainId: number;
   authority: ProvisionAuthority;
 }): Promise<void> {
-  if (input.chainId !== 1 || input.key.keyType !== 'MANAGED' || !mayProvision(input.authority)) return;
+  if (input.chainId !== 1 || input.key.keyType !== 'MANAGED') return;
+  if (!mayProvision(input.authority)) {
+    scheduleOpenKeyDefaultAccount(input.userId);
+    return;
+  }
   if (!input.privateKey && !input.key.sealedBlob) return;
   try {
     const [{ scheduleAutoBootstrapLocationRecord }, { trustedTinyCloudBootstrapHost }] = await Promise.all([
@@ -500,7 +515,12 @@ async function finishManagedSpaceOnboarding(input: {
     return initial;
   }
   // Only TinyCloud's own apps make OpenKey set up the account on the node here; the node is not asked for anyone else.
-  if (!mayProvision(input.authority)) return initial;
+  // An auto-sign account still gets OpenKey's own default (TinyCloud hosting and its location record) in the
+  // background, under OpenKey's authority, never the app's.
+  if (!mayProvision(input.authority)) {
+    if (input.key.keyType === 'MANAGED') scheduleOpenKeyDefaultAccount(input.userId);
+    return initial;
+  }
   const setupSpaces = new Set<string>();
   let readiness: SpaceReadiness;
 
