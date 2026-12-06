@@ -24,7 +24,7 @@ type Row = { id: string; userId: string; keyId: string; keyAddress: string; unlo
 async function mailContext(db: PrismaClient, row: Row) {
   const [user, key] = await Promise.all([
     db.user.findUnique({ where: { id: row.userId }, select: { email: true } }),
-    db.ethereumKey.findFirst({ where: { id: row.keyId }, select: { label: true } }),
+    db.ethereumKey.findFirst({ where: { id: row.keyId, custody: 'PERSONAL' }, select: { label: true } }),
   ]);
   const unlockAt = row.initialAlertSentAt
     ? new Date(Math.max(row.unlockAt.getTime(), row.initialAlertSentAt.getTime() + 24 * 60 * 60 * 1000)) : row.unlockAt;
