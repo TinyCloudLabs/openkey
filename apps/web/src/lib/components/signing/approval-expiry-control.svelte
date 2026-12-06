@@ -68,6 +68,8 @@
     compact?: { longer: SecretLongerChoice | null; caution: string; name: string | null; explicit: boolean; endsAt: string | null } | null;
     /** On a signed request for a secret's own key: its start and the most it can be. Null shows no note. */
     lengthNote?: string | null;
+    /** True when OpenKey lowered a longer ask to its 1-hour starting default so toggling renewal sends an explicit window. */
+    explicitAsked?: boolean;
     /** Show the "How long it lasts" fold here. False where the screen shows ApprovalExpiryChooser elsewhere. */
     chooser?: boolean;
     /** Who holds the access, as the line names them: an app, or the device of a device sign-in. */
@@ -88,6 +90,7 @@
     onceChoice = null,
     compact = null,
     lengthNote = null,
+    explicitAsked = false,
     chooser = true,
     holder = "app",
   }: Props = $props();
@@ -163,7 +166,7 @@
         maxMs ?? Infinity,
         renewal?.deviceSignIn ? shownMs ?? Infinity : Infinity,
       );
-      renewal!.onChange(proposedLeaseMs, window === shownMs ? undefined : window === requestedMs ? null : window);
+      renewal!.onChange(proposedLeaseMs, window === shownMs ? undefined : (!explicitAsked && window === requestedMs) ? null : window);
       return;
     }
     renewal!.onChange(proposedLeaseMs);

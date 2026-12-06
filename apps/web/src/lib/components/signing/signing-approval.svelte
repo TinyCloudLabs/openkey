@@ -123,6 +123,7 @@
     onceLongerChoice,
     remainingAccessMs,
     requestedExpiryMs,
+    secretDefaultLengthNote,
     secretLongerChoice,
   } from "$lib/approval-expiry";
   import { isOnceTier, onceReachOf, renewalNeedsSensitiveConfirm } from "$lib/renewal-default";
@@ -514,6 +515,17 @@
     ownerChoseExpiry = true;
     onExpiryChange?.(ms);
   }
+  const expiryRenewal = $derived(
+    renewal
+      ? {
+          ...renewal,
+          onChange: (ms: number | null, windowMs?: number | null) => {
+            if (windowMs !== undefined) ownerChoseExpiry = true;
+            renewal.onChange(ms, windowMs);
+          },
+        }
+      : null,
+  );
   // The one-time choice: 1 hour, or what the app asked for. The longer option goes no higher than what the server
   // allows this surface: a popup or frame limits every one-time pick to 7 days, a link or device follows the secret
   // cap, and a signed request follows the start it was capped to (its `askedMs` is the app's own ask).
@@ -543,7 +555,9 @@
   const signedLengthNote = $derived(
     shortenOnlyExpiry && !onceTier && renewal?.leaseMs == null && expiryFoldMaxMs !== null &&
     model.permissions.some(grantDecryptsOneSecret)
-      ? shortenOnlyExpiry.lengthNote(onceDefaultMs ?? shortenOnlyExpiry.startMs, expiryFoldMaxMs)
+      ? (onceDefaultMs !== null
+          ? secretDefaultLengthNote(onceDefaultMs, expiryFoldMaxMs)
+          : shortenOnlyExpiry.lengthNote(shortenOnlyExpiry.startMs, expiryFoldMaxMs))
       : null,
   );
 
@@ -1306,7 +1320,8 @@
         {onceChoice}
         compact={compactChoice}
         lengthNote={signedLengthNote}
-        {renewal}
+        explicitAsked={onceDefaultMs !== null}
+        renewal={expiryRenewal}
         {renewalPending}
         sensitive={renewalSensitive}
         chooser={false}
@@ -1532,7 +1547,7 @@
           disabled={approving}
           explicitAsked={onceDefaultMs !== null}
           onChange={chooseExpiry}
-          {renewal}
+          renewal={expiryRenewal}
           sensitive={renewalSensitive}
         />
       </details>

@@ -332,4 +332,11 @@ describe('sensitive renewal caps (TC-4599)', () => {
     expect(leasePresetsFor(MAX_LEASE_MS)).toBe(LEASE_PRESETS);
     expect(formatDuration(30 * D)).toBe('30 days');
   });
+
+  test('secretDefaultLengthNote never attributes a 1-hour default start to the app', () => {
+    const { secretDefaultLengthNote } = require('./approval-expiry') as typeof import('./approval-expiry');
+    const note = secretDefaultLengthNote(H, 7 * D);
+    expect(note).toBe('Requests for secret keys start at 1 hour. You can choose up to 7 days.');
+    expect(note).not.toContain('as the app asked');
+  });
 });
