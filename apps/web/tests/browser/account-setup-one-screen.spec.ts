@@ -166,8 +166,8 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       await expect(popup.getByTestId('account-setup-requester')).toContainText(`Requested by ${HOST}`);
       await expect(popup.getByTestId('account-setup-account')).toHaveText(`Account: ${address}`);
       await expect(popup.getByText('You set up your account once, for all your apps.')).toBeVisible();
-      // The public-record sentence ships empty: no screen shows it.
-      await expect(popup.getByTestId('account-setup-public-record')).toHaveCount(0);
+      // The public-record line shows above the button.
+      await expect(popup.getByTestId('account-setup-public-record')).toHaveText('Setup publishes a public record of where your data lives.');
       await expect(popup.getByRole('button', { name: 'Cancel' })).toBeVisible();
       await expect(popup.getByRole('button', { name: 'Advanced options' })).toHaveAttribute('aria-expanded', 'false');
       await expect(popup.getByRole('heading', { name: 'Confirm setup' })).toHaveCount(0);
@@ -189,7 +189,7 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
       const { popup, answers } = await openSetup(page, viewport);
       const send = popup.getByTestId('account-setup-send-code');
       await expect(send).toHaveText('Email me a code');
-      await expect(popup.getByTestId('account-setup-public-record')).toHaveCount(0);
+      await expect(popup.getByTestId('account-setup-public-record')).toHaveText('Setup publishes a public record of where your data lives.');
       await expect(popup.getByText("We'll email a code to n•••@mail.com to confirm setup.")).toBeVisible();
       await expect(popup.getByTestId('account-setup-set-up')).toHaveCount(0);
       expect(calls.emailCodes).toBe(0);
@@ -245,7 +245,7 @@ test('the own-node path keeps its confirm screen and Back, and the one screen ke
   await submit.click();
   await expect(popup.getByRole('heading', { name: 'Set up your account on node.example.com' })).toBeVisible();
   await expect(popup.getByTestId('account-setup-confirm')).toHaveText('Confirm with your passkey');
-  await expect(popup.getByTestId('account-setup-public-record')).toHaveCount(0);
+  await expect(popup.getByTestId('account-setup-public-record')).toHaveText('Setup publishes a public record of where your data lives.');
   await shot(popup, 'own-node-confirm-mobile');
   await popup.getByTestId('account-setup-back').click();
   await expect(popup.getByLabel('Node address')).toHaveValue(ownNode);
