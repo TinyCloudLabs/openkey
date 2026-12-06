@@ -4553,7 +4553,7 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
   if (renewalChoice?.choice === 'leased') {
     try {
       // Check the app's requested renewal window before a finite secret cap can shorten it.
-      assertLeaseableGrant(appRenewalWindow ?? preparedSignedMessage, renewalChoice.sensitiveConfirmed === true);
+      assertLeaseableGrant(appRenewalWindow ?? preparedSignedMessage, renewalChoice.sensitiveConfirmed === true, renewalChoice.leaseLifetimeSeconds);
     } catch (error) {
       const refused = signInRenewalFailure(error);
       return c.json(refused.body, refused.status);

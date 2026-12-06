@@ -123,6 +123,7 @@
     onceLongerChoice,
     remainingAccessMs,
     requestedExpiryMs,
+    secretDefaultLengthNote,
     secretLongerChoice,
   } from "$lib/approval-expiry";
   import { isOnceTier, onceReachOf, renewalNeedsSensitiveConfirm } from "$lib/renewal-default";
@@ -441,9 +442,14 @@
   // A signed request that can open all secrets or all encrypted data starts as a whole at one hour or less.
   const onceGrants = $derived(shortenOnlyExpiry ? model.permissions : selectedGrants);
   const onceTier = $derived(isOnceTier(onceGrants));
+  // TC-4599: a signed request on secret keys (one secret, a scope, the vault: the requests held to the 7-day secret
+  // cap) also starts at one hour when the app asked for longer; the owner can still pick what the app asked for.
+  const secretStartTier = $derived(
+    shortenOnlyExpiry !== null && secretLifetimeCapApplies(onceGrants, { networkDecrypt: true }),
+  );
   const onceDefaultMs = $derived(
     onceExpiryDefault && onExpiryChange && model.protocol === "tinycloud-siwe-recap"
-      ? onceDefaultExpiryMs(onceTier, shortenOnlyExpiry?.startMs ?? requestedExpiry)
+      ? onceDefaultExpiryMs(onceTier || secretStartTier, shortenOnlyExpiry?.startMs ?? requestedExpiry)
       : null,
   );
   // A grant on secret keys made outside a signed approval request (popup, frame, pasted link) lasts 7 days at most,
@@ -509,6 +515,17 @@
     ownerChoseExpiry = true;
     onExpiryChange?.(ms);
   }
+  const expiryRenewal = $derived(
+    renewal
+      ? {
+          ...renewal,
+          onChange: (ms: number | null, windowMs?: number | null) => {
+            if (windowMs !== undefined) ownerChoseExpiry = true;
+            renewal.onChange(ms, windowMs);
+          },
+        }
+      : null,
+  );
   // The one-time choice: 1 hour, or what the app asked for. The longer option goes no higher than what the server
   // allows this surface: a popup or frame limits every one-time pick to 7 days, a link or device follows the secret
   // cap, and a signed request follows the start it was capped to (its `askedMs` is the app's own ask).
@@ -538,7 +555,9 @@
   const signedLengthNote = $derived(
     shortenOnlyExpiry && !onceTier && renewal?.leaseMs == null && expiryFoldMaxMs !== null &&
     model.permissions.some(grantDecryptsOneSecret)
-      ? shortenOnlyExpiry.lengthNote(shortenOnlyExpiry.startMs, expiryFoldMaxMs)
+      ? (onceDefaultMs !== null
+          ? secretDefaultLengthNote(onceDefaultMs, expiryFoldMaxMs)
+          : shortenOnlyExpiry.lengthNote(shortenOnlyExpiry.startMs, expiryFoldMaxMs))
       : null,
   );
 
@@ -1301,7 +1320,8 @@
         {onceChoice}
         compact={compactChoice}
         lengthNote={signedLengthNote}
-        {renewal}
+        explicitAsked={onceDefaultMs !== null}
+        renewal={expiryRenewal}
         {renewalPending}
         sensitive={renewalSensitive}
         chooser={false}
@@ -1527,7 +1547,8 @@
           disabled={approving}
           explicitAsked={onceDefaultMs !== null}
           onChange={chooseExpiry}
-          {renewal}
+          renewal={expiryRenewal}
+          sensitive={renewalSensitive}
         />
       </details>
     {/if}

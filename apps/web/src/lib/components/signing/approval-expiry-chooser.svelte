@@ -4,7 +4,7 @@
   // server writes the window into the signed message and signs the lease. The
   // line that says how long it lasts, and the renewal box, are in
   // approval-expiry-control.svelte; a screen puts this inside a fold of its own.
-  import { EXPIRY_PRESETS, LEASE_PRESETS, MAX_LEASE_MS, expiryLimitNote, leaseLimitNote } from "$lib/approval-expiry";
+  import { EXPIRY_PRESETS, MAX_LEASE_MS, expiryLimitNote, leaseCapMs, leaseLimitNote, leasePresetsFor } from "$lib/approval-expiry";
   import { formatLocalAccessEnd } from "$lib/access-end";
   import DurationChoice from "$lib/components/signing/duration-choice.svelte";
   import type { RenewalChoice } from "$lib/components/signing/signing-adapter-types";
@@ -28,12 +28,15 @@
      * frame means "no pick" and the server starts the approval at one hour.
      */
     explicitAsked?: boolean;
+    /** The approval is sensitive (secrets or decrypt): the lease lasts at most 30 days (TC-4599). */
+    sensitive?: boolean;
   }
 
-  let { requestedMs, chosenMs, maxMs = null, limitNote = expiryLimitNote, disabled = false, onChange, renewal = null, endsAt = null, explicitAsked = false }: Props = $props();
+  let { requestedMs, chosenMs, maxMs = null, limitNote = expiryLimitNote, disabled = false, onChange, renewal = null, endsAt = null, explicitAsked = false, sensitive = false }: Props = $props();
 
   const shownMs = $derived(chosenMs ?? requestedMs);
-  const leaseMaxMs = $derived(renewal ? Math.min(renewal.maxLeaseMs, MAX_LEASE_MS) : MAX_LEASE_MS);
+  const leaseMaxMs = $derived(renewal ? leaseCapMs(renewal.maxLeaseMs, sensitive) : MAX_LEASE_MS);
+  const leasePresets = $derived(leasePresetsFor(leaseMaxMs));
 
   function chooseWindow(ms: number) {
     // On device sign-in, the default window changes with the renewal checkbox.
@@ -58,7 +61,7 @@
       <DurationChoice
         id="approval-lease"
         legend="Renews for up to"
-        presets={LEASE_PRESETS}
+        presets={leasePresets}
         valueMs={renewal.leaseMs}
         maxMs={leaseMaxMs}
         limitNote={leaseLimitNote}
