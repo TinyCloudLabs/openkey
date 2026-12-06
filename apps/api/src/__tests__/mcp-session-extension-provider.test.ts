@@ -111,7 +111,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
   const session = (sessionId: string) => prisma.session.findUniqueOrThrow({ where: { id: sessionId } });
   const near = (actual: Date, expectedMs: number, toleranceMs = 10_000) => Math.abs(actual.getTime() - expectedMs) <= toleranceMs;
 
-  async function walk(clientId: string, cookie: string, exchangeHeaders: Record<string, string>) {
+  async function walk(clientId: string, cookie: string, exchangeHeaders: Record<string, string>, extraBody: Record<string, string> = {}) {
     const query = new URLSearchParams({
       client_id: clientId, response_type: 'code', redirect_uri: callback, scope: 'openid email offline_access tinycloud:mcp', resource,
       state: 'state', code_challenge: await generateCodeChallenge(verifier), code_challenge_method: 'S256',
@@ -126,7 +126,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
     expect(approve.status, await approve.clone().text()).toBe(200);
     const code = new URL((await approve.json() as { url: string }).url).searchParams.get('code')!;
     const exchanged = await form('/oauth2/token', {
-      client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: verifier, resource,
+      client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: verifier, resource, ...extraBody,
     }, exchangeHeaders);
     expect(exchanged.status, await exchanged.clone().text()).toBe(200);
     return await exchanged.json() as { access_token: string; refresh_token: string };
@@ -142,21 +142,33 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
         scope: 'openid email offline_access tinycloud:mcp',
       }),
     });
-    expect(registered.status, await registered.clone().text()).toBe(200);
+    expect(registered.status, await registered.clone().text()).toBe(201);
     const clientId = (await registered.json() as { client_id: string }).client_id;
     return { clientId, tokens: await walk(clientId, cookie, {}) };
   }
 
   /** A confidential MCP client with a stored (hashed) secret, connected under the signed-in session. */
-  async function connectConfidential(cookie: string, clientSecret: string) {
+  async function connectConfidential(
+    cookie: string,
+    clientSecret: string,
+    tokenEndpointAuthMethod: 'client_secret_basic' | 'client_secret_post' = 'client_secret_basic',
+  ) {
     const { hashClientSecret } = await import('../services/resource-server');
     const clientId = `confidential-${++counter}`;
     await prisma.oauthClient.create({ data: {
       id: `row-${clientId}`, clientId, clientSecret: hashClientSecret(clientSecret), name: 'Confidential MCP app',
       redirectUris: [callback], scopes: ['openid', 'email', 'offline_access', 'tinycloud:mcp'], public: false, type: 'web',
-      tokenEndpointAuthMethod: 'client_secret_basic', grantTypes: ['authorization_code', 'refresh_token'], responseTypes: ['code'],
+      tokenEndpointAuthMethod, grantTypes: ['authorization_code', 'refresh_token'], responseTypes: ['code'],
     } });
-    return { clientId, tokens: await walk(clientId, cookie, basic(clientId, clientSecret)) };
+    return {
+      clientId,
+      tokens: await walk(
+        clientId,
+        cookie,
+        tokenEndpointAuthMethod === 'client_secret_basic' ? basic(clientId, clientSecret) : {},
+        tokenEndpointAuthMethod === 'client_secret_post' ? { client_secret: clientSecret } : {},
+      ),
+    };
   }
 
   const refreshRows = (clientId: string) => prisma.oauthRefreshToken.findMany({ where: { clientId }, select: { revoked: true } });
@@ -259,7 +271,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
 
       const crossed = await refresh(appB.clientId, appA.tokens.refresh_token);
       expect(crossed.status).toBe(400);
-      expect(await crossed.json()).toMatchObject({ error: 'invalid_client' });
+      expect(await crossed.json()).toMatchObject({ error: 'invalid_grant', error_description: 'invalid refresh token' });
       expect((await session(mine.sessionId)).expiresAt.getTime()).toBe(mineBefore);
     });
 
@@ -284,9 +296,17 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
 
       await age(sessionId, 6, DAY);
       const next = (await right.json() as { refresh_token: string }).refresh_token;
-      const viaBody = await refresh(clientId, next, { resource, client_secret: 'the-right-secret' });
+      // A client_secret_basic client cannot authenticate via client_secret_post.
+      const wrongMethod = await refresh(clientId, next, { resource, client_secret: 'the-right-secret' });
+      expect(wrongMethod.status, await wrongMethod.clone().text()).toBe(400);
+      expect(await wrongMethod.json()).toMatchObject({ error: 'invalid_client' });
+
+      const postUser = await signedIn();
+      const postClient = await connectConfidential(postUser.cookie, 'the-post-secret', 'client_secret_post');
+      await age(postUser.sessionId, 6, DAY);
+      const viaBody = await refresh(postClient.clientId, postClient.tokens.refresh_token, { resource, client_secret: 'the-post-secret' });
       expect(viaBody.status, await viaBody.clone().text()).toBe(200);
-      expect(near((await session(sessionId)).expiresAt, Date.now() + 6 * DAY)).toBe(true);
+      expect(near((await session(postUser.sessionId)).expiresAt, Date.now() + 6 * DAY)).toBe(true);
     });
 
     test('a disabled client extends nothing', async () => {
@@ -331,8 +351,8 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
           expect(loser.body.error_description).not.toContain('connection that authorized');
         }
         expect(near((await session(sessionId)).expiresAt, Date.now() + 6 * DAY), `round ${round}`).toBe(true);
-        // Reuse detection ran: the spent token's row is gone. (The winner's new row may be written just after it.)
-        expect((await refreshRows(clientId)).filter((row) => row.revoked !== null), `round ${round}`).toHaveLength(0);
+        // Atomic rotation CAS or reuse detection: at most one live refresh token row exists.
+        expect((await refreshRows(clientId)).filter((row) => row.revoked === null).length, `round ${round}`).toBeLessThanOrEqual(1);
       }
     });
 

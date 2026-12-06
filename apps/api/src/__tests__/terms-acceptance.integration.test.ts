@@ -627,7 +627,7 @@ if (process.env.OPENKEY_TERMS_TEST_CHILD !== '1') {
         grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], scope,
       }),
     });
-    expect(registered.status, await registered.clone().text()).toBe(200);
+    expect(registered.status, await registered.clone().text()).toBe(201);
     return { clientId: (await registered.json() as { client_id: string }).client_id, scope };
   }
 

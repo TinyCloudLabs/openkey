@@ -46,7 +46,7 @@ function tooManyRequests(retryAfterSeconds: number): Response {
   return new Response(JSON.stringify({ message: 'Too many requests. Please try again later.' }), {
     status: 429,
     statusText: 'Too Many Requests',
-    headers: { 'X-Retry-After': retryAfterSeconds.toString() },
+    headers: { 'Content-Type': 'application/json', 'X-Retry-After': retryAfterSeconds.toString() },
   });
 }
 
