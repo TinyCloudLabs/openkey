@@ -77,6 +77,7 @@ export const requiredRuntimeMigrationChecksums = new Map<string, string>([
   ['20261206_0001_better_auth_1_7_oauth_schema', 'f9795f8363adf2ed7e8f576a973dc4de0093ea790532397433a484be111cd46d'],
   ['20261206_0002_key_export_timelock_2fa', '70aa305da002823b595138d1dcc8096843ec3a96e1d5c9ebc0c1df5668c0f0bb'],
   ['20261206_0003_bootstrap_authority_openkey_account', 'be0a4bfb71c4beda0a44b156ef14983913ccc6de525ebda9c62b031102d216b4'],
+  ['20261206_0004_biometric_consent_record', 'daefb8b6081cc4893b5bf0e61d4d3e3cbbdf7b47c8bc2928cb4fe539d809de07'],
 ]);
 
 export type SchemaContractDatabase = {
