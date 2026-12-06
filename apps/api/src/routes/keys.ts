@@ -21,6 +21,7 @@ import { isPrimaryKey, PrimaryKeyConflictError, setPrimaryKey } from '../service
 import { listKeysForUser } from '../services/key-listing';
 import { checkSignableMessage } from '../services/siwe-origin';
 import { invalidSiweMessage } from '../services/siwe-message-refusal';
+import { BIOMETRIC_REFUSAL_STATUS, biometricRefusalBody, enforceBiometricGuards } from '../services/biometric-guards';
 import {
   appKeyRefusalBody,
   appKeyRefusalForMessage,
@@ -442,6 +443,12 @@ keysRouter.post('/:keyId/sign', async (c) => {
   // before unseal.
   if (messageHasElevatedPermissions(body.message) && body.elevatedAcknowledged !== true) {
     return c.json({ ...elevatedNotDecidedBody(), code: ELEVATED_NOT_DECIDED_CODE }, 403);
+  }
+  // Biometric grants (text and `0x` hex are both read): match-only, on their own, at most 365 days, and only with an
+  // active biometric release on the account. Checked before the key lookup and unseal. Details: TC-4606.
+  const biometricRefusal = await enforceBiometricGuards({ siwe: body.message, userId: user.id });
+  if (biometricRefusal) {
+    return c.json(biometricRefusalBody(biometricRefusal), BIOMETRIC_REFUSAL_STATUS);
   }
 
   const key = await prisma.ethereumKey.findFirst({
