@@ -46,6 +46,7 @@ import {
 } from '../services/approval-passkey';
 
 import { log, logError } from '../log';
+import { findablePasskeyBinding, findablePasskeyOffer, publishFindableInBackground } from '../services/findable-sign-in';
 const prisma = createPrismaClient();
 const tee = createTeeClient();
 
@@ -313,6 +314,8 @@ type SignBody = {
   passkeyAssertion?: unknown;
   /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
   passkeyUnsupported?: boolean;
+  /** The owner left the "Make your TinyCloud findable" row ticked. Only the boolean `true` counts; the passkey assertion must be issued for it. */
+  publishFindable?: boolean;
 };
 
 // Hardening: registry record signing. Refused for any origin but TinyCloud One / Home, before a passkey is offered or a key is unsealed.
@@ -370,10 +373,16 @@ keysRouter.post('/:keyId/sign/passkey', async (c) => {
   const key = await prisma.ethereumKey.findFirst({ where: { id: keyId, userId: user.id, archivedAt: null }, select: { keyType: true, address: true } });
   if (!key) return c.json({ error: 'Key not found' }, 404);
   if (key.keyType === 'EXTERNAL') return c.json({ required: false });
-  return c.json(await approvalPasskeyOfferInFlow(
-    prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, signPasskeyBinding(keyId, body),
+  const subject = { userId: user.id, sessionId: c.get('session')?.id ?? null };
+  const base = signPasskeyBinding(keyId, body);
+  const offer = await approvalPasskeyOfferInFlow(
+    prisma, subject, base,
     messageApprovalSensitivity(body.message, key.address), webFlowIdFromHeader(c.req.header(FLOW_PASSKEY_HEADER)),
-  ));
+  );
+  // The findable row is offered only where this approval already asks for a passkey: its tap then also confirms the choice.
+  if (!offer.required) return c.json(offer);
+  const findable = await findablePasskeyOffer({ db: prisma, subject, key: { id: keyId, ...key }, base });
+  return c.json(findable ? { ...offer, findable } : offer);
 });
 
 keysRouter.post('/:keyId/sign-typed-data/passkey', async (c) => {
@@ -484,8 +493,13 @@ keysRouter.post('/:keyId/sign', async (c) => {
   // TC-3442: the account's passkey setting, before the key is unsealed. A passkey sign-in the web sign page was opened
   // with covers it for five minutes; the cover is spent the moment this approval passes the gate.
   const webFlow = webFlowIdFromHeader(c.req.header(FLOW_PASSKEY_HEADER));
+  // The owner's choice on the findable row is part of what the passkey confirms: a ticked choice verifies only against
+  // an assertion issued for it, and only a passkey assertion made for this request counts (not a cover, not a setting).
+  const publishFindable = body.publishFindable === true;
+  const signBinding = signPasskeyBinding(keyId, body);
   const gate = await checkApprovalPasskeySpendingFlow(
-    prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, signPasskeyBinding(keyId, body),
+    prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null },
+    publishFindable ? findablePasskeyBinding(signBinding, key.address) : signBinding,
     messageApprovalSensitivity(body.message, key.address), body.passkeyAssertion, webFlow,
     undefined, undefined, { passkeyUnsupported: body.passkeyUnsupported === true },
   );
@@ -518,6 +532,12 @@ keysRouter.post('/:keyId/sign', async (c) => {
   const signature = await account.signMessage({
     message: format === 'raw' ? { raw: body.message as Hex } : body.message,
   });
+
+  if (publishFindable && gate.method === 'REQUEST_PASSKEY') {
+    publishFindableInBackground({
+      address: key.address, db: prisma, keyId: key.id, signMessage: (message) => account.signMessage({ message }),
+    });
+  }
 
   return c.json({
     signature,

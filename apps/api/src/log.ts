@@ -85,7 +85,7 @@ const EVENTS = {
   third_party_console: true, uncaught_exception: true, unhandled_rejection: true, config_invalid: true,
   account_origin_refused: true,
   legacy_reseal_done: true, legacy_reseal_failed: true, legacy_reseal_progress: true, legacy_reseal_quarantined: true,
-  sign_origin_refused: true,
+  sign_origin_refused: true, findable_sign_in: true,
   approval_passkey_verified: true, approval_passkey_refused: true, approval_passkey_flow_covered: true, approval_passkey_flow_record_failed: true, approval_passkey_unsupported_runtime: true,
   // TC-1441 key export. Outcome and reason code only: never keys, tokens, codes, emails or IPs.
   key_export_requested: true, key_export_2fa_failed: true, key_export_claimed: true, key_export_cancelled: true,
@@ -166,6 +166,12 @@ export function logManifestOriginBindFailed(reason: string): void {
     ? '{owner} placeholder is not allowed in this field'
     : reason;
   emit('warn', 'delegate_origin_bind_failed', { reason: detail });
+}
+
+/** The findable sign-in publish outcome: only a code of the fixed shape, never an address, record, signature or key. */
+const FINDABLE_OUTCOME = /^(?:published|skipped_[a-z0-9_]{1,48}|failed_(?:[0-9]{3}|error))$/;
+export function logFindableSignIn(outcome: string): void {
+  emit('info', 'findable_sign_in', { outcome: FINDABLE_OUTCOME.test(outcome) ? outcome : 'failed_error' });
 }
 
 /** TC-3554: the one-time re-seal at boot. Counts only; never ids, addresses, paths or keys. */

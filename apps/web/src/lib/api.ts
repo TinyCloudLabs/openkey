@@ -340,6 +340,8 @@ export const api = {
     webFlowId?: string,
     /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
     passkeyUnsupported?: boolean,
+    /** The owner left the "Make your TinyCloud findable" row ticked; the passkey assertion must come from its offer. */
+    publishFindable?: boolean,
   ): Promise<{ signature: string; address: string }> {
     return fetchAPI(`/api/keys/${keyId}/sign`, {
       method: 'POST',
@@ -347,6 +349,7 @@ export const api = {
       body: JSON.stringify({
         message, requestOrigin, ...(elevatedAcknowledged ? { elevatedAcknowledged: true } : {}), passkeyAssertion,
         ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
+        ...(publishFindable ? { publishFindable: true } : {}),
       }),
     });
   },

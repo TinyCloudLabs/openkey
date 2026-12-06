@@ -5,8 +5,8 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
-    type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
+    answerApprovalPasskey, approvalPasskeyGate, findableOfferOf, isPasskeyApprovalRefusal, needForFindableChoice, passkeyApprovalCopy,
+    resolveApprovalPasskey, type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
   import { ARCHIVED_KEY_MESSAGE, autoSelectKey, signingKeyChoices } from '$lib/delegate-key-selection';
   import { parseSIWE } from '$lib/siwe-parser';
@@ -845,6 +845,12 @@
   }));
   // Approve is watched for visibility only while the offer it answers is a flow cover.
   const coverOffered = $derived(offersCover(heldPreview?.passkey) || offersCover(exactBytePasskey?.need));
+  // The "Make your TinyCloud findable" row: shown while the API's passkey offer for the held bytes carries the choice's
+  // own challenge. Ticked by default; the tick is for this approval only.
+  let findableChecked = $state(true);
+  const findableShown = $derived(
+    passkeysSupported && !externalSignMode && (findableOfferOf(heldPreview?.passkey) !== null || findableOfferOf(exactBytePasskey?.need) !== null),
+  );
   $effect(() => {
     const input = exactBytePasskeyInput;
     void exactBytePasskeyRevision;
@@ -1122,6 +1128,9 @@
         return;
       }
     }
+    // A ticked row is part of what this tap's passkey confirms: the assertion answers the offer made for that choice.
+    const publishFindable = passkeysSupported && findableChecked && findableOfferOf(passkeyNeed) !== null;
+    passkeyNeed = needForFindableChoice(passkeyNeed, publishFindable);
     // A covered offer counts only while Approve has been in plain view. Before that, this tap is answered with the
     // passkey: the page stops naming the flow, fetches the offer again and goes on once it lands.
     if (passkeysSupported && coverNotHonoured(passkeyNeed, approveVisibility)) {
@@ -1182,6 +1191,7 @@
               protocolVersion: 1,
               passkeyAssertion,
               ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
+              ...(publishFindable ? { publishFindable: true } : {}),
             }),
           },
         );
@@ -1218,7 +1228,7 @@
       // narrowing happened server-side).
       const result = await api.signMessage(
         key.id, message, origin === '*' ? undefined : origin, elevatedAllowed.length > 0, passkeyAssertion, coverFlowId,
-        ...(passkeyUnsupported ? [true] as const : []),
+        ...(publishFindable ? [passkeyUnsupported, true] as const : passkeyUnsupported ? [true] as const : []),
       );
       const effectivePermissions = reviewModel
         ? reviewModel.permissions.map((grant) => ({
@@ -1628,6 +1638,7 @@
           ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
           : undefined,
         renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
+        findable: findableShown ? { checked: findableChecked, onChange: (next) => { findableChecked = next; } } : undefined,
         // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
         // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
         // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.
