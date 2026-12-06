@@ -1,6 +1,8 @@
 # OpenKey API Dockerfile
 FROM oven/bun:1.2-alpine@sha256:0841c588f6304300baf1d395ae339ce09a6e18c4b6a7cdd4fddcbdb87a2f096a AS base
 WORKDIR /app
+# Patch OpenSSL (libcrypto3/libssl3 3.3.4-r0 -> 3.3.7-r0+) for CVE-2026-31789 without shifting other base packages.
+RUN apk upgrade --no-cache libcrypto3 libssl3
 
 # Install dependencies
 FROM base AS deps
