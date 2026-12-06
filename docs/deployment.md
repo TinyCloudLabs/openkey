@@ -124,6 +124,23 @@ UPDATE "_prisma_migrations" SET rolled_back_at = now()
 COMMIT;
 ```
 
+**Better Auth 1.7 OAuth indexes (`20261206_0004_oauth_access_token_authorization_code_index`
+and `20261206_0005_oauth_refresh_token_authorization_code_index`).** Each migration
+holds one `CREATE INDEX CONCURRENTLY IF NOT EXISTS` for `"authorizationCodeId"`, the
+column the provider uses to delete the tokens of a replayed authorization code. They
+do not block writes, and the image's readiness check requires both like any other
+migration. If one is interrupted, Postgres leaves an `INVALID` index of that name and
+`IF NOT EXISTS` would skip it on the retry. Drop it
+(`DROP INDEX CONCURRENTLY IF EXISTS "oauth_access_token_authorizationCodeId_idx"` or
+`"oauth_refresh_token_authorizationCodeId_idx"`), delete the failed attempt's row with
+`DELETE FROM "_prisma_migrations" WHERE migration_name = '<name>' AND finished_at IS NULL;`
+and redeploy.
+
+**Rolling an API image back past `20261206_0001_better_auth_1_7_oauth_schema`.** An
+older image's readiness check ignores migrations it does not list, so it serves against
+the migrated schema. The deploy workflow of an older checkout does not: its migration
+step stops with `Production contains migration history absent from this checkout`.
+
 The public native PAR endpoint validates the full request before allocating a
 row. An alert records when valid PAR volume reaches 10,000 requests per minute
 per API process; it never rejects a PAR request. There is no per-client rate limit:

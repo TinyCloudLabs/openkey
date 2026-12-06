@@ -718,6 +718,7 @@ model OauthAccessToken {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([authorizationCodeId])
   @@index([token])
   @@index([userId])
   @@map("oauth_access_token")
@@ -795,6 +796,7 @@ model OauthRefreshToken {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([authorizationCodeId])
   @@index([token])
   @@index([userId])
   @@map("oauth_refresh_token")
