@@ -4,9 +4,9 @@ import type { BetterAuthPlugin } from 'better-auth';
 import { APIError, createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from 'better-auth/api';
 import { setSessionCookie } from 'better-auth/cookies';
 import { parseUserOutput } from 'better-auth/db';
-import { makeSignature } from 'better-auth/crypto';
-import { timingSafeEqual } from 'node:crypto';
+import { verifyOAuthQueryParams } from '@better-auth/oauth-provider';
 import type { PrismaClient } from '@openkey/db';
+import { queryRecordParams, signedQueryNamesExact } from './oauth-signed-query';
 import {
   REVIEWER_MAX_SECONDS, captureReviewer, capturedReviewer, reviewerActive, reviewerCodeMatches,
   reviewerFailure, reviewerForEmail, reviewerForUser, type ReviewerBinding,
@@ -16,6 +16,11 @@ const REFUSAL = { code: 'REVIEWER_SIGN_IN_REFUSED', message: "Couldn't sign in w
 const ALLOWED_AUTH_PATHS = new Set([
   '/get-session', '/sign-out', '/oauth2/authorize', '/oauth2/public-client', '/oauth2/consent', '/oauth2/continue',
   '/oauth2/token', '/oauth2/userinfo', '/oauth2/introspect', '/oauth2/revoke',
+]);
+const INTERNAL_AUTHORIZE_CONTINUATION_PATHS = new Set([
+  '/api/auth/sign-in/reviewer',
+  '/api/auth/oauth2/consent',
+  '/api/auth/oauth2/continue',
 ]);
 
 function refused(): APIError {
@@ -30,19 +35,13 @@ export function reviewerBrowserRequest(headers: Headers, origin: string): boolea
 export async function signedReviewerQuery(value: unknown, secret: string): Promise<URLSearchParams | null> {
   if (typeof value !== 'string' || value.length > 16384) return null;
   const query = new URLSearchParams(value);
-  const seen = new Set<string>();
-  for (const key of query.keys()) {
-    if (seen.has(key)) return null;
-    seen.add(key);
-  }
+  if (!signedQueryNamesExact(query)) return null;
   const signature = query.get('sig');
   const expiresAt = Number(query.get('exp'));
   if (!signature || !Number.isFinite(expiresAt) || expiresAt * 1000 < Date.now()) return null;
+  if (!await verifyOAuthQueryParams(value, secret)) return null;
   query.delete('sig');
-  const expected = await makeSignature(query.toString(), secret);
-  const a = Buffer.from(signature);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b) ? query : null;
+  return query;
 }
 
 export function reviewerQueryMatches(binding: ReviewerBinding, query: URLSearchParams): boolean {
@@ -56,8 +55,16 @@ export function reviewerQueryMatches(binding: ReviewerBinding, query: URLSearchP
     && scopes.every((scope) => ['openid', 'email', 'offline_access', 'tinycloud:mcp'].includes(scope));
 }
 
-async function reviewerContinuationMatches(database: PrismaClient, binding: ReviewerBinding, query: URLSearchParams, allowApproved = false) {
-  return binding.store === 'apple' ? reviewerNativeQuery(database, binding, query, allowApproved) : reviewerQueryMatches(binding, query);
+async function reviewerContinuationMatches(
+  database: PrismaClient,
+  binding: ReviewerBinding,
+  query: URLSearchParams,
+  allowApproved = false,
+  allowPromptCleared = false,
+) {
+  return binding.store === 'apple'
+    ? reviewerNativeQuery(database, binding, query, allowApproved, allowPromptCleared)
+    : reviewerQueryMatches(binding, query);
 }
 
 export function reviewerAuth(database: PrismaClient, origin: string): BetterAuthPlugin {
@@ -89,6 +96,7 @@ export function reviewerAuth(database: PrismaClient, origin: string): BetterAuth
       // Better Auth skips endpoint after-hooks for a before-hook Response, so carry
       // the cookie explicitly and resume at the provider's normal authorize entry.
       const resumed = new URLSearchParams(query);
+      for (const envelopeKey of ['exp', 'ba_iat', 'ba_pl', 'ba_param', 'sig']) resumed.delete(envelopeKey);
       const prompt = (resumed.get('prompt') ?? '').split(' ').filter((value) => value !== 'login').join(' ');
       if (prompt) resumed.set('prompt', prompt);
       else resumed.delete('prompt');
@@ -110,8 +118,15 @@ export function reviewerAuth(database: PrismaClient, origin: string): BetterAuth
         handler: createAuthMiddleware(async (ctx) => {
           if (['/reviewer/delete-intent', '/reviewer/delete'].includes(ctx.path)) return;
           const body = ctx.body as Record<string, unknown> | undefined;
-          const binding = (body?.email ? await reviewerForEmail(database, body.email) : null)
-            ?? (body?.newEmail ? await reviewerForEmail(database, body.newEmail) : null);
+          const requestPathname = ctx.request ? new URL(ctx.request.url).pathname : null;
+          const internalAuthorizeContinuation = ctx.path === '/oauth2/authorize'
+            && ctx.request?.method === 'POST'
+            && requestPathname !== null
+            && INTERNAL_AUTHORIZE_CONTINUATION_PATHS.has(requestPathname);
+          const binding = internalAuthorizeContinuation
+            ? null
+            : ((body?.email ? await reviewerForEmail(database, body.email) : null)
+              ?? (body?.newEmail ? await reviewerForEmail(database, body.newEmail) : null));
           if (binding) {
             if (ctx.path === '/email-otp/send-verification-otp') return ctx.json({ success: true });
             if (ctx.path === '/sign-in/email-otp') return signIn(ctx, true);
@@ -139,9 +154,9 @@ export function reviewerAuth(database: PrismaClient, origin: string): BetterAuth
           }
           if (['/oauth2/authorize', '/oauth2/consent', '/oauth2/continue'].includes(ctx.path)) {
             const query = ctx.path === '/oauth2/authorize'
-              ? new URLSearchParams(ctx.query as Record<string, string>)
+              ? queryRecordParams(ctx.query as Record<string, unknown> | undefined)
               : await signedReviewerQuery(body?.oauth_query, ctx.context.secret);
-            if (!query || !await reviewerContinuationMatches(database, reviewer, query, true)) throw refused();
+            if (!query || !await reviewerContinuationMatches(database, reviewer, query, true, internalAuthorizeContinuation)) throw refused();
           }
         }),
       }],
