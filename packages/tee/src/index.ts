@@ -265,3 +265,26 @@ export { createRaTlsKmsTransport } from './legacy-root-kms';
 export type { RaTlsKmsTransportOptions } from './legacy-root-kms';
 export { createSidecarTransport } from './legacy-root-sidecar';
 export type { SidecarTransportOptions } from './legacy-root-sidecar';
+
+// Key export (TC-1441): zero-string unseal, RFC 9180 HPKE delivery and the TEE-signed timelock receipt.
+export {
+  unsealToBytes,
+  hpkeSealBase,
+  hpkeOpenBase,
+  hpkeDeriveP256PrivateKey,
+  hpkeKeyScheduleForTest,
+  isUncompressedP256Point,
+  parseUncompressedP256PublicKey,
+  HPKE_AEAD_AES_256_GCM,
+  TIMELOCK_RECEIPT_KEY_PATH,
+  EXPORT_TIMELOCK_MS,
+  EXPORT_HPKE_INFO,
+  canonicalTimelockReceipt,
+  macTimelockReceipt,
+  verifyTimelockReceiptMac,
+  buildEthereumExportEnvelope,
+  exportEnvelopeAad,
+  exportZeroingProbe,
+  KeyCustodyMismatchError,
+} from './export';
+export type { HpkeAeadId, HpkeSealed, TimelockReceipt, EthereumExportInput, EthereumExportEnvelope } from './export';

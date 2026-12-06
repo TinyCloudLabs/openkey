@@ -121,7 +121,7 @@ describe('Delete account from the ways out', () => {
     (from: string | null) => expect(waysOutPageFrom(from)).toBeNull(),
   );
 
-  test.each([['/auth/login', true], ['/auth/terms/leave', true], ['/dashboard/settings/delete-account', true], ['/dashboard/settings', false], ['/dashboard/keys', false], ['/dashboard/settings/delete-accountx', false]] as const)(
+  test.each([['/auth/login', true], ['/auth/terms/leave', true], ['/dashboard/settings/delete-account', true], ['/dashboard/settings', false], ['/dashboard/keys', false], ['/dashboard/settings/delete-accountx', false], ['/export/cancel', true], ['/export/cancelx', false]] as const)(
     'a refused call on %s opens the Terms unless it is a pre-Terms page (%s)',
     (pathname: string, preTerms: boolean) => expect(isPreTermsPage(pathname)).toBe(preTerms),
   );
