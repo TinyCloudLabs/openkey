@@ -110,9 +110,10 @@ describe('the stored authority set', () => {
       ownPageProvisionAuthority('approval-request'),
       ownPageProvisionAuthority('device-approval'),
       ownPageProvisionAuthority('delegate-link-local'),
+      ownPageProvisionAuthority('openkey-account'),
     ].map(storedProvisionAuthority);
     expect(stored.every((value) => value !== null && (STORED_PROVISION_AUTHORITIES as readonly string[]).includes(value))).toBe(true);
-    expect(stored).toEqual(['first-party-origin', 'first-party-origin', 'first-party-native-client', 'approval-request', 'device-approval', 'delegate-link-local']);
+    expect(stored).toEqual(['first-party-origin', 'first-party-origin', 'first-party-native-client', 'approval-request', 'device-approval', 'delegate-link-local', 'openkey-account']);
     for (const refused of [
       originProvisionAuthority('https://evil.example'),
       originProvisionAuthority(undefined),
@@ -125,7 +126,7 @@ describe('the stored authority set', () => {
   });
 
   test('the retry reads the first-party values only', () => {
-    expect(retryableStoredAuthorities()).toEqual(['first-party-origin', 'first-party-native-client', 'approval-request', 'device-approval', 'delegate-link-local', 'account-setup']);
+    expect(retryableStoredAuthorities()).toEqual(['first-party-origin', 'first-party-native-client', 'approval-request', 'device-approval', 'delegate-link-local', 'account-setup', 'openkey-account']);
   });
 });
 

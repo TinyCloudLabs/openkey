@@ -295,6 +295,12 @@ async function bootstrapApprovedManagedSignIn(input: {
     // The cheap refusals come first, so a message the hook would skip does not unseal the key.
     const siwe = parseTinyCloudSiwe(input.message);
     if (siwe === null || !isTinyCloudSiweForSigner(siwe, input.key.address)) return;
+    // An app that may not make OpenKey set up the account on the node asks the node for nothing here. An auto-sign
+    // account still gets OpenKey's own default in the background, under OpenKey's authority, never the app's.
+    if (!mayProvision(input.authority)) {
+      if (input.key.keyType === 'MANAGED') scheduleOpenKeyDefaultAccount(input.userId);
+      return;
+    }
     const { ensureTinyCloudBootstrapForApprovedSign } = await import('../services/tinycloud-bootstrap');
     const sealedBlob = input.key.sealedBlob;
     // A sign-in that names one of the signer's own spaces (and no account-space entry) waits for that space instead,
@@ -433,6 +439,60 @@ async function refusesSpaceHost(input: {
   });
 }
 
+/**
+ * The approval's spaces were already active, so no setup runs: publish the owner's create-only location record in the
+ * background for a first-party approval of a managed auto-sign account on TinyCloud hosting (TC-4593). The record
+ * service checks the rest (auto-sign, own node, allowlisted host, the registry) and unseals the key only when the
+ * registry has no record. Never fails the approval.
+ */
+/**
+ * OpenKey's default for the approving owner (TC-4593): an account with Auto-Sign on that never chose its own node gets
+ * its default TinyCloud spaces and location record in the background, whichever app asked, under OpenKey's own
+ * authority (`openkey-account`), never the app's. Never fails the approval.
+ */
+function scheduleOpenKeyDefaultAccount(userId: string): void {
+  void import('../services/default-tinycloud-account')
+    .then(({ scheduleDefaultTinyCloudAccountForUser }) => scheduleDefaultTinyCloudAccountForUser(prisma, userId))
+    .catch(() => undefined);
+}
+
+async function scheduleApprovedLocationRecord(input: {
+  userId: string;
+  key: { id: string; userId: string | null; address: string; keyType: string; sealedBlob: string | null; sealingContext?: string | null };
+  privateKey?: string;
+  host: string;
+  chainId: number;
+  authority: ProvisionAuthority;
+}): Promise<void> {
+  if (input.chainId !== 1 || input.key.keyType !== 'MANAGED') return;
+  if (!mayProvision(input.authority)) {
+    scheduleOpenKeyDefaultAccount(input.userId);
+    return;
+  }
+  if (!input.privateKey && !input.key.sealedBlob) return;
+  try {
+    const [{ scheduleAutoBootstrapLocationRecord }, { trustedTinyCloudBootstrapHost }] = await Promise.all([
+      import('../services/tinycloud-bootstrap-registry'),
+      import('../services/tinycloud-bootstrap'),
+    ]);
+    const tinycloudHost = canonicalTrustedTinyCloudHost(input.host, trustedTinyCloudBootstrapHost());
+    if (!tinycloudHost) return;
+    const resolved = input.privateKey;
+    const sealedBlob = input.key.sealedBlob;
+    void scheduleAutoBootstrapLocationRecord({
+      prisma,
+      userId: input.userId,
+      key: { id: input.key.id, address: input.key.address, keyType: input.key.keyType },
+      privateKey: resolved ?? (() => unsealManagedKey(input.key, sealedBlob!)),
+      tinycloudHost,
+      chainId: input.chainId,
+      authority: input.authority,
+    });
+  } catch {
+    // Nothing here may fail the approval.
+  }
+}
+
 async function finishManagedSpaceOnboarding(input: {
   userId: string;
   key: {
@@ -456,9 +516,17 @@ async function finishManagedSpaceOnboarding(input: {
   const initial = activationReadiness(input.requestedSpaces, input.entries, input.activation);
   const granted = new Set(delegationSpaces(input.entries).map(space => space.spaceId));
   const awaiting = initial.requestedSpaces.filter(space => granted.has(space.spaceId) && space.spaceReady !== true);
-  if (awaiting.length === 0) return initial;
+  if (awaiting.length === 0) {
+    await scheduleApprovedLocationRecord(input);
+    return initial;
+  }
   // Only TinyCloud's own apps make OpenKey set up the account on the node here; the node is not asked for anyone else.
-  if (!mayProvision(input.authority)) return initial;
+  // An auto-sign account still gets OpenKey's own default (TinyCloud hosting and its location record) in the
+  // background, under OpenKey's authority, never the app's.
+  if (!mayProvision(input.authority)) {
+    if (input.key.keyType === 'MANAGED') scheduleOpenKeyDefaultAccount(input.userId);
+    return initial;
+  }
   const setupSpaces = new Set<string>();
   let readiness: SpaceReadiness;
 

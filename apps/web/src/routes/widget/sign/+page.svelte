@@ -48,7 +48,7 @@
   import RegistryRecordRefusal from '$lib/components/signing/registry-record-refusal.svelte';
   import ServerReplyRefusal from '$lib/components/signing/server-reply-refusal.svelte';
   import AccountSetupCard from '$lib/components/signing/account-setup-card.svelte';
-  import { ACCOUNT_SETUP_COMPLETED, hostSigningRefusal } from '$lib/account-setup';
+  import { ACCOUNT_SETUP_COMPLETED, ACCOUNT_SETUP_SKIPPED, hostSigningRefusal } from '$lib/account-setup';
   import { hasSignResult, hasText, readReply, ServerRefusalError, ServerReplyError, SERVER_REPLY_ERROR, terminalRefusal } from '$lib/server-reply';
   import {
     createWidgetTransport,
@@ -1333,6 +1333,11 @@
   function accountSetupRefusal(failure: unknown): boolean {
     const refusal = hostSigningRefusal(failure, origin);
     if (!refusal) return false;
+    if (accountSetupSkipped) {
+      // Skipped once: the card never comes back for this request; the app already has ACCOUNT_SETUP_SKIPPED.
+      accountSetupNeeded = false;
+      return true;
+    }
     if (accountSetupDone) {
       accountSetupNeeded = false;
       refusalMessage = 'Your TinyCloud account is set up. Return to the app to continue.';
@@ -1348,6 +1353,23 @@
     accountSetupNeeded = true;
     error = '';
     return true;
+  }
+
+  /**
+   * The owner chose Skip on the setup card: no second window, no second sign-in, no setup. The app is told once
+   * (ACCOUNT_SETUP_SKIPPED) and repeats its request without hosting the account's spaces, or goes on without them.
+   */
+  let accountSetupSkipped = false;
+  function skipAccountSetup() {
+    accountSetupNeeded = false;
+    accountSetupSkipped = true;
+    refusalMessage = 'Setup skipped. Return to the app to continue.';
+    refused = true;
+    error = refusalMessage;
+    if (!refusalSent) {
+      refusalSent = true;
+      sendResponse({ type: 'openkey:sign:response', success: false, error: { code: 'UNKNOWN', message: ACCOUNT_SETUP_SKIPPED } });
+    }
   }
 
   function accountSetupFinished() {
@@ -1537,6 +1559,7 @@
       allowPopupFallback={false}
       ondone={accountSetupFinished}
       oncancel={cancel}
+      onskip={skipAccountSetup}
     />
   {:else if !$session.data}
     <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
