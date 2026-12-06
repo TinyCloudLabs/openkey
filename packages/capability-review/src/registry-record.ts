@@ -145,3 +145,131 @@ export function registryTypedDataSignRefusal(
   if (registryRecordSignOriginAllowed(requestOrigin) || !isRegistryTypedData(typedData)) return null;
   return { reason: "registry_record", message: REGISTRY_RECORD_SIGN_REFUSED.apiMessage };
 }
+
+// Review of a v2 location record the owner is asked to sign (TC-4593, TC-3625). The approval screen explains the
+// record in plain words instead of showing only its bytes. Any field of the wrong type and the parse answers null:
+// the screen then falls back to the exact-byte view. The signature itself is unchanged (exact bytes).
+
+/** A storage server named by the record. */
+export interface ParsedLocationRecordNode {
+  did: string;
+  url: string;
+  /** The server is reached over plain `http:`. */
+  nonHttps: boolean;
+}
+
+/** One space the record places. */
+export interface ParsedLocationRecordSpace {
+  space: string;
+  /** The space's name when the id is `tinycloud:pkh:eip155:<chain>:<address>:<name>`; otherwise null. */
+  name: string | null;
+  /** The owner address in the space id, as written; null when the id has another form. */
+  ownerAddress: string | null;
+  /** Each server holding the space; `url` is null when the record does not list that server. */
+  nodes: { did: string; url: string | null; mode: "read-write" | "read-only" }[];
+}
+
+export interface ParsedLocationRecordV2 {
+  version: 2;
+  subject: string;
+  /** The account address of a `did:pkh:eip155:<chain>:<address>` subject; null for any other subject. */
+  subjectAddress: string | null;
+  nodes: ParsedLocationRecordNode[];
+  spaces: ParsedLocationRecordSpace[];
+  encryptionNode: string | null;
+  /** The URL the record lists for its encryption server, when it lists one. */
+  encryptionNodeUrl: string | null;
+  /** The encryption server is one of the record's storage servers. True when there is no encryption server. */
+  encryptionNodeInNodes: boolean;
+  updatedAt: string;
+  sequence: number;
+  /** No servers, no spaces and no encryption server: the record clears the owner's location. */
+  isClearRecord: boolean;
+}
+
+const PKH_SUBJECT = /^did:pkh:eip155:\d+:(0x[0-9a-fA-F]{40})$/;
+const PKH_SPACE = /^tinycloud:pkh:eip155:\d+:(0x[0-9a-fA-F]{40}):(.+)$/;
+
+const nonEmptyString = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+function parseRecordJson(text: string): Record<string, unknown> | null {
+  if (!text.trimStart().startsWith("{")) return null;
+  try {
+    const value: unknown = JSON.parse(text);
+    return isPlainObject(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseNode(value: unknown): ParsedLocationRecordNode | null {
+  if (!isPlainObject(value) || !nonEmptyString(value.did) || typeof value.url !== "string") return null;
+  let url: URL;
+  try {
+    url = new URL(value.url);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  return { did: value.did, url: value.url, nonHttps: url.protocol === "http:" };
+}
+
+/**
+ * The v2 location record in a message to be signed (its JSON text, or the `0x` hex of its UTF-8 bytes), or null when
+ * the message is not one, or any of its fields has the wrong type or shape.
+ */
+export function parseLocationRecordV2(message: string): ParsedLocationRecordV2 | null {
+  if (typeof message !== "string") return null;
+  let record = parseRecordJson(message);
+  if (record === null) {
+    const decoded = hexToUtf8(message);
+    record = decoded === null ? null : parseRecordJson(decoded);
+  }
+  if (record === null || record.version !== 2) return null;
+  if (typeof record.subject !== "string") return null;
+  if (!Array.isArray(record.nodes) || !Array.isArray(record.spaces)) return null;
+  if (!(record.encryptionNode === null || nonEmptyString(record.encryptionNode))) return null;
+  if (typeof record.updated_at !== "string") return null;
+  const sequence = record.sequence;
+  if (typeof sequence !== "number" || !Number.isInteger(sequence) || sequence < 0) return null;
+
+  const nodes: ParsedLocationRecordNode[] = [];
+  for (const value of record.nodes) {
+    const node = parseNode(value);
+    if (node === null) return null;
+    nodes.push(node);
+  }
+  const urlOf = (did: string): string | null => nodes.find((node) => node.did === did)?.url ?? null;
+
+  const spaces: ParsedLocationRecordSpace[] = [];
+  for (const value of record.spaces) {
+    if (!isPlainObject(value) || !nonEmptyString(value.space)) return null;
+    if (!Array.isArray(value.nodes) || value.nodes.length === 0) return null;
+    const holders: ParsedLocationRecordSpace["nodes"] = [];
+    for (const holder of value.nodes) {
+      if (!isPlainObject(holder) || !nonEmptyString(holder.did)) return null;
+      if (holder.mode !== "read-write" && holder.mode !== "read-only") return null;
+      holders.push({ did: holder.did, url: urlOf(holder.did), mode: holder.mode });
+    }
+    const match = PKH_SPACE.exec(value.space);
+    spaces.push({ space: value.space, name: match?.[2] ?? null, ownerAddress: match?.[1] ?? null, nodes: holders });
+  }
+
+  const encryptionNode = record.encryptionNode as string | null;
+  const encryptionNodeUrl = encryptionNode === null ? null : urlOf(encryptionNode);
+  return {
+    version: 2,
+    subject: record.subject,
+    subjectAddress: PKH_SUBJECT.exec(record.subject)?.[1] ?? null,
+    nodes,
+    spaces,
+    encryptionNode,
+    encryptionNodeUrl,
+    encryptionNodeInNodes: encryptionNode === null || encryptionNodeUrl !== null,
+    updatedAt: record.updated_at,
+    sequence,
+    isClearRecord: nodes.length === 0 && spaces.length === 0 && encryptionNode === null,
+  };
+}

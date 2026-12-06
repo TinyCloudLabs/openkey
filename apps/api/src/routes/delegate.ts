@@ -433,6 +433,45 @@ async function refusesSpaceHost(input: {
   });
 }
 
+/**
+ * The approval's spaces were already active, so no setup runs: publish the owner's create-only location record in the
+ * background for a first-party approval of a managed auto-sign account on TinyCloud hosting (TC-4593). The record
+ * service checks the rest (auto-sign, own node, allowlisted host, the registry) and unseals the key only when the
+ * registry has no record. Never fails the approval.
+ */
+async function scheduleApprovedLocationRecord(input: {
+  userId: string;
+  key: { id: string; userId: string | null; address: string; keyType: string; sealedBlob: string | null; sealingContext?: string | null };
+  privateKey?: string;
+  host: string;
+  chainId: number;
+  authority: ProvisionAuthority;
+}): Promise<void> {
+  if (input.chainId !== 1 || input.key.keyType !== 'MANAGED' || !mayProvision(input.authority)) return;
+  if (!input.privateKey && !input.key.sealedBlob) return;
+  try {
+    const [{ scheduleAutoBootstrapLocationRecord }, { trustedTinyCloudBootstrapHost }] = await Promise.all([
+      import('../services/tinycloud-bootstrap-registry'),
+      import('../services/tinycloud-bootstrap'),
+    ]);
+    const tinycloudHost = canonicalTrustedTinyCloudHost(input.host, trustedTinyCloudBootstrapHost());
+    if (!tinycloudHost) return;
+    const resolved = input.privateKey;
+    const sealedBlob = input.key.sealedBlob;
+    void scheduleAutoBootstrapLocationRecord({
+      prisma,
+      userId: input.userId,
+      key: { id: input.key.id, address: input.key.address, keyType: input.key.keyType },
+      privateKey: resolved ?? (() => unsealManagedKey(input.key, sealedBlob!)),
+      tinycloudHost,
+      chainId: input.chainId,
+      authority: input.authority,
+    });
+  } catch {
+    // Nothing here may fail the approval.
+  }
+}
+
 async function finishManagedSpaceOnboarding(input: {
   userId: string;
   key: {
@@ -456,7 +495,10 @@ async function finishManagedSpaceOnboarding(input: {
   const initial = activationReadiness(input.requestedSpaces, input.entries, input.activation);
   const granted = new Set(delegationSpaces(input.entries).map(space => space.spaceId));
   const awaiting = initial.requestedSpaces.filter(space => granted.has(space.spaceId) && space.spaceReady !== true);
-  if (awaiting.length === 0) return initial;
+  if (awaiting.length === 0) {
+    await scheduleApprovedLocationRecord(input);
+    return initial;
+  }
   // Only TinyCloud's own apps make OpenKey set up the account on the node here; the node is not asked for anyone else.
   if (!mayProvision(input.authority)) return initial;
   const setupSpaces = new Set<string>();
