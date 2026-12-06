@@ -1,5 +1,13 @@
 import { expect, test } from 'bun:test';
-import { classifyExcludedAccounts, parseExclusions, resolveScoreboardExclusions } from '../services/scoreboard-exclusions';
+import {
+  classifyExcludedAccounts,
+  isInternalAppOrigin,
+  isInternalBotEmail,
+  isProbeOAuthClient,
+  parseExclusions,
+  resolveScoreboardExclusions,
+  reviewerUserIds,
+} from '../services/scoreboard-exclusions';
 
 const address = '0xabcdef0000000000000000000000000000000001';
 const accounts = [
@@ -102,4 +110,64 @@ test('domain-only count excludes overlaps with any exact identity', async () => 
   const result = await resolveScoreboardExclusions(database, env);
   expect([...result.userIds]).toEqual(['domain-only', 'by-email', 'by-address', 'by-did']);
   expect(result.domainOnly).toBe(1);
+});
+
+// TC-4561: rules that apply without any list.
+test('isInternalBotEmail: <name>@bot.tinycloud.xyz and every *.tinycloud.xyz, any case; never look-alikes', () => {
+  for (const email of ['worker@bot.tinycloud.xyz', 'W@BOT.TINYCLOUD.XYZ', 'x@tinycloud.xyz', 'tcqa+1@qa-mail.tinycloud.xyz', 'a@b.c.tinycloud.xyz']) {
+    expect(isInternalBotEmail(email), email).toBe(true);
+  }
+  for (const email of ['x@nottinycloud.xyz', 'x@tinycloud.xyz.example.net', 'bot.tinycloud.xyz@gmail.com', 'x@tinycloud.com']) {
+    expect(isInternalBotEmail(email), email).toBe(false);
+  }
+});
+
+test('isProbeOAuthClient: the probe and preview name patterns, case-insensitive, by name or client id', () => {
+  for (const name of ['OpenKey Test Probe', 'qa-share', 'QA-Notes', 'share-probe', 'Share-PROBE', 'notes-reauth', 'x-ReAuth-2', 'Deploy smoke', 'nightly DEPLOY SMOKE run', 'Notes (test)', 'Notes (Preview)']) {
+    expect(isProbeOAuthClient(name), name).toBe(true);
+  }
+  expect(isProbeOAuthClient('Notes', 'qa-client')).toBe(true);
+  for (const name of ['Notes', 'Probe Notes', 'probe-notes', 'aqa-x', 'Testing app', 'reauth', 'preview', 'smoke', '']) {
+    expect(isProbeOAuthClient(name), name).toBe(false);
+  }
+  expect(isProbeOAuthClient(null, null)).toBe(false);
+});
+
+test('isInternalAppOrigin: preview hosts, our dashboards and nodes, local development; unknown and non-URLs are kept', () => {
+  for (const origin of [
+    'https://notes.pages.dev', 'https://A.Notes.PAGES.DEV', 'https://api.x.workers.dev', 'https://sitrep.gbafa.com',
+    'https://GK.gbafa.com', 'https://lightning-node-1.example.net', 'http://localhost:5173', 'http://localhost', 'http://127.0.0.1:3000',
+  ]) expect(isInternalAppOrigin(origin), origin).toBe(true);
+  for (const origin of [
+    'unknown', '', 'not a url', 'pages.dev', 'https://notes.acme.io', 'https://pages.dev.acme.io', 'https://gbafa.com.acme.io',
+    'https://my-lightning-node-1.io', 'https://www.gbafa.com', 'https://localhost.acme.io', 'http://[bad', null, undefined,
+  ]) expect(isInternalAppOrigin(origin as string), String(origin)).toBe(false);
+});
+
+test('reviewerUserIds: bound by user id or (case-insensitive) email, or held; no table means none bound', async () => {
+  const people = [
+    { id: 'bound', email: 'bound@acme.io' }, { id: 'mail', email: 'Review@Acme.io' },
+    { id: 'held', email: 'held@acme.io', reviewerHoldAt: new Date() }, { id: 'free', email: 'free@acme.io', reviewerHoldAt: null },
+  ];
+  const table = { findMany: async () => [{ userId: 'bound', email: 'store@acme.io' }, { userId: null, email: 'review@acme.io' }] };
+  expect([...await reviewerUserIds({ reviewerAccount: table }, people)]).toEqual(['bound', 'mail', 'held']);
+  expect([...await reviewerUserIds({}, people)]).toEqual(['held']);
+});
+
+test('includeAutomaticRules adds *.tinycloud.xyz and reviewer accounts; the default resolver does not', async () => {
+  const people = [
+    { id: 'real', email: 'real@acme.io', ethereumKeys: [] },
+    { id: 'bot', email: 'worker@bot.tinycloud.xyz', ethereumKeys: [] },
+    { id: 'held', email: 'held@acme.io', ethereumKeys: [], reviewerHoldAt: new Date() },
+    { id: 'bound', email: 'bound@acme.io', ethereumKeys: [] },
+  ];
+  const database = {
+    user: { findMany: async () => people },
+    reviewerAccount: { findMany: async () => [{ userId: 'bound', email: 'store@acme.io' }] },
+    $queryRaw: async <T>() => [] as T,
+  };
+  const automatic = await resolveScoreboardExclusions(database, {}, { includeAutomaticRules: true });
+  expect([...automatic.userIds].sort()).toEqual(['bot', 'bound', 'held']);
+  expect(automatic.domainOnly).toBe(0);
+  expect((await resolveScoreboardExclusions(database, {})).userIds.size).toBe(0);
 });

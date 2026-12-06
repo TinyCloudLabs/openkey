@@ -457,6 +457,30 @@ describe('production migration deployment mode', () => {
     })).toThrow(`Stored migration checksum differs from the reviewed ${name}`);
   });
 
+  test('allows the TC-1441 key export expansion beside parked TC-488 only with its reviewed checksum', async () => {
+    const name = '20261206_0002_key_export_timelock_2fa';
+    const checksum = createHash('sha256').update(await readFile(
+      join(import.meta.dir, '../packages/db/prisma/migrations', name, 'migration.sql'),
+    )).digest('hex');
+    expect(checksum).toBe('70aa305da002823b595138d1dcc8096843ec3a96e1d5c9ebc0c1df5668c0f0bb');
+    expect(requiredRuntimeMigrationChecksums.get(name)).toBe(checksum);
+    const input = {
+      migrations: [baseline],
+      migrationDirectories: [baseline.migration_name, ...tc492, device, name],
+      managedAccountTableExists: true,
+    };
+    expect(selectProductionMigrationMode(input)).toBe('pre-tc488-additive');
+    expect(partitionPreTc488Migrations([tc488, name])).toEqual({ apply: [name], park: [tc488] });
+    const applied = { migration_name: name, checksum, finished_at: new Date(), rolled_back_at: null };
+    expect(selectProductionMigrationMode({ ...input, migrations: [baseline, applied] })).toBe('pre-tc488-additive');
+    expect(() => selectProductionMigrationMode({
+      ...input, migrations: [baseline, { ...applied, checksum: 'changed' }],
+    })).toThrow(`Stored migration checksum differs from the reviewed ${name}`);
+    expect(() => selectProductionMigrationMode({
+      ...input, migrationDirectories: [...input.migrationDirectories, '20261207_0001_not_reviewed'],
+    })).toThrow('unreviewed pending migration set');
+  });
+
   test('fails closed on inconsistent physical cutover state', () => {
     expect(() => selectProductionMigrationMode({
       migrations: [baseline],
