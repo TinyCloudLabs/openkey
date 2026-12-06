@@ -1,8 +1,8 @@
 // Two predicates for the approval screen: one for the one-hour expiry start
 // (`isOnceTier`: access to all secrets or all encrypted data), one for the
-// sensitive renewal default and 7-day window cap
+// sensitive renewal default and 30-day window and lease caps (TC-4599)
 // (`renewalNeedsSensitiveConfirm`: any secret or decryption access, plus every
-// grant covered by the API's sensitive-renewal 7-day window cap). Both read
+// grant covered by the API's sensitive-renewal caps). Both read
 // capability-review's structural classifiers so the catalog, the UI and the
 // server agree on the set.
 import {
@@ -36,12 +36,13 @@ export function onceReachOf(grants: readonly CapabilityGrant[]): OnceReach | nul
 }
 
 /**
- * Sensitive grants for renewal: the checkbox starts unticked and renewing them caps each renewed window at 7 days.
+ * Sensitive grants for renewal: the checkbox starts unticked (the owner opts in), and renewing them caps each renewed
+ * window and the lease at 30 days (TC-4599).
  * Applies wherever any of three holds: the Once tier (`isOnceTier`), the grant reaches secret data or decryption
  * (`grantReachesSecretDataOrDecryption`), or the shared `renewalEntryVerdict` (the rule
  * `leaseReachesSecrets` in apps/api/src/services/renewal-lease.ts runs) does not call it `none`. The signer's own
  * `default/share/` folder (`grantIsOwnShareFolder`) is the app's working key and is not treated as sensitive here.
- * Used only for renewal (box default and 7-day window cap), never for the expiry tier.
+ * Used only for renewal (box default and the 30-day caps), never for the expiry tier.
  */
 export function renewalNeedsSensitiveConfirm(grants: readonly CapabilityGrant[]): boolean {
   return isOnceTier(grants) || grants.some((grant) =>

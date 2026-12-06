@@ -723,6 +723,44 @@ describe('one-time approvals start at one hour (TC-3111)', () => {
     cleanup();
   });
 
+  // TC-4599: a signed request for one named secret (held to the 7-day secret cap, not the one-time tier) also starts
+  // at one hour when the app asked for longer, and the owner can still pick the app's own ask, up to the cap.
+  test('a signed request for one named secret that asks for 24 hours starts at one hour; the owner can pick the 24 hours', () => {
+    const { target, calls, cleanup } = mounted(modelOf([namedSecret]), signed(24 * H, 24 * H));
+    expect(calls).toEqual([H]);
+    expect(line(target)).toContain('1 hour');
+    open(target);
+    expect(presets(target).map((button) => button.textContent?.trim())).toEqual(['1 hour', '24 hours']);
+    preset(target, '24 hours').click();
+    flushSync();
+    expect(calls).toEqual([H, 24 * H]);
+    expect(line(target)).toContain('1 day');
+    cleanup();
+  });
+
+  test('a signed request for one named secret capped to 7 days starts at one hour and may be lengthened to 7 days', () => {
+    const { target, calls, cleanup } = mounted(modelOf([namedSecret]), signed(7 * D, 30 * D));
+    expect(calls).toEqual([H]);
+    open(target);
+    expect(presets(target).map((button) => button.textContent?.trim())).toEqual(['1 hour', '24 hours', '7 days']);
+    preset(target, '7 days').click();
+    flushSync();
+    expect(calls).toEqual([H, 7 * D]);
+    cleanup();
+  });
+
+  test('a signed request for one named secret that asks for an hour or less keeps it', () => {
+    const { calls, cleanup } = mounted(modelOf([namedSecret], SOON), signed(30 * M, 30 * M));
+    expect(calls).toEqual([]);
+    cleanup();
+  });
+
+  test('a signed request for one app\'s own keys (no secret) keeps what the app asked for', () => {
+    const { calls, cleanup } = mounted(modelOf([appKeys]), signed(24 * H, 24 * H));
+    expect(calls).toEqual([]);
+    cleanup();
+  });
+
   // The signed /a/<id> page disables the choice while it prepares the new length, and on a failed prepare keeps the
   // old length as the one that will be signed.
   test('a pick that could not be prepared leaves the radios on the length that will be signed', () => {

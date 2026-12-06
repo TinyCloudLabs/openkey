@@ -214,7 +214,8 @@ describe('one named secret starts at what the app asked for', () => {
     box.checked = true;
     box.dispatchEvent(new win.Event('change', { bubbles: true }) as unknown as Event);
     flushSync();
-    expect(leases).toEqual([90 * D]);
+    // TC-4599: a sensitive grant's lease is proposed at 30 days, its most.
+    expect(leases).toEqual([30 * D]);
     expect(target.querySelector('.renewal-confirm-heading')).toBeNull();
     cleanup();
   });
