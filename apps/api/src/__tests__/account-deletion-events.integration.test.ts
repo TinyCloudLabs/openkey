@@ -141,7 +141,7 @@ if (process.env.OPENKEY_ACCOUNT_DELETION_EVENTS_CHILD !== '1') {
     if (limit !== undefined) query.set('limit', String(limit));
     return app.fetch(new Request(`${API}/api/internal/account-deletions?${query}`, { headers: { authorization: `Bearer ${FEED_BEARER}` } }));
   };
-  type Feed = { environment: string; events: Array<{ id: string; addresses: string[]; deletedAt: string }>; next: string };
+  type Feed = { environment: string; events: Array<{ id: string; addresses: string[]; address_kind: string[]; deletedAt: string }>; next: string };
   const readFeed = async (after?: bigint | string, limit?: number) => {
     const response = await feed(after, limit);
     expect(response.status).toBe(200);
@@ -166,12 +166,12 @@ if (process.env.OPENKEY_ACCOUNT_DELETION_EVENTS_CHILD !== '1') {
     const written = await prisma.accountDeletionEvent.findMany({ where: { id: { gt: before } } });
     expect(written).toHaveLength(1);
     expect([...written[0]!.addresses].sort()).toEqual([...owner.addresses].sort());
-    expect(Object.keys(written[0]!).sort()).toEqual(['addresses', 'deletedAt', 'id']);
+    expect(Object.keys(written[0]!).sort()).toEqual(['addressKinds', 'addresses', 'deletedAt', 'id']);
     expect(JSON.stringify(written[0]!, (_key, value) => (typeof value === 'bigint' ? value.toString() : value))).not.toContain(owner.userId);
 
     const page = await readFeed(before);
     expect(page.events).toHaveLength(1);
-    expect(Object.keys(page.events[0]!).sort()).toEqual(['addresses', 'deletedAt', 'id']);
+    expect(Object.keys(page.events[0]!).sort()).toEqual(['address_kind', 'addresses', 'deletedAt', 'id']);
     expect(page.events[0]!.addresses.slice().sort()).toEqual(owner.addresses.slice().sort());
     expect(page.events[0]!.id).toBe(written[0]!.id.toString());
     expect(JSON.stringify(page)).not.toContain(owner.userId);
