@@ -27,6 +27,12 @@ import {
   type RenewalStage,
 } from '../services/renewal-lease';
 import { reservedLeaseAuthorization, reserveRenewalLease } from '../services/renewal-lease-revocation';
+import {
+  BIOMETRIC_GUARD_MESSAGES,
+  BIOMETRIC_REFUSAL_STATUS,
+  biometricApprovalRequestRefusal,
+  requestTouchesBiometrics,
+} from '../services/biometric-guards';
 
 const prisma = createPrismaClient();
 const store = createPrismaApprovalRequestStore(prisma);
@@ -78,6 +84,16 @@ function validateGrantLifetime(value: unknown): asserts value is { grantLifetime
 }
 
 export const approvalRequestRouter = new Hono();
+
+/**
+ * TC-4606: an approval request for biometric access asks for match-only access, on its own, for at most 12 months.
+ * Refused when it is loaded, before the owner is shown it; the release and the signed bytes are checked again
+ * before signing (delegate.ts).
+ */
+export function assertBiometricApprovalRequest(permissions: unknown, grantLifetimeSeconds: unknown, now: number = Date.now()): void {
+  const refused = biometricApprovalRequestRefusal(permissions, grantLifetimeSeconds, now);
+  if (refused) throw new ApprovalResultError(refused.code, refused.message, BIOMETRIC_REFUSAL_STATUS);
+}
 approvalRequestRouter.use('*', async (c, next) => { c.header('Cache-Control', 'no-store'); await next(); });
 approvalRequestRouter.onError((error, c) => {
   if (error instanceof ApprovalResultError) return c.json({ error: error.message, code: error.code, ...error.extra }, error.status);
@@ -101,6 +117,7 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
   if (opened.type !== 'openkey-approval-request') throw new ApprovalResultError('invalid_request', 'Not an approval request', 400);
   validateGrantLifetime(opened.value);
   const request = parseApprovalRequest(opened.value, { issuer: opened.header.issuer });
+  assertBiometricApprovalRequest(request.permissions, request.grantLifetimeSeconds);
   const record = await store.register({ id, bodyCid: opened.header.bodyCid, issuer: opened.header.issuer, request, expiresAt: new Date(opened.header.expiresAt), createdAt: new Date(), resultRef: null, encryptedResult: null, resultExpiresAt: null });
   // `denied` is additive (TC-2459): a reopened declined link can say so. `approved` keeps its meaning.
   // `renewalAvailable` (TC-2933): whether this OpenKey offers the renewal box at all; leases stay off until owners can revoke them.
@@ -313,6 +330,10 @@ export async function bindApprovalRenewal(body: { approvalRequestId?: unknown; r
  */
 export function checkApprovalLeaseGrant(siwe: string, bound: BoundRenewalChoice | undefined): void {
   if (bound?.choice !== 'leased') return;
+  // TC-4606: biometric access is never renewed without a fresh approval.
+  if (requestTouchesBiometrics({ siwe })) {
+    throw new ApprovalResultError('biometric_expiry_exceeds_limit', BIOMETRIC_GUARD_MESSAGES.biometric_expiry_exceeds_limit, BIOMETRIC_REFUSAL_STATUS);
+  }
   try {
     assertLeaseableGrant(siwe, bound.sensitiveConfirmed === true);
   } catch (error) {

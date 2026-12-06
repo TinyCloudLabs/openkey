@@ -30,6 +30,7 @@ import { prepareDelegationSession, actionKey } from './delegate-session';
 import { approvalPasskeyOfferInFlow, approvalRequestDigest, checkApprovalPasskeyInFlow, clearFlowPasskey, messageApprovalSensitivity, type ApprovalBinding, type ApprovalPasskeyMethod } from '../services/approval-passkey';
 
 import { log, logError, logSignInLeaseSigned } from '../log';
+import { enforceBiometricGuards } from '../services/biometric-guards';
 import { assertLeaseableGrant, leaseNeedsSensitiveConfirm, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled } from '../services/renewal-lease';
 import { signInRenewalFailure } from '../services/signin-renewal';
 import { nativeRenewalHostAllowed, NATIVE_LEASED_WINDOW_SECONDS, recordNativeRenewal, type NativeRenewalAsk } from '../services/native-delegation/standing-renewal';
@@ -63,6 +64,14 @@ function siweTtlSeconds(siwe: string): number {
   const parsed = parseSiweFields(siwe);
   if (!parsed.ok || parsed.fields.expirationTime === undefined) return Number.NaN;
   return (Date.parse(parsed.fields.expirationTime) - Date.parse(parsed.fields.issuedAt)) / 1000;
+}
+/**
+ * TC-4606: a native sign-in or step-up touching biometric data is signed only when it is match-only, on its own,
+ * at most 12 months long, not renewed silently, and the account holds an active biometric release.
+ */
+async function assertNativeBiometricGuards(siwe: string, userId: string, silentRenewal: boolean): Promise<void> {
+  const refused = await enforceBiometricGuards({ siwe, userId, silentRenewal });
+  if (refused) throw new NativeConsentError(403, refused.code, refused.message);
 }
 function permitted(value: unknown, ceiling: Parameters<typeof validatePermissions>[1]): NativePermission[] {
   try { return validatePermissions(value, ceiling); }
@@ -248,6 +257,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       const prepared = prepareSiwe(row, permissions, key, ceiling, nonce, ttlSeconds, preparedAt);
       const renewalSensitiveConfirmationRequired = renewalAvailable && leaseNeedsSensitiveConfirm(prepared.prepared.siwe);
       if (renewalChoice?.choice === 'leased') assertLeaseableGrant(prepared.prepared.siwe, renewalChoice.sensitiveConfirmed === true);
+      await assertNativeBiometricGuards(prepared.prepared.siwe, userId, renewalChoice?.choice === 'leased');
       const existing = await tx.tinyCloudBootstrapState.findFirst({ where: { keyId: key.id, chainId: 1, tinycloudHost: ceiling.tinycloudHost, status: 'complete' } });
       if (reviewer && (!existing || prepared.spaceId !== reviewer.binding.spaceId || ceiling.tinycloudHost !== reviewer.binding.nodeHost)) fail(403, 'reviewer_host_required');
       let hostPlan: { host: string; spaceId: string; peerId: string; hostSiwe: string } | null = null;
@@ -300,6 +310,9 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     const preChoice = parseRenewalChoice(body.renewal, preAsk, (pending.status === 'APPROVED' || renewalLeasesEnabled()) && !preReviewer && nativeRenewalHostAllowed(preRevision.tinycloudHost), 'sign-in');
     if (preparationDigest(preRevision.renewalChoice ?? null) !== preparationDigest(preChoice)) fail(409, 'preparation_mismatch');
     if (preChoice?.choice === 'leased') assertLeaseableGrant(preRevision.sessionSiwe, preChoice.sensitiveConfirmed === true);
+    // TC-4606: checked before the passkey gate and unseal; checked again under the lock on the rebuilt bytes. A replay
+    // of an approved revision signs nothing.
+    if (pending.status !== 'APPROVED') await assertNativeBiometricGuards(preRevision.sessionSiwe, userId, preChoice?.choice === 'leased');
     // TC-3442: the account's passkey setting, before the key is unsealed. A replay of an approved revision signs nothing.
     // TC-3596: a passkey sign-in made for this very request counts as the approval's passkey; the method is recorded.
     let passkeyMethod: ApprovalPasskeyMethod = 'NOT_REQUIRED';
@@ -378,6 +391,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       if (!sameApprovedSiwe(revision.sessionSiwe, rebuilt.prepared.siwe)) fail(409, 'preparation_mismatch');
       const wallet = createWalletFromPrivateKey(privateKey!);
       if (renewalChoice?.choice === 'leased') assertLeaseableGrant(rebuilt.prepared.siwe, renewalChoice.sensitiveConfirmed === true);
+      await assertNativeBiometricGuards(rebuilt.prepared.siwe, userId, renewalChoice?.choice === 'leased');
       const signature = await wallet.signMessage({ message: rebuilt.prepared.siwe });
       const delegation = completeSessionSetup({ ...rebuilt.prepared, signature });
       const artifact = { version: 1, address: revision.address, chainId: 1, ownerDid: `did:pkh:eip155:1:${revision.address}`,
@@ -517,6 +531,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       const nonce = row.siweNonce ?? randomBytes(12).toString('base64url').replaceAll('-', 'A').replaceAll('_', 'B');
       const address = ensureEip55(gate.key.address);
       const prepared = prepareSiwe(row, gate.permissions, gate.key, gate.ceiling, nonce, ttlSeconds, preparedAt);
+      await assertNativeBiometricGuards(prepared.prepared.siwe, userId, false);
       const revision = row.currentRevision + 1;
       const preview = { requestId: row.id, revision, userId, keyId: gate.key.id, address, sessionSiwe: prepared.prepared.siwe, permissions: gate.permissions, hostPlan: null,
         stepUp: { grantId: gate.grant.id, appId: row.appId as string } };
@@ -561,6 +576,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       if (signedTtl < 1) fail(409, 'preparation_superseded');
       const rebuilt = prepareSiwe(row, gate.permissions, gate.key, gate.ceiling, row.siweNonce, signedTtl, signedAt);
       if (!sameApprovedSiwe(revision.sessionSiwe, rebuilt.prepared.siwe)) fail(409, 'preparation_mismatch');
+      await assertNativeBiometricGuards(rebuilt.prepared.siwe, userId, false);
       const signature = await createWalletFromPrivateKey(privateKey).signMessage({ message: rebuilt.prepared.siwe });
       const delegation = completeSessionSetup({ ...rebuilt.prepared, signature });
       const spaces = rebuilt.requestedSpaces;

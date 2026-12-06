@@ -59,8 +59,17 @@ import {
   isCoreOperationService,
 } from "./core-operations.js";
 import { plainSentence, plainWords } from "./plain-words.js";
+import {
+  BIOMETRIC_CLASSIFICATION,
+  biometricEntryOfGrant,
+  biometricStatementText,
+  grantIsBiometric,
+  type BiometricClassification,
+} from "./biometrics.js";
 
 export interface StatementEntry {
+  /** Set on every row of a grant that touches biometric data (TC-4606); such rows never merge with other rows. */
+  classification?: BiometricClassification;
   /** The severity of this row when it differs from the grant's: each app key ability is its own row. */
   severity?: PermissionSeverity;
   /**
@@ -1140,7 +1149,22 @@ export function splitStatementCode(text: string): Array<{ text: string; code: bo
  * update row. Callers must render every returned row; `buildStatement` alone
  * renders only the non-schema part of a mixed grant.
  */
+/** One row per ability of a biometric grant, marked with the `biometric` classification (Details: TC-4606). */
+function biometricStatements(input: CapabilityGrant): StatementEntry[] | null {
+  if (!grantIsBiometric(input)) return null;
+  const entry = biometricEntryOfGrant(input);
+  return input.actions.map((action) => ({
+    classification: BIOMETRIC_CLASSIFICATION,
+    severity: "sensitive" as const,
+    primaryText: biometricStatementText(entry, action.ability),
+    service: input.service,
+    resource: resourceOf(input),
+  }));
+}
+
 export function buildStatements(input: CapabilityGrant): StatementEntry[] {
+  const biometric = biometricStatements(input);
+  if (biometric) return biometric;
   const courier = courierTexts(input);
   if (courier) return courier.map(primaryText => ({ primaryText, service: input.service, resource: resourceOf(input) }));
   const appKeyRows = appKeyStatements(input);
@@ -1253,6 +1277,10 @@ function sqlWriteStatementText(path: string): string {
  *   4. Anything else → literal fallback
  */
 export function buildStatement(input: CapabilityGrant): StatementEntry {
+  const biometric = biometricStatements(input);
+  if (biometric && biometric.length > 0) {
+    return biometric.length === 1 ? biometric[0]! : { ...biometric[0]!, primaryText: biometric.map((row) => row.primaryText).join("; ") };
+  }
   const courier = courierTexts(input);
   if (courier) return { primaryText: courier.join("; "), service: input.service, resource: resourceOf(input) };
   const appKeyRows = appKeyStatements(input);
@@ -2126,6 +2154,8 @@ export function sensitiveCallout(count: number): string {
 /** One row of the approval summary: statements grouped by sentence, at the strongest severity of the grants behind them. */
 export interface SummaryStatement {
   key: string;
+  /** `biometric` on rows of grants that touch biometric data (TC-4606); kept apart from the Sensitive rows. */
+  classification?: BiometricClassification;
   primaryText: string;
   severity: PermissionSeverity;
   /** A literal fallback row (an unmapped shape); listed after the mapped rows. */
@@ -2309,7 +2339,7 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
   // A read of one secret names it when its own key is requested, or when nothing in the request decrypts more than
   // one secret's own key: a wider decrypt (a prefix or the whole network) opens secrets the row would not name.
   const readsAlone = !grants.some((grant) => grant.actions.some((action) => action.ability.endsWith("/decrypt")) && ownSecretKeyPath(grant) === null);
-  const rows = grants.map((grant) => ({ grant, statements: secretKeyRows(grant, names, decryptKeys, readsAlone) ?? buildStatements(grant) }));
+  const rows = grants.map((grant) => ({ grant, statements: (grantIsBiometric(grant) ? null : secretKeyRows(grant, names, decryptKeys, readsAlone)) ?? buildStatements(grant) }));
   // The plural row names its secret when every grant behind it reads that one secret in that one space.
   const reads = rows
     .filter((row) => row.statements.some((statement) => statement.primaryText === READ_SECRETS_ROW))
@@ -2322,7 +2352,9 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
       const primaryText = statement.primaryText === READ_SECRETS_ROW && namedRead !== null ? secretReadText(namedRead) : statement.primaryText;
       // A scoped secret's row groups by its full key path, so the same name in two scopes stays two rows; every
       // other row groups by its sentence.
-      const groupKey = statement.secret?.scope !== undefined ? `${primaryText}\0${statement.secret.keyPath}` : primaryText;
+      const groupKey = statement.classification === BIOMETRIC_CLASSIFICATION
+        ? `${BIOMETRIC_CLASSIFICATION}\0${primaryText}`
+        : statement.secret?.scope !== undefined ? `${primaryText}\0${statement.secret.keyPath}` : primaryText;
       const existing = grouped.get(groupKey);
       const rowSeverity = statement.severity ?? grant.severity;
       if (existing) {
@@ -2337,6 +2369,7 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
           severity: rowSeverity,
           unmapped: statement.literalEscaped === true,
           codeSpans: statement.codeSpans === true,
+          ...(statement.classification !== undefined ? { classification: statement.classification } : {}),
           ...(statement.detail !== undefined ? { detail: statement.detail } : {}),
           ...(statement.secret !== undefined ? { secret: statement.secret } : {}),
         });
@@ -2348,7 +2381,7 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
 
 /** How many summary rows carry the Sensitive mark. */
 export function sensitiveSummaryCount(rows: readonly SummaryStatement[]): number {
-  return rows.filter((row) => row.severity === "sensitive").length;
+  return rows.filter((row) => row.severity === "sensitive" && row.classification !== BIOMETRIC_CLASSIFICATION).length;
 }
 
 /** The header over the summary, saying exactly what it counts: the rows marked Sensitive. Never shown for 0. */
