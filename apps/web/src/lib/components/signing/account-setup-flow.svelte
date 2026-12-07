@@ -3,13 +3,16 @@
   // (/widget/account-setup) and inline inside the sign widgets (/widget/sign and /widget/embed/sign).
   //
   // Once mounted with a key, the flow asks the API for the record on TinyCloud hosting with no tap:
-  // an account that is already set up answers `present` and completes immediately with nothing shown.
-  // Any other account sees one screen whose primary button confirms that record with a passkey (or
-  // starts the email code flow when the account has no step-up passkey). When the runtime lacks
+  // an account that is already set up answers `present`, and an account with Auto-Sign on is set up by
+  // OpenKey's default and answers `published`; both complete immediately with nothing shown (TC-4593).
+  // Any other account sees one screen ("Register where your TinyCloud lives") whose primary button,
+  // Approve, confirms that record with a passkey (or starts the email code flow when the account has no
+  // step-up passkey), with a working Skip under it: the owner is never trapped (`onskip`). When the runtime lacks
   // WebAuthn passkey support, confirmation proceeds with `{ passkeyUnsupported: true }` using the
   // authenticated session. In an embedded iframe, if passkey confirmation requires a top-level
-  // browser context, it falls back to opening OpenKey's account setup window. Under "Advanced
-  // options", the owner may type a node of their own (TC-4436), which keeps its own confirm screen.
+  // browser context, it falls back to opening OpenKey's account setup window only when the caller allows
+  // it (the sign widgets never do: the step stays in the same OpenKey view, and Skip is the way on).
+  // Under "More options", the owner may type a node of their own (TC-4436), which keeps its own confirm screen.
   import { untrack } from 'svelte';
   import { api, type EthereumKey } from '$lib/api';
   import Button from '$lib/components/ui/button.svelte';
@@ -44,6 +47,7 @@
     standalone = false,
     ondone,
     oncancel,
+    onskip,
     onleaveForTinyCloudOne,
     onclose,
     onphasechange,
@@ -63,6 +67,8 @@
     standalone?: boolean;
     ondone: (outcome: 'published' | 'present') => void;
     oncancel: (reason: { unavailable: boolean; message: string }) => void;
+    /** The owner chose Skip: go on without setting the account up. With it, every screen offers Skip. */
+    onskip?: () => void;
     onleaveForTinyCloudOne?: (message: string) => void;
     onclose?: () => void;
     onphasechange?: (phase: AccountSetupPhase) => void;
@@ -84,7 +90,7 @@
   let unavailableKind = $state<'tinycloud-one' | 'passkey'>('tinycloud-one');
   let offer = $state<ApprovalPasskeyOffer | null>(null);
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
-  // "Advanced options": the owner's own node. Starts closed, so the default path stays one screen.
+  // "More options": the owner's own node. Starts closed, so the default path stays one screen.
   let advancedOpen = $state(false);
   let nodeAddress = $state('');
   let nodeError = $state<string | null>(null);
@@ -97,6 +103,9 @@
   let popupFallbackRequired = $state(false);
   let popupSetupUrl = $state<string | null>(null);
   let initializedKeyId: string | null = null;
+  // The first prepare may set the account up (OpenKey's default): after a moment, the loading line offers Skip.
+  let slowPrepare = $state(false);
+  let slowTimer: ReturnType<typeof setTimeout> | null = null;
 
   const requesterHost = $derived.by(() => {
     if (!requestOrigin) return null;
@@ -115,6 +124,7 @@
   $effect(() => () => {
     destroyed = true;
     if (pollTimer) clearTimeout(pollTimer);
+    if (slowTimer) clearTimeout(slowTimer);
   });
 
   $effect(() => {
@@ -129,6 +139,7 @@
         return;
       }
       phase = 'ready';
+      slowTimer = setTimeout(() => { slowPrepare = true; }, 3000);
       void prepareSetup(null);
     });
   });
@@ -184,6 +195,11 @@
         accountIsSetUp();
         return;
       }
+      // OpenKey's default set the account up just now (Auto-Sign on): done, with no screen to confirm.
+      if (result.state === 'published') {
+        settle({ state: 'published' });
+        return;
+      }
       if (result.state !== 'ready' || typeof result.id !== 'string') {
         throw new Error("Setup didn't finish.");
       }
@@ -213,6 +229,8 @@
       } else showFailure(errorMessage(error), false);
     } finally {
       if (!destroyed) {
+        if (slowTimer) clearTimeout(slowTimer);
+        slowTimer = null;
         checkingNode = false;
         // A flow that answered `present` is closing or continuing immediately: keep showing no screen.
         if (!answered) checked = true;
@@ -275,6 +293,10 @@
       popupOpen = false;
       if (result.success) {
         popupFallbackRequired = false;
+        if (result.outcome === 'skipped') {
+          handleSkip();
+          return;
+        }
         answered = true;
         ondone(result.outcome);
         return;
@@ -324,9 +346,16 @@
         await approveWithProof({ passkeyUnsupported: true });
         return;
       }
-      if (allowPopupFallback && passkeyNeedsTopLevelContext(error, context)) {
+      if (passkeyNeedsTopLevelContext(error, context)) {
         phase = 'confirm';
-        openPopupFallback();
+        if (allowPopupFallback) {
+          openPopupFallback();
+          return;
+        }
+        // No new window from here: the step stays in this view, and Skip goes on without it.
+        notice = onskip
+          ? "Your passkey can't open inside this app. Choose Skip to continue."
+          : "Your passkey can't open inside this app.";
         return;
       }
       const label = prepared.placement === 'custom' ? 'Confirm with your passkey' : ACCOUNT_SETUP_COPY.passkeyButton;
@@ -435,6 +464,14 @@
     ondone('present');
   }
 
+  function handleSkip() {
+    if (answered) return;
+    answered = true;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = null;
+    onskip?.();
+  }
+
   function handleCancel() {
     oncancel({
       unavailable: phase === 'unavailable',
@@ -484,6 +521,25 @@
   </button>
 {/snippet}
 
+<!-- The secondary way out of the TinyCloud hosting screen: Skip when the caller takes it (it never fails the
+     caller's flow), otherwise Cancel. -->
+{#snippet skipOrCancel()}
+  {#if onskip}
+    <Button variant="secondary" onclick={handleSkip} class="w-full rounded-xl" data-testid="account-setup-skip">{ACCOUNT_SETUP_COPY.skipButton}</Button>
+  {:else}
+    <Button variant="secondary" onclick={handleCancel} class="w-full rounded-xl">Cancel</Button>
+  {/if}
+{/snippet}
+
+<!-- Skip on the screens that end the flow (failed, unavailable, working); Close keeps its place when there is no Skip. -->
+{#snippet skipOrClose()}
+  {#if onskip}
+    <Button variant="secondary" onclick={handleSkip} class="w-full rounded-xl" data-testid="account-setup-skip">{ACCOUNT_SETUP_COPY.skipButton}</Button>
+  {:else}
+    <Button variant="secondary" onclick={handleCancel} class="w-full rounded-xl">Close</Button>
+  {/if}
+{/snippet}
+
 {#snippet noticeBlock()}
   {#if notice}
     <p class="mt-3 text-sm text-red-700" role="alert">
@@ -521,19 +577,22 @@
               : ACCOUNT_SETUP_COPY.codeButton}
         </Button>
       {/if}
-      <Button variant="secondary" onclick={handleCancel} class="w-full rounded-xl">Cancel</Button>
+      {@render skipOrCancel()}
     </div>
   {:else if !codeSent}
-    <p class="mt-3 text-sm text-surface-700">We'll email a code to {email} to confirm setup.</p>
+    <p class="mt-3 text-sm text-surface-700">We'll email a code to {email} to confirm.</p>
     <div class="mt-5 flex flex-col gap-3">
       <Button onclick={sendCode} disabled={phase !== 'confirm'} class="w-full rounded-xl" data-testid="account-setup-send-code">
         {ACCOUNT_SETUP_COPY.emailButton}
       </Button>
-      <Button variant="secondary" onclick={handleCancel} class="w-full rounded-xl">Cancel</Button>
+      {@render skipOrCancel()}
     </div>
   {:else}
     <p class="mt-3 text-sm text-surface-700">We sent a code to {email}.</p>
     {@render codeForm(ACCOUNT_SETUP_COPY.codeButton, false)}
+    {#if onskip}
+      <div class="mt-3 flex flex-col">{@render skipOrCancel()}</div>
+    {/if}
   {/if}
   {@render noticeBlock()}
 {/snippet}
@@ -602,14 +661,15 @@
 
 {#if phase === 'preparing' && !checked}
   <p class="text-sm text-surface-500">Loading…</p>
+  {#if slowPrepare && onskip}
+    <div class="mt-5 flex flex-col gap-3">{@render skipOrCancel()}</div>
+  {/if}
 {:else if (phase === 'ready' || phase === 'preparing' || phase === 'confirm' || phase === 'approving') && prepared?.placement !== 'custom'}
-  {@render title('Set up your TinyCloud account')}
+  {@render title(ACCOUNT_SETUP_COPY.title)}
+  <p class="mt-3 text-sm text-surface-700" data-testid="account-setup-body">{ACCOUNT_SETUP_COPY.body}</p>
   {@render requestedBy()}
   <p class="mt-2 text-sm text-surface-600" data-testid="account-setup-account">
     Account: <span class="break-all font-mono text-xs text-surface-900">{key.address}</span>
-  </p>
-  <p class="mt-3 text-sm text-surface-700">
-    You set up your account once, for all your apps. Each app asks for your approval before it gets access.
   </p>
   {#if prepared}
     {@render oneScreenControls()}
@@ -617,12 +677,12 @@
     <!-- No request yet: preparing one (after Back, or Start over). -->
     <div class="mt-5 flex flex-col gap-3">
       <Button onclick={setUp} disabled={phase === 'preparing'} class="w-full rounded-xl" data-testid="account-setup-set-up">
-        {phase === 'preparing' && !checkingNode ? 'Preparing…' : 'Continue'}
+        {phase === 'preparing' && !checkingNode ? 'Preparing…' : ACCOUNT_SETUP_COPY.passkeyButton}
       </Button>
-      <Button variant="secondary" onclick={handleCancel} class="w-full rounded-xl">Cancel</Button>
+      {@render skipOrCancel()}
     </div>
   {/if}
-  {@render expander('Advanced options', advancedOpen, 'account-setup-advanced', () => { advancedOpen = !advancedOpen; })}
+  {@render expander(ACCOUNT_SETUP_COPY.moreOptions, advancedOpen, 'account-setup-advanced', () => { advancedOpen = !advancedOpen; })}
   <div id="account-setup-advanced">
     {#if advancedOpen}
       {#if prepared}
@@ -722,6 +782,9 @@
     <li>Create your spaces</li>
     <li>{ACCOUNT_SETUP_COPY.progressRecord}</li>
   </ol>
+  {#if onskip}
+    <div class="mt-5 flex flex-col gap-3">{@render skipOrClose()}</div>
+  {/if}
 {:else if phase === 'failed' && failure}
   {@render title("Setup didn't finish")}
   <p class="mt-3 text-sm text-surface-700" role="alert">{failure.message}</p>
@@ -731,7 +794,7 @@
     {:else if key.keyType === 'MANAGED'}
       <Button onclick={() => prepareSetup(chosenNode)} class="w-full rounded-xl" data-testid="account-setup-start-over">Start over</Button>
     {/if}
-    <Button variant="secondary" onclick={handleCancel} class="w-full rounded-xl">Close</Button>
+    {@render skipOrClose()}
   </div>
 {:else if phase === 'done'}
   {@render title('Your TinyCloud account is set up')}
@@ -740,7 +803,7 @@
     <Button variant="secondary" onclick={() => onclose?.()} class="w-full rounded-xl">Close</Button>
   </div>
 {:else if phase === 'unavailable'}
-  {@render title('Set up your TinyCloud account')}
+  {@render title(ACCOUNT_SETUP_COPY.title)}
   <p class="mt-3 text-sm text-surface-700" role="alert">{unavailableMessage}</p>
   <div class="mt-5 flex flex-col gap-3">
     {#if unavailableKind === 'passkey'}
@@ -750,6 +813,6 @@
         Open TinyCloud One
       </Button>
     {/if}
-    <Button variant="secondary" onclick={handleCancel} class="w-full rounded-xl">Close</Button>
+    {@render skipOrClose()}
   </div>
 {/if}

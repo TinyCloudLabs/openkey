@@ -16,6 +16,7 @@ import { parseTinyCloudSiwe, requestedOwnSpaceForSiwe } from '../services/tinycl
 import { hostSigningRefusalBody, refusesThirdPartySpaceHost } from '../services/space-host-signing';
 import { originProvisionAuthority, UNATTRIBUTED_PROVISION_AUTHORITY } from '../services/provision-authority';
 import { createSealingContext, deriveKeyForRecord } from '../services/key-sealing';
+import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tinycloud-account';
 import { deviceTransactionUnsupportedError } from './device-delegation-window';
 import { isPrimaryKey, PrimaryKeyConflictError, setPrimaryKey } from '../services/primary-key';
 import { checkSignableMessage } from '../services/siwe-origin';
@@ -208,6 +209,9 @@ async function listKeysWithPrimary(userId: string, includeArchived: boolean) {
 keysRouter.get('/', async (c) => {
   const user = c.get('user');
   const includeArchived = c.req.query('archived') === 'true';
+  // TC-4593: the owner is signed in to OpenKey (the connect and sign widgets read this list). An account with Auto-Sign
+  // on that never chose its own node gets its default TinyCloud spaces and location record in the background.
+  scheduleDefaultTinyCloudAccountForUser(prisma, user.id);
 
   return c.json({ keys: await listKeysWithPrimary(user.id, includeArchived) });
 });
@@ -283,6 +287,10 @@ keysRouter.get('/:keyId', async (c) => {
     return c.json({ error: 'Key not found' }, 404);
   }
 
+  // TC-4593: the owner's canonical managed key gets OpenKey's default account in the background, as on the key list.
+  if (!key.archivedAt && key.keyType === 'MANAGED' && key.isCanonicalTinyCloud) {
+    scheduleDefaultTinyCloudAccountForUser(prisma, user.id);
+  }
   const { isCanonicalTinyCloud, ...publicKey } = key;
   return c.json({ key: { ...publicKey, isPrimary: isPrimaryKey(key) } });
 });

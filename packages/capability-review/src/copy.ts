@@ -10,6 +10,8 @@ import type {
   PermissionSeverity,
   RequestProtocol,
 } from "./model.js";
+import { abbreviateDid } from "./host-siwe.js";
+import type { ParsedLocationRecordV2 } from "./registry-record.js";
 
 export const SEVERITY_HEADING: Record<PermissionSeverity, string> = {
   standard: "Standard permissions",
@@ -407,4 +409,135 @@ export function buildRenderPlan(grants: CapabilityGrant[]): Array<{
  */
 export function grantHeading(grant: CapabilityGrant): string {
   return grant.metadataLabel ?? grant.displayLabel;
+}
+
+// ---------------------------------------------------------------------------
+// Location Registry records (TC-4593, TC-3625): the words for a v2 location record the owner is asked to sign.
+
+export const REGISTRY_RECORD_COPY = {
+  publish: {
+    headline: "Publish storage location",
+    hint: "Apps use this public record to find which TinyCloud server holds your spaces.",
+  },
+  update: {
+    headline: "Update storage location",
+    hint: "This updates the public record that tells apps which TinyCloud server holds your spaces.",
+  },
+  clear: {
+    headline: "Clear storage location",
+    hint: "This clears your public storage location record so apps can no longer look up your servers here.",
+  },
+  labels: {
+    storageServer: "Storage server",
+    storageServers: "Storage servers",
+    spaces: "Spaces",
+    encryptionServer: "Encryption server",
+    recordVersion: "Record version",
+    publicRecord: "Public record",
+  },
+  publicRecordNote: "Only names your account address, space names, and server URLs — never your stored data.",
+  initialRecord: "Initial record",
+  noServers: "None",
+  noSpaces: "None (cleared)",
+  noEncryptionServer: "None",
+  readWrite: "read & write",
+  readOnly: "read only",
+  copyServerId: "Copy server ID",
+  clearedSummary: "Removes all listed servers and spaces.",
+  sectionLabel: "Storage location record",
+  warningHeading: "Check before you sign",
+  warnings: {
+    subjectMismatch: "This record is for a different account.",
+    nonHttps: "A server uses an unencrypted http:// address.",
+    encryptionNodeUnlisted: "Encryption server isn't one of the listed servers.",
+    spaceOwnerMismatch: "Some spaces belong to a different account.",
+    spaceServerUnlisted: "Some spaces point to a server not listed here.",
+  },
+} as const;
+
+/** The headline and hint for the record: publish (sequence 0), update, or clear. */
+export function registryRecordHeadline(record: ParsedLocationRecordV2): { headline: string; hint: string } {
+  if (record.isClearRecord) return REGISTRY_RECORD_COPY.clear;
+  return record.sequence === 0 ? REGISTRY_RECORD_COPY.publish : REGISTRY_RECORD_COPY.update;
+}
+
+/** `Initial record` for sequence 0, otherwise `Update #<sequence>`. */
+export function registryRecordStepLabel(sequence: number): string {
+  return sequence === 0 ? REGISTRY_RECORD_COPY.initialRecord : `Update #${sequence}`;
+}
+
+/** `Storage server` or `Storage servers`. */
+export function registryRecordServerLabel(count: number): string {
+  return count === 1 ? REGISTRY_RECORD_COPY.labels.storageServer : REGISTRY_RECORD_COPY.labels.storageServers;
+}
+
+/** `read & write` or `read only`. */
+export function registryRecordModeLabel(mode: "read-write" | "read-only"): string {
+  return mode === "read-write" ? REGISTRY_RECORD_COPY.readWrite : REGISTRY_RECORD_COPY.readOnly;
+}
+
+/** A space name for people: `applications` → `Applications`. */
+export function humanizeSpaceName(name: string): string {
+  return name.length === 0 ? name : name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+export type RegistryRecordSpacesSummary =
+  | { kind: "cleared"; text: string }
+  /** Every space on the same one server with the same mode: one line. */
+  | { kind: "uniform"; names: string[]; mode: "read-write" | "read-only"; text: string }
+  /** Spaces on different servers or with different modes: one row per space. */
+  | { kind: "per-space"; rows: { label: string; servers: string[] }[] };
+
+/**
+ * A space's label. A space id that is not `tinycloud:pkh:eip155:<chain>:<address>:<name>` is shown raw and marked as
+ * unrecognized, so an id such as `Default` cannot pass for the signer's own default space.
+ */
+function spaceLabel(space: ParsedLocationRecordV2["spaces"][number]): string {
+  return space.name === null ? `Unrecognized space (${space.space})` : humanizeSpaceName(space.name);
+}
+
+/** The record's spaces in plain words. */
+export function registryRecordSpacesSummary(record: ParsedLocationRecordV2): RegistryRecordSpacesSummary {
+  if (record.spaces.length === 0) return { kind: "cleared", text: REGISTRY_RECORD_COPY.noSpaces };
+  const first = record.spaces[0]!.nodes[0]!;
+  const uniform = record.nodes.length <= 1 && record.spaces.every((space) => space.name !== null) && record.spaces.every(
+    (space) => space.nodes.length === 1 && space.nodes[0]!.did === first.did && space.nodes[0]!.mode === first.mode,
+  );
+  if (uniform) {
+    const names = record.spaces.map(spaceLabel).sort((a, b) => a.localeCompare(b));
+    return { kind: "uniform", names, mode: first.mode, text: `${names.join(", ")} (${registryRecordModeLabel(first.mode)})` };
+  }
+  return {
+    kind: "per-space",
+    rows: record.spaces.map((space) => ({
+      label: spaceLabel(space),
+      servers: space.nodes.map((node) => `${node.url ?? abbreviateDid(node.did)} (${registryRecordModeLabel(node.mode)})`),
+    })),
+  };
+}
+
+/** The encryption server for display: its URL, `None`, or its shortened DID when the record lists no URL for it. */
+export function registryRecordEncryptionServer(record: ParsedLocationRecordV2): string {
+  if (record.encryptionNode === null) return REGISTRY_RECORD_COPY.noEncryptionServer;
+  return record.encryptionNodeUrl ?? abbreviateDid(record.encryptionNode);
+}
+
+/** What the owner should check before signing; empty when nothing looks wrong. */
+export function registryRecordWarnings(record: ParsedLocationRecordV2, signerAddress: string | null | undefined): string[] {
+  const warnings: string[] = [];
+  const signer = typeof signerAddress === "string" ? signerAddress.toLowerCase() : null;
+  if (signer !== null && (record.subjectAddress === null || record.subjectAddress.toLowerCase() !== signer)) {
+    warnings.push(REGISTRY_RECORD_COPY.warnings.subjectMismatch);
+  }
+  if (record.nodes.some((node) => node.nonHttps)) warnings.push(REGISTRY_RECORD_COPY.warnings.nonHttps);
+  if (!record.encryptionNodeInNodes) warnings.push(REGISTRY_RECORD_COPY.warnings.encryptionNodeUnlisted);
+  const owner = record.subjectAddress?.toLowerCase() ?? null;
+  // Fails closed: a space id without an owner address, or a record without an account subject, counts as a mismatch.
+  if (record.spaces.some((space) => space.ownerAddress === null || owner === null || space.ownerAddress.toLowerCase() !== owner)) {
+    warnings.push(REGISTRY_RECORD_COPY.warnings.spaceOwnerMismatch);
+  }
+  if (record.spaces.some((space) => space.nodes.some((node) => node.url === null))) {
+    warnings.push(REGISTRY_RECORD_COPY.warnings.spaceServerUnlisted);
+  }
+  return warnings;
 }

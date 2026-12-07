@@ -111,8 +111,18 @@ export function parseRenewalChoice(
   return confirmed ? { choice: 'leased', leaseLifetimeSeconds: seconds, sensitiveConfirmed: true } : { choice: 'leased', leaseLifetimeSeconds: seconds };
 }
 
-/** Spec D6/D7 (TC-3821): the longest each renewed window of a grant that reaches secrets may last. */
-export const SENSITIVE_RENEWAL_WINDOW_SECONDS = 7 * 86_400;
+/**
+ * Spec D6/D7 (TC-3821, raised to 30 days by TC-4599): the longest each renewed window of a sensitive grant may last.
+ * A grant on secret keys is still held to `SECRET_GRANT_MAX_SECONDS` (7 days) by the secret lifetime checks, so its
+ * renewed window stays 7 days or less; renewal is what carries it further, up to `SENSITIVE_MAX_LEASE_SECONDS`.
+ */
+export const SENSITIVE_RENEWAL_WINDOW_SECONDS = 30 * 86_400;
+
+/**
+ * TC-4599: the longest renewal lease on a sensitive grant (`leaseNeedsSensitiveConfirm`): 30 days. Every other grant
+ * keeps `MAX_LEASE_SECONDS` (one year). Renewal on a sensitive grant stays off until the owner ticks it.
+ */
+export const SENSITIVE_MAX_LEASE_SECONDS = 30 * 86_400;
 
 function unreadableGrant(): RenewalLeaseError {
   return new RenewalLeaseError('renewal_refused', "Renewal can't be set up for this approval, because OpenKey couldn't read one of its permissions. Untick renewal and approve without it, or ask the app for a new link.", 400);
@@ -148,7 +158,7 @@ export function leaseReachesSecrets(siwe: string): boolean {
 }
 
 /**
- * Whether a lease on this grant carries the 7-day renewed-window cap (spec D6/D7): the encryption rule above, or
+ * Whether a lease on this grant carries the sensitive renewed-window and lease caps (spec D6/D7, TC-4599): the encryption rule above, or
  * `renewalNeedsSensitiveConfirm` over the approval screen's review model of the exact message, so single-secret KV
  * access, decrypt on an app prefix, share key, or key outside the signer's own `default/share/` folder, and the
  * one-hour tier all follow the same rule. Fails closed as `leaseReachesSecrets` does.
@@ -180,12 +190,14 @@ export function leaseNeedsSensitiveConfirm(siwe: string): boolean {
 }
 
 /**
- * The seven-day grant window applies wherever `leaseNeedsSensitiveConfirm` holds.
- * The node renews a grant for exactly that window each time: its expiry less its not-before, else its issued-at
- * (tinycloud-node `renewal::period_seconds`). The total lease length stays the owner's choice within what the requester
- * signed.
+ * The sensitive caps apply wherever `leaseNeedsSensitiveConfirm` holds: each renewed window at most
+ * `SENSITIVE_RENEWAL_WINDOW_SECONDS`, and the lease, when `leaseLifetimeSeconds` is given, at most
+ * `SENSITIVE_MAX_LEASE_SECONDS`. The node renews a grant for exactly that window each time: its expiry less its
+ * not-before, else its issued-at (tinycloud-node `renewal::period_seconds`). Within the caps the total lease length
+ * stays the owner's choice within what the requester signed. `prepareRenewalStage` always passes the lease, so no
+ * lease on a sensitive grant is signed past 30 days.
  */
-export function assertLeaseableGrant(siwe: string, _sensitiveConfirmed?: boolean): void {
+export function assertLeaseableGrant(siwe: string, _sensitiveConfirmed?: boolean, leaseLifetimeSeconds?: number): void {
   if (!leaseNeedsSensitiveConfirm(siwe)) return;
   const parsed = parseSiweFields(siwe);
   if (!parsed.ok) throw unreadableGrant();
@@ -194,7 +206,10 @@ export function assertLeaseableGrant(siwe: string, _sensitiveConfirmed?: boolean
   const anchor = Date.parse(fields.notBefore ?? fields.issuedAt);
   if (!Number.isFinite(end) || !Number.isFinite(anchor) || end <= anchor) throw unreadableGrant();
   if (end - anchor > SENSITIVE_RENEWAL_WINDOW_SECONDS * 1000) {
-    throw new RenewalLeaseError('renewal_refused', 'Each renewal of access to your secrets or encrypted data lasts at most 7 days. Choose 7 days or less.', 400);
+    throw new RenewalLeaseError('renewal_refused', 'Each renewal of access to your secrets or encrypted data lasts at most 30 days. Choose 30 days or less.', 400);
+  }
+  if (leaseLifetimeSeconds !== undefined && leaseLifetimeSeconds > SENSITIVE_MAX_LEASE_SECONDS) {
+    throw new RenewalLeaseError('renewal_refused', 'Renewal of access to your secrets or encrypted data lasts at most 30 days. Choose 30 days or less.', 400);
   }
 }
 
@@ -339,8 +354,8 @@ export async function prepareRenewalStage(input: {
     typeof delegation.spaceId !== 'string') {
     throw new RenewalLeaseError('invalid_delegation', 'The approved grant is incomplete', 400);
   }
-  // TC-3821: before the node is asked anything or a lease message exists.
-  assertLeaseableGrant(signedSiwe, input.sensitiveConfirmed === true);
+  // TC-3821, TC-4599: before the node is asked anything or a lease message exists.
+  assertLeaseableGrant(signedSiwe, input.sensitiveConfirmed === true, input.leaseLifetimeSeconds);
   const siwe = new SiweMessage(signedSiwe);
   const nodeIdentity = await discoverRenewalNodeIdentity(input.host, input.fetchImpl);
   // Whole seconds so approvedAt + lifetime is exactly the signed end at millisecond precision.

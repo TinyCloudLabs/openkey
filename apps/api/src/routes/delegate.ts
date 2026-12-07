@@ -1,5 +1,5 @@
 import { HTTPException } from 'hono/http-exception';
-import { currentReviewerDelegate, reviewerSessionDid, assertReviewerSignedDelegation } from '../services/reviewer-delegation';
+import { currentReviewerDelegate, reviewerSessionDid, reviewerApprovedRequestTarget, assertReviewerSignedDelegation } from '../services/reviewer-delegation';
 import { reviewerForUser } from '../services/reviewer-accounts';
 import { isAccountOriginAllowed } from '../origin-policy';
 // Delegate route - creates TinyCloud delegation for CLI auth flow
@@ -161,7 +161,7 @@ import { PreparedHandoffError } from '../services/prepared-handoff';
 import { preparedHandoffService } from './prepared-handoffs';
 import { normalizeAppOrigin, recordAppSignIn } from '../services/app-sign-in';
 import type { PreparedHandoffService } from '../services/prepared-handoff';
-import { admitApprovalDelegation, bindApprovalRenewal, checkApprovalDelegation, checkApprovalLeaseGrant, confirmBoundRenewal, releaseApprovalDelegation, saveApprovalDelegation } from './approval-requests';
+import { admitApprovalDelegation, approvalResultService, bindApprovalRenewal, checkApprovalDelegation, checkApprovalLeaseGrant, confirmBoundRenewal, releaseApprovalDelegation, saveApprovalDelegation } from './approval-requests';
 import { ApprovalResultError } from '../services/approval-results';
 import { bindSignInRenewalRequest, recordedSignInLease, setUpSignInLease, signInRenewalFailure, takePendingSignInLease, type SignInLease } from '../services/signin-renewal';
 import type { SignInRenewalRequest } from '../services/authorization-signing';
@@ -295,6 +295,12 @@ async function bootstrapApprovedManagedSignIn(input: {
     // The cheap refusals come first, so a message the hook would skip does not unseal the key.
     const siwe = parseTinyCloudSiwe(input.message);
     if (siwe === null || !isTinyCloudSiweForSigner(siwe, input.key.address)) return;
+    // An app that may not make OpenKey set up the account on the node asks the node for nothing here. An auto-sign
+    // account still gets OpenKey's own default in the background, under OpenKey's authority, never the app's.
+    if (!mayProvision(input.authority)) {
+      if (input.key.keyType === 'MANAGED') scheduleOpenKeyDefaultAccount(input.userId);
+      return;
+    }
     const { ensureTinyCloudBootstrapForApprovedSign } = await import('../services/tinycloud-bootstrap');
     const sealedBlob = input.key.sealedBlob;
     // A sign-in that names one of the signer's own spaces (and no account-space entry) waits for that space instead,
@@ -433,6 +439,60 @@ async function refusesSpaceHost(input: {
   });
 }
 
+/**
+ * The approval's spaces were already active, so no setup runs: publish the owner's create-only location record in the
+ * background for a first-party approval of a managed auto-sign account on TinyCloud hosting (TC-4593). The record
+ * service checks the rest (auto-sign, own node, allowlisted host, the registry) and unseals the key only when the
+ * registry has no record. Never fails the approval.
+ */
+/**
+ * OpenKey's default for the approving owner (TC-4593): an account with Auto-Sign on that never chose its own node gets
+ * its default TinyCloud spaces and location record in the background, whichever app asked, under OpenKey's own
+ * authority (`openkey-account`), never the app's. Never fails the approval.
+ */
+function scheduleOpenKeyDefaultAccount(userId: string): void {
+  void import('../services/default-tinycloud-account')
+    .then(({ scheduleDefaultTinyCloudAccountForUser }) => scheduleDefaultTinyCloudAccountForUser(prisma, userId))
+    .catch(() => undefined);
+}
+
+async function scheduleApprovedLocationRecord(input: {
+  userId: string;
+  key: { id: string; userId: string | null; address: string; keyType: string; sealedBlob: string | null; sealingContext?: string | null };
+  privateKey?: string;
+  host: string;
+  chainId: number;
+  authority: ProvisionAuthority;
+}): Promise<void> {
+  if (input.chainId !== 1 || input.key.keyType !== 'MANAGED') return;
+  if (!mayProvision(input.authority)) {
+    scheduleOpenKeyDefaultAccount(input.userId);
+    return;
+  }
+  if (!input.privateKey && !input.key.sealedBlob) return;
+  try {
+    const [{ scheduleAutoBootstrapLocationRecord }, { trustedTinyCloudBootstrapHost }] = await Promise.all([
+      import('../services/tinycloud-bootstrap-registry'),
+      import('../services/tinycloud-bootstrap'),
+    ]);
+    const tinycloudHost = canonicalTrustedTinyCloudHost(input.host, trustedTinyCloudBootstrapHost());
+    if (!tinycloudHost) return;
+    const resolved = input.privateKey;
+    const sealedBlob = input.key.sealedBlob;
+    void scheduleAutoBootstrapLocationRecord({
+      prisma,
+      userId: input.userId,
+      key: { id: input.key.id, address: input.key.address, keyType: input.key.keyType },
+      privateKey: resolved ?? (() => unsealManagedKey(input.key, sealedBlob!)),
+      tinycloudHost,
+      chainId: input.chainId,
+      authority: input.authority,
+    });
+  } catch {
+    // Nothing here may fail the approval.
+  }
+}
+
 async function finishManagedSpaceOnboarding(input: {
   userId: string;
   key: {
@@ -456,9 +516,17 @@ async function finishManagedSpaceOnboarding(input: {
   const initial = activationReadiness(input.requestedSpaces, input.entries, input.activation);
   const granted = new Set(delegationSpaces(input.entries).map(space => space.spaceId));
   const awaiting = initial.requestedSpaces.filter(space => granted.has(space.spaceId) && space.spaceReady !== true);
-  if (awaiting.length === 0) return initial;
+  if (awaiting.length === 0) {
+    await scheduleApprovedLocationRecord(input);
+    return initial;
+  }
   // Only TinyCloud's own apps make OpenKey set up the account on the node here; the node is not asked for anyone else.
-  if (!mayProvision(input.authority)) return initial;
+  // An auto-sign account still gets OpenKey's own default (TinyCloud hosting and its location record) in the
+  // background, under OpenKey's authority, never the app's.
+  if (!mayProvision(input.authority)) {
+    if (input.key.keyType === 'MANAGED') scheduleOpenKeyDefaultAccount(input.userId);
+    return initial;
+  }
   const setupSpaces = new Set<string>();
   let readiness: SpaceReadiness;
 
@@ -640,10 +708,31 @@ delegateRouter.use('*', async (c, next) => {
     throw new HTTPException(403);
   }
   const body = await c.req.json<Record<string, any>>();
-  if (body.host !== binding.nodeHost || reviewerSessionDid(body.jwk) !== binding.sessionDid
+  if (body.host !== binding.nodeHost
     || (body.keyId && body.keyId !== 'reviewer' && body.keyId !== binding.keyId)
-    || body.deviceTransactionId || body.approvalRequestId !== undefined || body.ticket || body.relay) {
+    || body.deviceTransactionId || body.ticket || body.relay) {
     throw new HTTPException(403);
+  }
+  let expectedSessionDid: string;
+  if (body.approvalRequestId !== undefined) {
+    if (typeof body.approvalRequestId !== 'string' || !body.approvalRequestId) {
+      throw new HTTPException(403);
+    }
+    const record = await approvalResultService().store.findById(body.approvalRequestId);
+    const approved = reviewerApprovedRequestTarget(binding, record, body.jwk);
+    if (!approved) throw new HTTPException(403);
+    expectedSessionDid = approved.sessionDid;
+    if (approved.hasRenewal) {
+      body.renewal = { choice: 'finite' };
+    } else {
+      delete body.renewal;
+    }
+  } else {
+    if (reviewerSessionDid(body.jwk) !== binding.sessionDid) {
+      throw new HTTPException(403);
+    }
+    expectedSessionDid = binding.sessionDid!;
+    delete body.renewal;
   }
   body.keyId = binding.keyId;
   body.prefix = 'applications';
@@ -652,7 +741,7 @@ delegateRouter.use('*', async (c, next) => {
   delete body.linkExpiry;
   delete body.expiryChangeable;
   if (c.req.path.endsWith('/complete')) {
-    await assertReviewerSignedDelegation(prisma, user.id, body.prepared?.siwe ?? '');
+    await assertReviewerSignedDelegation(prisma, user.id, body.prepared?.siwe ?? '', expectedSessionDid);
   } else {
     if (!Array.isArray(body.permissions) || body.permissions.length === 0) throw new HTTPException(403);
     try {
@@ -660,7 +749,7 @@ delegateRouter.use('*', async (c, next) => {
         address: key.address, chainId: 1, prefix: 'applications', jwk: body.jwk,
         permissions: validatePermissions(body.permissions), expiryMs: 3600_000,
       });
-      await assertReviewerSignedDelegation(prisma, user.id, prepared.prepared.siwe);
+      await assertReviewerSignedDelegation(prisma, user.id, prepared.prepared.siwe, expectedSessionDid);
     } catch {
       throw new HTTPException(403);
     }
@@ -2007,7 +2096,17 @@ delegateRouter.post('/', async (c) => {
 
     // Sign the STORED originalSiwe verbatim. This is the entire point of
     // Blocker 1: never regenerate the SIWE at approval time.
-    await assertReviewerSignedDelegation(prisma, user.id, bound.originalSiwe);
+    let reviewerAllowedSessionDid: string | undefined;
+    if (bound.approvalRequestId !== undefined) {
+      const reviewerBinding = await reviewerForUser(prisma, user.id);
+      if (reviewerBinding) {
+        const record = await approvalResultService().store.findById(bound.approvalRequestId);
+        const approved = reviewerApprovedRequestTarget(reviewerBinding, record, bound.jwk);
+        if (!approved) throw new HTTPException(403);
+        reviewerAllowedSessionDid = approved.sessionDid;
+      }
+    }
+    await assertReviewerSignedDelegation(prisma, user.id, bound.originalSiwe, reviewerAllowedSessionDid);
     const signature = await signManagedKey(key, key.sealedBlob, bound.originalSiwe);
 
     // Rebuild the session from the bound context only: the bound SIWE, its
@@ -4485,7 +4584,7 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
   if (renewalChoice?.choice === 'leased') {
     try {
       // Check the app's requested renewal window before a finite secret cap can shorten it.
-      assertLeaseableGrant(appRenewalWindow ?? preparedSignedMessage, renewalChoice.sensitiveConfirmed === true);
+      assertLeaseableGrant(appRenewalWindow ?? preparedSignedMessage, renewalChoice.sensitiveConfirmed === true, renewalChoice.leaseLifetimeSeconds);
     } catch (error) {
       const refused = signInRenewalFailure(error);
       return c.json(refused.body, refused.status);
