@@ -1,5 +1,5 @@
 import { HTTPException } from 'hono/http-exception';
-import { currentReviewerDelegate, reviewerSessionDid, assertReviewerSignedDelegation } from '../services/reviewer-delegation';
+import { currentReviewerDelegate, reviewerSessionDid, reviewerApprovedRequestTarget, assertReviewerSignedDelegation } from '../services/reviewer-delegation';
 import { reviewerForUser } from '../services/reviewer-accounts';
 import { isAccountOriginAllowed } from '../origin-policy';
 // Delegate route - creates TinyCloud delegation for CLI auth flow
@@ -161,7 +161,7 @@ import { PreparedHandoffError } from '../services/prepared-handoff';
 import { preparedHandoffService } from './prepared-handoffs';
 import { normalizeAppOrigin, recordAppSignIn } from '../services/app-sign-in';
 import type { PreparedHandoffService } from '../services/prepared-handoff';
-import { admitApprovalDelegation, bindApprovalRenewal, checkApprovalDelegation, checkApprovalLeaseGrant, confirmBoundRenewal, releaseApprovalDelegation, saveApprovalDelegation } from './approval-requests';
+import { admitApprovalDelegation, approvalResultService, bindApprovalRenewal, checkApprovalDelegation, checkApprovalLeaseGrant, confirmBoundRenewal, releaseApprovalDelegation, saveApprovalDelegation } from './approval-requests';
 import { ApprovalResultError } from '../services/approval-results';
 import { bindSignInRenewalRequest, recordedSignInLease, setUpSignInLease, signInRenewalFailure, takePendingSignInLease, type SignInLease } from '../services/signin-renewal';
 import type { SignInRenewalRequest } from '../services/authorization-signing';
@@ -708,10 +708,31 @@ delegateRouter.use('*', async (c, next) => {
     throw new HTTPException(403);
   }
   const body = await c.req.json<Record<string, any>>();
-  if (body.host !== binding.nodeHost || reviewerSessionDid(body.jwk) !== binding.sessionDid
+  if (body.host !== binding.nodeHost
     || (body.keyId && body.keyId !== 'reviewer' && body.keyId !== binding.keyId)
-    || body.deviceTransactionId || body.approvalRequestId !== undefined || body.ticket || body.relay) {
+    || body.deviceTransactionId || body.ticket || body.relay) {
     throw new HTTPException(403);
+  }
+  let expectedSessionDid: string;
+  if (body.approvalRequestId !== undefined) {
+    if (typeof body.approvalRequestId !== 'string' || !body.approvalRequestId) {
+      throw new HTTPException(403);
+    }
+    const record = await approvalResultService().store.findById(body.approvalRequestId);
+    const approved = reviewerApprovedRequestTarget(binding, record, body.jwk);
+    if (!approved) throw new HTTPException(403);
+    expectedSessionDid = approved.sessionDid;
+    if (approved.hasRenewal) {
+      body.renewal = { choice: 'finite' };
+    } else {
+      delete body.renewal;
+    }
+  } else {
+    if (reviewerSessionDid(body.jwk) !== binding.sessionDid) {
+      throw new HTTPException(403);
+    }
+    expectedSessionDid = binding.sessionDid!;
+    delete body.renewal;
   }
   body.keyId = binding.keyId;
   body.prefix = 'applications';
@@ -720,7 +741,7 @@ delegateRouter.use('*', async (c, next) => {
   delete body.linkExpiry;
   delete body.expiryChangeable;
   if (c.req.path.endsWith('/complete')) {
-    await assertReviewerSignedDelegation(prisma, user.id, body.prepared?.siwe ?? '');
+    await assertReviewerSignedDelegation(prisma, user.id, body.prepared?.siwe ?? '', expectedSessionDid);
   } else {
     if (!Array.isArray(body.permissions) || body.permissions.length === 0) throw new HTTPException(403);
     try {
@@ -728,7 +749,7 @@ delegateRouter.use('*', async (c, next) => {
         address: key.address, chainId: 1, prefix: 'applications', jwk: body.jwk,
         permissions: validatePermissions(body.permissions), expiryMs: 3600_000,
       });
-      await assertReviewerSignedDelegation(prisma, user.id, prepared.prepared.siwe);
+      await assertReviewerSignedDelegation(prisma, user.id, prepared.prepared.siwe, expectedSessionDid);
     } catch {
       throw new HTTPException(403);
     }
@@ -2075,7 +2096,17 @@ delegateRouter.post('/', async (c) => {
 
     // Sign the STORED originalSiwe verbatim. This is the entire point of
     // Blocker 1: never regenerate the SIWE at approval time.
-    await assertReviewerSignedDelegation(prisma, user.id, bound.originalSiwe);
+    let reviewerAllowedSessionDid: string | undefined;
+    if (bound.approvalRequestId !== undefined) {
+      const reviewerBinding = await reviewerForUser(prisma, user.id);
+      if (reviewerBinding) {
+        const record = await approvalResultService().store.findById(bound.approvalRequestId);
+        const approved = reviewerApprovedRequestTarget(reviewerBinding, record, bound.jwk);
+        if (!approved) throw new HTTPException(403);
+        reviewerAllowedSessionDid = approved.sessionDid;
+      }
+    }
+    await assertReviewerSignedDelegation(prisma, user.id, bound.originalSiwe, reviewerAllowedSessionDid);
     const signature = await signManagedKey(key, key.sealedBlob, bound.originalSiwe);
 
     // Rebuild the session from the bound context only: the bound SIWE, its
