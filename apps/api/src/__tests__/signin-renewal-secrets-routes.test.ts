@@ -116,6 +116,11 @@ function grantSiwe(rawAbilities: Record<string, string[]>) {
 
 type Prepared = { authorizationContextToken: string; allowedActionIds: string[]; renewal?: unknown; siwe: string };
 
+/**
+ * Prepare with the app's own 90-day ask. The offer comes back clamped to 30 days on a grant with the sensitive lease cap
+ * (TC-4627), so the screen opens on a lease it can approve; an ordinary grant keeps the 90-day offer. Any non-empty
+ * `rawAbilities` used in this file is an encryption permission, which carries the cap.
+ */
 async function prepare(rawAbilities: Record<string, string[]>): Promise<Prepared> {
   const siwe = grantSiwe(rawAbilities);
   const prepared = await post('/authorize-sign-prepare', {
@@ -123,7 +128,8 @@ async function prepare(rawAbilities: Record<string, string[]>): Promise<Prepared
     renewal: { version: 1, leaseLifetimeSeconds: 90 * DAY },
   });
   expect(prepared.status).toBe(200);
-  expect(prepared.body.renewal).toEqual({ leaseLifetimeSeconds: 90 * DAY });
+  const sensitive = Object.keys(rawAbilities).length > 0;
+  expect(prepared.body.renewal).toEqual({ leaseLifetimeSeconds: (sensitive ? 30 : 90) * DAY });
   return { ...(prepared.body as Omit<Prepared, 'siwe'>), siwe };
 }
 
@@ -150,6 +156,35 @@ const CONFIRMED = { ...LEASED, sensitiveConfirmed: true };
 const LEASED_90 = { choice: 'leased', leaseLifetimeSeconds: 90 * DAY };
 const SECRET_DECRYPT = { [`${network}/secrets/openai_api_key`]: ['tinycloud.encryption/decrypt'] };
 const NETWORK_DECRYPT = { [network]: ['tinycloud.encryption/decrypt'] };
+
+describe('the renewal offer at prepare (TC-4627)', () => {
+  test('a sensitive grant is offered a 30-day lease, though the app asked for 90 days', async () => {
+    for (const abilities of [SECRET_DECRYPT, NETWORK_DECRYPT]) {
+      const siwe = grantSiwe(abilities);
+      const prepared = await post('/authorize-sign-prepare', {
+        keyId: managed.id, siwe, jwk, host: NODE, requestOrigin: 'https://openkey.so', expiryChangeable: true,
+        renewal: { version: 1, leaseLifetimeSeconds: 90 * DAY },
+      });
+      expect(prepared.status).toBe(200);
+      expect(prepared.body.renewal).toEqual({ leaseLifetimeSeconds: 30 * DAY });
+    }
+  });
+
+  test('an ordinary grant is offered the 90 days the app asked for', async () => {
+    const siwe = grantSiwe({});
+    const prepared = await post('/authorize-sign-prepare', {
+      keyId: managed.id, siwe, jwk, host: NODE, requestOrigin: 'https://openkey.so', expiryChangeable: true,
+      renewal: { version: 1, leaseLifetimeSeconds: 90 * DAY },
+    });
+    expect(prepared.status).toBe(200);
+    expect(prepared.body.renewal).toEqual({ leaseLifetimeSeconds: 90 * DAY });
+  });
+
+  test('the clamped offer does not widen what preview accepts: a 90-day lease is still refused', async () => {
+    const asked = await prepare(SECRET_DECRYPT);
+    expect(await preview(asked, LEASED_90, 7 * DAY)).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
+  });
+});
 
 describe('an app-asked lease on a grant that reaches secrets', () => {
   for (const [name, abilities] of [['a secrets/ key', SECRET_DECRYPT], ['the whole network', NETWORK_DECRYPT]] as const) {

@@ -124,6 +124,15 @@ export const SENSITIVE_RENEWAL_WINDOW_SECONDS = 30 * 86_400;
  */
 export const SENSITIVE_MAX_LEASE_SECONDS = 30 * 86_400;
 
+/**
+ * The longest lease the approval screen offers for an app's ask (TC-4627): the ask itself, or at most
+ * `SENSITIVE_MAX_LEASE_SECONDS` on a grant with the sensitive lease cap, so the screen opens on a lease it can approve.
+ * The requester's signed ask stays bound as it was; `assertLeaseableGrant` still holds the chosen lease to the cap.
+ */
+export function offeredLeaseSeconds(askSeconds: number, sensitive: boolean): number {
+  return sensitive ? Math.min(askSeconds, SENSITIVE_MAX_LEASE_SECONDS) : askSeconds;
+}
+
 function unreadableGrant(): RenewalLeaseError {
   return new RenewalLeaseError('renewal_refused', "Renewal can't be set up for this approval, because OpenKey couldn't read one of its permissions. Untick renewal and approve without it, or ask the app for a new link.", 400);
 }

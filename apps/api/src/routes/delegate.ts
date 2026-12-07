@@ -165,7 +165,7 @@ import { admitApprovalDelegation, bindApprovalRenewal, checkApprovalDelegation, 
 import { ApprovalResultError } from '../services/approval-results';
 import { bindSignInRenewalRequest, recordedSignInLease, setUpSignInLease, signInRenewalFailure, takePendingSignInLease, type SignInLease } from '../services/signin-renewal';
 import type { SignInRenewalRequest } from '../services/authorization-signing';
-import { assertLeaseableGrant, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled, renewalUnavailableMessage, signLease } from '../services/renewal-lease';
+import { assertLeaseableGrant, leaseNeedsSensitiveConfirm, offeredLeaseSeconds, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled, renewalUnavailableMessage, signLease } from '../services/renewal-lease';
 import {
   approvalPasskeyOffer,
   approvalPasskeyOfferInFlow,
@@ -3607,6 +3607,21 @@ delegateRouter.post('/authorize-sign-prepare', async (c) => {
     });
   }
 
+  // The lease the renewal box offers (TC-4627): on a grant with the 30-day lease cap (`leaseNeedsSensitiveConfirm`), the
+  // requester's ask is offered at most 30 days, so the screen opens on a lease it can approve. The context keeps the
+  // requester's signed ask, and `/authorize-sign-preview` still holds the chosen lease to the cap. A message the reader
+  // cannot classify is treated as capped.
+  let renewalOfferSeconds = signInRenewal?.leaseLifetimeSeconds;
+  if (signInRenewal) {
+    let sensitive = true;
+    try {
+      sensitive = leaseNeedsSensitiveConfirm(body.siwe);
+    } catch {
+      sensitive = true;
+    }
+    renewalOfferSeconds = offeredLeaseSeconds(signInRenewal.leaseLifetimeSeconds, sensitive);
+  }
+
   return c.json({
     authorizationContextToken: issued.token,
     expiresAt: issued.expiresAt,
@@ -3622,7 +3637,7 @@ delegateRouter.post('/authorize-sign-prepare', async (c) => {
     metadataTrust: issued.metadataTrust,
     verifiedManifest: issued.verifiedManifest,
     // The renewal box is offered only when the ask is bound: leases on, and a node OpenKey sets leases up on.
-    ...(signInRenewal ? { renewal: { leaseLifetimeSeconds: signInRenewal.leaseLifetimeSeconds } } : {}),
+    ...(renewalOfferSeconds !== undefined ? { renewal: { leaseLifetimeSeconds: renewalOfferSeconds } } : {}),
   });
 });
 
