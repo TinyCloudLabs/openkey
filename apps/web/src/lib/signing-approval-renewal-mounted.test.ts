@@ -215,9 +215,11 @@ describe('the renewal box', () => {
     for (const sensitive of [false, true]) {
       const { target, cleanup } = render({ sensitive, leaseMs: null });
       const label = target.querySelector('label.renewal-line')!;
+      // TC-4599: a sensitive grant offers at most 30 days of renewal; ordinary data keeps the 90-day default.
+      const offered = `Renew automatically for up to ${sensitive ? 30 : 90} days`;
       expect(box(target)!.checked).toBe(false);
-      expect(text(label)).toBe('Renew automatically for up to 90 days');
-      expect(text(label.querySelector('[data-testid="approval-expiry-renew-label"]'))).toBe('Renew automatically for up to 90 days');
+      expect(text(label)).toBe(offered);
+      expect(text(label.querySelector('[data-testid="approval-expiry-renew-label"]'))).toBe(offered);
       const plain = target.querySelector('p[data-testid="approval-expiry-line"]')!;
       expect(text(plain)).toMatch(EXPIRES_IN_30_DAYS);
       expect(label.contains(plain)).toBe(false);
@@ -291,7 +293,7 @@ describe('renewing secrets or decrypt turns on directly with the 7-day window', 
     expect(target.querySelector('.renewal-confirm')).toBeNull();
     expect(target.querySelector('[role="alertdialog"]')).toBeNull();
     // One change carries both, so the preview is prepared once with the lease and the 7-day window.
-    expect(calls).toEqual({ lease: [90 * D], expiry: [], windowWithLease: [7 * D] });
+    expect(calls).toEqual({ lease: [30 * D], expiry: [], windowWithLease: [7 * D] });
     cleanup();
   });
 

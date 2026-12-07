@@ -247,7 +247,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       const permissions = selectedPermissions(requested, body.actionKeys, base.spaceId);
       const prepared = prepareSiwe(row, permissions, key, ceiling, nonce, ttlSeconds, preparedAt);
       const renewalSensitiveConfirmationRequired = renewalAvailable && leaseNeedsSensitiveConfirm(prepared.prepared.siwe);
-      if (renewalChoice?.choice === 'leased') assertLeaseableGrant(prepared.prepared.siwe, renewalChoice.sensitiveConfirmed === true);
+      if (renewalChoice?.choice === 'leased') assertLeaseableGrant(prepared.prepared.siwe, renewalChoice.sensitiveConfirmed === true, renewalChoice.leaseLifetimeSeconds);
       const existing = await tx.tinyCloudBootstrapState.findFirst({ where: { keyId: key.id, chainId: 1, tinycloudHost: ceiling.tinycloudHost, status: 'complete' } });
       if (reviewer && (!existing || prepared.spaceId !== reviewer.binding.spaceId || ceiling.tinycloudHost !== reviewer.binding.nodeHost)) fail(403, 'reviewer_host_required');
       let hostPlan: { host: string; spaceId: string; peerId: string; hostSiwe: string } | null = null;
@@ -299,7 +299,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     const preAsk = (pending.renewalAsk ?? undefined) as NativeRenewalAsk | undefined;
     const preChoice = parseRenewalChoice(body.renewal, preAsk, (pending.status === 'APPROVED' || renewalLeasesEnabled()) && !preReviewer && nativeRenewalHostAllowed(preRevision.tinycloudHost), 'sign-in');
     if (preparationDigest(preRevision.renewalChoice ?? null) !== preparationDigest(preChoice)) fail(409, 'preparation_mismatch');
-    if (preChoice?.choice === 'leased') assertLeaseableGrant(preRevision.sessionSiwe, preChoice.sensitiveConfirmed === true);
+    if (preChoice?.choice === 'leased') assertLeaseableGrant(preRevision.sessionSiwe, preChoice.sensitiveConfirmed === true, preChoice.leaseLifetimeSeconds);
     // TC-3442: the account's passkey setting, before the key is unsealed. A replay of an approved revision signs nothing.
     // TC-3596: a passkey sign-in made for this very request counts as the approval's passkey; the method is recorded.
     let passkeyMethod: ApprovalPasskeyMethod = 'NOT_REQUIRED';
@@ -377,7 +377,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       const rebuilt = prepareSiwe(row, permissions, key, ceiling, row.siweNonce, signedTtl, signedAt);
       if (!sameApprovedSiwe(revision.sessionSiwe, rebuilt.prepared.siwe)) fail(409, 'preparation_mismatch');
       const wallet = createWalletFromPrivateKey(privateKey!);
-      if (renewalChoice?.choice === 'leased') assertLeaseableGrant(rebuilt.prepared.siwe, renewalChoice.sensitiveConfirmed === true);
+      if (renewalChoice?.choice === 'leased') assertLeaseableGrant(rebuilt.prepared.siwe, renewalChoice.sensitiveConfirmed === true, renewalChoice.leaseLifetimeSeconds);
       const signature = await wallet.signMessage({ message: rebuilt.prepared.siwe });
       const delegation = completeSessionSetup({ ...rebuilt.prepared, signature });
       const artifact = { version: 1, address: revision.address, chainId: 1, ownerDid: `did:pkh:eip155:1:${revision.address}`,

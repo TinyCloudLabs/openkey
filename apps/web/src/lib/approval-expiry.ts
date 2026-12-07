@@ -43,13 +43,41 @@ export const LEASE_PRESETS: ReadonlyArray<{ label: string; ms: number }> = [
 export const DEFAULT_LEASE_MS = 90 * D;
 export const MAX_LEASE_MS = 365 * D;
 
-/** Spec D6 rule 3: renewing access to secrets or decrypt uses a 7-day window. */
-export const SENSITIVE_RENEWAL_WINDOW_MS = 7 * D;
+/**
+ * Spec D6 rule 3 (raised to 30 days by TC-4599): the longest each renewed window of access to secrets or decrypt may
+ * be (the server's `SENSITIVE_RENEWAL_WINDOW_SECONDS`). A grant on secret keys is still held to 7 days by its own cap.
+ */
+export const SENSITIVE_RENEWAL_WINDOW_MS = 30 * D;
+
+/**
+ * The window proposed when the owner ticks renewal on a sensitive grant: 7 days, shorter than the 30-day lease so the
+ * grant really renews (a lease no longer than its window never renews). The owner may choose up to
+ * `SENSITIVE_RENEWAL_WINDOW_MS`.
+ */
+export const SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS = 7 * D;
+
+/** TC-4599: the longest renewal lease on a sensitive grant (the server's `SENSITIVE_MAX_LEASE_SECONDS`). */
+export const SENSITIVE_MAX_LEASE_MS = 30 * D;
+
+/** Renewal lease lengths offered where the lease can last 30 days at most (a sensitive grant). */
+export const SENSITIVE_LEASE_PRESETS: ReadonlyArray<{ label: string; ms: number }> = [
+  { label: '30 days', ms: 30 * D },
+];
+
+/** The longest lease the owner may choose: what the requester signed, within one year, or 30 days on a sensitive grant. */
+export function leaseCapMs(maxLeaseMs: number, sensitive: boolean): number {
+  return Math.min(maxLeaseMs, sensitive ? SENSITIVE_MAX_LEASE_MS : MAX_LEASE_MS);
+}
+
+/** The lease presets for a lease capped at `capMs`: the 30-day choice where nothing longer is allowed. */
+export function leasePresetsFor(capMs: number): ReadonlyArray<{ label: string; ms: number }> {
+  return capMs <= SENSITIVE_MAX_LEASE_MS ? SENSITIVE_LEASE_PRESETS : LEASE_PRESETS;
+}
 
 /**
  * The Expiration Time for a window chosen with a confirmed sensitive renewal (TC-3821): `ms` from the message's own
  * Not Before, else its Issued At, read the way the node reads them (`parseSiweFields`). The node renews each window
- * from that start, and the server refuses a sensitive lease whose window is over 7 days, so counting from now (seconds
+ * from that start, and the server refuses a sensitive lease whose window is over 30 days, so counting from now (seconds
  * after the app signed) would land just over. Counts from now when the message does not parse.
  */
 export function renewalWindowExpiryAt(ms: number, message: string, now: number = Date.now()): string {
@@ -67,6 +95,11 @@ export const ONCE_DEFAULT_EXPIRY_MS = H;
  */
 export function onceDefaultExpiryMs(onceTier: boolean, requestedMs: number | null): number | null {
   return onceTier && requestedMs !== null && requestedMs > ONCE_DEFAULT_EXPIRY_MS ? ONCE_DEFAULT_EXPIRY_MS : null;
+}
+
+/** Note on a signed secret-key request that OpenKey starts at 1 hour even though the app asked for longer. */
+export function secretDefaultLengthNote(startMs: number, maxMs: number): string {
+  return `Requests for secret keys start at ${formatDuration(startMs)}. You can choose up to ${formatDuration(maxMs)}.`;
 }
 
 /** The longer length the one-time choice offers next to 1 hour, and how its label says where the length comes from. */

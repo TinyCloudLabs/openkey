@@ -15,6 +15,16 @@ import {
   parseExpiry,
   requestedExpiryMs,
   approvalRequestStartSeconds,
+  DEFAULT_LEASE_MS,
+  LEASE_PRESETS,
+  MAX_LEASE_MS,
+  SENSITIVE_LEASE_PRESETS,
+  SENSITIVE_MAX_LEASE_MS,
+  SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS,
+  SENSITIVE_RENEWAL_WINDOW_MS,
+  defaultLeaseMs,
+  leaseCapMs,
+  leasePresetsFor,
 } from './approval-expiry';
 
 const S = 1000;
@@ -292,5 +302,41 @@ describe('onceCautionLine', () => {
     expect(onceCautionLine('network')).toBe('This access can open all your encrypted data.');
     expect(onceCautionLine('secrets')).toBe('This access can open all your secrets.');
     expect(onceCautionLine('wide')).toBe('This access can open a wide range of your data.');
+  });
+});
+
+describe('sensitive renewal caps (TC-4599)', () => {
+  test('each renewed window may last 30 days; ticking proposes 7 days, shorter than the 30-day lease', () => {
+    expect(SENSITIVE_RENEWAL_WINDOW_MS).toBe(30 * D);
+    expect(SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS).toBe(7 * D);
+    expect(SENSITIVE_MAX_LEASE_MS).toBe(30 * D);
+    expect(SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS).toBeLessThan(SENSITIVE_MAX_LEASE_MS);
+  });
+
+  test('a sensitive lease is capped at 30 days; other grants keep what the requester signed, within a year', () => {
+    expect(leaseCapMs(365 * D, true)).toBe(30 * D);
+    expect(leaseCapMs(90 * D, true)).toBe(30 * D);
+    expect(leaseCapMs(14 * D, true)).toBe(14 * D);
+    expect(leaseCapMs(365 * D, false)).toBe(MAX_LEASE_MS);
+    expect(leaseCapMs(400 * D, false)).toBe(MAX_LEASE_MS);
+    expect(leaseCapMs(90 * D, false)).toBe(90 * D);
+  });
+
+  test('a sensitive opt-in proposes 30 days, a valid lease, and the presets offer 30 days', () => {
+    const cap = leaseCapMs(365 * D, true);
+    expect(defaultLeaseMs(cap)).toBe(30 * D);
+    expect(defaultLeaseMs(leaseCapMs(365 * D, false))).toBe(DEFAULT_LEASE_MS);
+    expect(leasePresetsFor(cap)).toBe(SENSITIVE_LEASE_PRESETS);
+    expect(SENSITIVE_LEASE_PRESETS).toEqual([{ label: '30 days', ms: 30 * D }]);
+    expect(leasePresetsFor(cap).every((preset) => preset.ms <= cap)).toBe(true);
+    expect(leasePresetsFor(MAX_LEASE_MS)).toBe(LEASE_PRESETS);
+    expect(formatDuration(30 * D)).toBe('30 days');
+  });
+
+  test('secretDefaultLengthNote never attributes a 1-hour default start to the app', () => {
+    const { secretDefaultLengthNote } = require('./approval-expiry') as typeof import('./approval-expiry');
+    const note = secretDefaultLengthNote(H, 7 * D);
+    expect(note).toBe('Requests for secret keys start at 1 hour. You can choose up to 7 days.');
+    expect(note).not.toContain('as the app asked');
   });
 });
