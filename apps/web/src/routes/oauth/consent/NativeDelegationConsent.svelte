@@ -1,7 +1,7 @@
 <script lang="ts">
   import { API_BASE } from '$lib/auth-client';
   import { safeOAuthNavigationUrl } from '$lib/safe-oauth-url';
-  import { daysOverTwoDays, defaultLeaseMs, formatDuration, formatEndDay, LEASE_PRESETS, leaseLimitNote } from '$lib/approval-expiry';
+  import { daysOverTwoDays, defaultLeaseMs, formatDuration, formatEndDay, leaseCapMs, leaseLimitNote, leasePresetsFor } from '$lib/approval-expiry';
   import { formatLocalAccessEnd } from '$lib/access-end';
   import { isTermsRequired } from '$lib/terms';
   import { termsRefused } from '$lib/terms-gate';
@@ -60,7 +60,11 @@
   let refused = $state(false);
   let serial = 0;
   const leased = $derived(preview?.renewal?.choice === 'leased' ? preview.renewal : null);
-  const leaseMaxMs = $derived((preview?.renewalMaxLeaseLifetimeSeconds ?? 0) * 1000);
+  // TC-4599: a sensitive grant's lease lasts at most 30 days; every other grant keeps what the app asked, within a year.
+  const sensitiveLease = $derived(Boolean(preview?.renewalSensitiveConfirmationRequired)
+    || (model !== null && renewalNeedsSensitiveConfirm(model.permissions)));
+  const leaseMaxMs = $derived(leaseCapMs((preview?.renewalMaxLeaseLifetimeSeconds ?? 0) * 1000, sensitiveLease));
+  const leasePresets = $derived(leasePresetsFor(leaseMaxMs));
   const stepUpPreview = $derived(preview && isStepUpPreview(preview) ? preview : null);
   // A step-up has no optional actions: every capability is requested and none can be switched off.
   const blocked = $derived(model && preview && !stepUpPreview && !preparedMatchesSelection(model, baselineOptions, selection, preview.selectedActionKeys)
@@ -306,7 +310,7 @@
           {#if leased}
             <details class="renewal-length">
               <summary class="nb-details-summary">Renewal duration</summary>
-              <DurationChoice id="native-renewal-lease" legend="Renews for up to" presets={LEASE_PRESETS}
+              <DurationChoice id="native-renewal-lease" legend="Renews for up to" presets={leasePresets}
                 valueMs={leased.leaseLifetimeSeconds * 1000} maxMs={leaseMaxMs} limitNote={leaseLimitNote}
                 disabled={loading || submitting} onChoose={changeLeaseDuration} />
             </details>

@@ -1,5 +1,5 @@
 // TC-3821: an approval request (/a/) that signed a renewal request, approved on a grant that reaches secrets. The
-// preview refuses a leased choice without the owner's "Renew sensitive access?" confirm or with a window over 7 days,
+// preview refuses a leased choice with a window over 30 days or a lease over 30 days (TC-4599; the window was 7 days),
 // and saving the approval refuses the same before any lease is built, saved or sent to the node.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { readFile } from 'node:fs/promises';
@@ -102,26 +102,38 @@ async function grant(rawAbilities: Record<string, string[]>, windowSeconds: numb
     spaceId: space, hostActivated: true, siwe, signature: await owner.signMessage(siwe) };
 }
 
-const LEASED = { choice: 'leased' as const, leaseLifetimeSeconds: 90 * DAY };
+const LEASED = { choice: 'leased' as const, leaseLifetimeSeconds: 30 * DAY };
 const CONFIRMED = { ...LEASED, sensitiveConfirmed: true as const };
+/** The one-year default for ordinary grants: refused on a sensitive grant (TC-4599). */
+const LEASED_90 = { choice: 'leased' as const, leaseLifetimeSeconds: 90 * DAY };
 const SECRET_DECRYPT = { [`${network}/secrets/`]: ['tinycloud.encryption/decrypt'] };
 const NETWORK_DECRYPT = { [network]: ['tinycloud.encryption/decrypt'] };
 
 describe('the /a/ preview', () => {
-  test('allows a leased choice on secrets/ or network decrypt up to 7 days without extra confirmation, and refuses over 7 days', () => {
+  test('allows a leased choice on secrets/ or network decrypt up to 30 days without extra confirmation, and refuses over 30 days', () => {
     for (const abilities of [SECRET_DECRYPT, NETWORK_DECRYPT]) {
       expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, DAY), LEASED)).not.toThrow();
       expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY), LEASED)).not.toThrow();
-      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY), LEASED)).toThrow('at most 7 days');
-      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY), CONFIRMED)).toThrow('at most 7 days');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY), LEASED)).not.toThrow();
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY + 1), LEASED)).toThrow('at most 30 days');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 90 * DAY), CONFIRMED)).toThrow('at most 30 days');
       expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY), CONFIRMED)).not.toThrow();
-      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY), { choice: 'finite' })).not.toThrow();
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 90 * DAY), { choice: 'finite' })).not.toThrow();
     }
-    expect(() => route.checkApprovalLeaseGrant(grantSiwe({}, 30 * DAY), LEASED)).not.toThrow();
+    expect(() => route.checkApprovalLeaseGrant(grantSiwe({}, 90 * DAY), LEASED_90)).not.toThrow();
+  });
+
+  test('refuses a lease over 30 days on secrets/ or network decrypt, confirmed or not; other grants keep longer leases', () => {
+    for (const abilities of [SECRET_DECRYPT, NETWORK_DECRYPT]) {
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, DAY), LEASED_90)).toThrow('at most 30 days');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, DAY), { ...LEASED_90, sensitiveConfirmed: true })).toThrow('at most 30 days');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, DAY), { choice: 'leased', leaseLifetimeSeconds: 30 * DAY + 1 })).toThrow('at most 30 days');
+    }
+    expect(() => route.checkApprovalLeaseGrant(grantSiwe({}, 30 * DAY), { choice: 'leased', leaseLifetimeSeconds: 365 * DAY })).not.toThrow();
   });
 });
 
-// TC-3821: grants subject to the 7-day renewed-window cap on the approval screen follow the same cap in the API.
+// TC-3821, TC-4599: grants subject to the 30-day renewed-window cap on the approval screen follow the same cap in the API.
 const SECRETS_SPACE = `tinycloud:pkh:eip155:1:${owner.address}:secrets`;
 const CAPPED_GRANTS: ReadonlyArray<readonly [string, Record<string, string[]>]> = [
   ['reading one secret', { [`${SECRETS_SPACE}/kv/vault/secrets/DEPLOY_KEY`]: ['tinycloud.kv/get'] }],
@@ -131,49 +143,61 @@ const CAPPED_GRANTS: ReadonlyArray<readonly [string, Record<string, string[]>]> 
   ['decrypt on a key outside secrets/', { [`${network}/notes/a`]: ['tinycloud.encryption/decrypt'] }],
 ];
 
-describe('the /a/ preview 7-day cap parity across sensitive grants', () => {
+describe('the /a/ preview 30-day cap parity across sensitive grants', () => {
   for (const [name, abilities] of CAPPED_GRANTS) {
-    test(`${name}: leased window is capped at 7 days and accepted up to 7 days without extra confirmation`, () => {
-      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY + 1), LEASED)).toThrow('at most 7 days');
-      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY + 1), CONFIRMED)).toThrow('at most 7 days');
+    test(`${name}: leased window and lease are capped at 30 days and accepted up to 30 days without extra confirmation`, () => {
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY + 1), LEASED)).toThrow('at most 30 days');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY + 1), CONFIRMED)).toThrow('at most 30 days');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY), LEASED_90)).toThrow('at most 30 days');
+      expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 30 * DAY), LEASED)).not.toThrow();
       expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY), LEASED)).not.toThrow();
       expect(() => route.checkApprovalLeaseGrant(grantSiwe(abilities, 7 * DAY), CONFIRMED)).not.toThrow();
     });
   }
 
-  test("decrypt on the owner's own default/share/ folder keeps its 30-day window", () => {
+  test("decrypt on the owner's own default/share/ folder keeps its long window and lease", () => {
     const ownShare = { [`${network}/share/`]: ['tinycloud.encryption/decrypt'] };
-    expect(() => route.checkApprovalLeaseGrant(grantSiwe(ownShare, 30 * DAY), LEASED)).not.toThrow();
+    expect(() => route.checkApprovalLeaseGrant(grantSiwe(ownShare, 90 * DAY), LEASED_90)).not.toThrow();
   });
 });
 
 describe('saving an /a/ approval on a grant that reaches secrets', () => {
   for (const [name, abilities] of [['secrets/', SECRET_DECRYPT], ['network decrypt', NETWORK_DECRYPT]] as const) {
-    test(`${name}: a leased choice within 7 days succeeds without extra confirmation`, async () => {
+    test(`${name}: a 30-day lease on a 7-day window succeeds without extra confirmation`, async () => {
       const request = await admitted();
       const answer = await route.saveApprovalDelegation(request, 'owner', await grant(abilities, 7 * DAY), { renewal: LEASED, host: NODE, sessionId: null });
-      expect(answer).toMatchObject({ renewalSignature: { leaseLifetimeSeconds: 90 * DAY } });
-      expect((await store().findById(ID))!.renewal!.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
+      expect(answer).toMatchObject({ renewalSignature: { leaseLifetimeSeconds: 30 * DAY } });
+      expect((await store().findById(ID))!.renewal!.approvedLeaseLifetimeSeconds).toBe(30 * DAY);
     });
   }
 
   test('legacy sensitiveConfirmed with a 7-day window: the lease message is built for the chosen length', async () => {
     const request = await admitted();
     const answer = await route.saveApprovalDelegation(request, 'owner', await grant(SECRET_DECRYPT, 7 * DAY), { renewal: CONFIRMED, host: NODE, sessionId: null });
-    expect(answer).toMatchObject({ renewalSignature: { leaseLifetimeSeconds: 90 * DAY } });
-    expect((await store().findById(ID))!.renewal!.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
+    expect(answer).toMatchObject({ renewalSignature: { leaseLifetimeSeconds: 30 * DAY } });
+    expect((await store().findById(ID))!.renewal!.approvedLeaseLifetimeSeconds).toBe(30 * DAY);
   });
 
-  test('a window over 7 days is refused', async () => {
+  test('a window over 30 days is refused', async () => {
     const request = await admitted();
-    await expect(route.saveApprovalDelegation(request, 'owner', await grant(NETWORK_DECRYPT, 7 * DAY + 1), { renewal: LEASED, host: NODE, sessionId: null }))
+    await expect(route.saveApprovalDelegation(request, 'owner', await grant(NETWORK_DECRYPT, 30 * DAY + 1), { renewal: LEASED, host: NODE, sessionId: null }))
       .rejects.toMatchObject({ code: 'renewal_refused', status: 400 });
     expect(nodeCalls).toEqual([]);
   });
 
-  test('an ordinary KV grant leases as before, with its 30-day window and no confirm', async () => {
+  test('a lease over 30 days is refused before any lease is built, confirmed or not', async () => {
+    for (const renewal of [LEASED_90, { ...LEASED_90, sensitiveConfirmed: true as const }]) {
+      const request = await admitted();
+      await expect(route.saveApprovalDelegation(request, 'owner', await grant(SECRET_DECRYPT, 7 * DAY), { renewal, host: NODE, sessionId: null }))
+        .rejects.toMatchObject({ code: 'renewal_refused', status: 400 });
+      expect(nodeCalls).toEqual([]);
+      await client.approvalRequest.deleteMany();
+    }
+  });
+
+  test('an ordinary KV grant leases as before, with its 30-day window, a 90-day lease and no confirm', async () => {
     const request = await admitted();
-    const answer = await route.saveApprovalDelegation(request, 'owner', await grant({}, 30 * DAY), { renewal: LEASED, host: NODE, sessionId: null });
+    const answer = await route.saveApprovalDelegation(request, 'owner', await grant({}, 30 * DAY), { renewal: LEASED_90, host: NODE, sessionId: null });
     expect(answer).toMatchObject({ renewalSignature: { leaseLifetimeSeconds: 90 * DAY } });
   });
 });

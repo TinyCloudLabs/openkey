@@ -4,7 +4,56 @@ import { HTTPException } from 'hono/http-exception';
 import { parsePreparedRecap, canonicalizeServiceName, type RecapEntry } from '../routes/delegate-session';
 import { PUBLIC_JWK_FIELDS } from '../routes/delegation-codes';
 import { parseStrictSiwe } from './signed-subset';
+import type { ApprovalRequestRecord } from './approval-results';
 import { REVIEWER_MAX_SECONDS, capturedReviewer, reviewerActive, reviewerForUser, type ReviewerBinding } from './reviewer-accounts';
+
+/**
+ * Verified hosted-MCP request-signing DIDs keyed by OAuth resource URL (matches
+ * `TINYCLOUD_MCP_REQUESTER_DIDS` in `apps/web/src/lib/delegate-link-policy.ts`,
+ * js-sdk `mcp-image.yml` `print_requester_dids` run 47121470565).
+ *
+ * Hosted MCP 0.12+ signs approval requests with its per-address requester key and
+ * retires idle tenant session keys every 6 days. Verifying `record.issuer` and
+ * `record.request.requesterDid` against the store's own verified requester DID
+ * proves the target session key belongs to the hosted MCP even after idle rotation,
+ * without weakening unsigned `/delegate` links (which still require `binding.sessionDid`).
+ */
+export const REVIEWER_VERIFIED_REQUESTER_BY_RESOURCE: Readonly<Record<string, string>> = {
+  'https://mcp.tinycloud.xyz/mcp': 'did:key:z6Mknt1jSFc5eFRnLTVTABHwb4UDkSiZhjDXYGzebpgmx5mV',
+  'https://mcp.tinycloud.xyz/chatgpt/mcp': 'did:key:z6Mkugd97WNmyY1cBzm3rdvCXof9a8c65aC6KSjjSmorDGyb',
+  'https://mcp.tinycloud.xyz/claude/mcp': 'did:key:z6Mkrmakacx63nvWQYgAp3wxoiME93KTWJjsEU8nmLMQkmmi',
+  'https://mcp.tinycloud.xyz/grok/mcp': 'did:key:z6MkiE75zVgH9u3da9qRZK6X8b6DF5BhRLF1HrdDiViUTL15',
+  'https://mcp.tinycloud.xyz/muse/mcp': 'did:key:z6MkqGPswYuq3fT76vZDduXeHLF4Xxc8XFjFC9guA5mHjYY9',
+};
+
+export interface ReviewerApprovalTarget {
+  readonly sessionDid: string;
+  readonly hasRenewal: boolean;
+}
+
+/**
+ * Validates that a loaded signed approval request belongs to this reviewer's
+ * store and host, and returns the authorized target session DID.
+ */
+export function reviewerApprovedRequestTarget(
+  binding: ReviewerBinding,
+  record: ApprovalRequestRecord | null,
+  jwk?: unknown,
+): ReviewerApprovalTarget | null {
+  if (!record || record.deniedAt || record.resultRef || !binding.nodeHost || record.request.nodeOrigin !== binding.nodeHost) {
+    return null;
+  }
+  const targetSessionDid = reviewerSessionDid(record.request.targetPublicJwk);
+  if (!targetSessionDid || targetSessionDid !== record.request.targetDid) return null;
+  if (jwk !== undefined && reviewerSessionDid(jwk) !== targetSessionDid) return null;
+  const verifiedRequester = binding.resource ? REVIEWER_VERIFIED_REQUESTER_BY_RESOURCE[binding.resource] : undefined;
+  if (verifiedRequester) {
+    if (record.issuer !== verifiedRequester || record.request.requesterDid !== verifiedRequester) return null;
+  } else if (targetSessionDid !== binding.sessionDid) {
+    return null;
+  }
+  return { sessionDid: targetSessionDid, hasRenewal: Boolean(record.request.renewal) };
+}
 
 function refuse(): never {
   throw new HTTPException(403, { message: 'Reviewer delegation refused' });
@@ -82,9 +131,16 @@ export async function currentReviewerDelegate(database: PrismaClient, userId: st
   return binding;
 }
 
-export async function assertReviewerSignedDelegation(database: PrismaClient, userId: string, message: string): Promise<void> {
+export async function assertReviewerSignedDelegation(
+  database: PrismaClient,
+  userId: string,
+  message: string,
+  allowedSessionDid?: string,
+): Promise<void> {
   const binding = await currentReviewerDelegate(database, userId);
   if (!binding) return;
+  const expectedSessionDid = allowedSessionDid ?? binding.sessionDid;
+  if (!expectedSessionDid) refuse();
   const key = await database.ethereumKey.findFirst({ where: { id: binding.keyId!, userId, archivedAt: null } });
   const parsed = parseStrictSiwe(message);
   if (!key || !parsed.ok) refuse();
@@ -93,7 +149,7 @@ export async function assertReviewerSignedDelegation(database: PrismaClient, use
   const expiresAt = Date.parse(siwe.expirationTime ?? '');
   const issuedAt = Date.parse(siwe.issuedAt);
   if (siwe.address.toLowerCase() !== key.address.toLowerCase() || siwe.chainId !== '1'
-    || (siwe.uri !== binding.sessionDid && siwe.uri !== binding.sessionDid + '#' + binding.sessionDid!.slice('did:key:'.length))
+    || (siwe.uri !== expectedSessionDid && siwe.uri !== expectedSessionDid + '#' + expectedSessionDid.slice('did:key:'.length))
     || !Number.isFinite(expiresAt) || expiresAt <= now || expiresAt > now + 3600_000
     || !Number.isFinite(issuedAt) || issuedAt > now + 30_000 || issuedAt < now - 600_000
     || (siwe.notBefore && (Date.parse(siwe.notBefore) < now - 30_000 || Date.parse(siwe.notBefore) > now + 30_000))

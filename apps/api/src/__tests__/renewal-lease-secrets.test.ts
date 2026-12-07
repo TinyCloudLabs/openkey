@@ -1,13 +1,14 @@
 // TC-3821: a renewal lease on a grant that reaches secrets (any permission on a `secrets/` key or prefix, or decrypt on
 // a whole encryption network) needs the owner's "Renew sensitive access?" confirm in the choice, and a grant window of
-// at most 7 days: the node renews such a grant for its own expiry less its issued-at each time. Real WASM SIWE
-// builder; the node is a fake that only answers identity discovery, and is never asked when a lease is refused.
+// at most 30 days (TC-4599, was 7): the node renews such a grant for its own expiry less its issued-at each time, and a
+// lease of at most 30 days in total (TC-4599; other grants keep one year). Real WASM SIWE builder; the node is a fake that only answers identity discovery, and is never asked when a lease is refused.
 import { describe, expect, test } from 'bun:test';
 import { Wallet } from 'ethers';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
 import {
   MAX_LEASE_SECONDS,
   RenewalLeaseError,
+  SENSITIVE_MAX_LEASE_SECONDS,
   SENSITIVE_RENEWAL_WINDOW_SECONDS,
   parseRenewalChoice,
   prepareRenewalStage,
@@ -48,11 +49,11 @@ function grant(rawAbilities: Record<string, string[]>, windowSeconds: number) {
   return { delegationHeader: { Authorization: 'Bearer original' }, delegationCid: ORIGINAL_CID, spaceId: space, hostActivated: true, siwe };
 }
 
-async function lease(delegation: Record<string, unknown>, sensitiveConfirmed?: boolean) {
+async function lease(delegation: Record<string, unknown>, sensitiveConfirmed?: boolean, leaseLifetimeSeconds = 30 * DAY) {
   const fake = node();
   try {
     const stage = await prepareRenewalStage({
-      userId: 'owner', host: HOST, leaseLifetimeSeconds: 90 * DAY, delegation, now: new Date(), fetchImpl: fake.fetchImpl,
+      userId: 'owner', host: HOST, leaseLifetimeSeconds, delegation, now: new Date(), fetchImpl: fake.fetchImpl,
       ...(sensitiveConfirmed === undefined ? {} : { sensitiveConfirmed }),
     });
     return { stage, error: null, asked: fake.asked };
@@ -88,7 +89,7 @@ describe('the owner choice carries the sensitive-access confirm', () => {
   });
 });
 
-describe('a lease on a grant that reaches secrets succeeds without sensitiveConfirmed when within 7 days', () => {
+describe('a lease on a grant that reaches secrets succeeds without sensitiveConfirmed when within 30 days', () => {
   for (const [name, abilities] of [
     ['decrypt on one secret', SECRET_DECRYPT],
     ['decrypt on a secrets scope prefix', SCOPE_DECRYPT],
@@ -96,31 +97,33 @@ describe('a lease on a grant that reaches secrets succeeds without sensitiveConf
     ['decrypt on the whole network', NETWORK_DECRYPT],
     ['every ability on the whole network', NETWORK_ALL],
   ] as const) {
-    test(`${name}: accepted within 7 days and refused past 7 days`, async () => {
+    test(`${name}: accepted within 30 days and refused past 30 days`, async () => {
       for (const confirmed of [undefined, false]) {
-        const ok = await lease(grant(abilities, DAY), confirmed);
-        expect(ok.error).toBeNull();
-        expect(ok.stage!.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
+        for (const window of [DAY, 7 * DAY, 7 * DAY + 1, 30 * DAY]) {
+          const ok = await lease(grant(abilities, window), confirmed);
+          expect(ok.error).toBeNull();
+          expect(ok.stage!.approvedLeaseLifetimeSeconds).toBe(30 * DAY);
+        }
 
-        const over = await lease(grant(abilities, 7 * DAY + 1), confirmed);
+        const over = await lease(grant(abilities, 30 * DAY + 1), confirmed);
         expect(over.error).toBeInstanceOf(RenewalLeaseError);
         expect(over.error).toMatchObject({ code: 'renewal_refused', status: 400 });
-        expect(over.error!.message).toContain('at most 7 days');
+        expect(over.error!.message).toContain('at most 30 days');
         expect(over.asked).toEqual([]);
       }
     });
   }
 });
 
-// Naomi's N3 ruling: each renewed window is at most 7 days, and a lease's total life is at most 365 days, after which
-// the owner approves again from scratch. The total is the owner's lease length, capped on every path that sets it.
-describe('a lease on a grant that reaches secrets never lasts more than 365 days in total', () => {
-  async function leaseFor(seconds: number) {
+// Naomi's N3 ruling, tightened by TC-4599: a lease on a sensitive grant lasts at most 30 days in total, after which the
+// owner approves again from scratch. The total is the owner's lease length, capped on every path that sets it.
+describe('a lease on a grant that reaches secrets never lasts more than 30 days in total', () => {
+  async function leaseFor(seconds: number, sensitiveConfirmed = true) {
     const fake = node();
     try {
       const stage = await prepareRenewalStage({
-        userId: 'owner', host: HOST, leaseLifetimeSeconds: seconds, delegation: grant(SECRET_DECRYPT, SENSITIVE_RENEWAL_WINDOW_SECONDS), now: new Date(),
-        fetchImpl: fake.fetchImpl, sensitiveConfirmed: true,
+        userId: 'owner', host: HOST, leaseLifetimeSeconds: seconds, delegation: grant(SECRET_DECRYPT, 7 * DAY), now: new Date(),
+        fetchImpl: fake.fetchImpl, sensitiveConfirmed,
       });
       return { stage, error: null, asked: fake.asked };
     } catch (error) {
@@ -128,13 +131,27 @@ describe('a lease on a grant that reaches secrets never lasts more than 365 days
     }
   }
 
-  test('365 days with 7-day windows is accepted, and the lease ends exactly 365 days after approval', async () => {
-    const result = await leaseFor(MAX_LEASE_SECONDS);
-    expect(result.error).toBeNull();
-    expect(Date.parse(result.stage!.leaseExpiresAt) - Date.parse(result.stage!.approvedAt)).toBe(365 * DAY * 1000);
+  test('30 days with 7-day windows is accepted, and the lease ends exactly 30 days after approval', async () => {
+    expect(SENSITIVE_MAX_LEASE_SECONDS).toBe(30 * DAY);
+    for (const confirmed of [true, false]) {
+      const result = await leaseFor(SENSITIVE_MAX_LEASE_SECONDS, confirmed);
+      expect(result.error).toBeNull();
+      expect(Date.parse(result.stage!.leaseExpiresAt) - Date.parse(result.stage!.approvedAt)).toBe(30 * DAY * 1000);
+    }
   });
 
-  test('one second more, or a lifetime that is not a positive whole number, is refused before the node is asked', async () => {
+  test('one second more, 90 days or a year is refused before the node is asked, confirmed or not', async () => {
+    for (const confirmed of [true, false]) {
+      for (const seconds of [SENSITIVE_MAX_LEASE_SECONDS + 1, 90 * DAY, MAX_LEASE_SECONDS]) {
+        const result = await leaseFor(seconds, confirmed);
+        expect(result.error).toMatchObject({ code: 'renewal_refused', status: 400 });
+        expect(result.error!.message).toContain('at most 30 days');
+        expect(result.asked).toEqual([]);
+      }
+    }
+  });
+
+  test('past a year, or a lifetime that is not a positive whole number, is refused as before', async () => {
     for (const seconds of [MAX_LEASE_SECONDS + 1, 400 * DAY, 0, -1, 1.5, Number.NaN]) {
       const result = await leaseFor(seconds);
       expect(result.error).toMatchObject({ code: 'request_binding', status: 400 });
@@ -142,7 +159,7 @@ describe('a lease on a grant that reaches secrets never lasts more than 365 days
     }
   });
 
-  test('the owner choice for such a grant is refused past 365 days, confirmed or not', () => {
+  test('the owner choice is refused past 365 days, confirmed or not (the grant-specific 30 days is checked on the grant)', () => {
     const signed = { version: 1 as const, leaseLifetimeSeconds: MAX_LEASE_SECONDS };
     expect(parseRenewalChoice({ choice: 'leased', leaseLifetimeSeconds: MAX_LEASE_SECONDS, sensitiveConfirmed: true }, signed, true))
       .toEqual({ choice: 'leased', leaseLifetimeSeconds: MAX_LEASE_SECONDS, sensitiveConfirmed: true });
@@ -157,24 +174,26 @@ describe('a lease on a grant that reaches secrets never lasts more than 365 days
 });
 
 describe('the owner confirmed renewing sensitive access', () => {
-  test('accepted when each renewed window is at most 7 days; the lease length stays the owner choice', async () => {
+  test('accepted when each renewed window is at most 30 days; the lease length stays the owner choice up to 30 days', async () => {
     for (const abilities of [SECRET_DECRYPT, NETWORK_DECRYPT]) {
-      for (const window of [DAY, SENSITIVE_RENEWAL_WINDOW_SECONDS]) {
-        const result = await lease(grant(abilities, window), true);
-        expect(result.error).toBeNull();
-        expect(result.stage!.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
-        expect(Date.parse(result.stage!.leaseExpiresAt) - Date.parse(result.stage!.approvedAt)).toBe(90 * DAY * 1000);
+      for (const window of [DAY, 7 * DAY, SENSITIVE_RENEWAL_WINDOW_SECONDS]) {
+        for (const leaseSeconds of [14 * DAY, 30 * DAY]) {
+          const result = await lease(grant(abilities, window), true, leaseSeconds);
+          expect(result.error).toBeNull();
+          expect(result.stage!.approvedLeaseLifetimeSeconds).toBe(leaseSeconds);
+          expect(Date.parse(result.stage!.leaseExpiresAt) - Date.parse(result.stage!.approvedAt)).toBe(leaseSeconds * 1000);
+        }
       }
     }
-    expect(SENSITIVE_RENEWAL_WINDOW_SECONDS).toBe(7 * DAY);
+    expect(SENSITIVE_RENEWAL_WINDOW_SECONDS).toBe(30 * DAY);
   });
 
-  test('refused when the window is longer than 7 days, even by a second', async () => {
+  test('refused when the window is longer than 30 days, even by a second', async () => {
     for (const abilities of [SECRET_DECRYPT, NETWORK_DECRYPT]) {
-      for (const window of [7 * DAY + 1, 30 * DAY]) {
+      for (const window of [30 * DAY + 1, 90 * DAY]) {
         const result = await lease(grant(abilities, window), true);
         expect(result.error).toMatchObject({ code: 'renewal_refused', status: 400 });
-        expect(result.error!.message).toContain('at most 7 days');
+        expect(result.error!.message).toContain('at most 30 days');
         expect(result.asked).toEqual([]);
       }
     }
@@ -188,7 +207,7 @@ describe('leases on other grants are unchanged', () => {
       { [network]: ['tinycloud.encryption/key.create'] },
       { [`${network}/share/inbox/`]: ['tinycloud.encryption/decrypt'] },
     ]) {
-      const result = await lease(grant(abilities, 30 * DAY));
+      const result = await lease(grant(abilities, 30 * DAY), undefined, 90 * DAY);
       expect(result.error).toBeNull();
       expect(result.stage!.approvedLeaseLifetimeSeconds).toBe(90 * DAY);
       expect(result.asked.sort()).toEqual(['/.well-known/tinycloud/node-keys', '/info']);

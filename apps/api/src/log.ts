@@ -79,6 +79,8 @@ const EVENTS = {
   renewal_lease_sweep_stopped: true, renewal_lease_sweep_wallet_required: true,
   renewal_lease_sweep_not_stopped: true, renewal_lease_sweep_failed: true,
   tinycloud_bootstrap_space_registry_completed: true, tinycloud_bootstrap_skipped_own_node: true,
+  tinycloud_bootstrap_registry_published: true, tinycloud_bootstrap_registry_publish_failed: true,
+  tinycloud_default_account_failed: true,
   native_par_valid_request_volume_threshold_reached: true,
   native_par_request_cleanup_failed: true, native_session_proof_cleanup_failed: true,
   scoreboard_protocol_users_call: true, app_sign_in_record_failed: true, permission_entry_unknown_field: true,
@@ -103,7 +105,12 @@ const ERROR_CODES: Record<string, true> = {
   tinycloud_bootstrap_node_timeout: true, tinycloud_bootstrap_space_not_hosted: true,
   tinycloud_bootstrap_node_redirect: true, tinycloud_bootstrap_node_response_too_large: true,
   tinycloud_bootstrap_deadline: true, tinycloud_bootstrap_lease_expired: true, tinycloud_bootstrap_reclaim_failed: true,
-  tinycloud_bootstrap_expired_request: true, BETTER_AUTH_URL: true, signup_token_invalid: true,
+  tinycloud_bootstrap_expired_request: true,
+  tinycloud_bootstrap_registry_unavailable: true, tinycloud_bootstrap_registry_node_unavailable: true,
+  tinycloud_bootstrap_registry_conflict: true, tinycloud_bootstrap_registry_rejected: true,
+  tinycloud_bootstrap_registry_unseal_failed: true, tinycloud_bootstrap_registry_publish_failed: true,
+  tinycloud_default_account_failed: true,
+  BETTER_AUTH_URL: true, signup_token_invalid: true,
   signup_account_exists: true, quote_report_data_mismatch: true, quote_key_custody_mismatch: true,
   quote_format_invalid: true, TERMS_RELEASE: true,
   passkey_approval_required: true, passkey_approval_invalid: true, passkey_not_step_up_capable: true,
@@ -153,6 +160,11 @@ function emit(level: LogLevel, event: EventName, fields: Record<string, string |
     if (value !== undefined) line[key] = value;
   }
   process.stdout.write(`${JSON.stringify(line)}\n`);
+}
+
+/** Is `code` one of the reviewed, payload-free error codes the log may carry? */
+export function isListedErrorCode(code: unknown): code is string {
+  return typeof code === 'string' && Object.hasOwn(ERROR_CODES, code);
 }
 
 export function log(level: LogLevel, event: EventName, errorCode?: string): void {
