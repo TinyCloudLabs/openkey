@@ -59,8 +59,13 @@ export const SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS = 7 * D;
 /** TC-4599: the longest renewal lease on a sensitive grant (the server's `SENSITIVE_MAX_LEASE_SECONDS`). */
 export const SENSITIVE_MAX_LEASE_MS = 30 * D;
 
-/** Renewal lease lengths offered where the lease can last 30 days at most (a sensitive grant). */
+/**
+ * Renewal lease lengths offered where the lease is shorter than the 90-day default (a sensitive grant, or a requester
+ * that asked for less): 7, 14 and 30 days, so a 14-day cap still offers 7 and 14 days (TC-4627).
+ */
 export const SENSITIVE_LEASE_PRESETS: ReadonlyArray<{ label: string; ms: number }> = [
+  { label: '7 days', ms: 7 * D },
+  { label: '14 days', ms: 14 * D },
   { label: '30 days', ms: 30 * D },
 ];
 
@@ -69,9 +74,12 @@ export function leaseCapMs(maxLeaseMs: number, sensitive: boolean): number {
   return Math.min(maxLeaseMs, sensitive ? SENSITIVE_MAX_LEASE_MS : MAX_LEASE_MS);
 }
 
-/** The lease presets for a lease capped at `capMs`: the 30-day choice where nothing longer is allowed. */
+/**
+ * The lease presets for a lease capped at `capMs`: the shorter ones (7, 14, 30 days) where the cap is under the 90-day
+ * default, so a capped lease always has a preset to pick; the 90-day, 6-month and 1-year ones otherwise.
+ */
 export function leasePresetsFor(capMs: number): ReadonlyArray<{ label: string; ms: number }> {
-  return capMs <= SENSITIVE_MAX_LEASE_MS ? SENSITIVE_LEASE_PRESETS : LEASE_PRESETS;
+  return capMs < DEFAULT_LEASE_MS ? SENSITIVE_LEASE_PRESETS : LEASE_PRESETS;
 }
 
 /**
@@ -84,6 +92,17 @@ export function renewalWindowExpiryAt(ms: number, message: string, now: number =
   const parsed = parseSiweFields(message);
   const start = parsed.ok ? Date.parse(parsed.fields.notBefore ?? parsed.fields.issuedAt) : NaN;
   return new Date((Number.isFinite(start) ? Math.min(start, now) : now) + ms).toISOString();
+}
+
+/**
+ * TC-4627: the window to switch to when renewal is on for access to secrets or encrypted data and the window that would
+ * be signed (`chosenMs`, else the app's `requestedMs`) is longer than each renewal may last; null when it is within it.
+ */
+export function sensitiveRenewalWindowMs(chosenMs: number | null, requestedMs: number | null): number | null {
+  const windowMs = chosenMs ?? requestedMs;
+  return windowMs !== null && windowMs > SENSITIVE_RENEWAL_WINDOW_MS
+    ? Math.min(SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS, SENSITIVE_RENEWAL_WINDOW_MS)
+    : null;
 }
 
 /** One-time approvals (the Once tier: access to all secrets or all encrypted data) start at one hour (spec D6). */
@@ -337,6 +356,21 @@ export function expiryLimitNote(maxMs: number): string {
 /** Shown when a typed renewal time is longer than the requester or the one-year limit allows. */
 export function leaseLimitNote(maxMs: number): string {
   return `Renewal can last up to ${formatDuration(maxMs)}. Choose that or less.`;
+}
+
+/**
+ * Shown when renewal is on for access to secrets or encrypted data and a typed window is longer than each renewal may
+ * last (`SENSITIVE_RENEWAL_WINDOW_MS`).
+ */
+export function sensitiveWindowLimitNote(maxMs: number): string {
+  return `Each renewal of this access can last up to ${formatDuration(maxMs)}. Choose that or less.`;
+}
+
+/** The example in a "type a time" box: never longer than the longest allowed (`maxMs`, null when there is no limit). */
+export function durationPlaceholder(maxMs: number | null): string {
+  const examples: ReadonlyArray<[string, number]> = [['40d', 40 * D], ['14d', 14 * D], ['3d', 3 * D], ['12h', 12 * H], ['30m', 30 * M], ['5m', 5 * M]];
+  const fits = examples.find(([, ms]) => maxMs === null || maxMs >= ms);
+  return `e.g. ${fits ? fits[0] : '1m'}`;
 }
 
 /** Like `expiryAt`, but never later than `ceiling` (the time a requester asked for), when that is a valid time. */

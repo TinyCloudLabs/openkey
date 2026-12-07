@@ -502,11 +502,21 @@
     }
   });
   // An app's longer time on secret keys starts at the 7 days the server allows (the one-hour start, where it applies,
-  // is shorter and goes first).
+  // is shorter and goes first). TC-4627: a length already chosen over the cap (picked before the secret keys were part
+  // of the request) comes down to the cap too, and the start applies again if the secret keys leave and come back.
   let secretCapSent = $state(false);
   $effect(() => {
-    if (secretCapSent || approving || previewPending || !onExpiryChange || ownerChoseExpiry || onceDefaultMs !== null) return;
-    if (secretCapMs !== null && expiryMs === null && requestedExpiry !== null && requestedExpiry > secretCapMs) {
+    if (secretCapMs === null) {
+      if (secretCapSent) secretCapSent = false;
+      return;
+    }
+    if (approving || previewPending || !onExpiryChange || onceDefaultMs !== null) return;
+    if (expiryMs !== null && expiryMs > secretCapMs) {
+      onExpiryChange(secretCapMs);
+      return;
+    }
+    if (secretCapSent || ownerChoseExpiry) return;
+    if (expiryMs === null && requestedExpiry !== null && requestedExpiry > secretCapMs) {
       secretCapSent = true;
       onExpiryChange(secretCapMs);
     }

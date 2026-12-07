@@ -632,8 +632,9 @@ describe('where the renewal offer is made, the toggle states the length and the 
   });
 
   test('ticked, the box says how long it renews and the toggle names the window', () => {
+    // TC-4627: a 90-day lease handed to a secret's screen reads as the 30 days it can be approved for, never 90.
     const { target, cleanup } = mounted(modelOf(ONE_SECRET), { renewal: renewal(90 * D) });
-    expect(text(target.querySelector('.renewal-line'))).toBe('This permission renews automatically for up to 90 days');
+    expect(text(target.querySelector('.renewal-line'))).toBe('This permission renews automatically for up to 30 days');
     expect(segments(target)).toHaveLength(2);
     cleanup();
   });
