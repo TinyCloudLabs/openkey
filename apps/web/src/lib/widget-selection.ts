@@ -1,4 +1,4 @@
-import type { CapabilityReviewModel } from '@openkey/capability-review';
+import type { CapabilityGrant, CapabilityReviewModel } from '@openkey/capability-review';
 import { reviewActionId, selectedServerActionIds } from './delegate-review-selection';
 import { validatePreviewSelection } from './preview-review';
 
@@ -26,4 +26,16 @@ export function selectionFromPreview(
   requested: readonly string[],
 ): Set<string> {
   return new Set([...validatePreviewSelection(preview, requested)].map(reviewActionId));
+}
+
+/**
+ * The grants the selection keeps, each with only its selected actions (renewal-only grants included), as the approval
+ * screen reads them for the renewal caps (TC-4627). Empty when there is no model.
+ */
+export function selectedGrantsOf(model: CapabilityReviewModel | null, selection: ReadonlySet<string>): CapabilityGrant[] {
+  if (!model) return [];
+  return model.permissions.flatMap((grant) => {
+    const actions = grant.actions.filter((action) => selection.has(action.id));
+    return actions.length > 0 ? [{ ...grant, actions }] : [];
+  });
 }

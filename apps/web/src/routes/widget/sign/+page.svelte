@@ -24,10 +24,10 @@
   import PopupSigningAdapter from '$lib/components/signing/popup-signing-adapter.svelte';
   import { claimedPresentation, claimedPresentationView } from '$lib/claimed-presentation';
   import { originAuthority, requesterDisplayName } from '$lib/requester-display';
-  import { requestedActionIds, selectionFromPreview } from '$lib/widget-selection';
+  import { requestedActionIds, selectedGrantsOf, selectionFromPreview } from '$lib/widget-selection';
   import { serverActionId } from '$lib/delegate-review-selection';
   import { expiryAt, renewalWindowExpiryAt } from '$lib/approval-expiry';
-  import { MAX_LEASE_MS, defaultLeaseMs } from '$lib/approval-expiry';
+  import { MAX_LEASE_MS, SENSITIVE_RENEWAL_WINDOW_MS, defaultLeaseMs, leaseCapMs, requestedExpiryMs, sensitiveRenewalWindowMs } from '$lib/approval-expiry';
   import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
   import { PREVIEW_EXPIRED_MESSAGE, signingPreviewDeadline, type SigningPreview } from '$lib/signing-preview';
   import {
@@ -145,7 +145,8 @@
   function renewalChoiceBody() {
     if (renewalMaxLeaseMs === null) return null;
     if (renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
+    const leaseMs = Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs ?? renewalLeaseMs);
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(leaseMs / 1000) };
   }
   // Adopt the prepare answer's offer. The first offer sets the default tick (spec D11/D12, never the Once tier).
   function adoptRenewalOffer(offer: unknown) {
@@ -160,16 +161,29 @@
     }
     const maxLeaseMs = Math.min(seconds * 1000, MAX_LEASE_MS);
     renewalMaxLeaseMs = maxLeaseMs;
-    if (renewalLeaseMs !== null) renewalLeaseMs = Math.min(renewalLeaseMs, maxLeaseMs);
-    if (renewalDefaulted) return;
-    renewalDefaulted = true;
-    if (reviewModel && renewalStartsTicked(renewalAsk?.purpose, reviewModel.permissions)) renewalLeaseMs = defaultLeaseMs(maxLeaseMs);
+    if (renewalLeaseMs !== null) renewalLeaseMs = Math.min(renewalLeaseMs, leaseCapMs(maxLeaseMs, renewalSensitive));
+    applyRenewalDefault();
   }
+  // The default tick, once there is both an offer and a review model to judge it by (the prepare answer can arrive
+  // before the model is built). TC-4627: a default lease is never over the cap of the selected grants.
+  function applyRenewalDefault() {
+    if (renewalDefaulted || renewalMaxLeaseMs === null || reviewModel === null) return;
+    renewalDefaulted = true;
+    if (renewalStartsTicked(renewalAsk?.purpose, reviewModel.permissions)) {
+      renewalLeaseMs = defaultLeaseMs(leaseCapMs(renewalMaxLeaseMs, renewalSensitive));
+    }
+  }
+  $effect(() => {
+    if (renewalMaxLeaseMs !== null && reviewModel !== null && !renewalDefaulted) applyRenewalDefault();
+  });
   // A changed lease (and, for sensitive grants, the 7-day window) is a new preview carrying both.
   function changeRenewal(leaseMs: number | null, windowMs?: number | null) {
     renewalTurnedOff = leaseMs === null;
-    renewalLeaseMs = leaseMs;
-    if (windowMs !== undefined) expiryChoiceMs = windowMs;
+    // TC-4627: never past the caps of the selected grants (30 days of lease, 30 days each renewal on a sensitive grant).
+    renewalLeaseMs = leaseMs === null || effectiveRenewalMaxLeaseMs === null ? leaseMs : Math.min(leaseMs, effectiveRenewalMaxLeaseMs);
+    if (windowMs !== undefined) {
+      expiryChoiceMs = renewalSensitive && windowMs !== null && windowMs > SENSITIVE_RENEWAL_WINDOW_MS ? SENSITIVE_RENEWAL_WINDOW_MS : windowMs;
+    }
     invalidatePreviewForSelectionEdit();
   }
 
@@ -186,6 +200,22 @@
   // hour when the owner picks nothing.
   const onceTierRequest = $derived(reviewModel !== null && isOnceTier(reviewModel.permissions));
   let reviewSelection = $state(new Set<string>());
+  // TC-4627: the selected grants decide the renewal caps: on access to secrets or encrypted data the lease lasts at
+  // most 30 days, and so does each renewal.
+  const selectedReviewGrants = $derived(selectedGrantsOf(reviewModel, reviewSelection));
+  const renewalSensitive = $derived(renewalNeedsSensitiveConfirm(selectedReviewGrants));
+  const effectiveRenewalMaxLeaseMs = $derived(renewalMaxLeaseMs === null ? null : leaseCapMs(renewalMaxLeaseMs, renewalSensitive));
+  // An edit that adds access to secrets or encrypted data while renewal is on brings the lease, and a window longer
+  // than each renewal may last, within the caps before the next preview.
+  function capRenewalForSelection(next: ReadonlySet<string>) {
+    if (renewalLeaseMs === null || !renewalNeedsSensitiveConfirm(selectedGrantsOf(reviewModel, next))) return;
+    renewalLeaseMs = Math.min(renewalLeaseMs, leaseCapMs(renewalMaxLeaseMs ?? renewalLeaseMs, true));
+    const windowMs = sensitiveRenewalWindowMs(
+      expiryChoiceMs,
+      requestedExpiryMs(reviewModel?.immutable?.issuedAt, reviewModel?.immutable?.expirationTime),
+    );
+    if (windowMs !== null) expiryChoiceMs = windowMs;
+  }
   let reviewEditing = $state(false);
   // Presentation envelope forwarded by the SDK. Display-only. The widget
   // NEVER treats it as verified — trust is decided by the server prepare
@@ -1025,7 +1055,7 @@
       // Resolve the renewal offer before narrowing the selection for this preview.
       const selectedIds = requestedActionIds(reviewModel, reviewSelection, renewalLeaseMs !== null);
       // Sensitive renewals count the 7-day window from the message's own start, as the node renews it.
-      const sensitiveRenewal = reviewModel !== null && renewalNeedsSensitiveConfirm(reviewModel.permissions);
+      const sensitiveRenewal = renewalNeedsSensitiveConfirm(selectedReviewGrants);
       const requestedExpiry = expiryChoiceMs === null
         ? null
         : sensitiveRenewal && renewalLeaseMs !== null ? renewalWindowExpiryAt(expiryChoiceMs, message) : expiryAt(expiryChoiceMs);
@@ -1635,6 +1665,7 @@
           // Route-side state mirror kept in sync so downstream fetches
           // (e.g. sendResponse) still see the up-to-date selection.
           reviewSelection = next;
+          capRenewalForSelection(next);
         },
         expiry: canUseAuthorizeSignFn() && (expiryChangeable || onceTierRequest)
           ? {
@@ -1648,7 +1679,12 @@
             }
           : undefined,
         renewal: canUseAuthorizeSignFn() && renewalMaxLeaseMs !== null
-          ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
+          ? {
+                leaseMs: renewalLeaseMs === null || effectiveRenewalMaxLeaseMs === null ? renewalLeaseMs : Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs),
+                maxLeaseMs: effectiveRenewalMaxLeaseMs ?? renewalMaxLeaseMs,
+                turnedOff: renewalTurnedOff,
+                onChange: changeRenewal,
+              }
           : undefined,
         renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
         // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one

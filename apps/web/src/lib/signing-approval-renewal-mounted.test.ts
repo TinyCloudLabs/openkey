@@ -129,7 +129,7 @@ function model(sensitive: boolean): CapabilityReviewModel {
 
 interface Calls { lease: Array<number | null>; expiry: Array<number | null>; windowWithLease: Array<number | null | undefined> }
 
-function render(options: { sensitive?: boolean; leaseMs?: number | null; maxLeaseMs?: number; renewal?: boolean; approving?: boolean; expiryMs?: number | null } = {}) {
+function render(options: { sensitive?: boolean; leaseMs?: number | null; maxLeaseMs?: number; renewal?: boolean; approving?: boolean; expiryMs?: number | null; expiryBounded?: boolean } = {}) {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const m = model(options.sensitive ?? false);
@@ -147,7 +147,7 @@ function render(options: { sensitive?: boolean; leaseMs?: number | null; maxLeas
       onApprove() {}, onCancel() {}, onSelectionChange() {}, onEditingChange() {},
       expiryMs: options.expiryMs ?? null,
       onExpiryChange: (ms: number | null) => { calls.expiry.push(ms); },
-      expiryBounded: true,
+      expiryBounded: options.expiryBounded ?? true,
       renewal,
     },
   });
@@ -302,6 +302,54 @@ describe('renewing secrets or decrypt turns on directly with the 7-day window', 
     toggle(target);
     expect(target.querySelector('.renewal-confirm')).toBeNull();
     expect(calls.lease).toEqual([90 * D]);
+    cleanup();
+  });
+});
+
+// TC-4627: an app asking 90 days of renewal on encrypted data gets a screen that opens on what it can approve.
+describe('a 90-day renewal ask on encrypted data is capped at 30 days upfront', () => {
+  const approveButton = (t: HTMLElement) => buttonNamed(t, 'Approve');
+
+  test('the box says 30 days, ticked or not, and Approve is ready with no error', () => {
+    for (const leaseMs of [null, 90 * D]) {
+      const { target, cleanup } = render({ sensitive: true, leaseMs, maxLeaseMs: 90 * D, expiryMs: 7 * D });
+      const label = text(target.querySelector('label.renewal-line'));
+      expect(label).toBe(leaseMs === null ? 'Renew automatically for up to 30 days' : 'These permissions renew automatically for up to 30 days');
+      expect(target.textContent).not.toContain('90 days');
+      expect(target.textContent).not.toContain('at most 30 days');
+      expect(target.querySelectorAll('[role="alert"]')).toHaveLength(0);
+      expect(approveButton(target)).toBeDefined();
+      expect(approveButton(target)!.disabled).toBe(false);
+      cleanup();
+    }
+  });
+
+  test('Advanced details offer nothing over 30 days and no example over it', () => {
+    const { target, calls, cleanup } = render({ sensitive: true, leaseMs: 90 * D, maxLeaseMs: 90 * D, expiryMs: 7 * D });
+    openFold(target);
+    const fold = target.querySelector('.expiry-fold')!;
+    const [windowChoice, leaseChoice] = [...fold.querySelectorAll('fieldset')];
+    expect([...leaseChoice!.querySelectorAll('.choice-preset')].map(text)).toEqual(['7 days', '14 days', '30 days']);
+    expect(text(leaseChoice!.querySelector('legend'))).toBe('Renews for up to 30 days');
+    for (const preset of [...windowChoice!.querySelectorAll('.choice-preset')].map(text)) expect(preset).not.toContain('90');
+    for (const input of fold.querySelectorAll<HTMLInputElement>('.choice-input')) expect(input.placeholder).not.toBe('e.g. 40d');
+    typeLease(target, '90d');
+    expect(text(target.querySelector('#approval-lease-error'))).toBe('Renewal can last up to 30 days. Choose that or less.');
+    expect(calls.lease).toEqual([]);
+    cleanup();
+  });
+
+  test('with renewal on, the window stops at 30 days with the renewal note, even where the app set no limit', () => {
+    const { target, calls, cleanup } = render({ sensitive: true, leaseMs: 30 * D, maxLeaseMs: 90 * D, expiryMs: 7 * D, expiryBounded: false });
+    openFold(target);
+    const input = target.querySelector<HTMLInputElement>('#approval-expiry-custom')!;
+    expect(input.placeholder).toBe('e.g. 14d');
+    input.value = '40d';
+    input.dispatchEvent(new win.Event('input', { bubbles: true }) as unknown as Event);
+    input.form!.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }) as unknown as Event);
+    flushSync();
+    expect(text(target.querySelector('#approval-expiry-error'))).toBe('Each renewal of this access can last up to 30 days. Choose that or less.');
+    expect(calls.expiry).toEqual([]);
     cleanup();
   });
 });
