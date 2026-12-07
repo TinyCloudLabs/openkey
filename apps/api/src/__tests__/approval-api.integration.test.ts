@@ -6,8 +6,8 @@ import { PGlite } from '@electric-sql/pglite';
 import { serializeSignedCookie } from 'better-call';
 import { signerFromJwk, prepareLinkRecord, openLinkRecord, parseApprovalRequest, signHeader } from '@tinycloud/share-envelope/links';
 import { z } from 'zod';
-import { Wallet } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { createRandomWallet } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 
 // A fresh process avoids Bun's process-wide route/auth mocks in the unit lane.
 if (!process.env.TC2212_APPROVAL_API_CHILD) {
@@ -119,7 +119,7 @@ if (!process.env.TC2212_APPROVAL_API_CHILD) {
     expect(refused.status).toBe(400);
     expect((await prisma.approvalRequest.findUniqueOrThrow({ where: { id } })).resultRef).toBeNull();
     expect((await post('/api/delegate', approval, { cookie: otherCookie })).status).toBe(404);
-    const wrongSignature = await Wallet.createRandom().signMessage(prepared.prepared.siwe);
+    const wrongSignature = await createRandomWallet().signMessage(prepared.prepared.siwe);
     expect((await post('/api/delegate/complete', { ...approval, signature: wrongSignature }, { cookie })).status).toBe(400);
     // A preview loaded before the deadline cannot be approved after expiry.
     // Rejection must not consume the consent context.

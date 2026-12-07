@@ -5,8 +5,8 @@
 // the real sdk-core admission code. Stopping recorded sign-in leases: signin-renewal-lease-stop.integration.test.ts.
 import { beforeAll, afterAll, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { createMiddleware } from 'hono/factory';
-import { verifyMessage } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 import { privateKeyToAccount } from 'viem/accounts';
 import { completeSessionSetup, prepareSession } from '@tinycloud/node-sdk-wasm';
 import { admitOwnerRenewalLease } from '@tinycloud/sdk-core/delegations/renewal';

@@ -5,7 +5,7 @@
 // own spaces, `default` included, when the owner's primary space is already hosted: a stored bootstrap row that is
 // complete. Every target is read from the message's own ReCap.
 
-import { ensureEip55 } from '@tinycloud/node-sdk-wasm';
+import { ensureEip55 } from '../lib/evm';
 import { mayProvision, type ProvisionAuthority } from './provision-authority';
 import { isTinyCloudBootstrapComplete, ownerChoseOwnNode, trustedTinyCloudBootstrapHost, type PrismaLike } from './tinycloud-bootstrap';
 import { spaceHostRequest } from './tinycloud-siwe';

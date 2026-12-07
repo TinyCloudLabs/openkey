@@ -8,7 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from '
 import { createMiddleware } from 'hono/factory';
 import { privateKeyToAccount } from 'viem/accounts';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
-import { verifyMessage } from 'ethers';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
 import { mockModules, replaceModules } from './mock-module';
 import type { delegateRouter, setDelegateSignerAuthMiddlewareForTests } from '../routes/delegate';
 import type { _resetAuthorizationContextStoreForTests } from '../services/authorization-signing';

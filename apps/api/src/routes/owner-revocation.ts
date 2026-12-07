@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { Hono, type MiddlewareHandler } from 'hono';
-import { verifyMessage } from 'ethers';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
 import { buildOwnerRevocationSiwe, ownerRevocationAddress, ownerRevocationResult } from '@openkey/capability-review';
 import { logError } from '../log';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';

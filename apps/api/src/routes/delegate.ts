@@ -16,11 +16,10 @@ import {
 } from '../middleware/delegate-signer-auth';
 import { withTinyCloudManageKeySigningPolicy } from '../services/tinycloud-manage-key-control';
 import type { Hex } from 'viem';
-import { verifyMessage } from 'ethers';
+import { ensureEip55, verifyMessageSync as verifyMessage } from '../lib/evm';
 import {
   prepareSession,
   completeSessionSetup,
-  ensureEip55,
   generateHostSIWEMessage,
   makeSpaceId,
   siweToDelegationHeaders,

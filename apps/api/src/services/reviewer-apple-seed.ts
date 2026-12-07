@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { randomBytes } from 'node:crypto';
-import { decodeBase58, encodeBase58, getBytes, toBeHex } from 'ethers';
+import { decodeBase58Bytes, encodeBase58, ensureEip55 } from '../lib/evm';
 import { activateSessionWithHost } from '@tinycloud/sdk-core';
-import { ensureEip55, completeSessionSetup } from '@tinycloud/node-sdk-wasm';
+import { completeSessionSetup } from '@tinycloud/node-sdk-wasm';
 import type { PortableDelegation } from '@tinycloud/node-sdk';
 import type { PrismaClient } from '@openkey/db';
 import { prepareDelegationSession, parsePreparedRecap } from '../routes/delegate-session';
@@ -13,8 +13,8 @@ import { appleReviewEnabled, reviewerSeedPermissions } from './reviewer-apple-po
 
 export function reviewerJwkFromDid(did: unknown) {
   if (typeof did !== 'string' || !/^did:key:z[1-9A-HJ-NP-Za-km-z]{40,60}$/.test(did)) throw new Error('Reviewer audience refused');
-  const bytes = getBytes(toBeHex(decodeBase58(did.slice(9)), 34));
-  if (bytes[0] !== 0xed || bytes[1] !== 0x01 || 'did:key:z' + encodeBase58(bytes) !== did) throw new Error('Reviewer audience refused');
+  const bytes = decodeBase58Bytes(did.slice(9));
+  if (bytes.length !== 34 || bytes[0] !== 0xed || bytes[1] !== 0x01 || 'did:key:z' + encodeBase58(bytes) !== did) throw new Error('Reviewer audience refused');
   return { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(bytes.slice(2)).toString('base64url') };
 }
 

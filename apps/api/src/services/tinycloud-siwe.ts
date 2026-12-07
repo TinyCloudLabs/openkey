@@ -13,7 +13,8 @@ import {
   type BootstrapSpaceName,
 } from '@tinycloud/bootstrap';
 import { siweExpirationTime } from '@openkey/capability-review';
-import { ensureEip55, parseRecapFromSiwe } from '@tinycloud/node-sdk-wasm';
+import { parseRecapFromSiwe } from '@tinycloud/node-sdk-wasm';
+import { ensureEip55 } from '../lib/evm';
 import { decodeHexUtf8 } from './siwe-origin';
 
 const NETWORK_CREATE_ACTION = ENCRYPTION.NETWORK_CREATE;

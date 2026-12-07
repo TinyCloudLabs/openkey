@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { SECRETS_SPACE } from '@tinycloud/bootstrap';
-import { Wallet } from 'ethers';
+import { createLocalWallet } from '../lib/evm';
 import { OPENKEY_LEGACY_SPACE, createSessionNode, sessionManifest } from '../services/tinycloud-service';
 
 const privateKey = '44'.repeat(32);
-const address = new Wallet(`0x${privateKey}`).address;
+const address = createLocalWallet(`0x${privateKey}`).address;
 const space = (name: string) => `tinycloud:pkh:eip155:1:${address}:${name}`;
 const kvActions = ['tinycloud.kv/get', 'tinycloud.kv/put', 'tinycloud.kv/del', 'tinycloud.kv/list'];
 

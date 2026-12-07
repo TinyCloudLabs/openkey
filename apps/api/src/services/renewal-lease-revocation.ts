@@ -24,7 +24,7 @@ import { siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
 import { buildOwnerRevocationSiwe } from '@openkey/capability-review';
 import { symmetricDecrypt, symmetricEncrypt } from 'better-auth/crypto';
 import { verifyMessage } from 'viem';
-import { SiweMessage } from 'siwe';
+import { SiweMessage } from '../lib/siwe';
 import { SIWE_DOMAIN } from '../routes/delegate-session';
 import { signManagedKey } from './managed-key-signing';
 import { RenewalLeaseError, type RenewalStage } from './renewal-lease';

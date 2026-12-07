@@ -6,8 +6,8 @@ import { PGlite } from '@electric-sql/pglite';
 import { PrismaPGlite } from 'pglite-prisma-adapter';
 import { PrismaClient } from '@openkey/db';
 import { createDelegationCodeRouter, createPrismaDelegationCodeStore, type ApprovalCodeStore } from '../routes/delegation-codes';
-import { Wallet } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { createRandomWallet } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 import { strictSessionDid } from '../services/device-authorization';
 
 // The production adapter uses compare-and-set writes; this isolated store keeps
@@ -135,7 +135,7 @@ describe('durable approval codes use the saved request before claiming delivery'
     const relayJwk = await crypto.subtle.exportKey('jwk', relay.publicKey);
     const jwk = f.record.request.targetPublicJwk;
     const did = strictSessionDid(jwk);
-    const owner = Wallet.createRandom();
+    const owner = createRandomWallet();
     f.record.resultRef = null;
     f.record.encryptedResult = null;
     f.record.request = { ...f.record.request, issuer: did, requestVersion: 1, targetDid: did, nodeOrigin: 'https://node.example.test',

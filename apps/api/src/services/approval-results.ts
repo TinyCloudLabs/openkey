@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { SiweMessage } from 'siwe';
-import { verifyMessage } from 'ethers';
+import { SiweMessage } from '../lib/siwe';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
 import { parseApprovalRenewal, type OpenKeyApprovalRequestV1 } from '@tinycloud/share-envelope/links';
 import { strictSessionDid, type DeviceRelayEnvelope } from './device-authorization';
 import { hasPrivateJwkMember } from './authorization-signing';

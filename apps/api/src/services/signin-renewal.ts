@@ -8,8 +8,8 @@
 // While renewal leases are off nothing here runs: the ask is ignored.
 import { randomUUID } from 'node:crypto';
 import { completeSessionSetup } from '@tinycloud/node-sdk-wasm';
-import { verifyMessage } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 import {
   MAX_LEASE_SECONDS,
   RENEWAL_FAILED_MESSAGE,

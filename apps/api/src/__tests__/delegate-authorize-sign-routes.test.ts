@@ -25,7 +25,7 @@ import { createMiddleware } from 'hono/factory';
 import { privateKeyToAccount } from 'viem/accounts';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
 import { mockModules, replaceModules } from './mock-module';
-import { verifyMessage } from 'ethers';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
 import { PreparedHandoffService, MemoryPreparedHandoffStore } from '../services/prepared-handoff';
 import type { setPreparedHandoffServiceForTests } from '../routes/delegate';
 
@@ -541,7 +541,7 @@ describe('POST /authorize-sign — caveat semantics for narrowing', () => {
     }
     // The signature MUST verify against signedMessage (the final round-trip
     // guarantee that everything the client cares about is intact).
-    const { verifyMessage } = await import('ethers');
+    const { verifyMessageSync: verifyMessage } = await import('../lib/evm');
     const recovered = verifyMessage(sign.signedMessage, sign.signature);
     expect(recovered.toLowerCase()).toBe(address.toLowerCase());
   });

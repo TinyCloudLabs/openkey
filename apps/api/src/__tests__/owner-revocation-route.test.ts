@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createMiddleware } from 'hono/factory';
 import { privateKeyToAccount } from 'viem/accounts';
-import { verifyMessage } from 'ethers';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
 import { MemoryPreparedHandoffStore, PreparedHandoffService } from '../services/prepared-handoff';
 import { createOwnerRevocationRouter } from '../routes/owner-revocation';
 
