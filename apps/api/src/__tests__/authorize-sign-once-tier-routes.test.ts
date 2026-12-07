@@ -4,7 +4,7 @@
 // Grants outside the tier keep the app's own time and the `expiry_not_changeable` refusal.
 
 import './tc1777-test-env';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { createMiddleware } from 'hono/factory';
 import { privateKeyToAccount } from 'viem/accounts';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
@@ -357,14 +357,14 @@ describe('grants outside the tier are unchanged', () => {
   });
 });
 
-const CONFIRMED_LEASE = { choice: 'leased', leaseLifetimeSeconds: 90 * 86_400, sensitiveConfirmed: true };
+const CONFIRMED_LEASE = { choice: 'leased', leaseLifetimeSeconds: 30 * 86_400, sensitiveConfirmed: true };
 
 describe('a chosen renewal keeps the app\'s own time', () => {
   // Standing access is an owner choice: with a lease chosen and no expiry picked the preview gets the app's
-  // own window, so `assertLeaseableGrant` holds it to 7 days and a longer ask is refused rather than signed short.
+  // own window, so `assertLeaseableGrant` holds it to 30 days (TC-4599, was 7) and a longer ask is refused rather
+  // than signed short. A grant on secret keys is then still cut to the 7-day secret cap, never to one hour.
   async function leasePrepare(raw: Record<string, string[]>, lifetimeMs: number) {
-    // Issued one minute ago so a capped window (now + 7 days, measured from issued-at) is over 7 days at
-    // every millisecond the preview could run.
+    // Issued one minute ago, so the window measured from issued-at is the app's own length.
     const prepared = await prepare(raw, lifetimeMs, {
       expiryChangeable: true, host: NODE, issuedAt: new Date(Date.now() - 60_000),
       renewal: { version: 1, leaseLifetimeSeconds: 90 * 86_400 },
@@ -375,26 +375,31 @@ describe('a chosen renewal keeps the app\'s own time', () => {
   test.each([
     ['decrypt on the secrets/ prefix', PREFIX_DECRYPT],
     ['decrypt on the whole network', NETWORK_DECRYPT],
-  ])('%s: a confirmed lease on a 30-day request is refused, not signed for an hour', async (_name, raw) => {
-    const prepared = await leasePrepare(raw, 30 * DAY_MS);
+  ])('%s: a confirmed lease on a 31-day request is refused, not signed for an hour', async (_name, raw) => {
+    const prepared = await leasePrepare(raw, 31 * DAY_MS);
     const shown = await preview(prepared, undefined, undefined, CONFIRMED_LEASE);
     expect(shown).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
     expect(signed).toEqual([]);
   });
 
-  test("a confirmed lease refuses the app's 30-day window even when the secret cap would fit", async () => {
-    const issuedAt = new Date();
-    setSystemTime(issuedAt);
-    try {
-      const prepared = await prepare(PREFIX_DECRYPT, 30 * DAY_MS, {
-        expiryChangeable: true, host: NODE, issuedAt, renewal: { version: 1, leaseLifetimeSeconds: 90 * 86_400 },
-      });
-      const shown = await preview(prepared, undefined, undefined, CONFIRMED_LEASE);
-      expect(shown).toMatchObject({ status: 400, body: { code: 'renewal_refused' } });
-      expect(signed).toEqual([]);
-    } finally {
-      setSystemTime();
+  test.each([
+    ['decrypt on the whole network', NETWORK_DECRYPT, 30 * DAY_MS],
+    ['decrypt on the secrets/ prefix', PREFIX_DECRYPT, 7 * DAY_MS],
+  ])("%s: a confirmed 30-day lease on the app's 30-day request previews a renewable window, never one hour", async (_name, raw, windowMs) => {
+    const prepared = await leasePrepare(raw, 30 * DAY_MS);
+    const issuedAt = Date.parse(new SiweMessage(prepared.siwe).issuedAt!);
+    const before = Date.now();
+    const shown = await preview(prepared, undefined, undefined, CONFIRMED_LEASE);
+    expect(shown.status, JSON.stringify(shown.body)).toBe(200);
+    const expiry = expiryOf(shown.body.signedMessage);
+    if (windowMs === 30 * DAY_MS) {
+      expect(expiry).toBe(issuedAt + windowMs);
+    } else {
+      // The 7-day secret cap counts from now; the 30-day lease is never refused by it.
+      expect(expiry).toBeGreaterThanOrEqual(before + windowMs - 1000);
+      expect(expiry).toBeLessThanOrEqual(Date.now() + windowMs);
     }
+    expect(expiry).toBeGreaterThan(Date.now() + 60 * 60 * 1000);
   });
 
   test('a confirmed lease with a window of 7 days signs that window', async () => {

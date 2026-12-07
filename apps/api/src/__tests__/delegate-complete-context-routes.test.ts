@@ -426,6 +426,7 @@ describe('TC-943 prod host pair (pre-merge)', () => {
     NODE_ENV: process.env.NODE_ENV,
     TEE_MODE: process.env.TEE_MODE,
     TINYCLOUD_BOOTSTRAP_HOST: process.env.TINYCLOUD_BOOTSTRAP_HOST,
+    TINYCLOUD_BOOTSTRAP_AUTO_REGISTRY: process.env.TINYCLOUD_BOOTSTRAP_AUTO_REGISTRY,
   };
   const requestHosts = [
     'https://tee.node.tinycloud.xyz',
@@ -452,6 +453,11 @@ describe('TC-943 prod host pair (pre-merge)', () => {
     delete process.env.TINYCLOUD_BOOTSTRAP_HOST;
     process.env.NODE_ENV = 'production';
     process.env.TEE_MODE = 'production';
+    // These cases check what the app's own request sets up. With NODE_ENV=production, OpenKey's default for an
+    // auto-sign owner (TC-4593, its own `openkey-account` authority, never the app's) would also start in the
+    // background after a third-party approval; its kill switch keeps it out of these counts. Its own coverage is
+    // tinycloud-bootstrap-registry.test.ts and account-setup-routes.integration.test.ts.
+    process.env.TINYCLOUD_BOOTSTRAP_AUTO_REGISTRY = 'off';
     skipAgents();
   });
 

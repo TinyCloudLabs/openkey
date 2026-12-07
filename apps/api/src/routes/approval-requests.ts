@@ -314,7 +314,7 @@ export async function bindApprovalRenewal(body: { approvalRequestId?: unknown; r
 export function checkApprovalLeaseGrant(siwe: string, bound: BoundRenewalChoice | undefined): void {
   if (bound?.choice !== 'leased') return;
   try {
-    assertLeaseableGrant(siwe, bound.sensitiveConfirmed === true);
+    assertLeaseableGrant(siwe, bound.sensitiveConfirmed === true, bound.leaseLifetimeSeconds);
   } catch (error) {
     renewalFailure(error);
   }
