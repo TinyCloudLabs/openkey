@@ -306,7 +306,7 @@ for (const pageName of Object.keys(PAGES) as PageName[]) describe(`the ${pageNam
       await until(() => line() === CHECKING, 'the placeholder');
       const live = lineElement()!.closest('[aria-live="polite"]')!;
       await answer({ offer: { leaseLifetimeSeconds: 7_776_000 } });
-      expect(line()).toBe('This permission renews automatically for up to 90 days');
+      expect(line()).toBe('Access lasts 1 hour at a time and renews automatically for up to 90 days from approval.');
       expect(box()!.checked).toBe(true);
       expect(bodyText()).not.toContain(CHECKING);
       // The region that held the placeholder holds the settled line, so a screen reader hears it.

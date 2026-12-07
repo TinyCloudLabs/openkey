@@ -633,7 +633,7 @@ describe('where the renewal offer is made, the toggle states the length and the 
 
   test('ticked, the box says how long it renews and the toggle names the window', () => {
     const { target, cleanup } = mounted(modelOf(ONE_SECRET), { renewal: renewal(90 * D) });
-    expect(text(target.querySelector('.renewal-line'))).toBe('This permission renews automatically for up to 90 days');
+    expect(text(target.querySelector('.renewal-line'))).toBe('Access lasts 7 days at a time and renews automatically for up to 90 days from approval.');
     expect(segments(target)).toHaveLength(2);
     cleanup();
   });

@@ -25,6 +25,7 @@ import {
   defaultLeaseMs,
   leaseCapMs,
   leasePresetsFor,
+  renewalLine,
 } from './approval-expiry';
 
 const S = 1000;
@@ -338,5 +339,20 @@ describe('sensitive renewal caps (TC-4599)', () => {
     const note = secretDefaultLengthNote(H, 7 * D);
     expect(note).toBe('Requests for secret keys start at 1 hour. You can choose up to 7 days.');
     expect(note).not.toContain('as the app asked');
+  });
+});
+
+describe('renewalLine', () => {
+  test('names the 30-day window and 90-day lease from approval', () => {
+    expect(renewalLine(30 * D, 90 * D)).toBe('Access lasts 30 days at a time and renews automatically for up to 90 days from approval.');
+  });
+
+  test('uses the duration formatter for a 7-day window, 30-day lease and one-year lease', () => {
+    expect(renewalLine(7 * D, 30 * D)).toBe('Access lasts 7 days at a time and renews automatically for up to 30 days from approval.');
+    expect(renewalLine(30 * D, 365 * D)).toBe('Access lasts 30 days at a time and renews automatically for up to 1 year from approval.');
+  });
+
+  test('a one-day window has singular units', () => {
+    expect(renewalLine(D, 7 * D)).toBe('Access lasts 1 day at a time and renews automatically for up to 7 days from approval.');
   });
 });

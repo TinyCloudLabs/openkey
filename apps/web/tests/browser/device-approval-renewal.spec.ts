@@ -114,7 +114,7 @@ async function openDevice(page: Page, options: { ask?: boolean; sensitive?: bool
 test('starts with renewal on and encrypts the signed receipt with the device grant', async ({ page }) => {
   const device = await openDevice(page);
   await expect(renewalBox(page)).toBeChecked();
-  await expect(page.getByTestId('approval-expiry-line')).toHaveText('This permission renews automatically for up to 30 days.');
+  await expect(page.getByTestId('approval-expiry-line')).toHaveText('Access lasts 1 hour at a time and renews automatically for up to 30 days from approval.');
   expect(device.choices.at(-1)).toEqual({ choice: 'leased', leaseLifetimeSeconds: 30 * 86_400 });
   expect(device.grantWindows.at(-1)).toBe('3600s');
   await approve(page).click();

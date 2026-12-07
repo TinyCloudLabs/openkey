@@ -336,7 +336,7 @@ describe('ApprovalExpiryControl single duration control invariant', () => {
     expect(target.querySelector('[data-testid="approval-expiry-announcement"]')).toBeNull();
     expect(text(target.querySelector('[data-testid="approval-expiry-length-line"]'))).toContain('Access lasts 7 days');
     expect(text(target.querySelector('[data-testid="approval-expiry-compact-caution"]'))).toBe(SAMPLE_COMPACT.caution);
-    expect(text(target.querySelector('[data-testid="approval-expiry-line"]'))).toContain('renews automatically for up to 30 days');
+    expect(text(target.querySelector('[data-testid="approval-expiry-line"]'))).toBe('Access lasts 7 days at a time and renews automatically for up to 30 days from approval.');
 
     // Toggle renewal back OFF -> compact length toggle returns and expiry-fold hides again.
     toggleRenewal(target, false);
@@ -434,5 +434,36 @@ describe('ApprovalExpiryControl single duration control invariant', () => {
     expect(compactToggleEl(ordinaryMount.target)).toBeNull();
     expect(expiryFoldEl(ordinaryMount.target)).toBeNull();
     ordinaryMount.cleanup();
+  });
+});
+
+describe('renewal sentence on the approval face', () => {
+  test('the checked label outside the closed fold names both the 30-day window and 90-day lease', () => {
+    const { target, cleanup } = mountControl({ requestedMs: THIRTY_DAYS, renewal: { leaseMs: NINETY_DAYS } });
+    const label = target.querySelector('label.renewal-line')!;
+    const fold = expiryFoldEl(target)!;
+    expect(renewalBox(target)!.checked).toBe(true);
+    expect(fold.open).toBe(false);
+    expect(fold.contains(label)).toBe(false);
+    expect(text(label)).toBe('Access lasts 30 days at a time and renews automatically for up to 90 days from approval.');
+    cleanup();
+  });
+
+  test('the checked sensitive label names its 7-day window and 30-day lease outside the fold', () => {
+    const { target, cleanup } = mountControl({ requestedMs: SEVEN_DAYS, sensitive: true, renewal: { leaseMs: THIRTY_DAYS } });
+    const label = target.querySelector('label.renewal-line')!;
+    expect(expiryFoldEl(target)!.open).toBe(false);
+    expect(expiryFoldEl(target)!.contains(label)).toBe(false);
+    expect(text(label)).toBe('Access lasts 7 days at a time and renews automatically for up to 30 days from approval.');
+    cleanup();
+  });
+
+  test('a window equal to its lease does not claim renewal', () => {
+    const { target, cleanup } = mountControl({ requestedMs: THIRTY_DAYS, renewal: { leaseMs: THIRTY_DAYS } });
+    const label = text(target.querySelector('label.renewal-line'))!;
+    expect(renewalBox(target)!.checked).toBe(true);
+    expect(label).toMatch(/^This app's access to your data lasts 30 days, until /);
+    expect(label).not.toContain('renews automatically');
+    cleanup();
   });
 });

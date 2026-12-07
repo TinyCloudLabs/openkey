@@ -17,6 +17,7 @@
     SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS,
     SENSITIVE_RENEWAL_WINDOW_MS,
     accessLastsLine,
+    renewalLine,
     defaultLeaseMs,
     leaseCapMs,
     formatDuration,
@@ -51,8 +52,6 @@
     sensitive?: boolean;
     /** The exact end of the window, shown inside the open fold after the choice; omitted where the screen shows it elsewhere. */
     endsAt?: string | null;
-    /** How many permission rows the line sits under: more than one reads in the plural. */
-    permissionCount?: number;
     /**
      * Set on a one-time approval (secrets or decrypt, TC-4156). `caution` says what the access can open and shows
      * under the length; `longer` is the second option next to 1 hour, null where the app asked for an hour or less.
@@ -86,7 +85,6 @@
     renewalPending = false,
     sensitive = false,
     endsAt = null,
-    permissionCount = 1,
     onceChoice = null,
     compact = null,
     lengthNote = null,
@@ -246,7 +244,7 @@
           />
           <span data-testid={!ticked && !compactOn ? "approval-expiry-renew-label" : "approval-expiry-line"}>
             {#if renews}
-              {permissionCount > 1 ? "These permissions renew" : "This permission renews"} automatically for up to {formatDuration(renewal.leaseMs!)}{renewal.deviceSignIn ? "." : ""}
+              {renewalLine(shownMs!, renewal.leaseMs!)}
             {:else if compactOn || !ticked}
               {SECRET_BLOCK_COPY.renewLabel(formatDuration(proposedLeaseMs))}
             {:else}
