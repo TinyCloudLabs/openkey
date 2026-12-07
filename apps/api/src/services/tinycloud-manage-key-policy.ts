@@ -1,5 +1,5 @@
 import { parseRecapFromSiwe } from '@tinycloud/node-sdk-wasm';
-import { SiweMessage } from 'siwe';
+import { SiweMessage } from '../lib/siwe';
 import { getAddress } from 'viem';
 
 export type TinyCloudManageKeyIdentity = {

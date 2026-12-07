@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { ensureEip55, siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
+import { siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
+import { ensureEip55 } from '../../lib/evm';
 import { buildOwnerRevocationSiwe } from '@openkey/capability-review';
 import { Prisma, type PrismaClient } from '@openkey/db';
 import { log, logError, logMetric, withScheduledLogContext } from '../../log';

@@ -10,14 +10,15 @@
 // the node has admitted the lease. At an app sign-in (`signin-renewal.ts`, `appAdmits`) the lease is only signed and
 // returned: nothing is saved, and the app has the node admit it.
 import { randomBytes } from 'node:crypto';
-import { completeSessionSetup, ensureEip55, parseRecapFromSiwe, prepareSession } from '@tinycloud/node-sdk-wasm';
+import { completeSessionSetup, parseRecapFromSiwe, prepareSession } from '@tinycloud/node-sdk-wasm';
 import { parseCapabilityReview, parseSiweFields, renewalEntryVerdict, renewalNeedsSensitiveConfirm, type CapabilityGrant } from '@openkey/capability-review';
 import {
   admitOwnerRenewalLease,
   assertRenewalNodeIdentity,
   type RenewalNodeIdentity,
 } from '@tinycloud/sdk-core/delegations/renewal';
-import { SiweMessage } from 'siwe';
+import { ensureEip55 } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 import { SIWE_DOMAIN } from '../routes/delegate-session';
 import { strictSessionDid } from './device-authorization';
 import { TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS, isKnownTinyCloudActivationHost } from './tinycloud-hosts';

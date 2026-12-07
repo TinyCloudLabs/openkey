@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { SECRETS_SPACE } from '@tinycloud/bootstrap';
-import { Wallet } from 'ethers';
+import { createLocalWallet } from '../lib/evm';
 import { OPENKEY_LEGACY_SPACE, createSessionNode } from '../services/tinycloud-service';
 
 // The SIWE that OpenKey's managed key signs for the `openkey` and `secrets`
@@ -8,7 +8,7 @@ import { OPENKEY_LEGACY_SPACE, createSessionNode } from '../services/tinycloud-s
 // registry space (kv, sql, delegation/list, capabilities) unless
 // `includeAccountRegistryPermissions` is false.
 const privateKey = '11'.repeat(32);
-const address = new Wallet(`0x${privateKey}`).address;
+const address = createLocalWallet(`0x${privateKey}`).address;
 
 describe('TinyCloud session sign-in scope', () => {
   test.each([

@@ -4,7 +4,7 @@
 // run in-process with a managed key that really signs, and a loopback stand-in node that only answers who its renewer is.
 import { beforeAll, afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { createMiddleware } from 'hono/factory';
-import { SiweMessage } from 'siwe';
+import { SiweMessage } from '../lib/siwe';
 import { privateKeyToAccount } from 'viem/accounts';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
 import * as signing from '../services/authorization-signing';

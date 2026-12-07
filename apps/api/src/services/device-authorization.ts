@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { SiweMessage } from 'siwe';
+import { SiweMessage } from '../lib/siwe';
 import { bindSignInRenewalRequest } from './signin-renewal';
 import { RenewalLeaseError, renewalLeasesEnabled, type SignedRenewalRequest } from './renewal-lease';
 import { appKeyRefusalMessage } from './app-key-refusal';

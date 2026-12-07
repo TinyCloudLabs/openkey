@@ -6,8 +6,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { serializeSignedCookie } from 'better-call';
 import { signerFromJwk, prepareLinkRecord, openLinkRecord, parseApprovalRequest } from '@tinycloud/share-envelope/links';
 import { z } from 'zod';
-import { Wallet } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { SiweMessage } from '../lib/siwe';
 
 // A fresh process avoids Bun's process-wide route/auth mocks in the unit lane.
 if (!process.env.TC2212_APPROVAL_API_CHILD) {

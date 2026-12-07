@@ -3,7 +3,7 @@
 // at most 30 days (TC-4599, was 7): the node renews such a grant for its own expiry less its issued-at each time, and a
 // lease of at most 30 days in total (TC-4599; other grants keep one year). Real WASM SIWE builder; the node is a fake that only answers identity discovery, and is never asked when a lease is refused.
 import { describe, expect, test } from 'bun:test';
-import { Wallet } from 'ethers';
+import { createRandomWallet } from '../lib/evm';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
 import {
   MAX_LEASE_SECONDS,
@@ -21,7 +21,7 @@ const RENEWER_PUBLIC_KEY = 'O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik';
 const ORIGINAL_CID = 'bafyreigdmqpykrgxyaxtlafqpqhzrb7qy2rh75nldvfd4tucqmqqme5yse';
 const DAY = 86_400;
 const jwk = { kty: 'OKP', crv: 'Ed25519', x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' };
-const owner = Wallet.createRandom();
+const owner = createRandomWallet();
 const ownerDid = `did:pkh:eip155:1:${owner.address}`;
 const space = `tinycloud:pkh:eip155:1:${owner.address}:default`;
 const network = `urn:tinycloud:encryption:${ownerDid}:default`;
