@@ -872,6 +872,76 @@ async function probeTinyCloudBootstrap(input: TinyCloudBootstrapRunInput): Promi
   await invokeRaw(input.tinycloudHost, session, 'capabilities', '', CAPABILITIES.READ);
 }
 
+const HOSTING_PROBE_TTL_MS = 5 * 60 * 1000;
+const HOSTING_PROBE_ABILITIES: Record<string, Record<string, string[]>> = { kv: { '': [KV.LIST] } };
+
+/**
+ * Is the account space affirmatively hosted on the default node? The one place a session is signed and sent for that
+ * question, and it asks for the least that answers it:
+ * - exactly one `POST /delegate`, on exactly the default host, for a session of at most five minutes whose only ability
+ *   is `tinycloud.kv/list` on the account space (no `tinycloud.space/*` action: no host, no create, no info); the
+ *   signed message is checked before the owner's key is asked to sign;
+ * - then one `POST /invoke` of `tinycloud.kv/list` on the account space's root with `x-tinycloud-limit: 1`.
+ * True only for a 2xx answer to that list. A `/delegate` that lists the space under `skipped` or says nothing about
+ * it, and any 401, 403, 404, 5xx, timeout or network error, is false. No host delegation, no write but the session
+ * delegation. `signMessage` is the owner's EIP-191 signer; the key itself never reaches this module.
+ */
+export async function probeAccountSpaceHosted(input: {
+  address: string;
+  chainId: number;
+  tinycloudHost: string;
+  signMessage: (message: string) => Promise<string>;
+}): Promise<boolean> {
+  try {
+    if (input.tinycloudHost !== DEFAULT_TINYCLOUD_BOOTSTRAP_HOST) return false;
+    const accountStep = bootstrapSteps(input.address, input.chainId)
+      .find((step): step is BootstrapSpaceStep => step.kind === 'session' && step.space === ACCOUNT_REGISTRY_SPACE);
+    if (!accountStep) return false;
+
+    const manager = new TCWSessionManager();
+    const sessionKeyId = manager.createSessionKey('findable-probe');
+    const jwkText = manager.jwk(sessionKeyId);
+    if (!jwkText) return false;
+    const issuedAt = new Date();
+    const prepared = prepareSession({
+      address: input.address,
+      chainId: input.chainId,
+      domain: BOOTSTRAP_DOMAIN,
+      issuedAt: issuedAt.toISOString(),
+      expirationTime: new Date(issuedAt.getTime() + HOSTING_PROBE_TTL_MS).toISOString(),
+      spaceId: accountStep.spaceId,
+      jwk: JSON.parse(jwkText) as Record<string, unknown>,
+      abilities: HOSTING_PROBE_ABILITIES,
+    });
+    // The session the owner signs has exactly one entry: `tinycloud.kv/list` on the account space's root. A positive
+    // check on the message itself, so nothing else (a space action, a second entry, another action) is ever signed.
+    const signed = parseTinyCloudSiwe(prepared.siwe);
+    const only = signed?.entries.length === 1 ? signed.entries[0]! : null;
+    if (
+      !only || only.service !== 'kv' || only.space !== accountStep.spaceId || only.path !== ''
+      || only.actions.length !== 1 || only.actions[0] !== KV.LIST
+    ) {
+      return false;
+    }
+
+    const signature = await input.signMessage(prepared.siwe);
+    const session: BootstrapSession = {
+      space: ACCOUNT_REGISTRY_SPACE,
+      spaceId: accountStep.spaceId,
+      session: completeSessionSetup({ ...prepared, signature }),
+    };
+    const activation = await nodeActivateSession(input.tinycloudHost, session.session.delegationHeader);
+    // An unreadable answer (`skipped` absent) is unconfirmed, not hosted.
+    if (!activation.success || activation.skipped === undefined || activation.skipped.includes(session.spaceId)) return false;
+
+    const response = await invokeResponse(input.tinycloudHost, session, 'kv', '', KV.LIST, undefined, { 'x-tinycloud-limit': '1' });
+    await response.body?.cancel().catch(() => undefined);
+    return response.status >= 200 && response.status < 300;
+  } catch {
+    return false;
+  }
+}
+
 async function runTinyCloudBootstrap(input: TinyCloudBootstrapRunInput): Promise<void> {
   const skipHostSpaces = new Set<string>(input.skipHostSpaces ?? []);
   const steps = bootstrapSteps(input.address, input.chainId);

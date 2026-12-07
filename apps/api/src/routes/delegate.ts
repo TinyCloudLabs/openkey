@@ -155,6 +155,9 @@ import {
   type ProvisionAuthority,
 } from '../services/provision-authority';
 import { classifyDelegateLinkDelivery, type DelegateLinkDelivery } from '../services/delegate-link-delivery';
+import {
+  FINDABLE_CHOICE_REFUSED, findableEligible, publishFindableInBackground,
+} from '../services/findable-sign-in';
 import { checkDeviceDelegationWindow, deviceDelegationWindowError, deviceTransactionUnsupportedError } from './device-delegation-window';
 import { isPrimaryKey, primaryKeyWhere } from '../services/primary-key';
 import { PreparedHandoffError } from '../services/prepared-handoff';
@@ -3691,6 +3694,8 @@ delegateRouter.post('/authorize-sign', async (c) => {
     passkeyAssertion?: unknown;
     /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
     passkeyUnsupported?: boolean;
+    /** Optional: repeats the findable choice sealed with the preview; any other value is refused. */
+    publishFindable?: boolean;
     ticket?: string;
     transportVersion?: number;
     callback?: unknown;
@@ -4052,6 +4057,17 @@ delegateRouter.post('/authorize-sign', async (c) => {
   if (sealedRenewal?.choice === 'leased' && !renewalLeasesEnabled()) {
     return c.json({ error: renewalUnavailableMessage('sign-in', 'before-signing'), code: 'renewal_disabled' }, 400);
   }
+  // The findable choice sealed with the preview, like renewal: the body may repeat it, never change it. Whether the
+  // approval needs a passkey is unchanged; where it does, that passkey is bound to this preview token, which seals the choice.
+  const sealedFindable = previewCheck.findable === true;
+  if (body.publishFindable !== undefined && body.publishFindable !== sealedFindable) {
+    return c.json(FINDABLE_CHOICE_REFUSED, 403);
+  }
+  // A ticked choice is keyed to the session that minted the preview: another session of the same account is refused
+  // here, before the gate, the unseal or any spend. Unticked previews are unchanged.
+  if (sealedFindable && previewCheck.findableSessionId !== c.get('session')?.id) {
+    return c.json(FINDABLE_CHOICE_REFUSED, 403);
+  }
 
   // External signatures must recover to the bound signer over these exact
   // bytes before either single-use token is consumed.
@@ -4218,6 +4234,11 @@ delegateRouter.post('/authorize-sign', async (c) => {
   // refused or failed sign hosts nothing. An external wallet's account is the wallet's to host.
   if (!isExternal) {
     await bootstrapApprovedManagedSignIn({ userId: user.id, key, message: signedMessage, authority: originProvisionAuthority(bound.requestOrigin) });
+    if (sealedFindable && !ticket) {
+      publishFindableInBackground({
+        address: boundAddress, db: prisma, keyId: key.id, signMessage: (message) => signManagedKey(key, key.sealedBlob!, message),
+      });
+    }
   }
 
   const handoffDelivery = ticket
@@ -4310,6 +4331,8 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
     elevatedDecision?: unknown;
     /** The owner's renewal choice, for a sign-in whose app asked for renewal: `{ choice: 'finite' }` or `{ choice: 'leased', leaseLifetimeSeconds }`. */
     renewal?: unknown;
+    /** The owner's tick on "Make your TinyCloud findable"; sealed with the preview when the key is eligible. */
+    publishFindable?: boolean;
     ticket?: string;
     transportVersion?: number;
     callback?: unknown;
@@ -4592,6 +4615,18 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
   // selection AND signed-bytes candidate. /authorize-sign requires this
   // token; without it, finalize could independently accept a different
   // selection or sign different bytes than the preview evaluated.
+  // TC-3442: whether Approve needs the passkey, with the challenge for exactly these bytes. Re-issued with every
+  // preview, so a changed selection or expiry gets its own. None when this web sign flow's own passkey sign-in covers it.
+  const boundKey = await prisma.ethereumKey.findFirst({
+    where: { id: bound.keyId, userId: user.id, archivedAt: null },
+    select: { keyType: true },
+  });
+  // The findable row: offered for an eligible managed key on a direct sign-in (never a handoff). The owner's tick is
+  // sealed with this preview, like renewal, so signing can only use what the owner saw here.
+  const findableOffered = !ticket && boundKey?.keyType === 'MANAGED'
+    && await findableEligible({ db: prisma, key: { id: bound.keyId, address: ensureEip55(bound.keyAddress), keyType: boundKey.keyType } });
+  const previewSessionId = c.get('session')?.id ?? null;
+  const findableSealed = findableOffered && body.publishFindable === true && previewSessionId !== null;
   const previewApproval = issuePreviewApproval({
     authorizationContextToken: body.authorizationContextToken!,
     userId: user.id,
@@ -4601,19 +4636,19 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
     broadOnceExpiryPick,
     elevatedAllowed,
     renewal: renewalChoice,
+    findable: findableSealed,
+    findableSessionId: previewSessionId ?? undefined,
   });
-  // TC-3442: whether Approve needs the passkey, with the challenge for exactly these bytes. Re-issued with every
-  // preview, so a changed selection or expiry gets its own. None when this web sign flow's own passkey sign-in covers it.
-  const boundKey = await prisma.ethereumKey.findFirst({
-    where: { id: bound.keyId, userId: user.id, archivedAt: null },
-    select: { keyType: true },
-  });
+  const previewSubject = { userId: user.id, sessionId: c.get('session')?.id ?? null };
+  const previewBinding = authorizeSignPasskeyBinding(
+    body.authorizationContextToken!, previewApproval.token, ensureEip55(bound.keyAddress), preparedSignedMessage,
+  );
   const passkey = !boundKey || boundKey.keyType === 'EXTERNAL'
     ? { required: false as const }
     : await approvalPasskeyOfferInFlow(
       prisma,
-      { userId: user.id, sessionId: c.get('session')?.id ?? null },
-      authorizeSignPasskeyBinding(body.authorizationContextToken!, previewApproval.token, ensureEip55(bound.keyAddress), preparedSignedMessage),
+      previewSubject,
+      previewBinding,
       messageApprovalSensitivity(preparedSignedMessage, bound.keyAddress),
       webFlowIdFromHeader(c.req.header(FLOW_PASSKEY_HEADER)),
     );
@@ -4633,6 +4668,7 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
     previewApprovalExpiresAt: previewApproval.expiresAt,
     signedMessageDigest: previewApproval.signedMessageDigest,
     ...(renewalChoice ? { renewal: renewalChoice } : {}),
+    ...(findableOffered ? { findable: { checked: findableSealed } } : {}),
     passkey,
   });
 });
