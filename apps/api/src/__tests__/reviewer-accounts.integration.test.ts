@@ -500,6 +500,103 @@ if (process.env.OPENKEY_REVIEWER_TEST_CHILD !== '1') {
     }
   });
 
+  test('a verified signed approval request succeeds even with a rotated sessionDid and forces 1h finite approval', async () => {
+    const { approvalResultService } = await import('../routes/approval-requests');
+    const { REVIEWER_VERIFIED_REQUESTER_BY_RESOURCE, reviewerSessionDid } = await import('../services/reviewer-delegation');
+    const { parseStrictSiwe } = await import('../services/signed-subset');
+    const rotatedJwk = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }) as { kty: 'OKP'; crv: 'Ed25519'; x: string };
+    const rotatedDid = reviewerSessionDid(rotatedJwk)!;
+    const relayJwk = generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ format: 'jwk' }) as any;
+    const chatgptRequesterDid = REVIEWER_VERIFIED_REQUESTER_BY_RESOURCE[resource]!;
+    const permissions = [
+      { service: 'tinycloud.kv', space: 'account', path: 'spaces/', actions: kvRead },
+      { service: 'tinycloud.kv', space: 'account', path: 'applications/', actions: kvRead },
+    ];
+    const reqId = 'aaaaaaaaaaaaaaaaaaaaaaaaaa';
+    await approvalResultService().store.register({
+      id: reqId,
+      bodyCid: 'bafy-reviewer-signed-test',
+      issuer: chatgptRequesterDid,
+      request: {
+        issuer: chatgptRequesterDid,
+        requesterDid: chatgptRequesterDid,
+        requestVersion: 1,
+        targetDid: rotatedDid,
+        targetPublicJwk: rotatedJwk,
+        nodeOrigin: provisionedHost,
+        permissions,
+        reason: 'Connect this TinyCloud account to the hosted MCP delegate.',
+        purpose: 'standing',
+        grantLifetimeSeconds: 30 * 86_400,
+        renewal: { version: 1, leaseLifetimeSeconds: 90 * 86_400 },
+        resultEncryptionPublicJwk: relayJwk,
+      },
+      expiresAt: new Date(Date.now() + 600_000),
+      createdAt: new Date(),
+      resultRef: null,
+      encryptedResult: null,
+      resultExpiresAt: null,
+      deniedAt: null,
+    });
+
+    // Foreign requester DID on the same store is still refused with 403.
+    const foreignReqId = 'bbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const attackerDid = reviewerSessionDid(generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }))!;
+    await approvalResultService().store.register({
+      id: foreignReqId,
+      bodyCid: 'bafy-reviewer-foreign-test',
+      issuer: attackerDid,
+      request: {
+        issuer: attackerDid,
+        requesterDid: attackerDid,
+        requestVersion: 1,
+        targetDid: rotatedDid,
+        targetPublicJwk: rotatedJwk,
+        nodeOrigin: provisionedHost,
+        permissions,
+        reason: 'Foreign request',
+        grantLifetimeSeconds: 3600,
+        resultEncryptionPublicJwk: relayJwk,
+      },
+      expiresAt: new Date(Date.now() + 600_000),
+      createdAt: new Date(),
+      resultRef: null,
+      encryptedResult: null,
+      resultExpiresAt: null,
+      deniedAt: null,
+    });
+    expect((await call('/api/delegate/prepare', 'POST', {
+      keyId: 'reviewer', jwk: rotatedJwk, host: provisionedHost, prefix: 'default',
+      approvalRequestId: foreignReqId, permissions, expiry: '1h',
+    }, { cookie })).status).toBe(403);
+
+    // Verified ChatGPT requester succeeds even though the browser asks for 30d + 90d leased renewal.
+    const prepared = await call('/api/delegate/prepare', 'POST', {
+      keyId: 'reviewer', jwk: rotatedJwk, host: provisionedHost, prefix: 'default',
+      approvalRequestId: reqId, permissions, expiry: '30d',
+      renewal: { choice: 'leased', leaseLifetimeSeconds: 90 * 86_400 },
+    }, { cookie });
+    expect(prepared.status, await prepared.clone().text()).toBe(200);
+    const preview = await prepared.json() as any;
+
+    const signed = await call('/api/delegate', 'POST', {
+      keyId: 'reviewer', jwk: rotatedJwk, host: provisionedHost, prefix: 'default',
+      approvalRequestId: reqId, permissions, expiry: '30d',
+      prepared: preview.prepared, authorizationContextToken: preview.authorizationContext.token,
+      selectedActionIds: preview.selectedActionKeys, protocolVersion: 1,
+    }, { cookie });
+    expect(signed.status, await signed.clone().text()).toBe(200);
+    const result = await signed.json() as { signedMessage: string; signature: Hex };
+    const decoded = parseStrictSiwe(result.signedMessage);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) throw new Error('Invalid signed reviewer delegation');
+    expect(decoded.siwe.uri.split('#')[0]).toBe(rotatedDid);
+    expect(Date.parse(decoded.siwe.expirationTime!) - Date.parse(decoded.siwe.issuedAt)).toBeLessThanOrEqual(3600_000);
+    const saved = await approvalResultService().store.findById(reqId);
+    expect(saved?.resultRef).toBeTruthy();
+    expect(saved?.renewal ?? null).toBeNull();
+  });
+
   test('the route guard refuses a reviewer token beside another session and reads the bearer scheme in any case', async () => {
     const runtime = await import('../auth');
     const context = await runtime.auth.$context;
