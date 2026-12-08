@@ -8,7 +8,10 @@ import {
   BIOMETRICS_SPACE,
   BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
   UnavailableError,
+  parseSealedVoiceprint,
+  sanitizeCallback,
   unavailableSpaceWriter,
+  type SealedVoiceprintV1,
   type VoiceprintTemplateV1,
 } from '../services/biometrics-consent-link';
 import {
@@ -303,5 +306,47 @@ describe('POST /api/biometrics/delegations/verify (live status for ptx#183)', ()
         { delegate_id: 'cid-gone', status: 'revoked' },
       ],
     });
+  });
+});
+
+describe('sealed voiceprint envelope propagation', () => {
+  const validSealed: SealedVoiceprintV1 = {
+    schema: 'tinycloud.biometrics.voiceprint.sealed/v1',
+    alg: 'aes-256-gcm',
+    dim: 192,
+    model_id: 'nemo-en-titanet-small',
+    model_version: '1',
+    channel_type: 'close_talk',
+    enrolled_speech_secs: 12.5,
+    calibration_version: 'cosine-clip-v1',
+    consent_record_id: 'bcr-1',
+    iv_b64: Buffer.alloc(12, 1).toString('base64'),
+    ciphertext_b64: Buffer.alloc(192 * 4, 2).toString('base64'),
+    tag_b64: Buffer.alloc(16, 3).toString('base64'),
+  };
+
+  test('parseSealedVoiceprint validates exact envelope fields and strips extra/plaintext keys', () => {
+    const parsed = parseSealedVoiceprint({ ...validSealed, embedding_fp32_b64: 'LEAK', extra: true });
+    expect(parsed).toEqual(validSealed);
+    expect(parseSealedVoiceprint({ ...validSealed, schema: 'tinycloud.biometrics.voiceprint/v1' })).toBeUndefined();
+    expect(parseSealedVoiceprint({ ...validSealed, alg: 'none' })).toBeUndefined();
+  });
+
+  test('sanitizeCallback preserves valid sealedVoiceprint and drops malformed or plaintext template fields', () => {
+    const base = {
+      delegationCid: 'bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      delegation: 'abc',
+      ownerDid: 'did:pkh:eip155:1:0x1111111111111111111111111111111111111111',
+      optionalDisplayName: 'Hunter',
+      purpose: 'voiceprint_peer_match' as const,
+      expiresAt: '2027-01-01T00:00:00.000Z',
+      biometricOnly: true as const,
+      linkId: 'bcl_test123',
+    };
+    const withSealed = sanitizeCallback({ ...base, sealedVoiceprint: validSealed });
+    expect(withSealed.sealedVoiceprint).toEqual(validSealed);
+
+    const withPlain = sanitizeCallback({ ...base, sealedVoiceprint: { schema: 'tinycloud.biometrics.voiceprint/v1', embedding_fp32_b64: 'AAAA' } as unknown as SealedVoiceprintV1 });
+    expect(withPlain.sealedVoiceprint).toBeUndefined();
   });
 });
