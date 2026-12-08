@@ -76,7 +76,7 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
     expect(parseBiometricsNodeUrl('http://127.0.0.1:8787', { NODE_ENV: 'development', BIOMETRICS_ALLOW_INSECURE_LOCALHOST: 'true' })).toBe('http://127.0.0.1:8787');
   });
 
-  test('biometricsSpaceManifest is strictly write-only on biometrics/voiceprint/v1/active.json (no get/list/decrypt)', () => {
+  test('biometricsSpaceManifest is strictly write-only on vault/biometrics/voiceprint/v1/active.json (no get/list/decrypt)', () => {
     const manifest = biometricsSpaceManifest(TEST_WALLET.address);
     expect(manifest.space).toBe(BIOMETRICS_SPACE);
     expect(manifest.includePublicSpace).toBe(false);
@@ -85,7 +85,7 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
     const kvPerm = perms.find((p) => p.service === 'tinycloud.kv');
     expect(kvPerm).toEqual({
       service: 'tinycloud.kv',
-      path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
+      path: `vault/${BIOMETRICS_VOICEPRINT_TEMPLATE_PATH}`,
       actions: ['put'],
     });
     const encPerm = perms.find((p) => p.service === 'tinycloud.encryption');

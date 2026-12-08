@@ -64,7 +64,7 @@ export function parseBiometricsNodeUrl(
 
 /**
  * Narrow write-only manifest for the reserved `:biometrics` space:
- *   - grants `tinycloud.kv` `put` ONLY on `biometrics/voiceprint/v1/active.json` (never `get`, `list`, or `decrypt`)
+ *   - grants `tinycloud.kv` `put` ONLY on `vault/biometrics/voiceprint/v1/active.json` (`vault.put` prepends `vault/`, never `get`, `list`, or `decrypt`)
  *   - grants `network.create` on the owner's default encryption network so `ensureEncryptionNetwork()` succeeds lazily
  *   - never bootstraps the account or touches the public space
  */
@@ -77,7 +77,7 @@ export function biometricsSpaceManifest(address: string): Manifest {
     defaults: false,
     includePublicSpace: false,
     permissions: [
-      { service: 'tinycloud.kv', path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH, actions: ['put'] },
+      { service: 'tinycloud.kv', path: `vault/${BIOMETRICS_VOICEPRINT_TEMPLATE_PATH}`, actions: ['put'] },
       {
         service: 'tinycloud.encryption',
         path: `urn:tinycloud:encryption:did:pkh:eip155:1:${address}:default`,
