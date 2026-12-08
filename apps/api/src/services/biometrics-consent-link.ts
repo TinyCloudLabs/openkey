@@ -21,6 +21,7 @@ import {
   type RequestContext,
 } from './biometrics-consent';
 import { enforceBiometricGuards, type BiometricRefusal, type BiometricReleaseProvider } from './biometric-guards';
+import { biometricsSpaceWriterFromEnv } from './biometrics-space-writer';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Contract constants (TC-4610, shared with `@tinycloud/sdk-core`)
@@ -619,7 +620,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
   /** The store read and written inside a transaction (an injected store is used as is). */
   const storeIn = (tx: ServiceTransaction): ConsentLinkStore => deps.store ?? verificationConsentLinkStore(tx, now);
   const extractClient = deps.extractClient ?? httpVoiceprintExtractClient();
-  const spaceWriter = deps.spaceWriter ?? unavailableSpaceWriter;
+  const spaceWriter = deps.spaceWriter ?? biometricsSpaceWriterFromEnv();
   const signer = deps.signer ?? managedKeyDelegationSigner;
   const siweDomain = deps.siweDomain ?? (process.env.BIOMETRICS_SIWE_DOMAIN?.trim() || 'openkey.so');
   const ownerKey = deps.ownerKey ?? (async (userId: string) => await database.ethereumKey.findFirst({
