@@ -124,8 +124,13 @@ export class ApprovalResultService {
   }
 
   /** `admitted`: the request was admitted in time, so its own deadline is not looked at again; everything else is. */
-  async assertDelegationWindow(id: unknown, input: { jwk: unknown; host: unknown; permissions: unknown; expiryMs?: number; signedSiwe?: string }, admitted = false): Promise<ApprovalRequestRecord> {
-    const record = typeof id === 'string' ? await this.store.findById(id) : null;
+  async assertDelegationWindow(
+    id: unknown,
+    input: { jwk: unknown; host: unknown; permissions: unknown; expiryMs?: number; signedSiwe?: string },
+    admitted = false,
+    preloadedRecord?: ApprovalRequestRecord | null,
+  ): Promise<ApprovalRequestRecord> {
+    const record = preloadedRecord !== undefined ? preloadedRecord : (typeof id === 'string' ? await this.store.findById(id) : null);
     const now = this.options.now?.() ?? new Date();
     if (record?.deniedAt) throw deniedError(record.deniedAt);
     if (!record || (!admitted && record.expiresAt <= now) || record.resultRef) throw new ApprovalResultError('expired_request', 'Approval request is no longer pending', 410);

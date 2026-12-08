@@ -42,6 +42,18 @@ function reservedConsoleHostPage(accountOrigin: string) {
 </html>`;
 }
 
+function resolveApiOrigin(): string {
+  const raw = (import.meta.env.VITE_API_URL || (typeof process !== 'undefined' ? process.env?.VITE_API_URL : undefined) || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
 export const handle: Handle = async ({ event, resolve }) => {
   const route = routeConsoleHost({
     hostname: event.url.hostname,
@@ -69,5 +81,16 @@ export const handle: Handle = async ({ event, resolve }) => {
     });
   }
 
-  return withFramePolicy(await resolve(event), event.url.pathname);
+  const apiOrigin = resolveApiOrigin();
+  const apiPreconnect = apiOrigin ? `<link rel="preconnect" href="${apiOrigin}" crossorigin />` : '';
+  const apiOriginLiteral = JSON.stringify(apiOrigin);
+
+  return withFramePolicy(
+    await resolve(event, {
+      transformPageChunk: ({ html }) => html
+        .replace('%openkey.api_preconnect%', apiPreconnect)
+        .replace('%openkey.api_origin%', apiOriginLiteral),
+    }),
+    event.url.pathname,
+  );
 };
