@@ -21,6 +21,7 @@ import { createReviewerAdminRouter } from './routes/reviewer-admin';
 import { keysRouter } from './routes/keys';
 import { nostrKeysRouter } from './routes/nostr-keys';
 import { accountRouter } from './routes/account';
+import { createAccountBootstrapRouter } from './routes/account-bootstrap';
 import { accountSetupRouter } from './routes/account-setup';
 import { createAccountTermsRouter } from './routes/account-terms';
 import { termsRelease } from './services/terms';
@@ -412,9 +413,17 @@ app.route('/api/keys', keysRouter);
 // separate from the Ethereum/ECDSA routes above)
 app.route('/api/keys/nostr', nostrKeysRouter);
 
-// Account management routes. The Terms routes come first: the account router refuses an account
+// Account management routes. The Terms and bootstrap routes come first: the account router refuses an account
 // that has not accepted them.
 app.route('/api/account/terms', createAccountTermsRouter(authPrisma));
+app.route(
+  '/api/account/bootstrap',
+  createAccountBootstrapRouter(authPrisma, (headers) =>
+    auth.api.getSession({ headers, returnHeaders: true }) as Promise<
+      import('./routes/account-bootstrap').BootstrapSessionRead
+    >,
+  ),
+);
 app.route('/api/account', accountRouter);
 // OpenKey's own account setup page: a session from an OpenKey origin only (a bearer token on its five setup routes).
 app.route('/api/account-setup', accountSetupRouter);
