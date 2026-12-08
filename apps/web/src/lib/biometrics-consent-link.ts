@@ -148,12 +148,22 @@ export function zeroAudioBuffer(buffer: AudioBuffer | null | undefined): void {
   }
 }
 
-/** Linear resampling to 16 kHz. Returns the input itself when it is already 16 kHz. */
+/** Resamples PCM to 16 kHz (box-averaged anti-aliasing when downsampling, linear when upsampling). */
 export function resampleTo16k(input: Float32Array, inputRate: number): Float32Array {
   if (inputRate === ENROLLMENT_SAMPLE_RATE) return input;
   const ratio = inputRate / ENROLLMENT_SAMPLE_RATE;
   const length = Math.floor(input.length / ratio);
   const out = new Float32Array(length);
+  if (ratio > 1) {
+    for (let i = 0; i < length; i++) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += input[j] ?? 0;
+      out[i] = sum / (end - start);
+    }
+    return out;
+  }
   for (let i = 0; i < length; i++) {
     const position = i * ratio;
     const index = Math.floor(position);
@@ -249,23 +259,32 @@ export type Recorder = {
 };
 
 export async function startRecorder(): Promise<Recorder> {
+  // Disable WebRTC AEC/NS/AGC so speaker-embedding formants are preserved (PTX normalizes quiet-mic gain server-side).
   const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
   });
   const AudioContextClass = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const context = new AudioContextClass();
+  let context: AudioContext;
+  try {
+    context = new AudioContextClass({ sampleRate: ENROLLMENT_SAMPLE_RATE });
+  } catch {
+    context = new AudioContextClass();
+  }
   const source = context.createMediaStreamSource(stream);
   // ScriptProcessor keeps the capture on the main thread with no module to load; samples stay in this closure.
   const processor = context.createScriptProcessor(4096, 1, 1);
+  const mute = context.createGain();
+  mute.gain.value = 0;
   const chunks: Float32Array[] = [];
   processor.onaudioprocess = (event) => {
     chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
   };
   source.connect(processor);
-  processor.connect(context.destination);
+  processor.connect(mute);
+  mute.connect(context.destination);
   const close = () => {
     processor.onaudioprocess = null;
-    try { source.disconnect(); processor.disconnect(); } catch { /* already disconnected */ }
+    try { source.disconnect(); processor.disconnect(); mute.disconnect(); } catch { /* already disconnected */ }
     for (const track of stream.getTracks()) track.stop();
     void context.close().catch(() => undefined);
   };
