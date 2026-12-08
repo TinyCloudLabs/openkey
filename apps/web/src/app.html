@@ -2,6 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    %openkey.api_preconnect%
     <script>
       // Embedded widget: tell the SDK the frame was not blocked, before the page's scripts load. A slow load then
       // gets the SDK's longer ready wait instead of a popup (TC-4438). Same exact-origin rule as the widget: never '*'.
@@ -23,14 +24,45 @@
       // request. Scrub before page code can observe it. Keep only tab-scoped
       // data across auth navigation, with an expiry timer in every document.
       {
+        let approvalFragment = '';
         if (/^\/a\/[^/]+$/.test(location.pathname) && location.hash) {
-          const fragment = location.hash;
+          approvalFragment = location.hash;
           history.replaceState(history.state, '', location.pathname + location.search);
           try {
-            if (fragment.length > 1024) throw new Error('Invalid approval reference');
-            sessionStorage.setItem(`openkey.approval.${location.pathname.slice(3)}`, fragment);
+            if (approvalFragment.length > 1024) throw new Error('Invalid approval reference');
+            sessionStorage.setItem(`openkey.approval.${location.pathname.slice(3)}`, approvalFragment);
           } catch {
             document.documentElement.dataset.approvalStorageError = '1';
+          }
+        }
+        if (!location.search && document.documentElement.dataset.approvalStorageError !== '1') {
+          const match = /^\/a\/([a-z2-7]{26})$/.exec(location.pathname);
+          if (match) {
+            let fragment = approvalFragment;
+            if (!fragment) {
+              try {
+                fragment = sessionStorage.getItem('openkey.approval.' + match[1]) || '';
+              } catch {
+                fragment = '';
+              }
+            }
+            if (fragment) {
+              const reference = location.pathname + fragment;
+              const apiOrigin = %openkey.api_origin%;
+              window.__openkeyApprovalPreload = {
+                id: match[1],
+                reference,
+                response: fetch((apiOrigin || '') + '/api/approval-requests/' + match[1] + '/load', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  credentials: 'include',
+                  redirect: 'error',
+                  cache: 'no-store',
+                  referrerPolicy: 'no-referrer',
+                  body: JSON.stringify({ reference }),
+                }),
+              };
+            }
           }
         }
         const pendingKey = 'openkey.delegate.tv2.pending';

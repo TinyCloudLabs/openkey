@@ -88,11 +88,12 @@
     siweExpirationTime,
     type CapabilityReviewModel,
   } from '@openkey/capability-review';
-  import { renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
+  import { renewalNeedsSensitiveConfirm, renewalStartsTicked, initialApprovalRenewalStartsTicked } from '$lib/renewal-default';
   import { ServerReplyError } from '$lib/server-reply';
   import { compareWallets, shortWallet, stopKeyName } from '$lib/approval-stop';
   import { isTermsRequired } from '$lib/terms';
-  import { termsRefused } from '$lib/terms-gate';
+  import { clearApprovalPreload, consumeApprovalPreload } from '$lib/approval-preload';
+  import { termsGate, termsRefused } from '$lib/terms-gate';
 
   interface Props {
     /** Pre-verified device request passed directly by `/device` when the owner is already signed in. */
@@ -215,6 +216,8 @@
   }
 
   const session = authClient.useSession();
+  let bootstrapSession = $state<{ user: { id: string; email: string; name?: string }; session: { id: string; userId: string; expiresAt: string } } | null>(null);
+  let bootstrapSessionKnown = $state(false);
 
   let keys = $state<EthereumKey[]>([]);
   let loading = $state(true);
@@ -228,6 +231,8 @@
   let signingIn = $state(false);
   // The server answered 401 to an approval call: the sign-in card comes back with the signed-out heading.
   let sessionEnded = $state(false);
+  const effectiveSession = $derived(sessionEnded ? null : (!$session.isPending ? $session.data : bootstrapSession));
+  const effectiveSessionPending = $derived(!bootstrapSessionKnown && $session.isPending);
   let delegating = $state(false);
   let done = $state(false);
   let pasteCode = $state('');
@@ -458,8 +463,11 @@
   $effect(() => {
     if (renewalDefaulted || renewalMaxLeaseMs === null || !reviewModel) return;
     renewalDefaulted = true;
-    if (renewalStartsTicked(renewalPurpose, reviewModel.permissions)) {
+    const shouldTick = renewalStartsTicked(renewalPurpose, reviewModel.permissions);
+    if (shouldTick && renewalLeaseMs === null) {
       void changeRenewal(defaultLeaseMs(renewalMaxLeaseMs));
+    } else if (!shouldTick && renewalLeaseMs !== null) {
+      void changeRenewal(null);
     }
   });
   // The owner's choice as /prepare binds it into the preview; null when the request did not ask for renewal.
@@ -817,23 +825,36 @@
       }
       const reference = location.pathname + fragment;
       approvalReference = reference;
-      const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/load`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'omit',
-        redirect: 'error',
-        cache: 'no-store',
-        referrerPolicy: 'no-referrer',
-        body: JSON.stringify({ reference }),
-      });
-      const result = await response.json().catch(() => null);
-      if (!response.ok) {
-        const view = stopForReply({ status: response.status, code: result?.code, phase: 'load' });
+      const preloaded = consumeApprovalPreload(approvalRequestId, reference);
+      let ok: boolean;
+      let status: number;
+      let result: any;
+      if (preloaded) {
+        const loaded = await preloaded;
+        ok = loaded.ok;
+        status = loaded.status;
+        result = loaded.data;
+      } else {
+        const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/load`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          redirect: 'error',
+          cache: 'no-store',
+          referrerPolicy: 'no-referrer',
+          body: JSON.stringify({ reference }),
+        });
+        ok = response.ok;
+        status = response.status;
+        result = await response.json().catch(() => null);
+      }
+      if (!ok) {
+        const view = stopForReply({ status, code: result?.code, phase: 'load' });
         if (view.id === 'S4') sessionStorage.removeItem(storageKey);
         stopApproval(view, loadApprovalRequest);
         return;
       }
-      if (!result?.request) throw new ServerReplyError(response.status);
+      if (!result?.request) throw new ServerReplyError(status);
       if (result.approved) {
         done = true;
         step = 'done';
@@ -863,6 +884,62 @@
       if (request.renewal && result.renewalAvailable === true) {
         renewalMaxLeaseMs = Math.min(request.renewal.leaseLifetimeSeconds * 1000, MAX_LEASE_MS);
         renewalPurpose = request.purpose;
+      }
+      const boot = result.bootstrap && typeof result.bootstrap === 'object' ? result.bootstrap : null;
+      let hydratedPrepared = false;
+      if (boot) {
+        if (boot.session === null) {
+          bootstrapSession = null;
+          bootstrapSessionKnown = true;
+        } else if (boot.session && typeof boot.session === 'object' && boot.session.user?.id) {
+          bootstrapSession = boot.session;
+          bootstrapSessionKnown = true;
+          if (boot.terms && typeof boot.terms === 'object') {
+            termsGate.seed(boot.session.user.id, boot.terms);
+          }
+          if (!done && !declined && Array.isArray(boot.keys)) {
+            keys = activeKeys(boot.keys);
+            keysLoaded = true;
+            loading = false;
+            if (
+              boot.prepared &&
+              typeof boot.prepared === 'object' &&
+              typeof boot.prepared.prepared?.siwe === 'string' &&
+              typeof boot.preparedKeyId === 'string'
+            ) {
+              const matched = keys.find((key) => key.id === boot.preparedKeyId) ?? null;
+              if (
+                matched &&
+                !linkStop &&
+                !permissionsParamError &&
+                !linkPolicyError &&
+                !requestOwnerError &&
+                (!expectedAddress || matched.address.toLowerCase() === expectedAddress)
+              ) {
+                selectedKey = matched;
+                preselectAttempted = true;
+                approvalRequestLoaded = true;
+                if (renewalMaxLeaseMs !== null) {
+                  if (
+                    boot.preparedRenewal?.choice === 'leased' &&
+                    typeof boot.preparedRenewal.leaseLifetimeSeconds === 'number'
+                  ) {
+                    renewalLeaseMs = Math.min(boot.preparedRenewal.leaseLifetimeSeconds * 1000, renewalMaxLeaseMs);
+                  } else {
+                    renewalLeaseMs = null;
+                  }
+                }
+                applyPreparedDelegation(boot.prepared);
+                editingPermissions = false;
+                step = 'consent';
+                hydratedPrepared = true;
+              }
+            }
+          }
+        }
+      }
+      if (!hydratedPrepared && renewalMaxLeaseMs !== null && initialApprovalRenewalStartsTicked(renewalPurpose, request.permissions)) {
+        renewalLeaseMs = defaultLeaseMs(renewalMaxLeaseMs);
       }
       approvalRequestLoaded = true;
     } catch (cause) {
@@ -936,7 +1013,7 @@
 
   // Reactively load keys when session becomes available
   $effect(() => {
-    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && $session.data && !keysLoaded) {
+    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && effectiveSession && !keysLoaded) {
       keysLoaded = true;
       loadKeys();
     }
@@ -945,7 +1022,7 @@
   async function loadKeys() {
     loading = true;
     try {
-      const reviewEmail = $session.data?.user.email.trim().toLowerCase();
+      const reviewEmail = effectiveSession?.user.email.trim().toLowerCase();
       if (reviewEmail && ['openai-review@tinycloud.xyz', 'google-review@tinycloud.xyz'].includes(reviewEmail)) {
         const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/delegate/prepare`, { credentials: 'include' });
         if (!response.ok) throw new Error('Could not load the review account.');
@@ -970,7 +1047,7 @@
   // Only runs on the initial 'select-key' step so revisiting the picker
   // doesn't trap the user in an auto-advance loop.
   $effect(() => {
-    if (!dispatchReady || (approvalRequestMode && !approvalRequestLoaded) || linkStop || deviceLinkPending || failure || done || preparedMode || loading || preselectAttempted || !$session.data) return;
+    if (!dispatchReady || (approvalRequestMode && !approvalRequestLoaded) || linkStop || deviceLinkPending || failure || done || preparedMode || loading || preselectAttempted || !effectiveSession) return;
     if (step !== 'select-key') return;
     preselectAttempted = true;
     const match = autoSelectKey(keys, expectedAddress);
@@ -1980,7 +2057,7 @@
 
   const wanted = $derived(expectedAddress ? shortWallet(expectedAddress) : '');
   const stopValues: Record<string, string> = $derived({
-    email: $session.data?.user.email ?? '',
+    email: effectiveSession?.user.email ?? '',
     wanted,
     keyName: selectedKey ? stopKeyName(selectedKey) : '',
   });
@@ -2001,7 +2078,7 @@
     if (requestSigner.kind === 'conflict') return approvalStop('S8', { values: { owners: requestSigner.owners.join(', ') } });
     return null;
   });
-  const walletMissing = $derived(step === 'select-key' && preselectAttempted && !$session.isPending && $session.data &&
+  const walletMissing = $derived(step === 'select-key' && preselectAttempted && !effectiveSessionPending && effectiveSession &&
     expectedAddress && !keys.some((key) => key.address.toLowerCase() === expectedAddress));
   const stop = $derived(linkStop ?? failure?.view
     ?? (requestExpired ? approvalStop('S4', { requester: expiredRequesterName }) : null)
@@ -2015,6 +2092,9 @@
 
   function resumeSignIn() {
     if (sessionEnded) {
+      bootstrapSession = null;
+      bootstrapSessionKnown = false;
+      clearApprovalPreload();
       keys = [];
       keysLoaded = false;
       loading = true;
@@ -2027,6 +2107,9 @@
   async function switchAccount() {
     const result = await authClient.signOut().catch(() => null);
     if (!result || result.error) return;
+    bootstrapSession = null;
+    bootstrapSessionKnown = false;
+    clearApprovalPreload();
     keys = [];
     keysLoaded = false;
     loading = true;
@@ -2042,17 +2125,17 @@
     ? ['link', 'session', 'keys', 'prepare']
     : ['session', 'keys', 'prepare'];
   const showLoader = $derived(
-    step !== 'done' && (deviceLinkPending || $session.isPending || (!!$session.data && !sessionEnded && (loading || preparing))),
+    step !== 'done' && (deviceLinkPending || effectiveSessionPending || (!!effectiveSession && !sessionEnded && (loading || preparing))),
   );
-  const showSignIn = $derived(step !== 'done' && !showLoader && (!$session.data || sessionEnded));
+  const showSignIn = $derived(step !== 'done' && !showLoader && (!effectiveSession || sessionEnded));
   const loaderLit: LoaderPhase = $derived(
     deviceLinkPending || (approvalRequestMode && approvalRequestLoading) ? 'link'
-      : !dispatchReady || $session.isPending ? 'session'
+      : !dispatchReady || effectiveSessionPending ? 'session'
       : preparing ? 'prepare' : 'keys',
   );
   const slipAt = $derived(showLoader ? 0 : showSignIn ? 1 : step === 'done' ? (pasteCode ? 3 : 4) : 2);
   const slipLast = $derived(step === 'done' && pasteCode ? 'code' : deviceTransactionId ? 'terminal' : 'agent');
-  const chipEmail = $derived(!showLoader && !showSignIn && step !== 'done' ? ($session.data?.user.email ?? null) : null);
+  const chipEmail = $derived(!showLoader && !showSignIn && step !== 'done' ? (effectiveSession?.user.email ?? null) : null);
 </script>
 
 {#if approvalRequestMode && !approvalRequestLoaded && approvalRequestLoading}
@@ -2065,7 +2148,7 @@
   </Slip>
 {:else if stop}
   <Slip at={linkStop || !approvalRequestLoaded && approvalRequestMode ? 1 : 2} last={slipLast} stopped
-    email={linkStop ? null : $session.data?.user.email} onSignOut={switchAccount}>
+    email={linkStop ? null : effectiveSession?.user.email} onSignOut={switchAccount}>
     {#key stop}
       <StopPage {stop}
         wanted={stop.id === 'S18' ? (failure?.wantedWallet ?? wanted) : stop.id === 'S17' ? wanted : ''}
@@ -2082,7 +2165,7 @@
     <DonePage outcome="declined" requester={requesterName} line={requester ? '' : UNVERIFIED_REQUESTER.declinedLine} />
   </Slip>
 {:else if deviceCodeMismatch}
-  <Slip at={2} last="terminal" center email={$session.data?.user.email ?? null} onSignOut={() => { void authClient.signOut(); }}>
+  <Slip at={2} last="terminal" center email={effectiveSession?.user.email ?? null} onSignOut={() => { void authClient.signOut(); }}>
     <div class="mt-1 mb-[18px] grid h-[52px] w-[52px] place-items-center rounded-full border border-red-line bg-red-wash text-[#b42318]" aria-hidden="true">
       <Icon name="x" class="h-[26px] w-[26px] [stroke-width:2.2]" />
     </div>

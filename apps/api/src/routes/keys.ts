@@ -18,6 +18,7 @@ import { createSealingContext, deriveKeyForRecord } from '../services/key-sealin
 import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tinycloud-account';
 import { deviceTransactionUnsupportedError } from './device-delegation-window';
 import { isPrimaryKey, PrimaryKeyConflictError, setPrimaryKey } from '../services/primary-key';
+import { listKeysForUser } from '../services/key-listing';
 import { checkSignableMessage } from '../services/siwe-origin';
 import { invalidSiweMessage } from '../services/siwe-message-refusal';
 import {
@@ -177,30 +178,8 @@ keysRouter.post('/link', async (c) => {
   return c.json({ key }, 201);
 });
 
-async function listKeysWithPrimary(userId: string, includeArchived: boolean) {
-  const keys = await prisma.ethereumKey.findMany({
-    where: {
-      userId,
-      ...(includeArchived ? {} : { archivedAt: null }),
-    },
-    select: {
-      id: true,
-      address: true,
-      publicKey: true,
-      keyType: true,
-      keyIndex: true,
-      label: true,
-      archivedAt: true,
-      createdAt: true,
-      isCanonicalTinyCloud: true,
-    },
-    orderBy: { keyIndex: 'asc' },
-  });
-
-  return keys.map(({ isCanonicalTinyCloud, ...key }) => ({
-    ...key,
-    isPrimary: isPrimaryKey({ ...key, isCanonicalTinyCloud }),
-  }));
+export async function listKeysWithPrimary(userId: string, includeArchived: boolean) {
+  return listKeysForUser(prisma, userId, includeArchived);
 }
 
 // List user's keys (excludes archived by default)
