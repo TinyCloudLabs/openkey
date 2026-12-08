@@ -73,6 +73,14 @@ export function createBiometricsConsentLinkRouter(database: PrismaClient, deps: 
     return c.json(await service.approve(c.req.param('id'), c.get('user').id, body, requestContext(c)));
   });
 
+  router.get('/:id/result', requireSession, async (c) => {
+    return c.json(await service.readResult(c.req.param('id'), c.get('user').id));
+  });
+
+  router.delete('/:id/result', requireSession, async (c) => {
+    return c.json(await service.consumeResult(c.req.param('id'), c.get('user').id));
+  });
+
   return router;
 }
 

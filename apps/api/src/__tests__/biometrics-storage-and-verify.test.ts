@@ -8,10 +8,15 @@ import {
   BIOMETRICS_SPACE,
   BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
   UnavailableError,
+  createBiometricsConsentLinkService,
   parseSealedVoiceprint,
   sanitizeCallback,
   unavailableSpaceWriter,
+  type ConsentLinkInvite,
+  type ConsentLinkStore,
+  type EnrolledTemplateMetadata,
   type SealedVoiceprintV1,
+  type StoredConsentLinkResult,
   type VoiceprintTemplateV1,
 } from '../services/biometrics-consent-link';
 import {
@@ -348,5 +353,157 @@ describe('sealed voiceprint envelope propagation', () => {
 
     const withPlain = sanitizeCallback({ ...base, sealedVoiceprint: { schema: 'tinycloud.biometrics.voiceprint/v1', embedding_fp32_b64: 'AAAA' } as unknown as SealedVoiceprintV1 });
     expect(withPlain.sealedVoiceprint).toBeUndefined();
+  });
+});
+
+describe('cross-device consent-link result claim & webhook delivery', () => {
+  const validSealed: SealedVoiceprintV1 = {
+    schema: 'tinycloud.biometrics.voiceprint.sealed/v1',
+    alg: 'aes-256-gcm',
+    dim: 192,
+    model_id: 'nemo-en-titanet-small',
+    model_version: '1',
+    channel_type: 'close_talk',
+    enrolled_speech_secs: 12.5,
+    calibration_version: 'cosine-clip-v1',
+    consent_record_id: 'rel-1',
+    iv_b64: Buffer.alloc(12, 1).toString('base64'),
+    ciphertext_b64: Buffer.alloc(192 * 4, 2).toString('base64'),
+    tag_b64: Buffer.alloc(16, 3).toString('base64'),
+  };
+
+  function makeHarness() {
+    const invites = new Map<string, ConsentLinkInvite>();
+    const enrolled = new Map<string, EnrolledTemplateMetadata>();
+    const results = new Map<string, StoredConsentLinkResult>();
+    const ledger: BiometricConsentRecordRow[] = [];
+    const webhooks: Array<{ url: string; payload: unknown }> = [];
+
+    const store: ConsentLinkStore = {
+      put: async (inv) => { invites.set(inv.linkId, inv); },
+      get: async (id) => invites.get(id) ?? null,
+      update: async (inv) => { invites.set(inv.linkId, inv); },
+      putEnrolled: async (uid, meta) => { enrolled.set(uid, meta); },
+      getEnrolled: async (uid) => enrolled.get(uid) ?? null,
+      putResult: async (id, res) => { results.set(id, res); },
+      getResult: async (id) => results.get(id) ?? null,
+      deleteResult: async (id) => { results.delete(id); },
+    };
+
+    const db = {
+      biometricConsentRecord: {
+        findMany: async ({ where }: { where: { userId: string } }) => ledger.filter((r) => r.userId === where.userId),
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          const row = ledgerRow({
+            id: String(data.id),
+            userId: String(data.userId),
+            eventType: String(data.eventType),
+            delegationCid: (data.delegationCid as string | null) ?? null,
+            expiresAt: (data.expiresAt as Date | null) ?? null,
+            createdAt: new Date('2026-12-08T12:00:05Z'),
+          });
+          ledger.push(row);
+          return row;
+        },
+      },
+      verification: {},
+      ethereumKey: {},
+      $queryRawUnsafe: async () => [],
+      $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(db),
+    };
+
+    const service = createBiometricsConsentLinkService(db as never, {
+      store,
+      now: () => new Date('2026-12-08T12:00:00Z'),
+      ownerKey: async (userId) => ({ id: 'k1', userId, address: TEST_WALLET.address, sealedBlob: 'sealed', sealingContext: null }),
+      signer: { sign: async ({ siwe }) => await TEST_WALLET.signMessage(siwe) },
+      webhookDeliverer: async (w) => { webhooks.push(w); },
+    });
+
+    return { service, ledger, enrolled, results, webhooks };
+  }
+
+  test('creator polls pending -> guest approves (webhook fires) -> creator claims sealed callback -> non-creator gets 404 -> consume scrubs row', async () => {
+    const { service, ledger, enrolled, webhooks } = makeHarness();
+    const created = await service.create({
+      schema: 'tinycloud.biometrics.consent-link/request/v1',
+      requesterDid: 'did:key:z6MkRoman',
+      requesterName: 'Roman',
+      requesterLegalEntity: 'TinyCloud Labs',
+      purpose: 'voiceprint_peer_match',
+      processingSurface: 'attested_tee',
+      scopePreset: 'recurring_calls',
+      webhookUrl: 'https://requester.example/webhook/bio',
+      state: 'st-1',
+    }, 'user-roman');
+
+    // Pending before guest answers; non-creator gets 404.
+    expect(await service.readResult(created.linkId, 'user-roman')).toMatchObject({ status: 'pending', linkId: created.linkId });
+    await expect(service.readResult(created.linkId, 'user-stranger')).rejects.toMatchObject({ failure: { status: 404 } });
+
+    // Guest has active release + enrolled sealed template, then approves on their own device.
+    ledger.push(ledgerRow({ id: 'rel-1', userId: 'user-hunter', eventType: 'release_granted', createdAt: new Date('2026-12-08T11:00:00Z') }));
+    enrolled.set('user-hunter', {
+      modelId: 'nemo-en-titanet-small',
+      modelVersion: '1',
+      channelType: 'close_talk',
+      processingSurface: 'attested_tee',
+      enrolledSpeechSecs: 12.5,
+      consentRecordId: 'rel-1',
+      calibrationVersion: 'cosine-clip-v1',
+      enrolledAt: '2026-12-08T11:05:00Z',
+      sealedVoiceprint: validSealed,
+    });
+
+    await service.approve(created.linkId, 'user-hunter', {
+      consentConfirmed: true,
+      ageAndExplicitConfirmed: true,
+      expiresInSeconds: 86_400,
+      optionalDisplayName: 'Hunter Horsfall',
+    }, { surface: 'web', requestOrigin: 'https://openkey.so' });
+
+    // Webhook fired with sanitized callback + sealedVoiceprint.
+    expect(webhooks).toHaveLength(1);
+    expect(webhooks[0]!.url).toBe('https://requester.example/webhook/bio');
+    expect((webhooks[0]!.payload as { callback: { sealedVoiceprint?: unknown } }).callback.sealedVoiceprint).toEqual(validSealed);
+
+    // Guest cannot read creator's result either; creator claims it cleanly.
+    await expect(service.readResult(created.linkId, 'user-hunter')).rejects.toMatchObject({ failure: { status: 404 } });
+    const claimed = await service.readResult(created.linkId, 'user-roman') as { status: string; callback?: { optionalDisplayName: string; sealedVoiceprint?: unknown } };
+    expect(claimed.status).toBe('approved');
+    expect(claimed.callback?.optionalDisplayName).toBe('Hunter Horsfall');
+    expect(claimed.callback?.sealedVoiceprint).toEqual(validSealed);
+
+    // Creator acknowledges -> row scrubbed -> subsequent read reports claimed.
+    expect(await service.consumeResult(created.linkId, 'user-roman')).toEqual({ consumed: true, linkId: created.linkId });
+    expect(await service.readResult(created.linkId, 'user-roman')).toEqual({ status: 'claimed', linkId: created.linkId });
+  });
+
+  test('readResult fails closed as revoked and deletes stored result if guest withdrew before creator claimed', async () => {
+    const { service, ledger, enrolled, results } = makeHarness();
+    const created = await service.create({
+      schema: 'tinycloud.biometrics.consent-link/request/v1',
+      requesterDid: 'did:key:z6MkRoman',
+      requesterName: 'Roman',
+      requesterLegalEntity: 'TinyCloud Labs',
+      purpose: 'voiceprint_peer_match',
+      processingSurface: 'attested_tee',
+      scopePreset: 'recurring_calls',
+    }, 'user-roman');
+
+    ledger.push(ledgerRow({ id: 'rel-1', userId: 'user-hunter', eventType: 'release_granted', createdAt: new Date('2026-12-08T11:00:00Z') }));
+    enrolled.set('user-hunter', {
+      modelId: 'nemo-en-titanet-small', modelVersion: '1', channelType: 'close_talk',
+      processingSurface: 'attested_tee', enrolledSpeechSecs: 12.5, consentRecordId: 'rel-1',
+      calibrationVersion: 'cosine-clip-v1', enrolledAt: '2026-12-08T11:05:00Z', sealedVoiceprint: validSealed,
+    });
+    await service.approve(created.linkId, 'user-hunter', {
+      consentConfirmed: true, ageAndExplicitConfirmed: true, expiresInSeconds: 86_400, optionalDisplayName: 'Hunter',
+    }, { surface: 'web', requestOrigin: 'https://openkey.so' });
+
+    // Guest withdraws before Roman claims.
+    ledger.push(ledgerRow({ id: 'wd-1', userId: 'user-hunter', eventType: 'consent_withdrawn', createdAt: new Date('2026-12-08T12:00:10Z') }));
+    expect(await service.readResult(created.linkId, 'user-roman')).toEqual({ status: 'revoked', linkId: created.linkId });
+    expect(results.size).toBe(0);
   });
 });
