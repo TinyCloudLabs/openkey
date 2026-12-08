@@ -59,6 +59,7 @@ export const BIOMETRIC_CONSENT_LINK_CAPABILITY = Object.freeze({
 export const BIOMETRIC_CONSENT_LINK_INVITE_TTL_SECONDS = 7 * DAY;
 export const BIOMETRIC_CONSENT_LINK_ID_PREFIX = 'bcl_';
 export const CONSENT_LINK_IDENTIFIER_PREFIX = 'biometric:consent-link:';
+export const CONSENT_LINK_RESULT_IDENTIFIER_PREFIX = 'biometric:consent-link-result:';
 export const ENROLLED_IDENTIFIER_PREFIX = 'biometric:enrolled:';
 /** Enrolled-template metadata outlives no release: it is ignored once the release it was made under ends. */
 const ENROLLED_METADATA_TTL_MS = 365 * DAY * 1000;
@@ -447,13 +448,27 @@ export interface BiometricDelegationSigner {
   sign(input: { key: OwnerKey; siwe: string }): Promise<string>;
 }
 
+export type StoredConsentLinkResult = {
+  callback: BiometricConsentLinkCallback;
+  approvedByUserId: string;
+  approvedAt: string;
+};
+
 export type ConsentLinkStore = {
   put(invite: ConsentLinkInvite): Promise<void>;
   get(linkId: string): Promise<ConsentLinkInvite | null>;
   update(invite: ConsentLinkInvite): Promise<void>;
   putEnrolled(userId: string, metadata: EnrolledTemplateMetadata): Promise<void>;
   getEnrolled(userId: string): Promise<EnrolledTemplateMetadata | null>;
+  putResult?(linkId: string, result: StoredConsentLinkResult, expiresAt: Date): Promise<void>;
+  getResult?(linkId: string): Promise<StoredConsentLinkResult | null>;
+  deleteResult?(linkId: string): Promise<void>;
 };
+
+export type ConsentLinkWebhookDeliverer = (input: {
+  url: string;
+  payload: { event: 'biometric.consent_link.approved'; state: string | null; callback: BiometricConsentLinkCallback };
+}) => Promise<void>;
 
 export type BiometricsConsentLinkDeps = {
   store?: ConsentLinkStore;
@@ -465,6 +480,8 @@ export type BiometricsConsentLinkDeps = {
   now?: () => Date;
   /** SIWE domain of the delegation. */
   siweDomain?: string;
+  /** Optional webhook deliverer for `invite.webhookUrl` on approval (best-effort, non-blocking). */
+  webhookDeliverer?: ConsentLinkWebhookDeliverer;
 };
 
 /** Fails closed: no extract service configured. */
@@ -628,6 +645,22 @@ export function verificationConsentLinkStore(database: VerificationDatabase, now
       });
     },
     getEnrolled: (userId) => read<EnrolledTemplateMetadata>(ENROLLED_IDENTIFIER_PREFIX + userId),
+    async putResult(linkId, result, expiresAt) {
+      const identifier = CONSENT_LINK_RESULT_IDENTIFIER_PREFIX + linkId;
+      await database.verification.deleteMany({ where: { identifier } });
+      await database.verification.create({
+        data: {
+          id: `bcr_${randomBytes(12).toString('base64url')}`,
+          identifier,
+          value: JSON.stringify(result),
+          expiresAt,
+        },
+      });
+    },
+    getResult: (linkId) => read<StoredConsentLinkResult>(CONSENT_LINK_RESULT_IDENTIFIER_PREFIX + linkId),
+    async deleteResult(linkId) {
+      await database.verification.deleteMany({ where: { identifier: CONSENT_LINK_RESULT_IDENTIFIER_PREFIX + linkId } });
+    },
   };
 }
 
@@ -678,6 +711,14 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
   const spaceWriter = deps.spaceWriter ?? biometricsSpaceWriterFromEnv();
   const signer = deps.signer ?? managedKeyDelegationSigner;
   const siweDomain = deps.siweDomain ?? (process.env.BIOMETRICS_SIWE_DOMAIN?.trim() || 'openkey.so');
+  const webhookDeliverer: ConsentLinkWebhookDeliverer = deps.webhookDeliverer ?? (async ({ url, payload }) => {
+    await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5_000),
+    });
+  });
   const ownerKey = deps.ownerKey ?? (async (userId: string) => await database.ethereumKey.findFirst({
     where: { userId, keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
     select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
@@ -925,10 +966,67 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         ...(sealedVoiceprint ? { sealedVoiceprint } : {}),
       };
       const state = approval.callbackState ?? invite.state;
+      const cleanCallback = sanitizeCallback(callback);
+      if (store.putResult) {
+        await store.putResult(
+          invite.linkId,
+          { callback: cleanCallback, approvedByUserId: userId, approvedAt: now().toISOString() },
+          new Date(invite.expiresAt),
+        );
+      }
+      if (invite.webhookUrl) {
+        // Best-effort non-blocking webhook notification; creator can always claim via GET /:id/result.
+        void webhookDeliverer({
+          url: invite.webhookUrl,
+          payload: { event: 'biometric.consent_link.approved', state, callback: cleanCallback },
+        }).catch(() => undefined);
+      }
       return {
         callback,
         redirectUrl: invite.callbackUrl ? callbackRedirectUrl(invite.callbackUrl, callback, state) : null,
       };
+    },
+
+    /**
+     * Creator-only result poll/claim for cross-device peer handoff: when a guest approves on their own device,
+     * the invite creator claims the sanitized match-only callback (including opaque `sealedVoiceprint`) here.
+     * Any other account receives `404 not_found`. Checks live consent ledger before returning an approved grant.
+     */
+    async readResult(linkId: string, requesterUserId: string) {
+      const invite = await openInvite(linkId);
+      if (!invite.createdBy || invite.createdBy !== requesterUserId) return fail(404, 'not_found');
+      if (invite.status === 'pending') {
+        return { status: 'pending' as const, linkId: invite.linkId, expiresAt: invite.expiresAt };
+      }
+      if (invite.status === 'declined') {
+        return { status: 'declined' as const, linkId: invite.linkId };
+      }
+      const stored = store.getResult ? await store.getResult(invite.linkId) : null;
+      if (!stored) {
+        return { status: 'claimed' as const, linkId: invite.linkId };
+      }
+      // Fail closed if the guest already withdrew consent or revoked this delegation before the creator claimed it.
+      const ledger = await biometricAuditLog(database, stored.approvedByUserId);
+      const { activeRelease } = deriveBiometricState(ledger, now());
+      const cidRevoked = ledger.some((row) => row.eventType === 'delegation_revoked' && row.delegationCid === stored.callback.delegationCid);
+      const expired = Date.parse(stored.callback.expiresAt) <= now().getTime();
+      if (!activeRelease || cidRevoked || expired) {
+        if (store.deleteResult) await store.deleteResult(invite.linkId);
+        return { status: 'revoked' as const, linkId: invite.linkId };
+      }
+      return {
+        status: 'approved' as const,
+        linkId: invite.linkId,
+        callback: sanitizeCallback(stored.callback),
+      };
+    },
+
+    /** Creator-only acknowledgement that scrubs the pending result row once persisted in the requester's space. */
+    async consumeResult(linkId: string, requesterUserId: string) {
+      const invite = await openInvite(linkId);
+      if (!invite.createdBy || invite.createdBy !== requesterUserId) return fail(404, 'not_found');
+      if (store.deleteResult) await store.deleteResult(invite.linkId);
+      return { consumed: true as const, linkId: invite.linkId };
     },
 
     async decline(linkId: string, userId: string | null) {
