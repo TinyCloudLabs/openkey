@@ -101,6 +101,22 @@ export type ConsentLinkInvite = {
   answeredBy: string | null;
 };
 
+/** Opaque AES-256-GCM envelope sealed by PTX (`BIOMETRICS_SEAL_KEY`); never holds plaintext embeddings. */
+export type SealedVoiceprintV1 = {
+  schema: 'tinycloud.biometrics.voiceprint.sealed/v1';
+  alg: 'aes-256-gcm';
+  dim: number;
+  model_id: string;
+  model_version: string;
+  channel_type: string;
+  enrolled_speech_secs: number;
+  calibration_version: string;
+  consent_record_id: string;
+  iv_b64: string;
+  ciphertext_b64: string;
+  tag_b64: string;
+};
+
 export type EnrolledTemplateMetadata = {
   modelId: string;
   modelVersion: string;
@@ -110,6 +126,7 @@ export type EnrolledTemplateMetadata = {
   consentRecordId: string;
   calibrationVersion: string | null;
   enrolledAt: string;
+  sealedVoiceprint?: SealedVoiceprintV1;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -391,6 +408,7 @@ export type VoiceprintTemplateV1 = {
   enrolled_speech_secs: number;
   calibration_version?: string | null;
   consent_record_id: string;
+  sealed_voiceprint?: SealedVoiceprintV1;
 };
 
 export interface VoiceprintExtractClient {
@@ -504,6 +522,39 @@ export const managedKeyDelegationSigner: BiometricDelegationSigner = {
   },
 };
 
+/** Validates a PTX-sealed AES-256-GCM envelope field-by-field, stripping anything unexpected (never plaintext). */
+export function parseSealedVoiceprint(value: unknown): SealedVoiceprintV1 | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const v = value;
+  const ok = v.schema === 'tinycloud.biometrics.voiceprint.sealed/v1'
+    && v.alg === 'aes-256-gcm'
+    && typeof v.dim === 'number' && Number.isSafeInteger(v.dim) && v.dim > 0
+    && typeof v.model_id === 'string' && v.model_id.length > 0
+    && typeof v.model_version === 'string'
+    && typeof v.channel_type === 'string'
+    && typeof v.enrolled_speech_secs === 'number' && Number.isFinite(v.enrolled_speech_secs)
+    && typeof v.calibration_version === 'string'
+    && typeof v.consent_record_id === 'string' && v.consent_record_id.length > 0
+    && typeof v.iv_b64 === 'string' && BASE64.test(v.iv_b64)
+    && typeof v.ciphertext_b64 === 'string' && BASE64.test(v.ciphertext_b64)
+    && typeof v.tag_b64 === 'string' && BASE64.test(v.tag_b64);
+  if (!ok) return undefined;
+  return {
+    schema: 'tinycloud.biometrics.voiceprint.sealed/v1',
+    alg: 'aes-256-gcm',
+    dim: v.dim as number,
+    model_id: v.model_id as string,
+    model_version: v.model_version as string,
+    channel_type: v.channel_type as string,
+    enrolled_speech_secs: v.enrolled_speech_secs as number,
+    calibration_version: v.calibration_version as string,
+    consent_record_id: v.consent_record_id as string,
+    iv_b64: v.iv_b64 as string,
+    ciphertext_b64: v.ciphertext_b64 as string,
+    tag_b64: v.tag_b64 as string,
+  };
+}
+
 function parseTemplate(value: unknown): VoiceprintTemplateV1 {
   if (!isPlainObject(value)) throw new Error('voiceprint extract answered an unreadable template');
   const v = value;
@@ -511,6 +562,7 @@ function parseTemplate(value: unknown): VoiceprintTemplateV1 {
     && typeof v.model_id === 'string' && typeof v.model_version === 'string' && typeof v.channel_type === 'string'
     && typeof v.enrolled_speech_secs === 'number' && typeof v.consent_record_id === 'string';
   if (!ok) throw new Error('voiceprint extract answered an unreadable template');
+  const sealed = parseSealedVoiceprint(v.sealed_voiceprint);
   return {
     schema: v.schema as string,
     embedding_fp32_b64: v.embedding_fp32_b64 as string,
@@ -521,6 +573,7 @@ function parseTemplate(value: unknown): VoiceprintTemplateV1 {
     enrolled_speech_secs: v.enrolled_speech_secs as number,
     calibration_version: typeof v.calibration_version === 'string' ? v.calibration_version : null,
     consent_record_id: v.consent_record_id as string,
+    ...(sealed ? { sealed_voiceprint: sealed } : {}),
   };
 }
 
@@ -607,6 +660,8 @@ export type BiometricConsentLinkCallback = {
   expiresAt: string;
   biometricOnly: true;
   linkId: string;
+  /** Opaque PTX-sealed ciphertext handle when PTX is configured with `BIOMETRICS_SEAL_KEY`. */
+  sealedVoiceprint?: SealedVoiceprintV1;
 };
 
 /** The callback fields, in order. Anything else is never sent. */
@@ -762,6 +817,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
           consentRecordId: release.id,
           calibrationVersion: template.calibration_version ?? null,
           enrolledAt: now().toISOString(),
+          ...(template.sealed_voiceprint ? { sealedVoiceprint: template.sealed_voiceprint } : {}),
         };
         await store.putEnrolled(userId, metadata);
         return {
@@ -797,7 +853,8 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         const issuedAt = now();
         const release = deriveBiometricState(await biometricAuditLog(tx, userId), issuedAt).activeRelease;
         if (!release) return fail(403, 'biometric_release_required');
-        if (!await enrolledFor(userId, release, txStore)) return fail(409, 'enrollment_required');
+        const enrolled = await enrolledFor(userId, release, txStore);
+        if (!enrolled) return fail(409, 'enrollment_required');
         if (!key) return fail(409, 'managed_key_required');
 
         const expiresAt = new Date(issuedAt.getTime() + approval.durationSeconds * 1000);
@@ -851,10 +908,10 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
             ...context,
           },
         });
-        return { invite, approval, key, siwe, signature, delegationCid, expiresAt };
+        return { invite, approval, key, siwe, signature, delegationCid, expiresAt, sealedVoiceprint: enrolled.sealedVoiceprint };
       });
 
-      const { invite, approval, siwe, signature, delegationCid, expiresAt } = granted;
+      const { invite, approval, siwe, signature, delegationCid, expiresAt, sealedVoiceprint } = granted;
       const delegation = Buffer.from(JSON.stringify({ siwe, signature } satisfies SignedDelegation), 'utf8').toString('base64url');
       const callback: BiometricConsentLinkCallback = {
         delegationCid,
@@ -865,6 +922,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         expiresAt: expiresAt.toISOString(),
         biometricOnly: true,
         linkId: invite.linkId,
+        ...(sealedVoiceprint ? { sealedVoiceprint } : {}),
       };
       const state = approval.callbackState ?? invite.state;
       return {
@@ -1004,5 +1062,7 @@ export function callbackRedirectUrl(callbackUrl: string, callback: BiometricCons
 export function sanitizeCallback(callback: BiometricConsentLinkCallback): BiometricConsentLinkCallback {
   const out: Record<string, unknown> = {};
   for (const field of BIOMETRIC_CONSENT_CALLBACK_FIELDS) out[field] = callback[field];
+  const sealed = parseSealedVoiceprint(callback.sealedVoiceprint);
+  if (sealed) out.sealedVoiceprint = sealed;
   return out as BiometricConsentLinkCallback;
 }

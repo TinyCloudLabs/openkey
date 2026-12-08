@@ -137,6 +137,7 @@ export function createTinyCloudBiometricsSpaceWriter(
         enrolled_speech_secs: template.enrolled_speech_secs,
         calibration_version: template.calibration_version ?? 'cosine-clip-v1',
         consent_record_id: template.consent_record_id,
+        ...(template.sealed_voiceprint ? { sealed_voiceprint: template.sealed_voiceprint } : {}),
         created_at: issuedAt.toISOString(),
         last_used_at: null,
         expires_at: new Date(issuedAt.getTime() + ONE_YEAR_MS).toISOString(),
