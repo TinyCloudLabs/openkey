@@ -114,6 +114,7 @@ interface MountOptions {
     endsAt: string | null;
   } | null;
   renewal?: { leaseMs: number | null; maxLeaseMs?: number } | null;
+  permissionCount?: number;
 }
 
 function mountControl(options: MountOptions = {}) {
@@ -140,6 +141,7 @@ function mountControl(options: MountOptions = {}) {
       sensitive: options.sensitive ?? false,
       onceChoice: options.onceChoice ?? null,
       compact: options.compact ?? null,
+      permissionCount: options.permissionCount ?? 1,
       onChange: (ms: number | null) => {
         expiryCalls.push(ms);
         state.set('chosenMs', ms);
@@ -434,5 +436,86 @@ describe('ApprovalExpiryControl single duration control invariant', () => {
     expect(compactToggleEl(ordinaryMount.target)).toBeNull();
     expect(expiryFoldEl(ordinaryMount.target)).toBeNull();
     ordinaryMount.cleanup();
+  });
+});
+
+// TC-4627: a sensitive grant whose app asked for a 90-day lease opens on what it can approve: 30 days at most, with
+// every choice and example within that.
+describe('a sensitive renewal is capped upfront', () => {
+  const presetLabels = (fieldset: Element | null) =>
+    Array.from(fieldset?.querySelectorAll('.choice-preset') ?? []).map((button) => text(button));
+  const alerts = (t: HTMLElement) => t.querySelectorAll('[role="alert"]');
+
+  function typeAndSet(t: HTMLElement, id: string, value: string) {
+    const input = t.querySelector<HTMLInputElement>(`#${id}-custom`)!;
+    input.value = value;
+    input.dispatchEvent(new win.Event('input', { bubbles: true }) as unknown as Event);
+    flushSync();
+    input.form!.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }) as unknown as Event);
+    flushSync();
+  }
+
+  test('the box offers and, ticked, says 30 days; the fold offers nothing longer and no error shows', () => {
+    const mounted = mountControl({
+      requestedMs: SEVEN_DAYS,
+      sensitive: true,
+      permissionCount: 2,
+      renewal: { leaseMs: null, maxLeaseMs: NINETY_DAYS },
+    });
+    expect(text(mounted.target.querySelector('.renewal-line'))).toBe('Renew automatically for up to 30 days');
+
+    toggleRenewal(mounted.target, true);
+    expect(mounted.renewalCalls[0]!.leaseMs).toBe(THIRTY_DAYS);
+    expect(text(mounted.target.querySelector('.renewal-line'))).toBe('These permissions renew automatically for up to 30 days');
+    expect(text(mounted.target.querySelector('.renewal-line'))).not.toContain('90 days');
+
+    const fold = expiryFoldEl(mounted.target)!;
+    const [windowChoice, leaseChoice] = Array.from(fold.querySelectorAll('.expiry-panel fieldset'));
+    expect(presetLabels(leaseChoice!)).toEqual(['7 days', '14 days', '30 days']);
+    expect(presetLabels(windowChoice!).every((label) => label !== null && !label.includes('90'))).toBe(true);
+    for (const input of Array.from(fold.querySelectorAll<HTMLInputElement>('.choice-input'))) {
+      expect(input.placeholder).toBe('e.g. 14d');
+    }
+    expect(alerts(mounted.target)).toHaveLength(0);
+    mounted.cleanup();
+  });
+
+  test('a 90-day lease handed in reads as 30 days, never 90', () => {
+    const mounted = mountControl({
+      requestedMs: SEVEN_DAYS,
+      sensitive: true,
+      renewal: { leaseMs: NINETY_DAYS, maxLeaseMs: NINETY_DAYS },
+    });
+    expect(text(mounted.target.querySelector('.renewal-line'))).toBe('This permission renews automatically for up to 30 days');
+    const legend = expiryFoldEl(mounted.target)!.querySelectorAll('.expiry-panel fieldset')[1]!.querySelector('legend');
+    expect(text(legend)).toBe('Renews for up to 30 days');
+    mounted.cleanup();
+  });
+
+  test('with renewal on, "Expires after" stops at 30 days and says each renewal lasts up to that', () => {
+    const mounted = mountControl({
+      requestedMs: SEVEN_DAYS,
+      sensitive: true,
+      renewal: { leaseMs: THIRTY_DAYS, maxLeaseMs: NINETY_DAYS },
+    });
+    typeAndSet(mounted.target, 'approval-expiry', '40d');
+    expect(text(mounted.target.querySelector('#approval-expiry-error'))).toBe('Each renewal of this access can last up to 30 days. Choose that or less.');
+    expect(mounted.expiryCalls).toEqual([]);
+    typeAndSet(mounted.target, 'approval-expiry', '30d');
+    expect(mounted.expiryCalls).toEqual([THIRTY_DAYS]);
+    expect(alerts(mounted.target)).toHaveLength(0);
+    mounted.cleanup();
+  });
+
+  test('an ordinary grant keeps its 90-day lease, longer choices and the 40d example', () => {
+    const mounted = mountControl({
+      requestedMs: SEVEN_DAYS,
+      renewal: { leaseMs: NINETY_DAYS, maxLeaseMs: NINETY_DAYS },
+    });
+    expect(text(mounted.target.querySelector('.renewal-line'))).toBe('This permission renews automatically for up to 90 days');
+    const fold = expiryFoldEl(mounted.target)!;
+    expect(presetLabels(fold.querySelectorAll('.expiry-panel fieldset')[1]!)).toEqual(['90 days']);
+    expect(fold.querySelector<HTMLInputElement>('#approval-expiry-custom')!.placeholder).toBe('e.g. 40d');
+    mounted.cleanup();
   });
 });

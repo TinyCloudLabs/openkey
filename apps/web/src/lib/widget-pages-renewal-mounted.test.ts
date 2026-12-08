@@ -63,18 +63,21 @@ type Adapter = {
   previewReady: boolean;
   approveAndSign: () => Promise<void>;
   renewal?: RenewalTransport;
+  onSelectionEdited: (next: Set<string>) => void;
+  invalidatePreview: () => void;
 };
-type Shared = { sent: Sent[]; adapter: Adapter | null; options: { onRequest: (request: unknown) => void } | null };
+type ReviewModel = { permissions: Array<{ service: string; actions: Array<{ id: string; selected: boolean }> }> };
+type Shared = { sent: Sent[]; adapter: Adapter | null; model: ReviewModel | null; options: { onRequest: (request: unknown) => void } | null };
 const store = globalThis as unknown as { __renewalPages: Shared };
 const shared = (): Shared => store.__renewalPages;
-const reset = () => { store.__renewalPages = { sent: [], adapter: null, options: null }; };
+const reset = () => { store.__renewalPages = { sent: [], adapter: null, model: null, options: null }; };
 reset();
 
 const KEY = { id: 'key_1', address: '0x1111111111111111111111111111111111111111', keyIndex: 0, keyType: 'MANAGED', label: 'Key' };
 
 const ADAPTER_SOURCE = `<script>
-  let { transport } = $props();
-  $effect(() => { globalThis.__renewalPages.adapter = transport; });
+  let { transport, model } = $props();
+  $effect(() => { globalThis.__renewalPages.adapter = transport; globalThis.__renewalPages.model = model; });
 </script>
 <div data-testid="adapter"></div>`;
 const EMPTY_SOURCE = '<div data-testid="sign-in"></div>';
@@ -167,7 +170,11 @@ const SPACE = `tinycloud:pkh:eip155:1:${ADDR}:default`;
 const recap = (att: Record<string, Record<string, unknown[]>>) =>
   `urn:recap:${Buffer.from(JSON.stringify({ att, prf: [] })).toString('base64url')}`;
 
-function siwe(): string {
+const NOTES = { [`${SPACE}/notes/`]: { 'tinycloud.kv/get': [{}] } };
+/** Decrypt on an encryption key: access to encrypted data, which renews for 30 days at most. */
+const DECRYPT = { [`urn:tinycloud:encryption:did:pkh:eip155:1:${ADDR}:default/notes/a`]: { 'tinycloud.encryption/decrypt': [{}] } };
+
+function siwe(att: Record<string, Record<string, unknown[]>> = NOTES, windowMs = 3_600_000): string {
   const now = new Date();
   return [
     'cli.tinycloud.xyz wants you to sign in with your Ethereum account:',
@@ -180,9 +187,9 @@ function siwe(): string {
     'Chain ID: 1',
     'Nonce: abcdef123456',
     `Issued At: ${now.toISOString()}`,
-    `Expiration Time: ${new Date(now.getTime() + 3_600_000).toISOString()}`,
+    `Expiration Time: ${new Date(now.getTime() + windowMs).toISOString()}`,
     'Resources:',
-    `- ${recap({ [`${SPACE}/notes/`]: { 'tinycloud.kv/get': [{}] } })}`,
+    `- ${recap(att)}`,
   ].join('\n');
 }
 
@@ -207,7 +214,10 @@ interface Scenario {
   /** Extra fields of the sign answer. */
   signExtra?: Record<string, unknown>;
   /** What the owner does once the first preview is ready. */
-  act?: (adapter: Adapter) => void;
+  act?: (adapter: Adapter, model: ReviewModel) => void;
+  /** The request's grants and window; a one-hour read of notes/ by default. */
+  att?: Record<string, Record<string, unknown[]>>;
+  windowMs?: number;
 }
 
 type Call = { name: string; body: Record<string, unknown> };
@@ -262,7 +272,7 @@ async function run(pageName: 'popup' | 'embed', scenario: Scenario) {
       requestId: 'req-1',
       protocolVersion: 1,
       data: {
-        message: siwe(), keyId: KEY.id, jwk: { kty: 'OKP', crv: 'Ed25519', x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' },
+        message: siwe(scenario.att, scenario.windowMs), keyId: KEY.id, jwk: { kty: 'OKP', crv: 'Ed25519', x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' },
         host: 'https://node.tinycloud.xyz', ...scenario.ask,
       },
     });
@@ -271,7 +281,7 @@ async function run(pageName: 'popup' | 'embed', scenario: Scenario) {
     const offered = shared().adapter!.renewal ?? null;
     if (scenario.act) {
       const previews = calls.filter((call) => call.name === 'authorize-sign-preview').length;
-      scenario.act(shared().adapter!);
+      scenario.act(shared().adapter!, shared().model!);
       await until(() => calls.filter((call) => call.name === 'authorize-sign-preview').length > previews && shared().adapter?.previewReady === true, 'the new preview');
     }
     const afterAct = shared().adapter!.renewal ?? null;
@@ -360,6 +370,67 @@ for (const { name } of PAGES) {
       const window = Date.parse(String(last.expirationTime)) - Date.now();
       expect(window).toBeGreaterThan(7 * D - 60_000);
       expect(window).toBeLessThanOrEqual(7 * D);
+    });
+  });
+}
+
+// TC-4627: renewal on access to encrypted data lasts at most 30 days, and so does each renewal. The pages hold a lease
+// and a window to that, whatever the offer, the box or an edit of the permissions hands them.
+const ASK_90 = { expiryChangeable: true, renewal: { version: 1, leaseLifetimeSeconds: 90 * 24 * 60 * 60, purpose: 'task' } };
+const OFFER_90 = { leaseLifetimeSeconds: 90 * 24 * 60 * 60 };
+
+for (const { name } of PAGES) {
+  describe(`the ${name} page caps renewal on encrypted data at 30 days`, () => {
+    test('a 90-day offer on encrypted data is offered as 30 days, and a 90-day pick is sent as 30', async () => {
+      const result = await run(name, {
+        att: { ...NOTES, ...DECRYPT }, ask: ASK_90, offer: OFFER_90,
+        act: (adapter) => adapter.renewal!.onChange(90 * D, 40 * D),
+      });
+      expect(result.offered).toEqual({ leaseMs: null, maxLeaseMs: 30 * D });
+      expect(result.afterAct).toEqual({ leaseMs: 30 * D, maxLeaseMs: 30 * D });
+      const last = bodiesOf(result.calls, 'authorize-sign-preview').at(-1)!;
+      expect(last.renewal).toEqual({ choice: 'leased', leaseLifetimeSeconds: 30 * 24 * 60 * 60 });
+      expect(Date.parse(String(last.expirationTime)) - Date.now()).toBeLessThanOrEqual(30 * D);
+    });
+
+    test('adding encrypted data while a 90-day renewal is on brings the lease and the window within 30 days before the preview', async () => {
+      const result = await run(name, {
+        att: { ...NOTES, ...DECRYPT }, ask: ASK_90, offer: OFFER_90, windowMs: 60 * D,
+        act: (adapter, model) => {
+          const all = new Set(model.permissions.flatMap((grant) => grant.actions.map((action) => action.id)));
+          const decrypt = model.permissions.filter((grant) => grant.service === 'tinycloud.encryption')
+            .flatMap((grant) => grant.actions.map((action) => action.id));
+          expect(decrypt.length).toBeGreaterThan(0);
+          // Without the decrypt the grant is ordinary, so the owner can pick 90 days of renewal.
+          adapter.onSelectionEdited(new Set([...all].filter((id) => !decrypt.includes(id))));
+          adapter.invalidatePreview();
+          flushSync();
+          adapter.renewal!.onChange(90 * D);
+          flushSync();
+          expect(shared().adapter!.renewal!.leaseMs).toBe(90 * D);
+          // Adding the decrypt back brings the lease to 30 days and the 60-day window to the 7-day one.
+          adapter.onSelectionEdited(all);
+          adapter.invalidatePreview();
+        },
+      });
+      expect(result.afterAct).toEqual({ leaseMs: 30 * D, maxLeaseMs: 30 * D });
+      const last = bodiesOf(result.calls, 'authorize-sign-preview').at(-1)!;
+      expect(last.renewal).toEqual({ choice: 'leased', leaseLifetimeSeconds: 30 * 24 * 60 * 60 });
+      const window = Date.parse(String(last.expirationTime)) - Date.now();
+      expect(window).toBeGreaterThan(7 * D - 60_000);
+      expect(window).toBeLessThanOrEqual(7 * D);
+      for (const preview of bodiesOf(result.calls, 'authorize-sign-preview')) {
+        const renewal = preview.renewal as { choice: string; leaseLifetimeSeconds?: number } | undefined;
+        if (renewal?.choice === 'leased' && (preview.selectedActionIds as string[]).some((id) => id.includes('encryption'))) {
+          expect(renewal.leaseLifetimeSeconds).toBeLessThanOrEqual(30 * 24 * 60 * 60);
+        }
+      }
+    });
+
+    test('an ordinary grant keeps the 90-day offer and lease', async () => {
+      const result = await run(name, { ask: ASK_90, offer: OFFER_90, act: (adapter) => adapter.renewal!.onChange(90 * D) });
+      expect(result.offered).toEqual({ leaseMs: null, maxLeaseMs: 90 * D });
+      expect(bodiesOf(result.calls, 'authorize-sign-preview').at(-1)!.renewal).toEqual({ choice: 'leased', leaseLifetimeSeconds: 90 * 24 * 60 * 60 });
     });
   });
 }

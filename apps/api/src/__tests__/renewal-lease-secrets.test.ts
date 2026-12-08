@@ -10,6 +10,8 @@ import {
   RenewalLeaseError,
   SENSITIVE_MAX_LEASE_SECONDS,
   SENSITIVE_RENEWAL_WINDOW_SECONDS,
+  leaseNeedsSensitiveConfirm,
+  offeredLeaseSeconds,
   parseRenewalChoice,
   prepareRenewalStage,
 } from '../services/renewal-lease';
@@ -233,5 +235,20 @@ describe('a grant OpenKey cannot read is refused (fail closed)', () => {
       expect(result.error!.message).toContain("couldn't read one of its permissions");
       expect(result.asked).toEqual([]);
     }
+  });
+});
+
+describe('the lease the approval screen offers (TC-4627)', () => {
+  test('a sensitive grant is offered at most 30 days; an ordinary grant is offered what the app asked', () => {
+    expect(offeredLeaseSeconds(90 * DAY, true)).toBe(SENSITIVE_MAX_LEASE_SECONDS);
+    expect(offeredLeaseSeconds(14 * DAY, true)).toBe(14 * DAY);
+    expect(offeredLeaseSeconds(90 * DAY, false)).toBe(90 * DAY);
+    expect(offeredLeaseSeconds(MAX_LEASE_SECONDS, false)).toBe(MAX_LEASE_SECONDS);
+  });
+
+  test('the routes classify the grant with the same rule the lease cap uses', () => {
+    const secret = grant({ [`${network}/secrets/openai_api_key`]: ['tinycloud.encryption/decrypt'] }, 7 * DAY);
+    expect(offeredLeaseSeconds(90 * DAY, leaseNeedsSensitiveConfirm(secret.siwe))).toBe(30 * DAY);
+    expect(offeredLeaseSeconds(90 * DAY, leaseNeedsSensitiveConfirm(grant({}, 30 * DAY).siwe))).toBe(90 * DAY);
   });
 });
