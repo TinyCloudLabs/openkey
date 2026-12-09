@@ -92,8 +92,8 @@ const injectApiOrigin: Handle = async ({ event, resolve }) => {
 
   const response = await resolve(event, {
     transformPageChunk: ({ html }) => html
-      .replace('%openkey.api_preconnect%', apiPreconnect)
-      .replace('%openkey.api_origin%', apiOriginLiteral),
+      .replaceAll('%openkey.api_preconnect%', apiPreconnect)
+      .replaceAll('%openkey.api_origin%', apiOriginLiteral),
   });
   return response;
 };

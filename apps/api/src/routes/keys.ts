@@ -178,10 +178,6 @@ keysRouter.post('/link', async (c) => {
   return c.json({ key }, 201);
 });
 
-export async function listKeysWithPrimary(userId: string, includeArchived: boolean) {
-  return listKeysForUser(prisma, userId, includeArchived);
-}
-
 // List user's keys (excludes archived by default)
 keysRouter.get('/', async (c) => {
   const user = c.get('user');
@@ -190,7 +186,7 @@ keysRouter.get('/', async (c) => {
   // on that never chose its own node gets its default TinyCloud spaces and location record in the background.
   scheduleDefaultTinyCloudAccountForUser(prisma, user.id);
 
-  return c.json({ keys: await listKeysWithPrimary(user.id, includeArchived) });
+  return c.json({ keys: await listKeysForUser(prisma, user.id, includeArchived) });
 });
 
 // Generate a new key

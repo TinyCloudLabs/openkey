@@ -2,6 +2,7 @@
   import { goto } from '$app/navigation';
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
+  import { clearBootstrapKeys, takeBootstrapKeys } from '$lib/account-bootstrap';
   import { renewalLeaseCopy } from '$lib/renewal-leases';
   import { copyText } from '$lib/clipboard';
   import Button from '$lib/components/ui/button.svelte';
@@ -22,6 +23,7 @@
   $effect(() => {
     if (!$session.isPending) {
       if (!$session.data) {
+        clearBootstrapKeys();
         goto('/auth/login');
       } else {
         if (!renewingChecked) {
@@ -46,7 +48,9 @@
     loading = true;
     error = '';
     try {
-      const result = await api.listKeys();
+      const userId = $session.data?.user.id;
+      const preloaded = userId ? takeBootstrapKeys(userId) : null;
+      const result = preloaded !== null ? { keys: preloaded } : await api.listKeys();
       keys = result.keys;
     } catch (e: any) {
       error = e.message || 'Failed to load keys';

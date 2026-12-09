@@ -4,6 +4,23 @@
     <meta charset="utf-8" />
     %openkey.api_preconnect%
     <script>
+      // Preload session, Terms status, and active keys in 1 RTT on top-level /widget/connect and /dashboard.
+      try {
+        if (
+          (location.pathname === '/widget/connect' || location.pathname === '/dashboard') &&
+          window.self === window.top
+        ) {
+          var apiBase = %openkey.api_origin%;
+          window.__openkeyBootstrap = fetch(apiBase + '/api/account/bootstrap', {
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+          }).catch(function () {
+            return null;
+          });
+        }
+      } catch { /* Standard session, Terms, and key requests recover transparently. */ }
+    </script>
+    <script>
       // Embedded widget: tell the SDK the frame was not blocked, before the page's scripts load. A slow load then
       // gets the SDK's longer ready wait instead of a popup (TC-4438). Same exact-origin rule as the widget: never '*'.
       if (location.pathname.startsWith('/widget/embed/') && window.parent !== window) {

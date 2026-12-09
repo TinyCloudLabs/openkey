@@ -24,6 +24,9 @@ async function hold(page: Page) {
   const accountCalls: string[] = [];
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/api/account/bootstrap') {
+      return json(route, { error: 'Not found' }, 404);
+    }
     if (path === '/api/auth/get-session') {
       await session.promise;
       return json(route, SESSION);
@@ -33,6 +36,18 @@ async function hold(page: Page) {
     return json(route, { keys: [], leases: [] });
   });
   return { accountCalls, releaseSession: () => session.resolve(), answerTerms: (status: unknown) => terms.resolve(status) };
+}
+
+async function holdBootstrap(page: Page) {
+  const bootstrap = Promise.withResolvers<unknown>();
+  const accountCalls: string[] = [];
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/account/bootstrap') return json(route, await bootstrap.promise);
+    accountCalls.push(`${route.request().method()} ${path}`);
+    return json(route, { keys: [], leases: [], organizations: [] });
+  });
+  return { accountCalls, answerBootstrap: (payload: unknown) => bootstrap.resolve(payload) };
 }
 
 test('a reload of the dashboard with the session pending makes no account call before the Terms read resolves', async ({ page }) => {
@@ -82,5 +97,42 @@ test('an account that owes the Terms gets the Terms and the pop-up makes no acco
   answerTerms({ ...TERMS_ACCEPTED, requiresAcceptance: true, previouslyAccepted: false });
   await expect(page.getByRole('heading', { name: 'Accept the Terms and Privacy Policy' })).toBeVisible();
   await page.waitForTimeout(500);
+  expect(accountCalls).toEqual([]);
+});
+
+test('bootstrap holds widget/connect until resolved and skips redundant terms and keys requests when accepted', async ({ page }) => {
+  await page.addInitScript(() => {
+    const posts: unknown[] = [];
+    (window as unknown as { __posts: unknown[] }).__posts = posts;
+    Object.defineProperty(window, 'opener', { value: { postMessage: (data: unknown) => posts.push(data), closed: false }, configurable: true });
+  });
+  const posts = () => page.evaluate(() => (window as unknown as { __posts: Array<{ type?: string; keyId?: string }> }).__posts);
+  const { accountCalls, answerBootstrap } = await holdBootstrap(page);
+  await page.goto(`/widget/connect?origin=${encodeURIComponent('https://cli.tinycloud.xyz')}`);
+  await expect(page.getByTestId('terms-checking')).toBeVisible();
+  expect((await posts()).filter((m) => m.type === 'openkey:ready')).toHaveLength(0);
+  expect(accountCalls).toEqual([]);
+
+  answerBootstrap({
+    authenticated: true,
+    session: SESSION,
+    terms: TERMS_ACCEPTED,
+    keys: [{ id: 'key_0', address: '0x0000000000000000000000000000000000000001', publicKey: '0x', keyIndex: 0, label: 'Key 0', keyType: 'MANAGED', isPrimary: true, archivedAt: null, createdAt: '2026-01-01T00:00:00Z' }],
+  });
+  await expect.poll(async () => (await posts()).filter((m) => m.type === 'openkey:auth:response').map((m) => m.keyId)).toEqual(['key_0']);
+  expect(accountCalls).toEqual([]);
+});
+
+test('bootstrap with unaccepted Terms shows Terms and makes no keys call', async ({ page }) => {
+  const { accountCalls, answerBootstrap } = await holdBootstrap(page);
+  await page.goto(`/widget/connect?origin=${encodeURIComponent('https://cli.tinycloud.xyz')}`);
+  answerBootstrap({
+    authenticated: true,
+    session: SESSION,
+    terms: { ...TERMS_ACCEPTED, requiresAcceptance: true, previouslyAccepted: false },
+    keys: null,
+  });
+  await expect(page.getByRole('heading', { name: 'Accept the Terms and Privacy Policy' })).toBeVisible();
+  await page.waitForTimeout(300);
   expect(accountCalls).toEqual([]);
 });

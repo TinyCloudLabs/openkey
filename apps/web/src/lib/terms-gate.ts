@@ -82,6 +82,25 @@ export function createTermsGate(check: typeof checkTerms = checkTerms, checkedFi
       }
       void read();
     },
+    /** Applies an already-resolved bootstrap Terms status without a second Terms request. */
+    seedFromBootstrap(nextSubject: string | null, status: TermsStatus | null): void {
+      if (nextSubject === null) {
+        run++;
+        subject = null;
+        set({ phase: 'idle', status: null });
+        return;
+      }
+      if (!status || typeof status !== 'object' || typeof status.requiresAcceptance !== 'boolean') {
+        return;
+      }
+      run++;
+      subject = nextSubject;
+      if (status.requiresAcceptance) {
+        set({ phase: 'required', status });
+      } else {
+        set({ phase: 'open', status: null });
+      }
+    },
     /** Reads the status again for the current subject. */
     recheck(): void {
       if (subject !== null) void read();
