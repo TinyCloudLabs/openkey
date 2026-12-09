@@ -91,6 +91,17 @@ export function createTermsGate(check: typeof checkTerms = checkTerms, checkedFi
       run++;
       set({ phase: 'open', status: null });
     },
+    /** Populate the gate directly from a preloaded `/load` response without an extra terms round-trip. */
+    seed(next: string, status: TermsStatus): void {
+      if (next === subject && (phase === 'open' || phase === 'required')) return;
+      subject = next;
+      run++;
+      if (!checkedFirst()) {
+        set({ phase: 'open', status: null });
+        return;
+      }
+      set(status.requiresAcceptance ? { phase: 'required', status } : { phase: 'open', status: null });
+    },
   };
 }
 

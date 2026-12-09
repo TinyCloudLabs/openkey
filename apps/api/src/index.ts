@@ -134,6 +134,7 @@ app.use('/api/*', createReviewerRouteGuard(authPrisma, async (headers) => {
 app.use('/api/delegate/sign', cors({
   origin: '*',
   credentials: false,
+  maxAge: 86400,
 }));
 
 // OAuth discovery, public client branding, and public protocol endpoints
@@ -146,6 +147,7 @@ app.use('*', protocolAwareCors(cors({
   origin: corsOriginPolicy('http://localhost:5173'),
   credentials: true,
   exposeHeaders: API_EXPOSED_HEADERS,
+  maxAge: 86400,
 })));
 
 // Health check: traffic is accepted only when the database migration contract
