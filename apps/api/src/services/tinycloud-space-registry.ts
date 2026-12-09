@@ -22,10 +22,11 @@ export interface SpaceRegistryStore {
   read(key: string): Promise<RegistryRead>;
   createOnly(key: string, body: string): Promise<void>;
   /**
-   * Overwrites an existing record. Only status transitions use it (`markSpaceDeleted`, reactivation); a store
-   * without it never changes an existing record. Conditional on `ifMatch` when the read returned an etag.
+   * Overwrites an existing record, only if it is still at version `ifMatch` (the etag of the read just before).
+   * Only status transitions use it (`markSpaceDeleted`, reactivation); a store without it never changes an existing
+   * record.
    */
-  replace?(key: string, body: string, ifMatch?: string): Promise<void>;
+  replace?(key: string, body: string, ifMatch: string): Promise<void>;
   writeIndex(rows: SpaceIndexRow[]): Promise<void>;
 }
 
@@ -173,7 +174,7 @@ export async function registerMissingSpaces(
 
   // A failed conditional replace (the record changed since the read) throws: the caller retries on its next run.
   for (const { index, key, body, etag } of reactivate) {
-    await store.replace!(key, body, etag);
+    await store.replace!(key, body, requireEtag(key, etag));
     finalBodies[index] = body;
   }
 
@@ -207,9 +208,18 @@ export async function markSpaceDeleted(
     return 'already_deleted';
   }
   const body = JSON.stringify({ ...record, status: 'deleted', updated_at: now });
-  await store.replace(key, body, existing.etag);
+  await store.replace(key, body, requireEtag(key, existing.etag));
   await store.writeIndex([spaceIndexRow(body, spaceId, now)]);
   return 'deleted';
+}
+
+/**
+ * A record is only ever changed conditionally on the version it was read at. When the node reports no version the
+ * change is not made (the caller logs it and retries on its next run), so a concurrent change is never overwritten.
+ */
+function requireEtag(key: string, etag: string | undefined): string {
+  if (!etag) throw new Error(`TinyCloud kv ${key} has no version to update against`);
+  return etag;
 }
 
 function recordObject(body: string): Record<string, unknown> | null {

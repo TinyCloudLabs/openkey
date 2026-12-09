@@ -44,6 +44,9 @@ function memoryStore(initial: Record<string, string> = {}) {
   let createFault: ((key: string, value: string) => unknown) | undefined;
   let reads = 0;
   let indexFault: unknown;
+  let withEtags = true;
+  // A record's version is its body: any change gives a new one.
+  const etagOf = (body: string) => `"${Buffer.from(body).toString('base64url')}"`;
   const store: SpaceRegistryStore = {
     async read(recordKey) {
       calls.push({ op: 'read', key: recordKey });
@@ -51,7 +54,8 @@ function memoryStore(initial: Record<string, string> = {}) {
       const fault = readFault?.(recordKey, reads);
       if (fault) throw fault;
       const record = records.get(recordKey);
-      return record === undefined ? { found: false } : { found: true, body: record };
+      if (record === undefined) return { found: false };
+      return withEtags ? { found: true, body: record, etag: etagOf(record) } : { found: true, body: record };
     },
     async createOnly(recordKey, value) {
       calls.push({ op: 'createOnly', key: recordKey, body: value });
@@ -60,8 +64,10 @@ function memoryStore(initial: Record<string, string> = {}) {
       if (records.has(recordKey)) throw new Error('412 Precondition Failed');
       records.set(recordKey, value);
     },
-    async replace(recordKey, value) {
+    async replace(recordKey, value, ifMatch) {
       calls.push({ op: 'replace', key: recordKey, body: value });
+      const current = records.get(recordKey);
+      if (current === undefined || etagOf(current) !== ifMatch) throw new Error('412 Precondition Failed');
       records.set(recordKey, value);
     },
     async writeIndex(rows) {
@@ -73,6 +79,7 @@ function memoryStore(initial: Record<string, string> = {}) {
   return {
     store,
     records,
+    withoutEtags() { withEtags = false; },
     calls,
     indexes,
     setReadFault: (fault?: typeof readFault) => { readFault = fault; reads = 0; },
@@ -256,6 +263,33 @@ describe('status transitions', () => {
     expect(await markSpaceDeleted(memory.store, target.spaceId, later)).toBe('already_deleted');
     expect(memory.calls.filter((call) => call.op === 'replace')).toHaveLength(1);
     expect(memory.indexes).toHaveLength(2);
+  });
+
+  test('without a record version, status changes are refused and nothing is written', async () => {
+    const active = body(target);
+    const deleted = body(target, { status: 'deleted' });
+    const marking = memoryStore({ [key(target)]: active });
+    marking.withoutEtags();
+    await expect(markSpaceDeleted(marking.store, target.spaceId, now)).rejects.toThrow('no version');
+    expect(marking.records.get(key(target))).toBe(active);
+
+    const reactivating = memoryStore({ [key(target)]: deleted });
+    reactivating.withoutEtags();
+    await expect(registerMissingSpaces(reactivating.store, [target], ownerDid, now, { reactivateDeleted: true })).rejects.toThrow('no version');
+    expect(reactivating.records.get(key(target))).toBe(deleted);
+    expect(reactivating.calls.filter((call) => call.op === 'replace' || call.op === 'writeIndex')).toHaveLength(0);
+  });
+
+  test('a record changed since it was read is not overwritten', async () => {
+    const memory = memoryStore({ [key(target)]: body(target) });
+    const read = memory.store.read.bind(memory.store);
+    memory.store.read = async (recordKey) => {
+      const result = await read(recordKey);
+      memory.records.set(recordKey, body(target, { name: 'renamed meanwhile' }));
+      return result;
+    };
+    await expect(markSpaceDeleted(memory.store, target.spaceId, now)).rejects.toThrow('412');
+    expect(JSON.parse(memory.records.get(key(target))!)).toMatchObject({ name: 'renamed meanwhile', status: 'active' });
   });
 
   test('markSpaceDeleted leaves a missing record missing and a malformed one untouched', async () => {
