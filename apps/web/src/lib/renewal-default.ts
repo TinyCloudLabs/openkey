@@ -11,6 +11,7 @@ import {
   grantOnceReach,
   grantReachesSecretDataOrDecryption,
   renewalEntryVerdict,
+  secretLifetimeCapApplies,
   type CapabilityGrant,
   type OnceReach,
 } from '@openkey/capability-review';
@@ -59,4 +60,30 @@ export function renewalNeedsSensitiveConfirm(grants: readonly CapabilityGrant[])
  */
 export function renewalStartsTicked(purpose: unknown, grants: readonly CapabilityGrant[]): boolean {
   return purpose === 'standing' && !renewalNeedsSensitiveConfirm(grants);
+}
+
+/**
+ * Conservative pre-SIWE default check for requested approval permissions so standing links
+ * can send their renewal choice on the initial `/prepare` without a second round-trip.
+ */
+export function initialApprovalRenewalStartsTicked(
+  purpose: unknown,
+  entries: readonly { service: string; space: string; path: string; actions: readonly string[] }[],
+): boolean {
+  if (purpose !== 'standing' || entries.length === 0) return false;
+  if (secretLifetimeCapApplies(entries, { networkDecrypt: true })) return false;
+  return entries.every((entry) => {
+    const service = entry.service.trim().toLowerCase();
+    const path = entry.path.trim().toLowerCase();
+    if (service === 'tinycloud.encryption' || service === 'encryption') return false;
+    if (service === 'tinycloud.secrets' || service === 'secrets') return false;
+    if (path === '' || path === '/') return false;
+    if (entry.actions.some((action) => {
+      const lower = action.toLowerCase();
+      return lower.includes('*') || lower.includes('decrypt') || lower.includes('secret') || lower.includes('host');
+    })) {
+      return false;
+    }
+    return renewalEntryVerdict(entry) === 'none';
+  });
 }

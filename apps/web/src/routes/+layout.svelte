@@ -7,7 +7,8 @@
   import { authClient } from '$lib/auth-client';
   import { isEmbedContext } from '$lib/embed-passkey';
   import { nativeSignIn } from '$lib/native-mode';
-  import { isPreTermsPage } from '$lib/terms';
+  import { hasApprovalPreload, peekApprovalPreload } from '$lib/approval-preload';
+  import { isPreTermsPage, type TermsStatus } from '$lib/terms';
   import { termsGate } from '$lib/terms-gate';
   import type { Snippet } from 'svelte';
 
@@ -27,6 +28,35 @@
     !$page.url.pathname.startsWith('/__parity_harness')
   );
   const native = $derived(nativeSignIn($page.url.searchParams));
+  let preloadSession = $state<{ user: { id: string; email: string; name?: string }; session: { id: string; userId: string; expiresAt: string } } | null>(null);
+  let preloadSessionKnown = $state(false);
+  $effect(() => {
+    preloadSession = null;
+    preloadSessionKnown = false;
+    const id = $page.route.id === '/a/[id]' ? ($page.params.id ?? null) : null;
+    if (!gated || !id || !hasApprovalPreload(id)) return;
+    let cancelled = false;
+    void peekApprovalPreload(id).then((res) => {
+      if (cancelled || !res?.ok || !res.data?.bootstrap || typeof res.data.bootstrap !== 'object') return;
+      const boot = res.data.bootstrap;
+      if (boot.session === null) {
+        preloadSession = null;
+        preloadSessionKnown = true;
+        termsGate.follow(null);
+      } else if (boot.session && typeof boot.session === 'object' && boot.session.user?.id) {
+        preloadSession = boot.session;
+        preloadSessionKnown = true;
+        if (boot.terms && typeof boot.terms === 'object') {
+          termsGate.seed(boot.session.user.id, boot.terms as TermsStatus);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+  const effectiveSessionData = $derived(!$session.isPending ? $session.data : preloadSession);
+  const effectiveSessionPending = $derived(!preloadSessionKnown && $session.isPending);
   $effect(() => {
     if (!gated || $session.isPending) return;
     termsGate.follow($session.data?.user.id ?? null);
@@ -96,11 +126,11 @@
 {#if gated}
   <TermsGate
     surface={native ? 'native' : 'web'}
-    email={$session.data?.user.email ?? null}
+    email={effectiveSessionData?.user.email ?? null}
     clientId={native?.clientId ?? null}
     returnTo={$page.url.pathname + $page.url.search}
-    sessionPending={$session.isPending}
-    signedIn={!!$session.data?.user}
+    sessionPending={effectiveSessionPending}
+    signedIn={!!effectiveSessionData?.user}
     onretrysession={() => void $session.refetch()}
   >
     {@render shell()}
