@@ -42,7 +42,33 @@ export type BiometricTemplatePurgedEvent = {
   revokedDelegationCids: string[];
 };
 
-export type BiometricWebhookEvent = BiometricDelegationRevokedEvent | BiometricTemplatePurgedEvent;
+/**
+ * A consent link was answered. Carries no delegation and no account: the requester claims the result with its own
+ * credentials (GET /api/biometrics/consent-links/:id/result).
+ */
+export type BiometricConsentLinkAnsweredEvent = {
+  event: 'biometric.consent_link.answered';
+  eventId: string;
+  occurredAt: string;
+  linkId: string;
+  status: 'approved' | 'declined';
+  state: string | null;
+};
+
+export type BiometricWebhookEvent = BiometricDelegationRevokedEvent | BiometricTemplatePurgedEvent | BiometricConsentLinkAnsweredEvent;
+
+export function consentLinkAnsweredEvent(
+  input: Omit<BiometricConsentLinkAnsweredEvent, 'event' | 'eventId' | 'occurredAt'> & { occurredAt?: Date },
+): BiometricConsentLinkAnsweredEvent {
+  return {
+    event: 'biometric.consent_link.answered',
+    eventId: randomUUID(),
+    occurredAt: (input.occurredAt ?? new Date()).toISOString(),
+    linkId: input.linkId,
+    status: input.status,
+    state: input.state,
+  };
+}
 
 export function delegationRevokedEvent(
   input: Omit<BiometricDelegationRevokedEvent, 'event' | 'eventId' | 'occurredAt'> & { occurredAt?: Date },

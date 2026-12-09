@@ -55,7 +55,7 @@ export function evaluateUserDelegations(
   now: Date,
 ): Map<string, VerifiedDelegationStatus> {
   const result = new Map<string, VerifiedDelegationStatus>();
-  const releaseActive = deriveBiometricState(records, now).activeRelease !== null;
+  const activeRelease = deriveBiometricState(records, now).activeRelease;
 
   // Replay chronologically: track the latest grant/revocation state for every requested delegation CID.
   const grantedAt = new Map<string, BiometricConsentRecordRow>();
@@ -74,7 +74,10 @@ export function evaluateUserDelegations(
 
   for (const [cid, grant] of grantedAt) {
     const expired = !grant.expiresAt || grant.expiresAt.getTime() <= now.getTime();
-    if (!releaseActive || revokedAfterGrant.has(cid) || expired) {
+    // A grant lives only under the release it was issued under: one from before the active release (an earlier
+    // consent that expired, was withdrawn or was replaced) does not come back with a new one.
+    const underActiveRelease = activeRelease !== null && grant.createdAt.getTime() >= activeRelease.createdAt.getTime();
+    if (!underActiveRelease || revokedAfterGrant.has(cid) || expired) {
       result.set(cid, 'revoked');
     } else {
       result.set(cid, 'active');
