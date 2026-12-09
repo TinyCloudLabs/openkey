@@ -5,8 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { generateKeyPairSync } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import { PrismaPGlite } from 'pglite-prisma-adapter';
-import { Wallet } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { createRandomWallet } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 import { PrismaClient } from '@openkey/db';
 import { APPROVAL_CLAIM_LEASE_MS, ApprovalResultService, type ApprovalRequestRecord } from '../services/approval-results';
 import { createPrismaApprovalRequestStore } from '../services/approval-request-store';
@@ -22,7 +22,7 @@ const PERMISSIONS = [{ service: 'tinycloud.kv', space: 'default', path: 'a/', ac
 
 const target = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }) as { kty: string; crv: string; x: string };
 const resultKey = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ format: 'jwk' });
-const wallet = Wallet.createRandom();
+const wallet = createRandomWallet();
 
 let database: PGlite;
 let client: PrismaClient;

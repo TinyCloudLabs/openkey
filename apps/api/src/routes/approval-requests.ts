@@ -11,7 +11,7 @@ import { createPrismaApprovalRequestStore } from '../services/approval-request-s
 import { SESSION_PROOF_MAX_SKEW_SECONDS, verifySessionProofClaims } from '../services/native-delegation/session-proof';
 import { createHash } from 'node:crypto';
 import { createPrismaDelegationCodeStore, type ApprovalCode } from './delegation-codes';
-import { verifyMessage } from 'ethers';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
 import { logError } from '../log';
 import type { BoundRenewalChoice } from '../services/authorization-signing';
 import {

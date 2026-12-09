@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
-import { Wallet } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { createRandomWallet } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 import { ApprovalResultService, type ApprovalRequestRecord, type ApprovalRequestStore } from '../services/approval-results';
 import { strictSessionDid } from '../services/device-authorization';
 
@@ -31,7 +31,7 @@ function fixture(permissions: unknown[], grantLifetimeSeconds = 30 * 86_400) {
   const service = new ApprovalResultService(store, { apiOrigin: 'http://localhost:3001', retentionSeconds: 600, now: () => NOW });
   const body = { jwk, host: HOST, permissions };
   const siwe = (lifetimeMs: number) => new SiweMessage({
-    domain: 'app.example.test', address: Wallet.createRandom().address, uri: strictSessionDid(jwk as JsonWebKey),
+    domain: 'app.example.test', address: createRandomWallet().address, uri: strictSessionDid(jwk as JsonWebKey),
     version: '1', chainId: 1, nonce: 'abcdef123456', issuedAt: NOW.toISOString(),
     expirationTime: new Date(NOW.getTime() + lifetimeMs).toISOString(),
   }).prepareMessage();

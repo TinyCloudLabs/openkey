@@ -4,7 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
 import { PrismaPGlite } from 'pglite-prisma-adapter';
 import { PrismaClient } from '@openkey/db';
-import { Wallet } from 'ethers';
+import { createRandomWallet } from '../lib/evm';
 import { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { SessionContext } from '../middleware/session';
@@ -17,7 +17,7 @@ const API_ORIGIN = process.env.BETTER_AUTH_URL ?? 'http://localhost:3001';
 const BROWSER_ORIGIN = 'http://localhost:5173';
 const NODE = 'https://node.tinycloud.xyz';
 const OWNER_ID = 'lease-status-owner';
-const owner = Wallet.createRandom();
+const owner = createRandomWallet();
 const ownerDid = `did:pkh:eip155:1:${owner.address}`;
 const dayMs = 86_400_000;
 let database: PGlite;
@@ -42,7 +42,7 @@ beforeAll(async () => {
   client = new PrismaClient({ adapter: new PrismaPGlite(database) });
   await client.user.create({ data: { id: OWNER_ID, email: 'owner@example.test' } });
   await client.ethereumKey.create({
-    data: { userId: OWNER_ID, address: owner.address, publicKey: owner.signingKey.publicKey, sealedBlob: 'sealed' },
+    data: { userId: OWNER_ID, address: owner.address, publicKey: owner.publicKey, sealedBlob: 'sealed' },
   });
 
   const { approvalRequestRouter } = await import('../routes/approval-requests?approval-lease-status-test' as string);

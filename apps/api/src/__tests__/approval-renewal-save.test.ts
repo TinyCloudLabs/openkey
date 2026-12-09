@@ -8,8 +8,8 @@ import { createMiddleware } from 'hono/factory';
 import { PGlite } from '@electric-sql/pglite';
 import { PrismaPGlite } from 'pglite-prisma-adapter';
 import { PrismaClient } from '@openkey/db';
-import { Wallet } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { createRandomWallet } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 import { createApprovalRequest, signerFromJwk } from '@tinycloud/share-envelope/links';
 import type { ApprovalRequestRecord } from '../services/approval-results';
 import { createPrismaApprovalRequestStore } from '../services/approval-request-store';
@@ -140,7 +140,7 @@ describe('the renewal choice is the one the preview bound', () => {
 });
 
 describe('saving an approval that asked for renewal', () => {
-  const owner = Wallet.createRandom();
+  const owner = createRandomWallet();
   const store = () => createPrismaApprovalRequestStore(client);
   const targetPublicJwk = { kty: 'OKP' as const, crv: 'Ed25519' as const, x: 'A'.repeat(43) };
   const register = () => store().register({

@@ -15,10 +15,10 @@ import {
   type ComposedManifestRequest,
   type Manifest,
 } from '@tinycloud/bootstrap';
+import { ensureEip55 } from '../lib/evm';
 import {
   TCWSessionManager,
   completeSessionSetup,
-  ensureEip55,
   generateHostSIWEMessage,
   invoke,
   invokeAny,

@@ -1,7 +1,7 @@
 // TinyCloud service - manages TinyCloud sessions and operations on behalf of users
 import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk';
 import { SECRETS_SPACE } from '@tinycloud/bootstrap';
-import { Wallet } from 'ethers';
+import { createLocalWallet, type LocalWallet } from '../lib/evm';
 import { isReservedSecretKey } from './reserved-secret-scopes';
 
 const TINYCLOUD_URL = process.env.TINYCLOUD_URL || 'https://node.tinycloud.xyz';
@@ -65,7 +65,7 @@ export function createSessionNode(privateKey: string, prefix: string): TinyCloud
     host: TINYCLOUD_URL,
     privateKey,
     prefix,
-    manifest: sessionManifest(prefix, new Wallet(`0x${privateKey}`).address),
+    manifest: sessionManifest(prefix, createLocalWallet(privateKey).address),
     sessionExpirationMs: SESSION_EXPIRATION_MS,
     autoCreateSpace: true,
     includeAccountRegistryPermissions: false,
@@ -76,7 +76,7 @@ export function createSessionNode(privateKey: string, prefix: string): TinyCloud
 interface TinyCloudSession {
   tc: TinyCloudNode;       // legacy OpenKey-internal space for KV/variables
   secretsTc: TinyCloudNode; // canonical bootstrap secrets space for vault/secrets
-  wallet: Wallet;
+  wallet: LocalWallet;
 }
 
 // In-memory cache of TinyCloud sessions per userId
@@ -88,7 +88,7 @@ async function getSession(userId: string, privateKey: string): Promise<TinyCloud
     return existing;
   }
 
-  const wallet = new Wallet(`0x${privateKey}`);
+  const wallet = createLocalWallet(privateKey);
 
   // Main space for variables/KV
   const tc = createSessionNode(privateKey, OPENKEY_LEGACY_SPACE);

@@ -12,7 +12,7 @@ import type { ApiEnv } from '../log';
 import { privateKeyToAccount } from 'viem/accounts';
 import { computeCid, siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
 import type { signManagedKey as SignManagedKey } from '../services/managed-key-signing';
-import { SiweMessage } from 'siwe';
+import { SiweMessage } from '../lib/siwe';
 import type { SpaceHostResult, activateSessionWithHost as ActivateSessionWithHost } from '@tinycloud/sdk-core';
 import {
   DeviceAuthorizationService,

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, mock, spyOn, test } from 'bun:test';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
-import { verifyMessage } from 'ethers';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
 import * as capabilityReview from '@openkey/capability-review';
 import { createMiddleware } from 'hono/factory';
 import { privateKeyToAccount } from 'viem/accounts';

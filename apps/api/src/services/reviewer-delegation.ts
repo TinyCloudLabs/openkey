@@ -1,4 +1,4 @@
-import { encodeBase58 } from 'ethers';
+import { encodeBase58 } from '../lib/evm';
 import type { PrismaClient } from '@openkey/db';
 import { HTTPException } from 'hono/http-exception';
 import { parsePreparedRecap, canonicalizeServiceName, type RecapEntry } from '../routes/delegate-session';

@@ -3,8 +3,8 @@
 // only answers identity discovery.
 import { describe, expect, test } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
-import { Wallet } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { createRandomWallet } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 import { checkApprovalResultBinding } from '@tinycloud/share-envelope/links';
 import { ApprovalResultService, type ApprovalRequestRecord, type ApprovalRequestStore } from '../services/approval-results';
 import { strictSessionDid } from '../services/device-authorization';
@@ -121,7 +121,7 @@ describe('the renewer the lease names', () => {
 
 describe('the lease OpenKey signs as the owner', () => {
   test('renews only the approved grant, for the renewer, until approval time plus the chosen lease', async () => {
-    const owner = Wallet.createRandom();
+    const owner = createRandomWallet();
     const now = new Date('2026-11-13T10:00:00.400Z');
     const stage = await prepareRenewalStage({ userId: 'user-1', host: HOST, leaseLifetimeSeconds: 90 * DAY, delegation: await approvedGrant(owner), now, fetchImpl: node().fetchImpl });
     const lease = new SiweMessage(stage.leaseSiwe);
@@ -137,13 +137,13 @@ describe('the lease OpenKey signs as the owner', () => {
   });
 
   test('is refused when the grant never reached its node', async () => {
-    const owner = Wallet.createRandom();
+    const owner = createRandomWallet();
     const delegation = { ...await approvedGrant(owner), hostActivated: false };
     await expect(prepareRenewalStage({ userId: 'u', host: HOST, leaseLifetimeSeconds: DAY, delegation, now: new Date(), fetchImpl: node().fetchImpl })).rejects.toThrow('not registered');
   });
 
   test('the owner signature goes on the saved bytes; changed saved inputs are refused', async () => {
-    const owner = Wallet.createRandom();
+    const owner = createRandomWallet();
     const stage = await prepareRenewalStage({ userId: 'u', host: HOST, leaseLifetimeSeconds: 90 * DAY, delegation: await approvedGrant(owner), now: new Date(), fetchImpl: node().fetchImpl });
     const signed = signLease(stage, await owner.signMessage(stage.leaseSiwe));
     expect(signed.leaseCid).toMatch(/^baf/);
@@ -160,7 +160,7 @@ describe('the approval result for a request that asked for renewal', () => {
     const relayJwk = await crypto.subtle.exportKey('jwk', relay.publicKey);
     const jwk = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }) as { kty: 'OKP'; crv: 'Ed25519'; x: string };
     const did = strictSessionDid(jwk);
-    const owner = Wallet.createRandom();
+    const owner = createRandomWallet();
     const record = {
       id: 'abcdefghijklmnopqrstuvwxyz', bodyCid: 'sealed-body-cid', issuer: did, createdAt: now, expiresAt: new Date(now.getTime() + 600_000),
       resultRef: null, encryptedResult: null, resultExpiresAt: null,

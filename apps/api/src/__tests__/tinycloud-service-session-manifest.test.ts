@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { SECRETS_SPACE } from '@tinycloud/bootstrap';
-import { Wallet } from 'ethers';
+import { createLocalWallet } from '../lib/evm';
 import { OPENKEY_LEGACY_SPACE, createSessionNode } from '../services/tinycloud-service';
 
 // TC-3443: the SIWE OpenKey's managed key signs for these sessions names exactly the paths and actions the service
 // uses, never the SDK's whole-space default.
 const privateKey = '22'.repeat(32);
-const address = new Wallet(`0x${privateKey}`).address;
+const address = createLocalWallet(`0x${privateKey}`).address;
 const space = (name: string) => `tinycloud:pkh:eip155:1:${address}:${name}`;
 const capabilitiesRead = { '': ['tinycloud.capabilities/read'] };
 

@@ -8,8 +8,8 @@ import { join, resolve } from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { PrismaPGlite } from 'pglite-prisma-adapter';
 import { PrismaClient } from '@openkey/db';
-import { Wallet } from 'ethers';
-import { SiweMessage } from 'siwe';
+import { createRandomWallet } from '../lib/evm';
+import { SiweMessage } from '../lib/siwe';
 import type { ApprovalRequestRecord } from '../services/approval-results';
 import { createPrismaApprovalRequestStore } from '../services/approval-request-store';
 import { mockModules, replaceModules } from './mock-module';
@@ -68,7 +68,7 @@ afterAll(async () => {
 });
 
 test('a managed retry after the node refused the lease is refused, and the revoked grant never appears', async () => {
-  const owner = Wallet.createRandom();
+  const owner = createRandomWallet();
   const store = createPrismaApprovalRequestStore(client);
   const targetPublicJwk = { kty: 'OKP' as const, crv: 'Ed25519' as const, x: 'A'.repeat(43) };
   await client.user.create({ data: { id: 'owner', email: 'owner@example.test', name: 'owner', emailVerified: true } });

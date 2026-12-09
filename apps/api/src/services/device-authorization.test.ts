@@ -12,7 +12,7 @@ import {
   sessionDidForPublicJwk,
 } from './device-authorization';
 import { parsePreparedRecap, prepareDelegationSession } from '../routes/delegate-session';
-import { SiweMessage } from 'siwe';
+import { SiweMessage } from '../lib/siwe';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('base64url');
 const deviceSecret = 'device-secret-with-at-least-256-bits-of-entropy';

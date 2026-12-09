@@ -13,7 +13,7 @@ import { beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { createMiddleware } from 'hono/factory';
 import { privateKeyToAccount } from 'viem/accounts';
 import { prepareSession } from '@tinycloud/node-sdk-wasm';
-import { verifyMessage } from 'ethers';
+import { verifyMessageSync as verifyMessage } from '../lib/evm';
 import { mockModules, replaceModules } from './mock-module';
 import { parseManifestKeys } from '../services/app-key-gate';
 import { MemoryPreparedHandoffStore, PreparedHandoffService } from '../services/prepared-handoff';

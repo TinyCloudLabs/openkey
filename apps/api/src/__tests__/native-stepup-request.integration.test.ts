@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { getAddress, recoverMessageAddress } from 'viem';
-import { SiweMessage } from 'siwe';
+import { SiweMessage } from '../lib/siwe';
 import { serializeSignedCookie } from 'better-call';
 import type * as DatabaseModule from '@openkey/db';
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/server';
