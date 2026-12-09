@@ -4,18 +4,16 @@ import type { PrismaClient } from '@openkey/db';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
 import { requireSession, type SessionContext } from '../middleware/session';
 import {
-  appendBiometricEvent,
   biometricAuditLog,
   biometricStatus,
   biometricsEnabled,
   buildReceipt,
-  deriveBiometricState,
   recordRelease,
   serializeRecord,
   validateRelease,
-  WITHDRAWAL_SIGNATURE_METHOD,
   type RequestContext,
 } from '../services/biometrics-consent';
+import { withdrawBiometricConsent, type BiometricsManagementDeps } from '../services/biometrics-management';
 import { biometricPolicyUrl, currentBiometricConsentCopy } from '../services/biometrics-consent-copy';
 
 const NO_STORE = { 'Cache-Control': 'no-store' } as const;
@@ -29,7 +27,7 @@ const RECEIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
  * always answer: what was given can always be seen and taken back, whatever the flag.
  * Details: TC-4605
  */
-export function createBiometricsConsentRouter(database: PrismaClient) {
+export function createBiometricsConsentRouter(database: PrismaClient, deps: BiometricsManagementDeps = {}) {
   const router = new Hono<SessionContext>();
   router.use('*', async (c, next) => {
     await next();
@@ -70,21 +68,15 @@ export function createBiometricsConsentRouter(database: PrismaClient) {
 
   router.post('/withdraw', async (c) => {
     const userId = c.get('user').id;
-    const context = requestContext(c);
-    // The account row lock serialises withdrawals: a second, concurrent request sees the first one's
-    // `consent_withdrawn` and answers 409 instead of appending a duplicate.
-    const record = await database.$transaction(async (tx) => {
-      await tx.$queryRawUnsafe('SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE', userId);
-      const { activeRelease } = deriveBiometricState(await biometricAuditLog(tx, userId));
-      if (!activeRelease) return null;
-      return await appendBiometricEvent(tx, activeRelease, {
-        eventType: 'consent_withdrawn',
-        signatureMethod: WITHDRAWAL_SIGNATURE_METHOD,
-        context,
-      });
+    // Every active delegation is revoked on the node (and recorded) before the withdrawal is (TC-4608).
+    const result = await withdrawBiometricConsent(database, userId, requestContext(c), deps);
+    if (!result.ok) return c.json({ error: result.error }, result.status);
+    return c.json({
+      status: await biometricStatus(database, userId),
+      record: serializeRecord(result.record),
+      revokedDelegationCids: result.revokedDelegationCids,
+      webhooks: result.webhooks,
     });
-    if (!record) return c.json({ error: 'no_active_release' }, 409);
-    return c.json({ status: await biometricStatus(database, userId), record: serializeRecord(record) });
   });
 
   router.get('/receipt/:id', async (c) => {

@@ -520,7 +520,8 @@ function extractDeclaredPermissions(input: unknown): DeclaredPermission[] | unde
   return out.length > 0 ? out : undefined;
 }
 
-function isLiterallyPrivateHostname(host: string): boolean {
+/** Shared with outbound webhook delivery (TC-4608). */
+export function isLiterallyPrivateHostname(host: string): boolean {
   const lower = host.toLowerCase();
   if (lower === "localhost") return true;
   if (lower.endsWith(".localhost")) return true;
@@ -531,7 +532,8 @@ function isLiterallyPrivateHostname(host: string): boolean {
   return false;
 }
 
-function isPrivateOrReservedAddress(address: string): boolean {
+/** Shared with outbound webhook delivery (TC-4608). */
+export function isPrivateOrReservedAddress(address: string): boolean {
   const family = net.isIP(address);
   if (family === 4) return isPrivateIPv4(address);
   if (family === 6) return isPrivateIPv6(address);
