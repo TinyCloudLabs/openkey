@@ -77,6 +77,7 @@ import { startRenewalLeaseStopSweep } from './services/renewal-lease-sweep';
 import { startRevokePendingSweep } from './services/native-delegation/revoke-pending';
 import { createAccountExportRouter, createKeyExportRouter, createPublicExportCancelRouter } from './routes/key-export';
 import { startKeyExportSweep } from './services/key-export-sweep';
+import { startBiometricRetentionSweep } from './services/biometric-retention-sweeper';
 import { createResendWebhookHandler } from './services/key-export-webhook';
 import { createResendExportMailer } from './services/key-export-notifications';
 import { stopRenewalLeasesBestEffort } from './services/renewal-lease-revocation';
@@ -565,6 +566,9 @@ if (process.env.NODE_ENV !== 'test') startRenewalLeaseStopSweep(authPrisma);
 if (process.env.NODE_ENV !== 'test') startRevokePendingSweep(authPrisma);
 // Key export timelock sweep (TC-1441): stuck alerts, reminders, unlock, expiry. Kill switch OPENKEY_KEY_EXPORT_SWEEP=off.
 if (process.env.NODE_ENV !== 'test') startKeyExportSweep(keyExportDeps);
+// Biometric template retention and necessity review (TC-4609). Not behind BIOMETRICS_ENABLED: records already
+// written still expire on schedule. Kill switch OPENKEY_BIOMETRIC_RETENTION_SWEEP=off.
+if (process.env.NODE_ENV !== 'test') startBiometricRetentionSweep(authPrisma);
 
 export default {
   port,
