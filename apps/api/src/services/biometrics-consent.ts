@@ -2,7 +2,7 @@
 // is one immutable `biometric_consent_record` row (the migration refuses updates and deletes); the current
 // state is always derived from the ledger, never stored beside it.
 // Details: TC-4605
-import { randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { PrismaClient } from '@openkey/db';
 import { readBuildInfo } from '../build-info';
 import {
@@ -12,8 +12,35 @@ import {
   sha256Hex,
 } from './biometrics-consent-copy';
 
+let lastLedgerMs = -1;
+let ledgerSequence = 0;
+
+/**
+ * A UUIDv7-style ledger row id: 48-bit millisecond time, then a per-process sequence, then random bits. Rows are
+ * read in (createdAt, id) order, so two rows stamped in the same clock tick still read back in the order this
+ * process wrote them.
+ */
+export function biometricLedgerId(now: number = Date.now()): string {
+  if (now > lastLedgerMs) {
+    lastLedgerMs = now;
+    ledgerSequence = 0;
+  } else {
+    ledgerSequence += 1;
+    if (ledgerSequence > 0xfff) {
+      lastLedgerMs += 1;
+      ledgerSequence = 0;
+    }
+  }
+  const time = lastLedgerMs.toString(16).padStart(12, '0').slice(-12);
+  const sequence = (0x7000 | ledgerSequence).toString(16);
+  const random = randomBytes(8);
+  random[0] = (random[0]! & 0x3f) | 0x80;
+  const tail = random.toString('hex');
+  return `${time.slice(0, 8)}-${time.slice(8, 12)}-${sequence}-${tail.slice(0, 4)}-${tail.slice(4, 16)}`;
+}
+
 export const BIOMETRIC_EVENT_TYPES = [
-  'release_granted', 'delegation_granted', 'delegation_revoked', 'consent_withdrawn', 'template_purged',
+  'release_granted', 'template_stored', 'delegation_granted', 'delegation_revoked', 'consent_withdrawn', 'template_purged',
 ] as const;
 export const BIOMETRIC_PURPOSES = ['voiceprint_self', 'voiceprint_peer_match', 'voiceprint_app_match'] as const;
 export const BIOMETRIC_TYPES = ['voiceprint'] as const;
@@ -148,7 +175,7 @@ export async function recordRelease(
   const copy = currentBiometricConsentCopy();
   return await database.biometricConsentRecord.create({
     data: {
-      id: randomUUID(),
+      id: biometricLedgerId(),
       userId,
       eventType: 'release_granted',
       biometricType: 'voiceprint',
@@ -174,11 +201,13 @@ export async function appendBiometricEvent(
     signatureMethod: string;
     context: RequestContext;
     delegationCid?: string | null;
+    /** The model of a stored template, when it differs from the release's. */
+    modelId?: string | null;
   },
 ): Promise<BiometricConsentRecordRow> {
   return await database.biometricConsentRecord.create({
     data: {
-      id: randomUUID(),
+      id: biometricLedgerId(),
       userId: release.userId,
       eventType: event.eventType,
       purpose: release.purpose,
@@ -189,7 +218,7 @@ export async function appendBiometricEvent(
       signatureMethod: event.signatureMethod,
       appVersion: appVersion(),
       processingSurface: release.processingSurface,
-      modelId: release.modelId,
+      modelId: event.modelId ?? release.modelId,
       requesterDid: release.requesterDid,
       requesterName: release.requesterName,
       requesterLegalEntity: release.requesterLegalEntity,
@@ -268,6 +297,7 @@ export function serializeRecord(record: BiometricConsentRecordRow) {
     requesterDid: record.requesterDid,
     requesterName: record.requesterName,
     requesterLegalEntity: record.requesterLegalEntity,
+    requesterClientId: record.requesterClientId,
     delegationCid: record.delegationCid,
     expiresAt: record.expiresAt?.toISOString() ?? null,
     createdAt: record.createdAt.toISOString(),

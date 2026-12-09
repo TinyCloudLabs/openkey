@@ -29,6 +29,7 @@ import {
   type BiometricWebhookDeliveryOptions,
   type BiometricWebhookDeliveryReport,
 } from './biometric-webhooks';
+import { hasStoredTemplate, nodeTemplateEraser } from './biometrics-template-erasure';
 
 type Database = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | '$transaction'>;
 type Tx = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
@@ -51,7 +52,13 @@ export interface BiometricNodeRevoker {
 
 /** Erases the stored voiceprint template objects. Must be idempotent and throw unless erasure is confirmed. */
 export interface BiometricTemplatePurger {
-  purgeTemplates(input: { userId: string; space: typeof BIOMETRIC_TEMPLATE_SPACE; paths: string[] }): Promise<void>;
+  purgeTemplates(input: {
+    userId: string;
+    space: typeof BIOMETRIC_TEMPLATE_SPACE;
+    paths: string[];
+    /** Whether the ledger shows a template stored since the last purge; when false there is nothing to erase. */
+    templateStored?: boolean;
+  }): Promise<void>;
 }
 
 /** The storage node could not confirm that it stopped honouring a delegation. Nothing is recorded. */
@@ -95,6 +102,24 @@ export const unavailableBiometricTemplatePurger: BiometricTemplatePurger = {
     throw new BiometricTemplatePurgeUnavailableError();
   },
 };
+
+/**
+ * The revocation is the `delegation_revoked` ledger row: OpenKey honours a biometric delegation only through its
+ * own match route, which reads the ledger, so nothing else has to be told. Installed at startup.
+ */
+export const ledgerBiometricNodeRevoker: BiometricNodeRevoker = {
+  async revokeDelegation() {},
+};
+
+/** Deletes the template from the owner's `:biometrics` space; no node call when none was stored. */
+export function nodeBiometricTemplatePurger(database: Pick<PrismaClient, 'ethereumKey'>): BiometricTemplatePurger {
+  const erase = nodeTemplateEraser(database);
+  return {
+    async purgeTemplates({ userId, templateStored }) {
+      await erase({ userId, templateStored: templateStored !== false });
+    },
+  };
+}
 
 let nodeRevoker: BiometricNodeRevoker = unavailableBiometricNodeRevoker;
 let templatePurger: BiometricTemplatePurger = unavailableBiometricTemplatePurger;
@@ -548,7 +573,9 @@ export async function deleteVoiceprint(
       let purgeFailed = false;
       if (stored) {
         try {
-          await purger.purgeTemplates({ userId, space: BIOMETRIC_TEMPLATE_SPACE, paths: [...BIOMETRIC_TEMPLATE_PATHS] });
+          await purger.purgeTemplates({
+            userId, space: BIOMETRIC_TEMPLATE_SPACE, paths: [...BIOMETRIC_TEMPLATE_PATHS], templateStored: hasStoredTemplate(records),
+          });
           purged = await appendBiometricEvent(tx, stored, {
             eventType: 'template_purged', signatureMethod: WITHDRAWAL_SIGNATURE_METHOD, context,
           });

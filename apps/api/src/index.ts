@@ -27,8 +27,17 @@ import { createAccountTermsRouter } from './routes/account-terms';
 import { createBiometricsConsentRouter } from './routes/biometrics-consent';
 import { createBiometricsSettingsRouter } from './routes/biometrics-settings';
 import { createBiometricsConsentLinkRouter } from './routes/biometrics-consent-link';
+import { createBiometricsDelegationVerifyRouter } from './routes/biometrics-delegation-verify';
+import { createBiometricsMatchRouter } from './routes/biometrics-match';
+import { biometricRequesterAwareCors } from './middleware/biometric-requester';
 import { biometricAuditLog, deriveBiometricState } from './services/biometrics-consent';
 import { setBiometricReleaseProvider } from './services/biometric-guards';
+import {
+  ledgerBiometricNodeRevoker,
+  nodeBiometricTemplatePurger,
+  setBiometricNodeRevoker,
+  setBiometricTemplatePurger,
+} from './services/biometrics-management';
 import { termsRelease } from './services/terms';
 import { allowBeforeTerms, allowBeforeTermsWhen, allowBrowserBeforeTerms, createTermsSessionGuard, createTermsSubjectGuard } from './middleware/terms';
 import { oauthAdminRouter } from './routes/oauth-admin';
@@ -150,12 +159,14 @@ app.use('/api/delegate/sign', cors({
 // and PKCE plus session proofs, not cookies, authenticate them. Every other
 // route, including the cookie-authenticated consent routes, keeps the
 // restricted credentialed policy.
-app.use('*', protocolAwareCors(cors({
+// Biometric requester routes (creating a consent link, claiming its result, the match) also answer any other
+// origin without credentials: a third-party site calls them with its OpenKey OAuth access token.
+app.use('*', biometricRequesterAwareCors(protocolAwareCors(cors({
   origin: corsOriginPolicy('http://localhost:5173'),
   credentials: true,
   exposeHeaders: API_EXPOSED_HEADERS,
   maxAge: 86400,
-})));
+}))));
 
 // Health check: traffic is accepted only when the database migration contract
 // required by this Prisma client is present and checksum-verified.
@@ -449,9 +460,14 @@ setBiometricReleaseProvider({
     deriveBiometricState(await biometricAuditLog(authPrisma, userId)).activeRelease !== null,
 });
 // Settings -> Biometrics (TC-4608): overview, delegation revocation, voiceprint deletion, webhook receivers.
+// A revocation is its ledger row (the match route reads it); deletion erases the template from the owner's space.
+setBiometricNodeRevoker(ledgerBiometricNodeRevoker);
+setBiometricTemplatePurger(nodeBiometricTemplatePurger(authPrisma));
 app.route('/api/biometrics/manage', createBiometricsSettingsRouter(authPrisma));
-// Biometric consent links (TC-4610): mounted ahead of the ledger router, whose session gate covers its whole prefix.
+// Biometric consent links (TC-4610) & live delegation verification: mounted ahead of the ledger router, whose session gate covers its whole prefix.
 app.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(authPrisma));
+app.route('/api/biometrics/delegations', createBiometricsDelegationVerifyRouter(authPrisma));
+app.route('/api/biometrics/match', createBiometricsMatchRouter(authPrisma));
 app.route('/api/biometrics', createBiometricsConsentRouter(authPrisma));
 
 // Passkey proxy routes (for iframe embed mode)

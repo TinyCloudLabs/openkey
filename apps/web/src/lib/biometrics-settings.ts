@@ -177,6 +177,7 @@ export async function downloadBiometricReceipt(apiBase: string, recordId: string
 
 const EVENT_LABELS: Record<string, string> = {
   release_granted: 'Consent given',
+  template_stored: 'Voiceprint saved',
   delegation_granted: 'Access granted',
   delegation_revoked: 'Access revoked',
   consent_withdrawn: 'Consent withdrawn',

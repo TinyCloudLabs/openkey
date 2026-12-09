@@ -56,8 +56,14 @@ services:
       - OPENKEY_RENEWAL_LEASES=enabled
       - OPENKEY_RENEWAL_NODE_DID=did:key:z6MkjHi79SMX4doJyo2w7jDTM6Fa7iX6EVZWXNbJ6RzBm3Wi
       - OPENKEY_RENEWAL_RENEWER_DID=did:key:z6MkgWpiYdQV8pAr3dtHLdQsoZR3wF5wsS7fpkzAuX6q1PZj
-      # Biometrics (voiceprint consent, guards, consent links): a public setting, on only when exactly `true`.
+      # Biometrics (voiceprint consent, consent links, match): public settings, written here rather than sealed.
+      # BIOMETRICS_ENABLED is on only when exactly `true`; templates live in each owner's `biometrics` space on the
+      # production node. The extract service and the verify token stay optional (unset: those paths answer 503).
       - BIOMETRICS_ENABLED=true
+      - TINYCLOUD_BIOMETRICS_NODE_URL=https://node.tinycloud.xyz
+      - BIOMETRICS_DELEGATION_VERIFY_TOKEN=${BIOMETRICS_DELEGATION_VERIFY_TOKEN:-}
+      - PTX_BIOMETRICS_URL=${PTX_BIOMETRICS_URL:-}
+      - PTX_BIOMETRICS_TOKEN=${PTX_BIOMETRICS_TOKEN:-}
     restart: unless-stopped
     healthcheck:
       # Keep this aligned with the API's configurable listener. `$$` defers

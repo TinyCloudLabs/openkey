@@ -6,6 +6,8 @@
 // localStorage, sessionStorage, IndexedDB or the Cache API.
 // Details: TC-4610
 
+import type { ApprovalPasskeyAssertion, ApprovalPasskeyNeed } from './approval-passkey';
+
 const API_URL = import.meta.env?.VITE_API_URL || '';
 
 export const ENROLLMENT_SAMPLE_RATE = 16_000;
@@ -39,6 +41,14 @@ export type ConsentLinkInvite = {
   hasCallback: boolean;
   status: 'pending' | 'approved' | 'declined';
   expiresAt: string;
+  /** Always false: the requester name and legal entity are what the requester typed; OpenKey has not checked them. */
+  requesterVerified: false;
+  /** Registered name of the OpenKey OAuth app that created the link, when one did. */
+  appName: string | null;
+  /** Origins the app proved by registering them as redirect URIs; empty when a signed-in OpenKey session created the link. */
+  appOrigins: string[];
+  /** Host the guest returns to after answering. */
+  callbackHost: string | null;
 };
 
 export type EnrolledMetadata = {
@@ -57,7 +67,46 @@ export type ConsentLinkView = {
   hasActiveRelease?: boolean;
   hasEnrolledVoiceprint?: boolean;
   enrolledMetadata?: EnrolledMetadata;
+  /** Whether OpenKey can turn a clip into a voiceprint itself (absent counts as true). */
+  enrollment?: { serverExtraction: boolean };
 };
+
+const nonEmptyString = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() ? value.trim() : null;
+
+/** An exact web origin (`https://app.example`, no path), or null. */
+function exactOrigin(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+    return url.origin === value ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Fills the newer invite fields for an older API answer: never verified, no app, no origins, no callback host. */
+export function normalizeInvite(raw: ConsentLinkInvite): ConsentLinkInvite {
+  const value = raw as Partial<ConsentLinkInvite> & Record<string, unknown>;
+  const origins = Array.isArray(value.appOrigins) ? value.appOrigins.map(exactOrigin).filter((o): o is string => o !== null) : [];
+  return {
+    ...raw,
+    requesterVerified: false,
+    appName: nonEmptyString(value.appName),
+    appOrigins: [...new Set(origins)],
+    callbackHost: nonEmptyString(value.callbackHost),
+  };
+}
+
+export function normalizeView(raw: ConsentLinkView): ConsentLinkView {
+  return { ...raw, invite: normalizeInvite(raw.invite) };
+}
+
+/** OpenKey makes the voiceprint from a clip unless the API says it cannot. */
+export function serverExtractionEnabled(view: Pick<ConsentLinkView, 'enrollment'> | null | undefined): boolean {
+  return view?.enrollment?.serverExtraction !== false;
+}
 
 export type BiometricCopy = { enabled: boolean; policyVersion: string; copySha256: string; policyUrl: string; text: string };
 
@@ -103,7 +152,7 @@ async function call<T>(path: string, init: RequestInit = {}, fetcher: Fetcher = 
 const linkPath = (linkId: string) => `/api/biometrics/consent-links/${encodeURIComponent(linkId)}`;
 
 export const consentLinkApi = {
-  read: (linkId: string, fetcher?: Fetcher) => call<ConsentLinkView>(linkPath(linkId), {}, fetcher),
+  read: async (linkId: string, fetcher?: Fetcher) => normalizeView(await call<ConsentLinkView>(linkPath(linkId), {}, fetcher)),
   copy: (fetcher?: Fetcher) => call<BiometricCopy>('/api/biometrics/copy', {}, fetcher),
   release: (input: { copy: BiometricCopy; invite: ConsentLinkInvite }, fetcher?: Fetcher) => call<{ record: { id: string } }>(
     '/api/biometrics/release',
@@ -123,7 +172,14 @@ export const consentLinkApi = {
     },
     fetcher,
   ),
-  approve: (linkId: string, input: { expiresInSeconds: number; optionalDisplayName: string | null }, fetcher?: Fetcher) =>
+  /** Whether Approve needs the passkey, with its challenge when it does. */
+  passkey: (linkId: string, fetcher?: Fetcher) =>
+    call<ApprovalPasskeyNeed>(`${linkPath(linkId)}/passkey`, { method: 'POST', body: '{}' }, fetcher),
+  approve: (
+    linkId: string,
+    input: { expiresInSeconds: number; optionalDisplayName: string | null; passkeyAssertion?: ApprovalPasskeyAssertion },
+    fetcher?: Fetcher,
+  ) =>
     call<{ callback: BiometricConsentLinkCallback; redirectUrl: string | null }>(`${linkPath(linkId)}/approve`, {
       method: 'POST',
       body: JSON.stringify({ consentConfirmed: true, ageAndExplicitConfirmed: true, ...input }),
@@ -148,12 +204,22 @@ export function zeroAudioBuffer(buffer: AudioBuffer | null | undefined): void {
   }
 }
 
-/** Linear resampling to 16 kHz. Returns the input itself when it is already 16 kHz. */
+/** Resamples PCM to 16 kHz (box-averaged anti-aliasing when downsampling, linear when upsampling). */
 export function resampleTo16k(input: Float32Array, inputRate: number): Float32Array {
   if (inputRate === ENROLLMENT_SAMPLE_RATE) return input;
   const ratio = inputRate / ENROLLMENT_SAMPLE_RATE;
   const length = Math.floor(input.length / ratio);
   const out = new Float32Array(length);
+  if (ratio > 1) {
+    for (let i = 0; i < length; i++) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += input[j] ?? 0;
+      out[i] = sum / (end - start);
+    }
+    return out;
+  }
   for (let i = 0; i < length; i++) {
     const position = i * ratio;
     const index = Math.floor(position);
@@ -237,6 +303,102 @@ export async function submitEnrollmentClip(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Client-computed voiceprint hand-off (the app that sent the link computes the template in its own page)
+// ---------------------------------------------------------------------------------------------------------------
+//
+// Protocol, all with an exact targetOrigin taken from `invite.appOrigins` (never '*'):
+//   OpenKey -> opener   { type: 'openkey:biometrics:ready', linkId }      once per app origin, on entering enrollment
+//   opener  -> OpenKey  { type: 'openkey:biometrics:template', linkId, template }
+//   OpenKey -> opener   { type: 'openkey:biometrics:enrolled', linkId }   to the sender's origin, after /enroll succeeds
+
+export const HANDOFF_READY = 'openkey:biometrics:ready';
+export const HANDOFF_TEMPLATE = 'openkey:biometrics:template';
+export const HANDOFF_ENROLLED = 'openkey:biometrics:enrolled';
+
+export const TEMPLATE_FIELDS = [
+  'schema', 'embedding_fp32_b64', 'dim', 'model_id', 'model_version', 'channel_type', 'enrolled_speech_secs', 'calibration_version',
+] as const;
+
+export type ClientTemplate = Partial<Record<(typeof TEMPLATE_FIELDS)[number], unknown>>;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/** Only the template fields; null when the value is not a plain object or carries no embedding string. */
+export function sanitizeTemplate(value: unknown): ClientTemplate | null {
+  if (!isPlainObject(value)) return null;
+  const out: ClientTemplate = {};
+  for (const field of TEMPLATE_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(value, field)) out[field] = value[field];
+  }
+  if (typeof out.embedding_fp32_b64 !== 'string' || !out.embedding_fp32_b64) return null;
+  return out;
+}
+
+export type HandoffMessage = { source: unknown; origin: string; data: unknown };
+export type HandoffContext = { opener: unknown; appOrigins: readonly string[]; linkId: string };
+
+/**
+ * The template from a `message` event, or null unless all hold: it came from our opener window, from one of the
+ * app's proven origins, typed `openkey:biometrics:template`, for this link, with a plain-object template.
+ */
+export function acceptTemplateMessage(event: HandoffMessage, context: HandoffContext): ClientTemplate | null {
+  if (!context.opener || event.source !== context.opener) return null;
+  if (!context.appOrigins.includes(event.origin)) return null;
+  const data = event.data;
+  if (!isPlainObject(data)) return null;
+  if (data.type !== HANDOFF_TEMPLATE || data.linkId !== context.linkId) return null;
+  return sanitizeTemplate(data.template);
+}
+
+/** Can this page take a template from the app that opened it? */
+export function handoffAvailable(opener: unknown, appOrigins: readonly string[] | null | undefined): boolean {
+  return Boolean(opener) && Array.isArray(appOrigins) && appOrigins.length > 0;
+}
+
+type PostTarget = { postMessage(message: unknown, targetOrigin: string): void };
+
+/** Tells the opener this page is ready for a template: one message per app origin, each with that exact origin. */
+export function postHandoffReady(opener: PostTarget, appOrigins: readonly string[], linkId: string): void {
+  for (const origin of appOrigins) {
+    if (origin === '*' || !exactOrigin(origin)) continue;
+    try {
+      opener.postMessage({ type: HANDOFF_READY, linkId }, origin);
+    } catch {
+      // The opener navigated away or closed: nothing to tell.
+    }
+  }
+}
+
+export function postHandoffEnrolled(opener: PostTarget, origin: string, linkId: string): void {
+  if (origin === '*' || !exactOrigin(origin)) return;
+  try {
+    opener.postMessage({ type: HANDOFF_ENROLLED, linkId }, origin);
+  } catch {
+    // The opener closed after sending the template; the enrollment stands either way.
+  }
+}
+
+/** Posts a client-computed template (only the template fields) to `/enroll`. */
+export function submitEnrollmentTemplate(linkId: string, template: ClientTemplate, fetcher: Fetcher = fetch): Promise<EnrollResult> {
+  const clean = sanitizeTemplate(template);
+  if (!clean) return Promise.reject(new ConsentLinkApiError(400, 'invalid_template', {}));
+  return call<EnrollResult>(`${linkPath(linkId)}/enroll`, { method: 'POST', body: JSON.stringify({ template: clean }) }, fetcher);
+}
+
+/** Host of an origin for display (`app.example`), or the origin itself when it does not parse. */
+export function originHost(origin: string): string {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Recorder (WebAudio, in memory only)
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -249,23 +411,32 @@ export type Recorder = {
 };
 
 export async function startRecorder(): Promise<Recorder> {
+  // Disable WebRTC AEC/NS/AGC so speaker-embedding formants are preserved (PTX normalizes quiet-mic gain server-side).
   const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
   });
   const AudioContextClass = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const context = new AudioContextClass();
+  let context: AudioContext;
+  try {
+    context = new AudioContextClass({ sampleRate: ENROLLMENT_SAMPLE_RATE });
+  } catch {
+    context = new AudioContextClass();
+  }
   const source = context.createMediaStreamSource(stream);
   // ScriptProcessor keeps the capture on the main thread with no module to load; samples stay in this closure.
   const processor = context.createScriptProcessor(4096, 1, 1);
+  const mute = context.createGain();
+  mute.gain.value = 0;
   const chunks: Float32Array[] = [];
   processor.onaudioprocess = (event) => {
     chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
   };
   source.connect(processor);
-  processor.connect(context.destination);
+  processor.connect(mute);
+  mute.connect(context.destination);
   const close = () => {
     processor.onaudioprocess = null;
-    try { source.disconnect(); processor.disconnect(); } catch { /* already disconnected */ }
+    try { source.disconnect(); processor.disconnect(); mute.disconnect(); } catch { /* already disconnected */ }
     for (const track of stream.getTracks()) track.stop();
     void context.close().catch(() => undefined);
   };
@@ -411,6 +582,11 @@ export function consentLinkErrorMessage(error: unknown): string {
     case 'voiceprint_extract_failed': return 'We could not read that sample. Nothing was kept. Please try again with a clearer recording.';
     case 'managed_key_required': return 'Your account needs an OpenKey key first. Finish setting up your account, then open this link again.';
     case 'biometric_expiry_exceeds_limit': return 'That duration is longer than this request allows.';
+    case 'invalid_template': return 'That voice sample could not be used. Nothing was kept. Please try again.';
+    case 'passkey_approval_required': return 'This approval needs your passkey. Tap Allow Biometric Access to try again.';
+    case 'passkey_approval_invalid':
+    case 'passkey_not_step_up_capable': return "Your passkey didn't confirm this. Tap Allow Biometric Access to try again.";
+    case 'user_exclusive': return 'Your OpenKey key is in exclusive mode, so OpenKey cannot sign this for you. Change it in Settings to continue.';
     default: return error instanceof Error && error.message && !/^[a-z_]+$/.test(error.message)
       ? error.message
       : 'Something went wrong. Please try again.';
