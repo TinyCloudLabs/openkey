@@ -26,6 +26,7 @@ import { accountSetupRouter } from './routes/account-setup';
 import { createAccountTermsRouter } from './routes/account-terms';
 import { createBiometricsConsentRouter } from './routes/biometrics-consent';
 import { createBiometricsSettingsRouter } from './routes/biometrics-settings';
+import { createBiometricsConsentLinkRouter } from './routes/biometrics-consent-link';
 import { biometricAuditLog, deriveBiometricState } from './services/biometrics-consent';
 import { setBiometricReleaseProvider } from './services/biometric-guards';
 import { termsRelease } from './services/terms';
@@ -449,6 +450,8 @@ setBiometricReleaseProvider({
 });
 // Settings -> Biometrics (TC-4608): overview, delegation revocation, voiceprint deletion, webhook receivers.
 app.route('/api/biometrics/manage', createBiometricsSettingsRouter(authPrisma));
+// Biometric consent links (TC-4610): mounted ahead of the ledger router, whose session gate covers its whole prefix.
+app.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(authPrisma));
 app.route('/api/biometrics', createBiometricsConsentRouter(authPrisma));
 
 // Passkey proxy routes (for iframe embed mode)
