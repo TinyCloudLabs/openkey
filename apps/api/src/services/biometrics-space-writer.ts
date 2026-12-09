@@ -4,13 +4,15 @@
 //     `biometrics/voiceprint/v1/active.json` (kv `put` plus `network.create`; no `get` or `decrypt`);
 //   - read (match only): kv `get` plus `decrypt` on that one key;
 //   - delete (withdrawal, revoke-all, account deletion): kv `del` on that one key.
-// After a write or a delete the space's record in the owner's space registry is updated in a separate session on the
-// account registry space (biometrics-space-registry.ts); that step never fails the write or delete it follows.
+// The space's record in the owner's space registry is kept in a separate session on the account registry space
+// (biometrics-space-registry.ts): `registerSpace` after a write (the caller runs it once its enroll lock is released)
+// and `deleteTemplate` after a delete. That step never fails the write or delete it follows.
 import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk';
 import { Wallet } from 'ethers';
 import {
   BIOMETRICS_SPACE,
   BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
+  ownerDidOf,
   UnavailableError,
   unavailableSpaceWriter,
   type BiometricsSpaceWriter,
@@ -18,7 +20,9 @@ import {
   type VoiceprintTemplateV1,
 } from './biometrics-consent-link';
 import { unsealManagedKey } from './managed-key-signing';
+import { logBiometricsSpaceRegistry } from '../log';
 import {
+  parseOwnerDid,
   updateBiometricsSpaceRegistry,
   type CreateSpaceRegistryNode,
 } from './biometrics-space-registry';
@@ -153,7 +157,7 @@ function defaultCreateNode(input: { host: string; privateKey: string; manifest: 
     sessionExpirationMs: EPHEMERAL_SESSION_MS,
     autoCreateSpace: input.autoCreateSpace ?? true,
     includeAccountRegistryPermissions: false,
-    ...({ autoBootstrapAccount: false } as object),
+    autoBootstrapAccount: false,
   }) as unknown as BiometricsNodeSession;
 }
 
@@ -212,17 +216,28 @@ export function createTinyCloudBiometricsSpaceWriter(
         if (!result.ok) {
           throw new Error(`biometrics vault put failed: ${result.error?.message ?? 'unknown error'}`);
         }
+      } finally {
         record.embedding_fp32_b64 = '';
-        // The template is stored; the registry step only logs on failure and is retried by the next enroll.
+      }
+    },
+
+    async registerSpace({ ownerDid, keyRecord }) {
+      // Never throws: the template is already stored. A failure is logged and the next enroll retries.
+      try {
+        const owner = parseOwnerDid(ownerDid);
+        if (!keyRecord.sealedBlob || !owner || owner.address.toLowerCase() !== keyRecord.address.toLowerCase()) {
+          throw new Error('biometrics space registry owner does not match the managed key');
+        }
+        const rawPrivateKey = stripHexPrefix(await unsealKey(keyRecord, keyRecord.sealedBlob));
         await updateBiometricsSpaceRegistry('register', {
           host: deps.registryNodeUrl ?? deps.nodeUrl,
           privateKey: rawPrivateKey,
-          address: wallet.address,
-          now: issuedAt,
+          ownerDid,
+          now: now(),
           ...(deps.createRegistryNode ? { createNode: deps.createRegistryNode } : {}),
         }, deps.registryTimeoutMs);
-      } finally {
-        record.embedding_fp32_b64 = '';
+      } catch (error) {
+        logBiometricsSpaceRegistry('register', { error });
       }
     },
   };
@@ -271,7 +286,7 @@ export function createTinyCloudBiometricsTemplateStore(
     const node = createNode({ host: deps.nodeUrl, privateKey: rawPrivateKey, manifest: manifestFor(wallet.address), autoCreateSpace: false });
     await node.signIn();
     await node.vault.unlock(wallet);
-    return { node, rawPrivateKey, address: wallet.address };
+    return { node, rawPrivateKey, ownerDid: ownerDidOf(wallet.address) };
   }
 
   return {
@@ -288,7 +303,7 @@ export function createTinyCloudBiometricsTemplateStore(
       return value as StoredVoiceprintRecordV1;
     },
     async deleteTemplate(keyRecord) {
-      const { node, rawPrivateKey, address } = await session(keyRecord, () => biometricsSpaceDeleteManifest());
+      const { node, rawPrivateKey, ownerDid } = await session(keyRecord, () => biometricsSpaceDeleteManifest());
       // `vault.delete` reports every failure as not-found, so the one stored entry (`vault/<path>`; network-encrypted
       // vaults keep nothing else) is deleted through the raw KV, which keeps a 404 apart from other failures.
       if (!node.kv) throw new Error('biometrics kv is not available');
@@ -302,7 +317,7 @@ export function createTinyCloudBiometricsTemplateStore(
       await updateBiometricsSpaceRegistry('mark_deleted', {
         host: deps.registryNodeUrl ?? deps.nodeUrl,
         privateKey: rawPrivateKey,
-        address,
+        ownerDid,
         now: now(),
         ...(deps.createRegistryNode ? { createNode: deps.createRegistryNode } : {}),
       }, deps.registryTimeoutMs);

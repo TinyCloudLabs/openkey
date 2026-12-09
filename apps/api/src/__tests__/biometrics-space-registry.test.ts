@@ -16,7 +16,7 @@ import {
 const TEST_PK = '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const TEST_WALLET = new Wallet(TEST_PK);
 const ADDRESS = TEST_WALLET.address;
-const SPACE_ID = biometricsSpaceId(ADDRESS);
+const SPACE_ID = biometricsSpaceId({ chainId: 1, address: ADDRESS });
 const RECORD_KEY = `spaces/${SPACE_ID}`;
 const OWNER_DID = `did:pkh:eip155:1:${ADDRESS}`;
 const NODE_URL = 'https://node.tinycloud.test';
@@ -45,7 +45,8 @@ function fakeRegistryNode(initial: Record<string, string> = {}) {
   const calls: Array<{ op: string; key?: string; options?: unknown }> = [];
   const indexWrites: Array<{ sql: string; params: Array<string | null> }> = [];
   const hosts: string[] = [];
-  const faults: { signIn?: Error; put?: (key: string) => { code: string } | undefined; sql?: Error } = {};
+  const faults: { signIn?: Error; put?: (key: string) => { code: string } | undefined; sql?: Error; noEtag?: boolean } = {};
+  const chainIds: number[] = [];
   let signIns = 0;
 
   const node: SpaceRegistryNodeSession = {
@@ -58,7 +59,7 @@ function fakeRegistryNode(initial: Record<string, string> = {}) {
         calls.push({ op: 'get', key, options });
         const record = records.get(key);
         if (!record) return { ok: false, error: { code: 'KV_NOT_FOUND' } };
-        return { ok: true, data: { data: record.body, headers: { etag: record.etag } } };
+        return { ok: true, data: { data: record.body, headers: faults.noEtag ? {} : { etag: record.etag } } };
       },
       async put(key, value, options) {
         calls.push({ op: 'put', key, options });
@@ -93,6 +94,7 @@ function fakeRegistryNode(initial: Record<string, string> = {}) {
     calls,
     indexWrites,
     hosts,
+    chainIds,
     faults,
     set,
     signIns: () => signIns,
@@ -100,8 +102,9 @@ function fakeRegistryNode(initial: Record<string, string> = {}) {
       const body = records.get(RECORD_KEY)?.body;
       return body === undefined ? undefined : JSON.parse(body) as Record<string, unknown>;
     },
-    createNode: ({ host, privateKey, manifest }: { host: string; privateKey: string; manifest: { space?: string } }) => {
+    createNode: ({ host, privateKey, chainId, manifest }: { host: string; privateKey: string; chainId: number; manifest: { space?: string } }) => {
       hosts.push(host);
+      chainIds.push(chainId);
       expect(privateKey).toBe(TEST_PK.slice(2));
       expect(manifest.space).toBe('account');
       return node;
@@ -131,15 +134,18 @@ function writer(registry: ReturnType<typeof fakeRegistryNode>, now = new Date('2
   });
 }
 
-async function enroll(registry: ReturnType<typeof fakeRegistryNode>, now?: Date) {
-  await writer(registry, now).provisionAndStoreTemplate({
+/** A template write, then (as the consent-link service does once its lock is released) the registry step. */
+async function enroll(registry: ReturnType<typeof fakeRegistryNode>, now?: Date, ownerDid = OWNER_DID) {
+  const spaceWriter = writer(registry, now);
+  await spaceWriter.provisionAndStoreTemplate({
     userId: 'user-1',
-    ownerDid: OWNER_DID,
+    ownerDid,
     space: BIOMETRICS_SPACE,
     path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
     template: sampleTemplate(),
     keyRecord: KEY_RECORD,
   });
+  await spaceWriter.registerSpace!({ ownerDid, keyRecord: KEY_RECORD });
 }
 
 function store(registry: ReturnType<typeof fakeRegistryNode>, deleteResult?: { ok: boolean; error?: { code?: string } }) {
@@ -161,7 +167,7 @@ function indexRow(write: { sql: string; params: Array<string | null> }) {
 
 describe('biometrics space registry manifest', () => {
   test('grants kv get/put on the one spaces/<biometrics spaceId> record and sql write on account, nothing else', () => {
-    const manifest = biometricsSpaceRegistryManifest(ADDRESS);
+    const manifest = biometricsSpaceRegistryManifest({ chainId: 1, address: ADDRESS });
     expect(SPACE_ID).toBe(`tinycloud:pkh:eip155:1:${ADDRESS}:biometrics`);
     expect(manifest.space).toBe('account');
     expect(manifest.defaults).toBe(false);
@@ -285,14 +291,7 @@ describe('enrollment registers the :biometrics space', () => {
       createNode: () => fakeBiometricsNode(),
       createRegistryNode: registry.createNode,
       registryTimeoutMs: 5,
-    }).provisionAndStoreTemplate({
-      userId: 'user-1',
-      ownerDid: OWNER_DID,
-      space: BIOMETRICS_SPACE,
-      path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
-      template: sampleTemplate(),
-      keyRecord: KEY_RECORD,
-    });
+    }).registerSpace!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD });
     expect(registry.records.size).toBe(0);
   });
 
@@ -304,7 +303,13 @@ describe('enrollment registers the :biometrics space', () => {
       unsealKey: async () => TEST_PK,
       createNode: () => fakeBiometricsNode(),
       createRegistryNode: registry.createNode,
-    }).provisionAndStoreTemplate({
+    }).registerSpace!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD });
+    expect(registry.hosts).toEqual(['https://account-host.test']);
+  });
+
+  test('the template write itself never opens a registry session (the caller registers after its lock)', async () => {
+    const registry = fakeRegistryNode();
+    await writer(registry).provisionAndStoreTemplate({
       userId: 'user-1',
       ownerDid: OWNER_DID,
       space: BIOMETRICS_SPACE,
@@ -312,7 +317,36 @@ describe('enrollment registers the :biometrics space', () => {
       template: sampleTemplate(),
       keyRecord: KEY_RECORD,
     });
-    expect(registry.hosts).toEqual(['https://account-host.test']);
+    expect(registry.hosts).toHaveLength(0);
+  });
+
+  test('takes the chain of the space id and owner DID from the owner DID', async () => {
+    const registry = fakeRegistryNode();
+    const ownerDid = `did:pkh:eip155:10:${ADDRESS}`;
+    await enroll(registry, undefined, ownerDid);
+    const spaceId = biometricsSpaceId({ chainId: 10, address: ADDRESS });
+    expect(spaceId).toBe(`tinycloud:pkh:eip155:10:${ADDRESS}:biometrics`);
+    expect(registry.chainIds).toEqual([10]);
+    expect(JSON.parse(registry.records.get(`spaces/${spaceId}`)!.body)).toMatchObject({ space_id: spaceId, owner_did: ownerDid });
+    expect(registry.records.has(RECORD_KEY)).toBe(false);
+  });
+
+  test('refuses an owner DID that is not the managed key\'s account, without a registry session', async () => {
+    const registry = fakeRegistryNode();
+    const other = Wallet.createRandom().address;
+    await enroll(registry, undefined, `did:pkh:eip155:1:${other}`);
+    expect(registry.hosts).toHaveLength(0);
+    await enroll(registry, undefined, 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK');
+    expect(registry.hosts).toHaveLength(0);
+  });
+
+  test('without a record version from the node, a deleted record is not reactivated (no unconditional write)', async () => {
+    const deleted = JSON.stringify({ space_id: SPACE_ID, name: 'biometrics', owner_did: OWNER_DID, type: 'owned', permissions: ['*'], status: 'deleted' });
+    const registry = fakeRegistryNode({ [RECORD_KEY]: deleted });
+    registry.faults.noEtag = true;
+    await enroll(registry);
+    expect(registry.records.get(RECORD_KEY)?.body).toBe(deleted);
+    expect(registry.calls.filter((call) => call.op === 'put')).toHaveLength(0);
   });
 
   test('a failed template write does not touch the registry', async () => {
@@ -378,6 +412,16 @@ describe('template purge marks the :biometrics space deleted', () => {
     registry.faults.put = undefined;
     registry.faults.signIn = new Error('node down');
     expect(await store(registry).deleteTemplate(KEY_RECORD)).toBe('deleted');
+  });
+
+  test('without a record version from the node, the record is left as it is and the erasure still succeeds', async () => {
+    const registry = fakeRegistryNode();
+    await enroll(registry);
+    const before = registry.records.get(RECORD_KEY);
+    registry.faults.noEtag = true;
+    expect(await store(registry).deleteTemplate(KEY_RECORD)).toBe('deleted');
+    expect(registry.records.get(RECORD_KEY)).toEqual(before!);
+    expect(registry.calls.filter((call) => call.op === 'put')).toHaveLength(1);
   });
 
   test('a failed template delete does not touch the registry', async () => {
