@@ -36,6 +36,10 @@ import {
 
 const TEST_PK = '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const TEST_WALLET = new Wallet(TEST_PK);
+/** No registry node in these tests: the registry step fails fast, which never fails the write. */
+const offlineRegistryNode = () => {
+  throw new Error('registry offline in this test');
+};
 
 function sampleTemplate(): VoiceprintTemplateV1 {
   return {
@@ -120,6 +124,7 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
       nodeUrl: 'https://tee.node.tinycloud.xyz',
       now: () => fixedNow,
       unsealKey: async () => TEST_PK,
+      createRegistryNode: offlineRegistryNode,
       createNode: ({ host, privateKey, manifest }) => {
         expect(host).toBe('https://tee.node.tinycloud.xyz');
         expect(privateKey).toBe(TEST_PK.slice(2));
