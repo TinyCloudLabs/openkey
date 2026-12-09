@@ -539,3 +539,14 @@ describe('client templates from current speaker models', () => {
     expect(template.model_id).toBe('nemo-titanet-large');
   });
 });
+
+describe('ledger row ids', () => {
+  test('ids written in the same clock tick sort in write order', async () => {
+    const { biometricLedgerId } = await import('../services/biometrics-consent');
+    const ids = Array.from({ length: 50 }, () => biometricLedgerId(1_700_000_000_000));
+    expect([...ids].sort()).toEqual(ids);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const id of ids) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(biometricLedgerId(1_700_000_000_001) > ids.at(-1)!).toBe(true);
+  });
+});

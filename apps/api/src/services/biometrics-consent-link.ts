@@ -21,6 +21,7 @@ import { readBuildInfo } from '../build-info';
 import {
   appendBiometricEvent,
   biometricAuditLog,
+  biometricLedgerId,
   deriveBiometricState,
   WITHDRAWAL_SIGNATURE_METHOD,
   type BiometricConsentRecordRow,
@@ -1184,7 +1185,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         await txStore.update({ ...invite, status: 'approved', delegationCid, answeredBy: userId });
         await tx.biometricConsentRecord.create({
           data: {
-            id: randomUUID(),
+            id: biometricLedgerId(),
             userId,
             eventType: 'delegation_granted',
             purpose: invite.purpose,

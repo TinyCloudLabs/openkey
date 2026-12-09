@@ -2,7 +2,7 @@
 // is one immutable `biometric_consent_record` row (the migration refuses updates and deletes); the current
 // state is always derived from the ledger, never stored beside it.
 // Details: TC-4605
-import { randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { PrismaClient } from '@openkey/db';
 import { readBuildInfo } from '../build-info';
 import {
@@ -11,6 +11,33 @@ import {
   currentBiometricConsentCopy,
   sha256Hex,
 } from './biometrics-consent-copy';
+
+let lastLedgerMs = -1;
+let ledgerSequence = 0;
+
+/**
+ * A UUIDv7-style ledger row id: 48-bit millisecond time, then a per-process sequence, then random bits. Rows are
+ * read in (createdAt, id) order, so two rows stamped in the same clock tick still read back in the order this
+ * process wrote them.
+ */
+export function biometricLedgerId(now: number = Date.now()): string {
+  if (now > lastLedgerMs) {
+    lastLedgerMs = now;
+    ledgerSequence = 0;
+  } else {
+    ledgerSequence += 1;
+    if (ledgerSequence > 0xfff) {
+      lastLedgerMs += 1;
+      ledgerSequence = 0;
+    }
+  }
+  const time = lastLedgerMs.toString(16).padStart(12, '0').slice(-12);
+  const sequence = (0x7000 | ledgerSequence).toString(16);
+  const random = randomBytes(8);
+  random[0] = (random[0]! & 0x3f) | 0x80;
+  const tail = random.toString('hex');
+  return `${time.slice(0, 8)}-${time.slice(8, 12)}-${sequence}-${tail.slice(0, 4)}-${tail.slice(4, 16)}`;
+}
 
 export const BIOMETRIC_EVENT_TYPES = [
   'release_granted', 'template_stored', 'delegation_granted', 'delegation_revoked', 'consent_withdrawn', 'template_purged',
@@ -148,7 +175,7 @@ export async function recordRelease(
   const copy = currentBiometricConsentCopy();
   return await database.biometricConsentRecord.create({
     data: {
-      id: randomUUID(),
+      id: biometricLedgerId(),
       userId,
       eventType: 'release_granted',
       biometricType: 'voiceprint',
@@ -180,7 +207,7 @@ export async function appendBiometricEvent(
 ): Promise<BiometricConsentRecordRow> {
   return await database.biometricConsentRecord.create({
     data: {
-      id: randomUUID(),
+      id: biometricLedgerId(),
       userId: release.userId,
       eventType: event.eventType,
       purpose: release.purpose,
