@@ -39,6 +39,7 @@
   import { biometricDelegateDurations, biometricExpiryNeedsPrepare } from '$lib/biometrics-consent';
   import PreparedHandoff from './PreparedHandoff.svelte';
   import OwnerRevocationHandoff from './OwnerRevocationHandoff.svelte';
+  import RegistryPublishApproval, { type RegistryPublishApprovalState } from './RegistryPublishApproval.svelte';
   import DeviceRequestNotice from '$lib/components/device/device-request-notice.svelte';
   import { publicDelegationForCode } from '$lib/delegation-code-body';
   import {
@@ -348,6 +349,7 @@
   // Parse query params
   let approvalRequestLoading = $state(approvalRequestMode);
   let approvalRequestLoaded = $state(false);
+  let registryPublishRequest = $state<RegistryPublishApprovalState | null>(null);
   // The owner declined this request (TC-2459): from the Decline button, or the link was declined before.
   let declined = $state(false);
   let declining = $state(false);
@@ -907,6 +909,22 @@
         sessionStorage.removeItem(storageKey);
       }
       const request = result.request;
+      if (request.context?.kind === 'registry-publish' && request.context?.version === 1 && request.context?.payload) {
+        registryPublishRequest = {
+          requestId: approvalRequestId,
+          reference,
+          payload: request.context.payload,
+          approved: Boolean(result.approved),
+          denied: result.denied === true,
+          bootstrap: result.bootstrap && typeof result.bootstrap === 'object' ? result.bootstrap : null,
+        };
+        if (result.approved || result.denied === true) {
+          sessionStorage.removeItem(storageKey);
+        }
+        approvalRequestLoaded = true;
+        loading = false;
+        return;
+      }
       did = request.targetDid;
       jwk = request.targetPublicJwk;
       host = request.nodeOrigin;
@@ -2234,6 +2252,18 @@
       <Button variant="ghost" class="w-full" onclick={() => { deviceCodeMismatch = false; }}>{DEVICE.noMisread}</Button>
     </div>
   </Slip>
+{:else if registryPublishRequest}
+  <RegistryPublishApproval
+    request={registryPublishRequest}
+    onApproved={() => {
+      sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
+      registryPublishRequest = { ...registryPublishRequest!, approved: true };
+    }}
+    onDeclined={() => {
+      sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
+      registryPublishRequest = { ...registryPublishRequest!, denied: true };
+    }}
+  />
 {:else if preparedMode}
   {#if ownerRevocationMode || ownerRevocationSelected}
     <OwnerRevocationHandoff encoded={preparedFragment} onClear={() => { ownerRevocationSelected = true; preparedFragment = ''; }} />
