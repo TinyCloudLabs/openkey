@@ -1,4 +1,5 @@
 import type { Handle } from '@sveltejs/kit';
+import { sequence } from '@sveltejs/kit/hooks';
 import { accountHostname, accountOrigin, consoleHostname, consoleOrigin } from '$lib/console-host';
 import { routeConsoleHost } from '$lib/console-routing';
 import { withFramePolicy } from '$lib/frame-policy';
@@ -54,7 +55,7 @@ function resolveApiOrigin(): string {
   }
 }
 
-export const handle: Handle = async ({ event, resolve }) => {
+const routeAndFramePolicy: Handle = async ({ event, resolve }) => {
   const route = routeConsoleHost({
     hostname: event.url.hostname,
     pathname: event.url.pathname,
@@ -81,16 +82,20 @@ export const handle: Handle = async ({ event, resolve }) => {
     });
   }
 
+  return withFramePolicy(await resolve(event), event.url.pathname);
+};
+
+const injectApiOrigin: Handle = async ({ event, resolve }) => {
   const apiOrigin = resolveApiOrigin();
   const apiPreconnect = apiOrigin ? `<link rel="preconnect" href="${apiOrigin}" crossorigin />` : '';
   const apiOriginLiteral = JSON.stringify(apiOrigin);
 
-  return withFramePolicy(
-    await resolve(event, {
-      transformPageChunk: ({ html }) => html
-        .replace('%openkey.api_preconnect%', apiPreconnect)
-        .replace('%openkey.api_origin%', apiOriginLiteral),
-    }),
-    event.url.pathname,
-  );
+  const response = await resolve(event, {
+    transformPageChunk: ({ html }) => html
+      .replace('%openkey.api_preconnect%', apiPreconnect)
+      .replace('%openkey.api_origin%', apiOriginLiteral),
+  });
+  return response;
 };
+
+export const handle: Handle = sequence(routeAndFramePolicy, injectApiOrigin);
