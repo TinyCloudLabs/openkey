@@ -12,6 +12,7 @@ import {
   parseSealedVoiceprint,
   sanitizeCallback,
   unavailableSpaceWriter,
+  validateClientTemplate,
   type ConsentLinkInvite,
   type ConsentLinkRequester,
   type ConsentLinkStore,
@@ -519,5 +520,22 @@ describe('cross-device consent-link result claim & webhook delivery', () => {
     ledger.push(ledgerRow({ id: 'wd-1', userId: 'user-hunter', eventType: 'consent_withdrawn', createdAt: new Date('2026-12-08T12:00:10Z') }));
     expect(await service.readResult(created.linkId, ROMAN_PRINCIPAL)).toEqual({ status: 'revoked', linkId: created.linkId });
     expect(results.size).toBe(0);
+  });
+});
+
+describe('client templates from current speaker models', () => {
+  test('a 192-dimension TitaNet-Large template is accepted as sent', () => {
+    const values = new Float32Array(192).map((_, i) => Math.sin(i + 1));
+    const template = validateClientTemplate({
+      schema: 'tinycloud.biometrics.voiceprint/v1',
+      embedding_fp32_b64: Buffer.from(values.buffer).toString('base64'),
+      dim: 192,
+      model_id: 'nemo-titanet-large',
+      model_version: '1',
+      channel_type: 'close_talk',
+      enrolled_speech_secs: 12,
+    });
+    expect(template.dim).toBe(192);
+    expect(template.model_id).toBe('nemo-titanet-large');
   });
 });

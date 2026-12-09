@@ -29,6 +29,7 @@ import {
 import { approvalPasskeyOffer, approvalRequestDigest, checkApprovalPasskey } from './approval-passkey';
 import { enforceBiometricGuards, type BiometricRefusal, type BiometricReleaseProvider } from './biometric-guards';
 import { biometricsSpaceWriterFromEnv } from './biometrics-space-writer';
+import { evaluateUserDelegations } from './biometrics-delegation-verify';
 import {
   consentLinkAnsweredEvent,
   deliverBiometricWebhook,
@@ -1256,10 +1257,10 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
       }
       // Fail closed if the guest already withdrew consent or revoked this delegation before the creator claimed it.
       const ledger = await biometricAuditLog(database, stored.approvedByUserId);
-      const { activeRelease } = deriveBiometricState(ledger, now());
-      const cidRevoked = ledger.some((row) => row.eventType === 'delegation_revoked' && row.delegationCid === stored.callback.delegationCid);
+      const cid = stored.callback.delegationCid;
+      const live = evaluateUserDelegations(ledger, new Set([cid]), now()).get(cid) === 'active';
       const expired = Date.parse(stored.callback.expiresAt) <= now().getTime();
-      if (!activeRelease || cidRevoked || expired) {
+      if (!live || expired) {
         if (store.deleteResult) await store.deleteResult(invite.linkId);
         return { status: 'revoked' as const, linkId: invite.linkId };
       }
