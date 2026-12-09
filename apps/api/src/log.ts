@@ -80,6 +80,7 @@ const EVENTS = {
   renewal_lease_sweep_not_stopped: true, renewal_lease_sweep_failed: true,
   biometric_retention_sweep_purged: true, biometric_retention_sweep_review_notices: true,
   biometric_retention_sweep_purge_failed: true, biometric_retention_sweep_failed: true,
+  biometrics_space_registry_updated: true, biometrics_space_registry_failed: true,
   tinycloud_bootstrap_space_registry_completed: true, tinycloud_bootstrap_skipped_own_node: true,
   tinycloud_bootstrap_registry_published: true, tinycloud_bootstrap_registry_publish_failed: true,
   tinycloud_default_account_failed: true,
@@ -221,6 +222,21 @@ export function logReviewer(
 ): void {
   const knownStore = ['openai', 'google', 'apple', 'all'].includes(store) ? store : 'unknown';
   emit('info', event, { store: knownStore, result });
+}
+
+/**
+ * TC-4648: the `:biometrics` space registry record after a template write (`register`) or purge (`mark_deleted`).
+ * Fixed fields only (operation, result, error class): never ids, addresses, keys or node responses.
+ */
+export function logBiometricsSpaceRegistry(
+  operation: 'register' | 'mark_deleted',
+  outcome: { result: 'created' | 'preserved' | 'reactivated' | 'deleted' | 'already_deleted' | 'absent' | 'malformed' } | { error: unknown },
+): void {
+  if ('error' in outcome) {
+    emit('warn', 'biometrics_space_registry_failed', { operation, ...safeErrorFields(outcome.error) });
+    return;
+  }
+  emit('info', 'biometrics_space_registry_updated', { operation, result: outcome.result });
 }
 
 /** Event with numeric fields only (status, count): never ids, addresses or tokens. */
