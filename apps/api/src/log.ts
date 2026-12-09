@@ -78,6 +78,8 @@ const EVENTS = {
   tinycloud_bootstrap_sweep_failed: true,
   renewal_lease_sweep_stopped: true, renewal_lease_sweep_wallet_required: true,
   renewal_lease_sweep_not_stopped: true, renewal_lease_sweep_failed: true,
+  biometric_retention_sweep_purged: true, biometric_retention_sweep_review_notices: true,
+  biometric_retention_sweep_purge_failed: true, biometric_retention_sweep_failed: true,
   tinycloud_bootstrap_space_registry_completed: true, tinycloud_bootstrap_skipped_own_node: true,
   tinycloud_bootstrap_registry_published: true, tinycloud_bootstrap_registry_publish_failed: true,
   tinycloud_default_account_failed: true,
