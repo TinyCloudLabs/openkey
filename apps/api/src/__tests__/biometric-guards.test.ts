@@ -67,8 +67,17 @@ const allow: BiometricReleaseProvider = { hasActiveBiometricRelease: async () =>
 const deny: BiometricReleaseProvider = { hasActiveBiometricRelease: async () => false };
 const throws: BiometricReleaseProvider = { hasActiveBiometricRelease: async () => { throw new Error('db down'); } };
 
+// The invariants below are those of the consent-link flow, the one path that may sign a biometric grant.
 const guard = (message: string, extra: Partial<Parameters<typeof enforceBiometricGuards>[0]> = {}, provider = allow) =>
-  enforceBiometricGuards({ siwe: message, userId: 'user_1', now: NOW, ...extra }, provider);
+  enforceBiometricGuards({ siwe: message, userId: 'user_1', now: NOW, consentLinkGrant: true, ...extra }, provider);
+
+describe('only the consent-link flow signs biometric grants', () => {
+  test('every other signing path is refused, even with an active release', async () => {
+    expect(await guard(siwe(MATCH), { consentLinkGrant: undefined })).toMatchObject({ code: 'biometric_consent_link_required' });
+    expect(await guard(siwe(MATCH), { consentLinkGrant: false })).toMatchObject({ code: 'biometric_consent_link_required' });
+    expect(await guard(siwe(DEFAULT_READ), { consentLinkGrant: undefined })).toBeNull();
+  });
+});
 
 describe('reading a request', () => {
   test('ReCap resources become entries, as written and from 0x hex', () => {
@@ -143,7 +152,7 @@ describe('invariant 3: active release', () => {
   test('a missing user fails closed without asking the provider', async () => {
     let asked = false;
     const spy: BiometricReleaseProvider = { hasActiveBiometricRelease: async () => { asked = true; return true; } };
-    expect(await enforceBiometricGuards({ siwe: siwe(MATCH), userId: null, now: NOW }, spy)).toMatchObject({ code: 'biometric_release_required' });
+    expect(await enforceBiometricGuards({ siwe: siwe(MATCH), userId: null, now: NOW, consentLinkGrant: true }, spy)).toMatchObject({ code: 'biometric_release_required' });
     expect(asked).toBe(false);
   });
   test('a non-biometric request never asks the provider', async () => {
@@ -226,9 +235,9 @@ describe('invariant 3: active release', () => {
     test('is used by default and can be replaced', async () => {
       previous = setBiometricReleaseProvider(allow);
       expect(getBiometricReleaseProvider()).toBe(allow);
-      expect(await enforceBiometricGuards({ siwe: siwe(MATCH), userId: 'user_1', now: NOW })).toBeNull();
+      expect(await enforceBiometricGuards({ siwe: siwe(MATCH), userId: 'user_1', now: NOW, consentLinkGrant: true })).toBeNull();
       setBiometricReleaseProvider(deny);
-      await expect(assertBiometricGuards({ siwe: siwe(MATCH), userId: 'user_1', now: NOW })).rejects.toBeInstanceOf(BiometricGuardError);
+      await expect(assertBiometricGuards({ siwe: siwe(MATCH), userId: 'user_1', now: NOW, consentLinkGrant: true })).rejects.toBeInstanceOf(BiometricGuardError);
     });
   });
 });
@@ -338,9 +347,9 @@ describe('approval requests (checked at /load)', () => {
     const read = { service: 'tinycloud.kv', space: space('default'), path: 'notes', actions: ['tinycloud.kv/get'] };
     const raw = { service: 'tinycloud.kv', space: space('biometrics'), path: 'voiceprint', actions: ['tinycloud.kv/get'] };
     const codeOf = (permissions: unknown, seconds: unknown) => biometricApprovalRequestRefusal(permissions, seconds, NOW)?.code ?? null;
-    expect(codeOf([match], 365 * 86_400)).toBeNull();
-    expect(codeOf([match], 366 * 86_400)).toBe('biometric_expiry_exceeds_limit');
-    expect(codeOf([match], 'forever')).toBe('biometric_expiry_exceeds_limit');
+    // A biometric grant is never signed through an approval request: only through a consent link.
+    expect(codeOf([match], 365 * 86_400)).toBe('biometric_consent_link_required');
+    expect(codeOf([match], 366 * 86_400)).toBe('biometric_consent_link_required');
     expect(codeOf([match, read], 3600)).toBe('biometric_unbundled_consent_required');
     expect(codeOf([raw], 3600)).toBe('biometric_raw_template_export_forbidden');
     expect(codeOf([read], 10 * 365 * 86_400)).toBeNull();

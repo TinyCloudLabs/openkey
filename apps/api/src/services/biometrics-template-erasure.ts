@@ -1,0 +1,46 @@
+// Erasing the owner's stored voiceprint template from their `:biometrics` space on the TinyCloud node, for
+// "Delete my voiceprint", withdrawal purges, the retention sweep and account deletion. When the ledger shows no
+// template stored since the last purge, there is nothing on the node, and no node call is made.
+import type { PrismaClient } from '@openkey/db';
+import type { BiometricConsentRecordRow } from './biometrics-consent';
+import { biometricsTemplateStoreFromEnv, type BiometricsTemplateStore } from './biometrics-space-writer';
+
+/** Whether a template was stored since the last purge or withdrawal (a withdrawal is always followed by a purge). */
+export function hasStoredTemplate(records: readonly BiometricConsentRecordRow[]): boolean {
+  let stored = false;
+  for (const record of records) {
+    if (record.eventType === 'template_stored') stored = true;
+    if (record.eventType === 'template_purged') stored = false;
+  }
+  return stored;
+}
+
+export class BiometricTemplateEraseError extends Error {
+  constructor(readonly code: 'managed_key_missing' | 'template_erase_failed', options?: { cause?: unknown }) {
+    super(code, options);
+    this.name = 'BiometricTemplateEraseError';
+  }
+}
+
+export type EraseStoredTemplate = (input: { userId: string; templateStored: boolean }) => Promise<'deleted' | 'absent'>;
+
+/** Deletes the template with the owner's managed key; throws unless the node confirms it is gone. */
+export function nodeTemplateEraser(
+  database: Pick<PrismaClient, 'ethereumKey'>,
+  store: () => BiometricsTemplateStore = () => biometricsTemplateStoreFromEnv(),
+): EraseStoredTemplate {
+  return async ({ userId, templateStored }) => {
+    if (!templateStored) return 'absent';
+    const key = await database.ethereumKey.findFirst({
+      where: { userId, keyType: 'MANAGED', isCanonicalTinyCloud: true },
+      orderBy: [{ archivedAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'desc' }],
+      select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
+    });
+    if (!key) throw new BiometricTemplateEraseError('managed_key_missing');
+    try {
+      return await store().deleteTemplate(key);
+    } catch (error) {
+      throw new BiometricTemplateEraseError('template_erase_failed', { cause: error });
+    }
+  };
+}

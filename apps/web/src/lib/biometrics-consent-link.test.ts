@@ -5,7 +5,19 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { readFile } from 'node:fs/promises';
 import {
+  acceptTemplateMessage,
   bytesToBase64,
+  consentLinkApi,
+  handoffAvailable,
+  HANDOFF_ENROLLED,
+  HANDOFF_READY,
+  normalizeInvite,
+  postHandoffEnrolled,
+  postHandoffReady,
+  sanitizeTemplate,
+  serverExtractionEnabled,
+  submitEnrollmentTemplate,
+  type ConsentLinkInvite,
   CALLBACK_FIELDS,
   concatAndZero,
   ConsentLinkApiError,
@@ -210,5 +222,121 @@ describe('choices and labels', () => {
     expect(formatClock(7.8)).toBe('00:07 / 00:15');
     expect(consentLinkErrorMessage(new ConsentLinkApiError(404, 'biometrics_disabled', {}))).toContain('not available');
     expect(consentLinkErrorMessage(new Error('internal_code'))).toBe('Something went wrong. Please try again.');
+  });
+});
+
+describe('invite fields (backward compatible)', () => {
+  const base = {
+    linkId: 'bcl_1', requesterDid: 'did:key:z', requesterName: 'Acme', requesterLegalEntity: 'Acme Ltd',
+    purpose: 'voiceprint_peer_match', processingSurface: 'attested_tee', scopePreset: 'this_meeting', durationSeconds: 86_400,
+    meetingId: null, groupName: null, hasCallback: true, status: 'pending', expiresAt: '2027-01-01T00:00:00.000Z',
+  } as unknown as ConsentLinkInvite;
+
+  test('missing fields read as unverified, no app, no origins, no callback host', () => {
+    expect(normalizeInvite(base)).toMatchObject({ requesterVerified: false, appName: null, appOrigins: [], callbackHost: null });
+  });
+
+  test('requesterVerified is always false and only exact origins are kept', () => {
+    const invite = normalizeInvite({
+      ...base, requesterVerified: true as unknown as false, appName: ' Notetaker ', callbackHost: 'app.example',
+      appOrigins: ['https://app.example', 'https://app.example/path', '*', 'javascript:alert(1)', 'https://app.example', 7 as unknown as string],
+    });
+    expect(invite).toMatchObject({ requesterVerified: false, appName: 'Notetaker', callbackHost: 'app.example', appOrigins: ['https://app.example'] });
+  });
+
+  test('read() normalizes the answer; serverExtraction is on unless the API says false', async () => {
+    const fetcher = (async () => new Response(JSON.stringify({ invite: base, signedIn: false }), { status: 200 })) as unknown as typeof fetch;
+    const view = await consentLinkApi.read('bcl_1', fetcher);
+    expect(view.invite.appOrigins).toEqual([]);
+    expect(serverExtractionEnabled(view)).toBe(true);
+    expect(serverExtractionEnabled({ enrollment: { serverExtraction: true } })).toBe(true);
+    expect(serverExtractionEnabled({ enrollment: { serverExtraction: false } })).toBe(false);
+  });
+});
+
+describe('client-computed template hand-off', () => {
+  const opener = { name: 'opener' };
+  const context = { opener, appOrigins: ['https://app.example'], linkId: 'bcl_1' };
+  const template = {
+    schema: 'openkey.voiceprint.v1', embedding_fp32_b64: 'AAAA', dim: 192, model_id: 'ecapa', model_version: '1',
+    channel_type: 'close_talk', enrolled_speech_secs: 12, calibration_version: 'c1',
+  };
+  const message = (overrides: Partial<{ source: unknown; origin: string; data: unknown }> = {}) => ({
+    source: opener, origin: 'https://app.example', data: { type: 'openkey:biometrics:template', linkId: 'bcl_1', template }, ...overrides,
+  });
+
+  test('accepts a template from the opener, from an app origin, for this link', () => {
+    expect(acceptTemplateMessage(message(), context)).toEqual(template);
+  });
+
+  test('refuses another source, another origin, another type, another link, or no opener', () => {
+    expect(acceptTemplateMessage(message({ source: {} }), context)).toBeNull();
+    expect(acceptTemplateMessage(message({ source: null }), { ...context, opener: null })).toBeNull();
+    expect(acceptTemplateMessage(message({ origin: 'https://evil.example' }), context)).toBeNull();
+    expect(acceptTemplateMessage(message({ origin: 'https://app.example' }), { ...context, appOrigins: [] })).toBeNull();
+    expect(acceptTemplateMessage(message({ data: { type: 'openkey:biometrics:ready', linkId: 'bcl_1', template } }), context)).toBeNull();
+    expect(acceptTemplateMessage(message({ data: { type: 'openkey:biometrics:template', linkId: 'bcl_2', template } }), context)).toBeNull();
+    expect(acceptTemplateMessage(message({ data: 'openkey:biometrics:template' }), context)).toBeNull();
+  });
+
+  test('refuses a template that is not a plain object, and keeps only the template fields', () => {
+    for (const bad of [null, 'AAAA', ['AAAA'], new Date(), { embedding_fp32_b64: 42 }, {}]) {
+      expect(acceptTemplateMessage(message({ data: { type: 'openkey:biometrics:template', linkId: 'bcl_1', template: bad } }), context)).toBeNull();
+    }
+    const extra = { ...template, audio_b64: 'UklGRg==', userId: 'u', __proto__x: 1 };
+    const kept = sanitizeTemplate(extra)!;
+    expect(Object.keys(kept)).toEqual(['schema', 'embedding_fp32_b64', 'dim', 'model_id', 'model_version', 'channel_type', 'enrolled_speech_secs', 'calibration_version']);
+  });
+
+  test('ready and enrolled go to exact origins only, never "*"', () => {
+    const posted: Array<[unknown, string]> = [];
+    const target = { postMessage: (data: unknown, origin: string) => { posted.push([data, origin]); } };
+    postHandoffReady(target, ['https://a.example', '*', 'https://b.example'], 'bcl_1');
+    postHandoffEnrolled(target, 'https://a.example', 'bcl_1');
+    postHandoffEnrolled(target, '*', 'bcl_1');
+    expect(posted).toEqual([
+      [{ type: HANDOFF_READY, linkId: 'bcl_1' }, 'https://a.example'],
+      [{ type: HANDOFF_READY, linkId: 'bcl_1' }, 'https://b.example'],
+      [{ type: HANDOFF_ENROLLED, linkId: 'bcl_1' }, 'https://a.example'],
+    ]);
+    expect(handoffAvailable(target, ['https://a.example'])).toBe(true);
+    expect(handoffAvailable(null, ['https://a.example'])).toBe(false);
+    expect(handoffAvailable(target, [])).toBe(false);
+  });
+
+  test('submitEnrollmentTemplate posts only {template} with the template fields to /enroll', async () => {
+    const captured: { url: string; body: any }[] = [];
+    const fetcher = (async (url: string, init: RequestInit) => {
+      captured.push({ url, body: JSON.parse(String(init.body)) });
+      return new Response(JSON.stringify({ enrolled: true, metadata: {} }), { status: 200 });
+    }) as unknown as typeof fetch;
+    await submitEnrollmentTemplate('bcl_1', { ...template, extra: 'x' } as never, fetcher);
+    expect(captured[0]!.url).toBe('/api/biometrics/consent-links/bcl_1/enroll');
+    expect(Object.keys(captured[0]!.body)).toEqual(['template']);
+    expect(captured[0]!.body.template).toEqual(template);
+  });
+});
+
+describe('passkey approval', () => {
+  test('asks /passkey with an empty body and sends the assertion with the approval', async () => {
+    const captured: { url: string; body: any; credentials?: string }[] = [];
+    const fetcher = (async (url: string, init: RequestInit) => {
+      captured.push({ url, body: JSON.parse(String(init.body)), credentials: init.credentials });
+      return new Response(JSON.stringify(url.endsWith('/passkey') ? { required: false } : { callback: {}, redirectUrl: null }), { status: 200 });
+    }) as unknown as typeof fetch;
+    expect(await consentLinkApi.passkey('bcl_1', fetcher)).toEqual({ required: false });
+    const passkeyAssertion = { challengeToken: 't', response: { id: 'c' } as never };
+    await consentLinkApi.approve('bcl_1', { expiresInSeconds: 60, optionalDisplayName: null, passkeyAssertion }, fetcher);
+    expect(captured[0]).toEqual({ url: '/api/biometrics/consent-links/bcl_1/passkey', body: {}, credentials: 'include' });
+    expect(captured[1]!.body.passkeyAssertion).toEqual(passkeyAssertion);
+  });
+
+  test('error copy for the new refusals', () => {
+    const message = (code: string) => consentLinkErrorMessage(new ConsentLinkApiError(403, code, {}));
+    expect(message('invalid_template')).toBe('That voice sample could not be used. Nothing was kept. Please try again.');
+    expect(message('passkey_approval_required')).toBe('This approval needs your passkey. Tap Allow Biometric Access to try again.');
+    expect(message('passkey_approval_invalid')).toBe("Your passkey didn't confirm this. Tap Allow Biometric Access to try again.");
+    expect(message('passkey_not_step_up_capable')).toBe("Your passkey didn't confirm this. Tap Allow Biometric Access to try again.");
+    expect(message('user_exclusive')).toContain('exclusive mode');
   });
 });

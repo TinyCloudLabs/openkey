@@ -2,10 +2,12 @@
   // Hosted biometric consent link: sign in (display name only), a one-time release and voice sample when the
   // guest has none, a separate biometric permission step, then the match-only delegation goes back to the
   // requester. Audio stays in memory and is zeroed after the sample is posted. Details: TC-4610
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
+  import { answerApprovalPasskey, PasskeyPromptError, type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
   import { authClient, authErrorMessage, confirmEmailSignUp } from '$lib/auth-client';
   import { newAccountSignupToken } from '$lib/email-signup';
   import {
+    acceptTemplateMessage,
     consentLinkApi,
     consentLinkErrorMessage,
     decodeEnrollmentFile,
@@ -16,18 +18,25 @@
     ENROLLMENT_MIN_SECONDS,
     ENROLLMENT_PASSPHRASE,
     formatClock,
+    handoffAvailable,
     MAX_DISPLAY_NAME,
     normalizeDisplayName,
+    originHost,
+    postHandoffEnrolled,
+    postHandoffReady,
     POLICY_URL,
     purposeLabel,
     safeRedirectUrl,
     sanitizeCallback,
+    serverExtractionEnabled,
     startRecorder,
     submitEnrollmentClip,
+    submitEnrollmentTemplate,
     surfaceLabel,
     zeroAudioBuffer,
     type BiometricConsentLinkCallback,
     type BiometricCopy,
+    type ClientTemplate,
     type ConsentLinkView,
     type Recorder,
   } from '$lib/biometrics-consent-link';
@@ -59,9 +68,16 @@
   let startedAt = 0;
   let enrolledNow = $state(false);
 
+  // Step 2b, client-computed voiceprint: a template handed over by the app that opened this page.
+  // The template is held only until it is posted (or refused), then the reference is dropped.
+  let offeredTemplate = $state.raw<{ template: ClientTemplate; origin: string } | null>(null);
+
   // Step 3
   let consentChecked = $state(false);
   let durationSeconds = $state(0);
+  // The passkey offer for Approve, fetched on reaching the permission so the prompt runs straight from the tap.
+  let passkeyNeed: ApprovalPasskeyNeed | null = null;
+  let passkeyFetch: Promise<ApprovalPasskeyNeed> | null = null;
 
   // Step 4
   let callback = $state<BiometricConsentLinkCallback | null>(null);
@@ -74,6 +90,18 @@
   const allowLoopback = typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname);
   const invite = $derived(view?.invite ?? null);
   const choices = $derived(invite ? durationChoices(invite.durationSeconds) : []);
+  const serverExtraction = $derived(serverExtractionEnabled(view));
+  // `window.opener` is not reactive; it is read once (an opener cannot appear later).
+  const opener: Window | null = typeof window !== 'undefined' ? window.opener ?? null : null;
+  const canHandoff = $derived(handoffAvailable(opener, invite?.appOrigins));
+  const appLabel = $derived(invite?.appName ?? null);
+  const appHosts = $derived((invite?.appOrigins ?? []).map((origin) => {
+    try {
+      return new URL(origin).host;
+    } catch {
+      return origin;
+    }
+  }));
 
   async function load() {
     errorText = '';
@@ -95,9 +123,22 @@
     }
   }
 
-  onMount(load);
+  function onHandoffMessage(event: MessageEvent) {
+    if (destroyed || step !== 'enroll' || !invite) return;
+    const template = acceptTemplateMessage(event, { opener, appOrigins: invite.appOrigins, linkId });
+    if (!template) return;
+    errorText = '';
+    offeredTemplate = { template, origin: event.origin };
+  }
+
+  onMount(() => {
+    window.addEventListener('message', onHandoffMessage);
+    void load();
+  });
   onDestroy(() => {
     destroyed = true;
+    if (typeof window !== 'undefined') window.removeEventListener('message', onHandoffMessage);
+    offeredTemplate = null;
     clearTimeout(redirectTimer);
     redirectTimer = undefined;
     clearInterval(timer);
@@ -277,14 +318,82 @@
     }
   }
 
+  // ------------------------------------------------------------------ Step 2b: a template from the app that opened this page
+  function announceReady() {
+    if (!opener || !invite || !canHandoff) return;
+    postHandoffReady(opener, invite.appOrigins, linkId);
+  }
+
+  // On entering enrollment, tell the opener (each of the app's proven origins) that a template can be sent.
+  $effect(() => {
+    if (step !== 'enroll') return;
+    untrack(announceReady);
+  });
+
+  async function useOfferedTemplate() {
+    const offer = offeredTemplate;
+    if (!offer || busy) return;
+    busy = true; errorText = '';
+    try {
+      await submitEnrollmentTemplate(linkId, offer.template);
+      if (opener) postHandoffEnrolled(opener, offer.origin, linkId);
+      enrolledNow = true;
+      step = 'permission';
+    } catch (error) {
+      errorText = consentLinkErrorMessage(error);
+      // Ask the app again so it can send a fresh sample.
+      if (!destroyed && step === 'enroll') announceReady();
+    } finally {
+      // Drop every reference to the embedding, whatever the answer.
+      offer.template.embedding_fp32_b64 = '';
+      offeredTemplate = null;
+      busy = false;
+    }
+  }
+
   // ------------------------------------------------------------------ Step 3: permission
+  function fetchPasskeyNeed(): Promise<ApprovalPasskeyNeed> {
+    const pending = consentLinkApi.passkey(linkId);
+    passkeyFetch = pending;
+    pending.then((need) => {
+      if (passkeyFetch === pending) passkeyNeed = need;
+    }, () => undefined).finally(() => {
+      if (passkeyFetch === pending) passkeyFetch = null;
+    });
+    return pending;
+  }
+
+  // Fetch the passkey offer as the permission opens, so the prompt can run straight from the Approve tap.
+  $effect(() => {
+    if (step !== 'permission') return;
+    untrack(() => {
+      if (!passkeyNeed && !passkeyFetch) void fetchPasskeyNeed().catch(() => undefined);
+    });
+  });
+
   async function allow() {
     if (!consentChecked || !invite) return;
     busy = true; errorText = '';
+    // An offer is used once: take it now; a fresh one is fetched if this approval does not go through.
+    let need: ApprovalPasskeyNeed | null = passkeyNeed;
+    passkeyNeed = null;
     try {
+      need ??= await (passkeyFetch ?? fetchPasskeyNeed());
+      passkeyNeed = null;
+      let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
+      try {
+        passkeyAssertion = await answerApprovalPasskey(need);
+      } catch (error) {
+        // The prompt was dismissed before anything reached the API: the same offer can be tried again.
+        passkeyNeed = need;
+        need = null;
+        throw error;
+      }
+      need = null;
       const answer = await consentLinkApi.approve(linkId, {
         expiresInSeconds: durationSeconds,
         optionalDisplayName: normalizeDisplayName(displayName),
+        ...(passkeyAssertion ? { passkeyAssertion } : {}),
       });
       callback = sanitizeCallback(answer.callback);
       redirectUrl = safeRedirectUrl(answer.redirectUrl, allowLoopback);
@@ -299,7 +408,9 @@
       }
     } catch (error) {
       if (error instanceof ConsentLinkApiError && error.code === 'enrollment_required') step = 'enroll';
-      errorText = consentLinkErrorMessage(error);
+      errorText = error instanceof PasskeyPromptError ? error.message : consentLinkErrorMessage(error);
+      // The challenge (if any) is spent: get a fresh offer for the next tap.
+      if (!destroyed && step === 'permission' && !passkeyNeed && !passkeyFetch) void fetchPasskeyNeed().catch(() => undefined);
     } finally { busy = false; }
   }
 
@@ -366,8 +477,14 @@
       <!-- Requester summary: shown on every step. -->
       <section class="mb-4 rounded-xl border border-surface-200 bg-white p-4" data-testid="requester">
         <p class="text-xs uppercase tracking-wide text-surface-500">Request from</p>
-        <p class="mt-1 break-words text-base font-semibold">{invite.requesterName}</p>
-        <p class="break-words text-sm text-surface-600">{invite.requesterLegalEntity}</p>
+        <p class="mt-1 break-words text-base font-semibold" data-testid="requester-name">{invite.requesterName} <span class="text-xs font-normal text-surface-500">(name given by the requester, not verified by OpenKey)</span></p>
+        <p class="break-words text-sm text-surface-600" data-testid="requester-legal-entity">{invite.requesterLegalEntity} <span class="text-xs text-surface-500">(legal entity given by the requester, not verified by OpenKey)</span></p>
+        {#if invite.appName}
+          <p class="mt-1 break-words text-sm text-surface-700"><span data-testid="requester-app">Requested through {invite.appName}</span> <span class="text-xs text-surface-500">(app name not verified by OpenKey)</span></p>
+          {#if appHosts.length > 0}
+            <p class="break-words text-xs text-surface-600" data-testid="requester-app-hosts">App web address: {appHosts.join(', ')}</p>
+          {/if}
+        {/if}
         <p class="mt-2 break-words text-sm">{purposeLabel(invite.purpose)}</p>
         {#if invite.groupName || invite.meetingId}
           <p class="mt-1 break-words text-xs text-surface-500">{invite.groupName ?? invite.meetingId}</p>
@@ -436,27 +553,47 @@
       {:else if step === 'enroll'}
         <section class="rounded-xl border border-surface-200 bg-white p-5" data-testid="step-enroll">
           <h1 class="text-lg font-semibold">Read this aloud</h1>
-          <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds. The recording is used once to make your voiceprint, then deleted; it never leaves this page except for that.</p>
+          {#if serverExtraction}
+            <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds. The recording is used once to make your voiceprint, then deleted; it never leaves this page except for that.</p>
+          {:else}
+            <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds.</p>
+          {/if}
           <blockquote class="mt-3 break-words rounded-lg border border-surface-200 bg-surface-50 p-4 text-base leading-relaxed" data-testid="passphrase">{ENROLLMENT_PASSPHRASE}</blockquote>
-          <div class="mt-4 flex items-center justify-between gap-3">
-            <p class="font-mono text-lg tabular-nums" data-testid="record-clock" aria-live="off">{formatClock(elapsed)}</p>
-            {#if recording}
-              <span class="inline-flex items-center gap-2 text-sm text-red-700"><span class="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600"></span>Recording</span>
-            {/if}
-          </div>
-          <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <button class="rounded-lg border border-surface-300 bg-white px-4 py-2.5 text-sm font-medium" disabled={busy} onclick={decline}>Skip — Decline</button>
+          {#if offeredTemplate}
+            <div class="mt-4 rounded-lg border border-primary-200 bg-primary-50 p-3" data-testid="enroll-handoff">
+              <p class="break-words text-sm font-medium">Use the voice sample from {appLabel ?? originHost(offeredTemplate.origin)}</p>
+              <button class="mt-3 w-full rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={busy} onclick={useOfferedTemplate}>{busy ? 'Saving…' : 'Use this voice sample'}</button>
+            </div>
+          {:else if !serverExtraction && canHandoff}
+            <p class="mt-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700" data-testid="enroll-handoff-waiting" aria-live="polite">Waiting for your voice sample from {appLabel ?? 'the requesting app'}...</p>
+          {:else if !serverExtraction}
+            <p class="mt-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700" data-testid="enroll-handoff-unavailable">Voice enrollment for this request runs in {appLabel ?? 'the requesting app'}. Open this link from that app to continue.</p>
+          {/if}
+          {#if serverExtraction}
+            <div class="mt-4 flex items-center justify-between gap-3">
+              <p class="font-mono text-lg tabular-nums" data-testid="record-clock" aria-live="off">{formatClock(elapsed)}</p>
+              {#if recording}
+                <span class="inline-flex items-center gap-2 text-sm text-red-700"><span class="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600"></span>Recording</span>
+              {/if}
+            </div>
+            <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <button class="rounded-lg border border-surface-300 bg-white px-4 py-2.5 text-sm font-medium" disabled={busy} onclick={decline}>Skip — Decline</button>
+              {#if !recording}
+                <button class="rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={busy} onclick={startRecording}>{busy ? 'Saving…' : 'Start Recording'}</button>
+              {:else}
+                <button class="rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={elapsed < ENROLLMENT_MIN_SECONDS} onclick={stopRecording}>Stop &amp; Use Sample</button>
+              {/if}
+            </div>
             {#if !recording}
-              <button class="rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={busy} onclick={startRecording}>{busy ? 'Saving…' : 'Start Recording'}</button>
-            {:else}
-              <button class="rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={elapsed < ENROLLMENT_MIN_SECONDS} onclick={stopRecording}>Stop &amp; Use Sample</button>
+              <label class="mt-3 block text-center text-sm text-surface-600">
+                <span class="underline">Or upload an audio file</span>
+                <input class="sr-only" type="file" accept="audio/*" disabled={busy} onchange={uploadFile} data-testid="enroll-upload" />
+              </label>
             {/if}
-          </div>
-          {#if !recording}
-            <label class="mt-3 block text-center text-sm text-surface-600">
-              <span class="underline">Or upload an audio file</span>
-              <input class="sr-only" type="file" accept="audio/*" disabled={busy} onchange={uploadFile} data-testid="enroll-upload" />
-            </label>
+          {:else}
+            <div class="mt-4">
+              <button class="w-full rounded-lg border border-surface-300 bg-white px-4 py-2.5 text-sm font-medium" disabled={busy} onclick={decline}>Skip — Decline</button>
+            </div>
           {/if}
         </section>
       {:else if step === 'permission'}
@@ -471,7 +608,10 @@
             <h1 class="text-lg font-semibold">Biometric permission</h1>
           </div>
           <dl class="mt-3 space-y-2 text-sm">
-            <div><dt class="text-surface-500">Who</dt><dd class="break-words font-medium">{invite.requesterName} · {invite.requesterLegalEntity}</dd></div>
+            <div><dt class="text-surface-500">Who</dt><dd class="break-words"><span class="font-medium">{invite.requesterName} · {invite.requesterLegalEntity}</span> <span class="text-xs text-surface-500" data-testid="who-unverified">(given by the requester, not verified by OpenKey)</span></dd></div>
+            {#if invite.appName}
+              <div><dt class="text-surface-500">Through</dt><dd class="break-words">Requested through {invite.appName} <span class="text-xs text-surface-500">(app name not verified by OpenKey{appHosts.length > 0 ? `; web address ${appHosts.join(', ')}` : ''})</span></dd></div>
+            {/if}
             <div><dt class="text-surface-500">What</dt><dd class="break-words">{purposeLabel(invite.purpose)}. They learn yes or no, never your voiceprint.</dd></div>
             <div><dt class="text-surface-500">Where</dt><dd><span class="inline-block rounded-full bg-primary-50 px-2.5 py-0.5 text-xs font-medium text-primary-800" data-testid="surface-badge">{surfaceLabel(invite.processingSurface)}</span></dd></div>
           </dl>
@@ -486,6 +626,9 @@
             <input type="checkbox" class="mt-0.5 h-5 w-5 shrink-0" bind:checked={consentChecked} data-testid="permission-checkbox" />
             <span>I explicitly allow {invite.requesterName} to match against my voiceprint for this purpose and time.</span>
           </label>
+          {#if invite.callbackHost}
+            <p class="mt-4 break-words text-xs text-surface-600" data-testid="callback-host">When you answer, you will return to {invite.callbackHost}</p>
+          {/if}
           <div class="mt-5 grid grid-cols-2 gap-3">
             <button class="rounded-lg border border-surface-300 bg-white px-4 py-2.5 text-sm font-medium" disabled={busy} onclick={decline}>Deny</button>
             <button class="rounded-lg border border-surface-950 bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={busy || !consentChecked} onclick={allow}>Allow Biometric Access</button>

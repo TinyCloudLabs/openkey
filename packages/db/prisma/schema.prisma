@@ -102,7 +102,7 @@ model TermsAcceptance {
 model BiometricConsentRecord {
   id                   String    @id
   userId               String
-  // release_granted | delegation_granted | delegation_revoked | consent_withdrawn | template_purged
+  // release_granted | template_stored | delegation_granted | delegation_revoked | consent_withdrawn | template_purged
   eventType            String
   // voiceprint_self | voiceprint_peer_match | voiceprint_app_match
   purpose              String
@@ -126,6 +126,9 @@ model BiometricConsentRecord {
   requesterDid         String?
   requesterName        String?
   requesterLegalEntity String?
+  // For a delegation: the OpenKey account that created the consent link, and its OAuth client when one did.
+  requesterUserId      String?
+  requesterClientId    String?
   delegationCid        String?
   expiresAt            DateTime? @db.Timestamptz(6)
   createdAt            DateTime  @default(now()) @db.Timestamptz(6)
@@ -133,6 +136,7 @@ model BiometricConsentRecord {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, createdAt])
+  @@index([delegationCid])
   @@map("biometric_consent_record")
 }
 

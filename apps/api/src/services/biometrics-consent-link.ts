@@ -2,25 +2,41 @@
 // OpenKey link, for match-only use of the voiceprint kept in the holder's `biometrics` space. This module holds
 // the invite contract (aligned with `@tinycloud/sdk-core` `createBiometricConsentLinkRequest`), the invite and
 // enrolled-template metadata stores (short-lived rows in `verification`, no schema change), the enrollment step
-// (audio in, template out to the space writer, audio cleared) and the match-only delegation for the callback.
+// (a template computed in the guest's browser, or optionally audio in and template out of the extract service;
+// either way written to the space writer) and the match-only delegation for the callback.
 //
 // Invariants:
 //   - Raw enrollment audio is held only for the extract call and is cleared in `finally`; it is never written to
 //     the database, disk or logs.
 //   - The callback carries only the match-only delegation (and an optional display name), never template data.
-//   - Every grant goes through `enforceBiometricGuards` against the exact bytes about to be signed.
+//   - Every grant goes through `enforceBiometricGuards` against the exact bytes about to be signed, and is recorded
+//     in the ledger with the account and OAuth client that created the link.
+//   - What the requester says about itself (name, legal entity) is shown as unverified. A callback or webhook URL is
+//     accepted only on an origin the requester's OAuth client registered as a redirect URI.
 // Details: TC-4610
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PrismaClient } from '@openkey/db';
 import { ensureEip55 } from '@tinycloud/node-sdk-wasm';
 import { readBuildInfo } from '../build-info';
 import {
+  appendBiometricEvent,
   biometricAuditLog,
+  biometricLedgerId,
   deriveBiometricState,
+  WITHDRAWAL_SIGNATURE_METHOD,
   type BiometricConsentRecordRow,
   type RequestContext,
 } from './biometrics-consent';
+import { approvalPasskeyOffer, approvalRequestDigest, checkApprovalPasskey } from './approval-passkey';
 import { enforceBiometricGuards, type BiometricRefusal, type BiometricReleaseProvider } from './biometric-guards';
+import { biometricsSpaceWriterFromEnv } from './biometrics-space-writer';
+import { evaluateUserDelegations } from './biometrics-delegation-verify';
+import {
+  consentLinkAnsweredEvent,
+  deliverBiometricWebhook,
+  generateWebhookSecret,
+  type BiometricConsentLinkAnsweredEvent,
+} from './biometric-webhooks';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Contract constants (TC-4610, shared with `@tinycloud/sdk-core`)
@@ -58,6 +74,7 @@ export const BIOMETRIC_CONSENT_LINK_CAPABILITY = Object.freeze({
 export const BIOMETRIC_CONSENT_LINK_INVITE_TTL_SECONDS = 7 * DAY;
 export const BIOMETRIC_CONSENT_LINK_ID_PREFIX = 'bcl_';
 export const CONSENT_LINK_IDENTIFIER_PREFIX = 'biometric:consent-link:';
+export const CONSENT_LINK_RESULT_IDENTIFIER_PREFIX = 'biometric:consent-link-result:';
 export const ENROLLED_IDENTIFIER_PREFIX = 'biometric:enrolled:';
 /** Enrolled-template metadata outlives no release: it is ignored once the release it was made under ends. */
 const ENROLLED_METADATA_TTL_MS = 365 * DAY * 1000;
@@ -92,12 +109,34 @@ export type ConsentLinkInvite = {
   webhookUrl: string | null;
   state: string | null;
   createdBy: string | null;
+  /** The OpenKey OAuth client that created the link, its registered name and its redirect-URI origins. */
+  requesterClientId?: string | null;
+  appName?: string | null;
+  appOrigins?: string[];
+  /** Signs the `webhookUrl` notification; returned once to the creator. */
+  webhookSecret?: string | null;
   createdAt: string;
   expiresAt: string;
   status: 'pending' | 'approved' | 'declined';
   /** Set when approved: the delegation CID handed to the requester (never the delegation itself). */
   delegationCid: string | null;
   answeredBy: string | null;
+};
+
+/** Opaque AES-256-GCM envelope sealed by PTX (`BIOMETRICS_SEAL_KEY`); never holds plaintext embeddings. */
+export type SealedVoiceprintV1 = {
+  schema: 'tinycloud.biometrics.voiceprint.sealed/v1';
+  alg: 'aes-256-gcm';
+  dim: number;
+  model_id: string;
+  model_version: string;
+  channel_type: string;
+  enrolled_speech_secs: number;
+  calibration_version: string;
+  consent_record_id: string;
+  iv_b64: string;
+  ciphertext_b64: string;
+  tag_b64: string;
 };
 
 export type EnrolledTemplateMetadata = {
@@ -109,6 +148,7 @@ export type EnrolledTemplateMetadata = {
   consentRecordId: string;
   calibrationVersion: string | null;
   enrolledAt: string;
+  sealedVoiceprint?: SealedVoiceprintV1;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -186,7 +226,41 @@ const WIDENING_FIELDS = new Set([
   'profileFields', 'autoSign', 'renew', 'renewal', 'space', 'path',
 ]);
 
-export type InviteInput = Omit<ConsentLinkInvite, 'linkId' | 'createdBy' | 'createdAt' | 'expiresAt' | 'status' | 'delegationCid' | 'answeredBy'>;
+export type InviteInput = Omit<
+  ConsentLinkInvite,
+  'linkId' | 'createdBy' | 'createdAt' | 'expiresAt' | 'status' | 'delegationCid' | 'answeredBy'
+  | 'requesterClientId' | 'appName' | 'appOrigins' | 'webhookSecret'
+>;
+
+/**
+ * Who creates a link: a signed-in OpenKey session on the account origin, or an OpenKey OAuth client acting for one
+ * of its users (with the client's registered name and the origins of its registered redirect URIs).
+ */
+export type ConsentLinkRequester =
+  | { kind: 'session'; userId: string }
+  | { kind: 'oauth'; userId: string; clientId: string; appName: string; appOrigins: string[]; redirectUris?: string[] };
+
+/** Who asks for a link's result: the same account, through the same OAuth client when one created the link. */
+export type ConsentLinkPrincipal = { userId: string; clientId: string | null };
+
+function originOf(url: string): string | null {
+  try {
+    const origin = new URL(url).origin;
+    return origin === 'null' ? null : origin;
+  } catch {
+    return null;
+  }
+}
+
+/** The distinct http(s) origins of an OAuth client's registered redirect URIs. */
+export function redirectUriOrigins(redirectUris: readonly string[]): string[] {
+  const origins = new Set<string>();
+  for (const uri of redirectUris) {
+    const origin = originOf(uri);
+    if (origin && (origin.startsWith('https://') || origin.startsWith('http://'))) origins.add(origin);
+  }
+  return [...origins];
+}
 
 /**
  * Validates an invite request: the `@tinycloud/sdk-core` request payload, with the hardcoded invariants either
@@ -270,13 +344,20 @@ export function newConsentLinkId(): string {
   return `${BIOMETRIC_CONSENT_LINK_ID_PREFIX}${randomBytes(18).toString('base64url')}`;
 }
 
-/** What anyone with the link may see: the request, never who answered or the delegation. */
+/**
+ * What anyone with the link may see: the request, never who answered or the delegation. The requester's name and
+ * legal entity are its own words (`requesterVerified: false`); `appName` is the OAuth client's registered name.
+ */
 export function publicInvite(invite: ConsentLinkInvite) {
   return {
     linkId: invite.linkId,
     requesterDid: invite.requesterDid,
     requesterName: invite.requesterName,
     requesterLegalEntity: invite.requesterLegalEntity,
+    requesterVerified: false as const,
+    appName: invite.appName ?? null,
+    appOrigins: [...(invite.appOrigins ?? [])],
+    callbackHost: invite.callbackUrl ? new URL(invite.callbackUrl).host : null,
     purpose: invite.purpose,
     processingSurface: invite.processingSurface,
     scopePreset: invite.scopePreset,
@@ -297,10 +378,11 @@ export function publicInvite(invite: ConsentLinkInvite) {
 // Approval validation
 // ---------------------------------------------------------------------------------------------------------------
 
-export type ApprovalInput = { durationSeconds: number; optionalDisplayName: string | null; callbackState: string | null };
+export type ApprovalInput = { durationSeconds: number; optionalDisplayName: string | null };
 
 const APPROVAL_FIELDS = new Set([
-  'consentConfirmed', 'ageAndExplicitConfirmed', 'expiresInSeconds', 'optionalDisplayName', 'callbackState',
+  'consentConfirmed', 'ageAndExplicitConfirmed', 'expiresInSeconds', 'optionalDisplayName',
+  'passkeyAssertion',
 ]);
 
 /**
@@ -337,8 +419,7 @@ export function validateApproval(body: unknown, invite: ConsentLinkInvite): Appr
     }
     optionalDisplayName = trimmed || null;
   }
-  const callbackState = text(body.callbackState, 'callbackState', true, MAX_STATE);
-  return { durationSeconds, optionalDisplayName, callbackState };
+  return { durationSeconds, optionalDisplayName };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -357,7 +438,10 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 export function validateEnrollmentClip(body: unknown): EnrollmentClip {
   if (!isPlainObject(body)) return fail(400, 'invalid_request', { field: 'body' });
   for (const key of Object.keys(body)) if (key !== 'clip') return fail(400, 'invalid_request', { field: key });
-  const clip = body.clip;
+  return validateClip(body.clip);
+}
+
+function validateClip(clip: unknown): EnrollmentClip {
   if (!isPlainObject(clip)) return fail(400, 'invalid_request', { field: 'clip' });
   for (const key of Object.keys(clip)) {
     if (!['encoding', 'sample_rate', 'audio_b64', 'channel_type'].includes(key)) return fail(400, 'invalid_request', { field: `clip.${key}` });
@@ -375,6 +459,82 @@ export function validateEnrollmentClip(body: unknown): EnrollmentClip {
   return { encoding, sample_rate: 16000, channel_type: channelType, audio_b64: audio };
 }
 
+export const VOICEPRINT_TEMPLATE_SCHEMA = 'tinycloud.biometrics.voiceprint/v1';
+export const VOICEPRINT_MIN_DIM = 64;
+export const VOICEPRINT_MAX_DIM = 4096;
+const TEMPLATE_FIELDS = new Set([
+  'schema', 'embedding_fp32_b64', 'dim', 'model_id', 'model_version', 'channel_type', 'enrolled_speech_secs',
+  'calibration_version',
+]);
+const MODEL_TEXT = /^[A-Za-z0-9._:/@+-]{1,128}$/;
+
+/** A voiceprint computed in the guest's browser: everything but `consent_record_id`, which the server sets. */
+export type ClientVoiceprintTemplate = Omit<VoiceprintTemplateV1, 'consent_record_id' | 'sealed_voiceprint'>;
+
+/**
+ * Decodes a little-endian float32 embedding, refusing a wrong length, a non-finite value or an all-zero vector.
+ * Returns null when it is unusable.
+ */
+export function decodeEmbedding(b64: unknown, dim: number): Float32Array | null {
+  if (typeof b64 !== 'string' || b64.length === 0 || b64.length % 4 !== 0 || !BASE64.test(b64)) return null;
+  const bytes = Buffer.from(b64, 'base64');
+  if (bytes.length !== dim * 4) return null;
+  const out = new Float32Array(dim);
+  let norm = 0;
+  for (let i = 0; i < dim; i++) {
+    const value = bytes.readFloatLE(i * 4);
+    if (!Number.isFinite(value)) return null;
+    out[i] = value;
+    norm += value * value;
+  }
+  bytes.fill(0);
+  return norm > 0 ? out : null;
+}
+
+export function validateClientTemplate(value: unknown): ClientVoiceprintTemplate {
+  const bad = (field: string): never => fail(400, 'invalid_template', { field: `template.${field}` });
+  if (!isPlainObject(value)) return bad('body');
+  for (const key of Object.keys(value)) if (!TEMPLATE_FIELDS.has(key)) return bad(key);
+  if (value.schema !== VOICEPRINT_TEMPLATE_SCHEMA) return bad('schema');
+  const dim = value.dim;
+  if (typeof dim !== 'number' || !Number.isSafeInteger(dim) || dim < VOICEPRINT_MIN_DIM || dim > VOICEPRINT_MAX_DIM) return bad('dim');
+  const embedding = decodeEmbedding(value.embedding_fp32_b64, dim);
+  if (!embedding) return bad('embedding_fp32_b64');
+  embedding.fill(0);
+  if (typeof value.model_id !== 'string' || !MODEL_TEXT.test(value.model_id)) return bad('model_id');
+  if (typeof value.model_version !== 'string' || !MODEL_TEXT.test(value.model_version)) return bad('model_version');
+  const channelType = oneOf(BIOMETRIC_CHANNEL_TYPES, value.channel_type ?? 'close_talk', 'template.channel_type');
+  const secs = value.enrolled_speech_secs;
+  if (typeof secs !== 'number' || !Number.isFinite(secs) || secs < 1 || secs > 600) return bad('enrolled_speech_secs');
+  let calibration: string | null = null;
+  if (value.calibration_version !== undefined && value.calibration_version !== null) {
+    if (typeof value.calibration_version !== 'string' || !MODEL_TEXT.test(value.calibration_version)) return bad('calibration_version');
+    calibration = value.calibration_version;
+  }
+  return {
+    schema: VOICEPRINT_TEMPLATE_SCHEMA,
+    embedding_fp32_b64: value.embedding_fp32_b64 as string,
+    dim,
+    model_id: value.model_id,
+    model_version: value.model_version,
+    channel_type: channelType,
+    enrolled_speech_secs: secs,
+    calibration_version: calibration,
+  };
+}
+
+export type EnrollmentInput = { kind: 'clip'; clip: EnrollmentClip } | { kind: 'template'; template: ClientVoiceprintTemplate };
+
+/** `{template}` (computed in the guest's browser) or `{clip}` (for the extract service, when one is configured). */
+export function validateEnrollment(body: unknown): EnrollmentInput {
+  if (!isPlainObject(body)) return fail(400, 'invalid_request', { field: 'body' });
+  const keys = Object.keys(body);
+  if (keys.length !== 1) return fail(400, 'invalid_request', { field: keys.find((key) => key !== 'clip' && key !== 'template') ?? 'body' });
+  if (keys[0] === 'template') return { kind: 'template', template: validateClientTemplate(body.template) };
+  if (keys[0] === 'clip') return { kind: 'clip', clip: validateClip(body.clip) };
+  return fail(400, 'invalid_request', { field: keys[0]! });
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Injectable dependencies
 // ---------------------------------------------------------------------------------------------------------------
@@ -390,6 +550,7 @@ export type VoiceprintTemplateV1 = {
   enrolled_speech_secs: number;
   calibration_version?: string | null;
   consent_record_id: string;
+  sealed_voiceprint?: SealedVoiceprintV1;
 };
 
 export interface VoiceprintExtractClient {
@@ -428,12 +589,33 @@ export interface BiometricDelegationSigner {
   sign(input: { key: OwnerKey; siwe: string }): Promise<string>;
 }
 
+export type StoredConsentLinkResult = {
+  callback: BiometricConsentLinkCallback;
+  approvedByUserId: string;
+  approvedAt: string;
+};
+
 export type ConsentLinkStore = {
   put(invite: ConsentLinkInvite): Promise<void>;
   get(linkId: string): Promise<ConsentLinkInvite | null>;
   update(invite: ConsentLinkInvite): Promise<void>;
   putEnrolled(userId: string, metadata: EnrolledTemplateMetadata): Promise<void>;
   getEnrolled(userId: string): Promise<EnrolledTemplateMetadata | null>;
+  putResult?(linkId: string, result: StoredConsentLinkResult, expiresAt: Date): Promise<void>;
+  getResult?(linkId: string): Promise<StoredConsentLinkResult | null>;
+  deleteResult?(linkId: string): Promise<void>;
+};
+
+/** Sends the signed `biometric.consent_link.answered` notification (no delegation in it) to a proved URL. */
+export type ConsentLinkWebhookDeliverer = (input: {
+  url: string;
+  secret: string;
+  event: BiometricConsentLinkAnsweredEvent;
+}) => Promise<void>;
+
+/** SSRF-safe delivery: public DNS answers only, pinned HTTPS, no redirects. */
+export const pinnedConsentLinkWebhookDeliverer: ConsentLinkWebhookDeliverer = async ({ url, secret, event }) => {
+  await deliverBiometricWebhook({ url, secret }, event, { maxAttempts: 3 });
 };
 
 export type BiometricsConsentLinkDeps = {
@@ -446,6 +628,14 @@ export type BiometricsConsentLinkDeps = {
   now?: () => Date;
   /** SIWE domain of the delegation. */
   siweDomain?: string;
+  /** Webhook deliverer for `invite.webhookUrl` when the link is answered (best-effort, non-blocking). */
+  webhookDeliverer?: ConsentLinkWebhookDeliverer;
+  /** Whether the audio path (`{clip}`) has an extract service; defaults to `PTX_BIOMETRICS_URL` being set. */
+  serverExtraction?: () => boolean;
+  /** The approval passkey gate (the account's passkey approval mode); null lets the approval go ahead. */
+  approvalPasskey?: (input: { userId: string; sessionId: string | null; linkId: string; assertion: unknown }) => Promise<{ code: string; error: string } | null>;
+  /** The account's manage-key mode and holds; a refusal code, or null when OpenKey may sign for it. */
+  signingAllowed?: (userId: string, tx: ServiceTransaction) => Promise<string | null>;
 };
 
 /** Fails closed: no extract service configured. */
@@ -503,6 +693,39 @@ export const managedKeyDelegationSigner: BiometricDelegationSigner = {
   },
 };
 
+/** Validates a PTX-sealed AES-256-GCM envelope field-by-field, stripping anything unexpected (never plaintext). */
+export function parseSealedVoiceprint(value: unknown): SealedVoiceprintV1 | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const v = value;
+  const ok = v.schema === 'tinycloud.biometrics.voiceprint.sealed/v1'
+    && v.alg === 'aes-256-gcm'
+    && typeof v.dim === 'number' && Number.isSafeInteger(v.dim) && v.dim > 0
+    && typeof v.model_id === 'string' && v.model_id.length > 0
+    && typeof v.model_version === 'string'
+    && typeof v.channel_type === 'string'
+    && typeof v.enrolled_speech_secs === 'number' && Number.isFinite(v.enrolled_speech_secs)
+    && typeof v.calibration_version === 'string'
+    && typeof v.consent_record_id === 'string' && v.consent_record_id.length > 0
+    && typeof v.iv_b64 === 'string' && BASE64.test(v.iv_b64)
+    && typeof v.ciphertext_b64 === 'string' && BASE64.test(v.ciphertext_b64)
+    && typeof v.tag_b64 === 'string' && BASE64.test(v.tag_b64);
+  if (!ok) return undefined;
+  return {
+    schema: 'tinycloud.biometrics.voiceprint.sealed/v1',
+    alg: 'aes-256-gcm',
+    dim: v.dim as number,
+    model_id: v.model_id as string,
+    model_version: v.model_version as string,
+    channel_type: v.channel_type as string,
+    enrolled_speech_secs: v.enrolled_speech_secs as number,
+    calibration_version: v.calibration_version as string,
+    consent_record_id: v.consent_record_id as string,
+    iv_b64: v.iv_b64 as string,
+    ciphertext_b64: v.ciphertext_b64 as string,
+    tag_b64: v.tag_b64 as string,
+  };
+}
+
 function parseTemplate(value: unknown): VoiceprintTemplateV1 {
   if (!isPlainObject(value)) throw new Error('voiceprint extract answered an unreadable template');
   const v = value;
@@ -510,6 +733,7 @@ function parseTemplate(value: unknown): VoiceprintTemplateV1 {
     && typeof v.model_id === 'string' && typeof v.model_version === 'string' && typeof v.channel_type === 'string'
     && typeof v.enrolled_speech_secs === 'number' && typeof v.consent_record_id === 'string';
   if (!ok) throw new Error('voiceprint extract answered an unreadable template');
+  const sealed = parseSealedVoiceprint(v.sealed_voiceprint);
   return {
     schema: v.schema as string,
     embedding_fp32_b64: v.embedding_fp32_b64 as string,
@@ -520,6 +744,7 @@ function parseTemplate(value: unknown): VoiceprintTemplateV1 {
     enrolled_speech_secs: v.enrolled_speech_secs as number,
     calibration_version: typeof v.calibration_version === 'string' ? v.calibration_version : null,
     consent_record_id: v.consent_record_id as string,
+    ...(sealed ? { sealed_voiceprint: sealed } : {}),
   };
 }
 
@@ -574,6 +799,22 @@ export function verificationConsentLinkStore(database: VerificationDatabase, now
       });
     },
     getEnrolled: (userId) => read<EnrolledTemplateMetadata>(ENROLLED_IDENTIFIER_PREFIX + userId),
+    async putResult(linkId, result, expiresAt) {
+      const identifier = CONSENT_LINK_RESULT_IDENTIFIER_PREFIX + linkId;
+      await database.verification.deleteMany({ where: { identifier } });
+      await database.verification.create({
+        data: {
+          id: `bcr_${randomBytes(12).toString('base64url')}`,
+          identifier,
+          value: JSON.stringify(result),
+          expiresAt,
+        },
+      });
+    },
+    getResult: (linkId) => read<StoredConsentLinkResult>(CONSENT_LINK_RESULT_IDENTIFIER_PREFIX + linkId),
+    async deleteResult(linkId) {
+      await database.verification.deleteMany({ where: { identifier: CONSENT_LINK_RESULT_IDENTIFIER_PREFIX + linkId } });
+    },
   };
 }
 
@@ -581,13 +822,27 @@ export function verificationConsentLinkStore(database: VerificationDatabase, now
 // Service
 // ---------------------------------------------------------------------------------------------------------------
 
-type ServiceDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | 'ethereumKey' | '$transaction'>;
+/** The node write runs under the account row lock; it signs in, unlocks the vault and writes. */
+const ENROLL_TRANSACTION_TIMEOUT_MS = 60_000;
+
+type ServiceDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | 'ethereumKey' | 'user' | 'passkey' | '$transaction'>;
 type ServiceTransaction = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
 
 /** Drops the audio from a parsed enrollment request body, whatever its shape. */
 function clearRawClip(body: unknown): void {
   if (!isPlainObject(body) || !isPlainObject(body.clip)) return;
   if (typeof body.clip.audio_b64 === 'string') body.clip.audio_b64 = '';
+}
+
+/** Drops the embedding from a parsed enrollment request body, whatever its shape. */
+function clearRawTemplate(body: unknown): void {
+  if (!isPlainObject(body) || !isPlainObject(body.template)) return;
+  if (typeof body.template.embedding_fp32_b64 === 'string') body.template.embedding_fp32_b64 = '';
+}
+
+/** What an approval passkey for a consent link is bound to: this link, for this account. */
+export function consentLinkApprovalBinding(linkId: string, userId: string) {
+  return { purpose: 'biometric-consent-link-approve', requestDigest: approvalRequestDigest(linkId, userId) };
 }
 
 export type GuestStatus = {
@@ -606,6 +861,8 @@ export type BiometricConsentLinkCallback = {
   expiresAt: string;
   biometricOnly: true;
   linkId: string;
+  /** Opaque PTX-sealed ciphertext handle when PTX is configured with `BIOMETRICS_SEAL_KEY`. */
+  sealedVoiceprint?: SealedVoiceprintV1;
 };
 
 /** The callback fields, in order. Anything else is never sent. */
@@ -619,9 +876,27 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
   /** The store read and written inside a transaction (an injected store is used as is). */
   const storeIn = (tx: ServiceTransaction): ConsentLinkStore => deps.store ?? verificationConsentLinkStore(tx, now);
   const extractClient = deps.extractClient ?? httpVoiceprintExtractClient();
-  const spaceWriter = deps.spaceWriter ?? unavailableSpaceWriter;
+  const serverExtraction = deps.serverExtraction
+    ?? (() => deps.extractClient !== undefined || Boolean(process.env.PTX_BIOMETRICS_URL?.trim()));
+  const spaceWriter = deps.spaceWriter ?? biometricsSpaceWriterFromEnv();
   const signer = deps.signer ?? managedKeyDelegationSigner;
   const siweDomain = deps.siweDomain ?? (process.env.BIOMETRICS_SIWE_DOMAIN?.trim() || 'openkey.so');
+  const webhookDeliverer = deps.webhookDeliverer ?? pinnedConsentLinkWebhookDeliverer;
+  const approvalPasskey = deps.approvalPasskey ?? (async ({ userId, sessionId, linkId, assertion }) => {
+    const refusal = await checkApprovalPasskey(
+      database, { userId, sessionId }, consentLinkApprovalBinding(linkId, userId), 'sensitive', assertion,
+    );
+    return refusal ? { code: refusal.code, error: refusal.error } : null;
+  });
+  const signingAllowed = deps.signingAllowed ?? (async (userId: string, tx: ServiceTransaction) => {
+    const user = await tx.user.findUnique({
+      where: { id: userId }, select: { lockedAt: true, reviewerHoldAt: true, tinyCloudManageKeyMode: true },
+    });
+    if (!user || user.lockedAt || user.reviewerHoldAt) return 'access_denied';
+    // The account took its key back: OpenKey signs nothing with it.
+    if (user.tinyCloudManageKeyMode === 'USER_CONTROLLED_EXCLUSIVE') return 'user_exclusive';
+    return null;
+  });
   const ownerKey = deps.ownerKey ?? (async (userId: string) => await database.ethereumKey.findFirst({
     where: { userId, keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
     select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
@@ -657,6 +932,14 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
     return invite;
   }
 
+  /** The link's creator only: the same account, through the same OAuth client when a client created it. */
+  async function ownInvite(linkId: string, principal: ConsentLinkPrincipal): Promise<ConsentLinkInvite> {
+    const invite = await openInvite(linkId);
+    if (!invite.createdBy || invite.createdBy !== principal.userId) return fail(404, 'not_found');
+    if ((invite.requesterClientId ?? null) !== principal.clientId) return fail(404, 'not_found');
+    return invite;
+  }
+
   /**
    * Serialises every answer to one invite: the invite row is locked until the transaction ends, so a second
    * approval or a decline waits and then sees the first answer.
@@ -665,16 +948,43 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
     await tx.$queryRawUnsafe('SELECT "id" FROM "verification" WHERE "identifier" = $1 FOR UPDATE', CONSENT_LINK_IDENTIFIER_PREFIX + linkId);
   }
 
+  /** Best-effort, non-blocking: the notification carries no delegation; the creator claims the result itself. */
+  function notify(invite: ConsentLinkInvite, status: 'approved' | 'declined', state: string | null): void {
+    if (!invite.webhookUrl || !invite.webhookSecret) return;
+    void webhookDeliverer({
+      url: invite.webhookUrl,
+      secret: invite.webhookSecret,
+      event: consentLinkAnsweredEvent({ linkId: invite.linkId, status, state }),
+    }).catch(() => undefined);
+  }
+
   return {
     store,
 
-    async create(body: unknown, createdBy: string | null) {
+    async create(body: unknown, requester: ConsentLinkRequester) {
       const input = validateInviteRequest(body);
+      const appOrigins = requester.kind === 'oauth' ? requester.appOrigins : [];
+      // A return address must be one the requester proved it controls: the callback is one of the redirect URIs its
+      // OAuth client registered, exactly; the webhook is on one of their origins.
+      for (const field of ['callbackUrl', 'webhookUrl'] as const) {
+        const url = input[field];
+        if (url === null) continue;
+        const origin = originOf(url);
+        if (requester.kind !== 'oauth' || !origin || !appOrigins.includes(origin)) return fail(403, 'callback_not_proved', { field });
+        if (field === 'callbackUrl' && !(requester.redirectUris ?? []).includes(url)) {
+          return fail(403, 'callback_not_proved', { field });
+        }
+      }
       const createdAt = now();
+      const webhookSecret = input.webhookUrl ? generateWebhookSecret() : null;
       const invite: ConsentLinkInvite = {
         ...input,
         linkId: newConsentLinkId(),
-        createdBy,
+        createdBy: requester.userId,
+        requesterClientId: requester.kind === 'oauth' ? requester.clientId : null,
+        appName: requester.kind === 'oauth' ? requester.appName : null,
+        appOrigins,
+        webhookSecret,
         createdAt: createdAt.toISOString(),
         expiresAt: new Date(createdAt.getTime() + BIOMETRIC_CONSENT_LINK_INVITE_TTL_SECONDS * 1000).toISOString(),
         status: 'pending',
@@ -687,12 +997,17 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         path: `/a/${invite.linkId}`,
         consentLinkPath: `/biometrics/consent-link/${invite.linkId}`,
         expiresAt: invite.expiresAt,
+        ...(webhookSecret ? { webhookSecret } : {}),
       };
     },
 
     async read(linkId: string, userId: string | null) {
       const invite = await openInvite(linkId);
-      const result: Record<string, unknown> = { invite: publicInvite(invite), signedIn: false };
+      const result: Record<string, unknown> = {
+        invite: publicInvite(invite),
+        signedIn: false,
+        enrollment: { serverExtraction: serverExtraction(), clientTemplate: true },
+      };
       if (userId) {
         const release = await activeRelease(userId);
         const enrolled = await enrolledFor(userId, release);
@@ -707,11 +1022,12 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
       return result;
     },
 
-    async enroll(linkId: string, userId: string, body: unknown) {
-      let clip: EnrollmentClip | null = null;
+    async enroll(linkId: string, userId: string, body: unknown, context: RequestContext) {
+      let input: EnrollmentInput | null = null;
       try {
         const invite = await pendingInvite(linkId);
-        clip = validateEnrollmentClip(body);
+        input = validateEnrollment(body);
+        if (input.kind === 'clip' && !serverExtraction()) return fail(503, 'voiceprint_extract_unavailable');
         const release = await activeRelease(userId);
         if (!release) return fail(403, 'biometric_release_required');
         if (!writerConfigured(spaceWriter)) return fail(503, 'template_storage_unavailable');
@@ -719,38 +1035,61 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         if (!key) return fail(409, 'managed_key_required');
 
         let template: VoiceprintTemplateV1;
-        try {
-          template = await extractClient.extract({
-            consent_record_id: release.id,
-            channel_type: clip.channel_type,
-            encoding: clip.encoding,
-            sample_rate: 16000,
-            audio_b64: clip.audio_b64,
-          });
-        } catch (error) {
-          if (error instanceof UnavailableError) return fail(503, error.code);
-          return fail(502, 'voiceprint_extract_failed');
-        } finally {
-          // The audio is no longer needed once the extract call has answered: drop it.
-          clip.audio_b64 = '';
-          clearRawClip(body);
+        if (input.kind === 'template') {
+          template = { ...input.template, consent_record_id: release.id };
+        } else {
+          const clip = input.clip;
+          try {
+            template = await extractClient.extract({
+              consent_record_id: release.id,
+              channel_type: clip.channel_type,
+              encoding: clip.encoding,
+              sample_rate: 16000,
+              audio_b64: clip.audio_b64,
+            });
+          } catch (error) {
+            if (error instanceof UnavailableError) return fail(503, error.code);
+            return fail(502, 'voiceprint_extract_failed');
+          } finally {
+            // The audio is no longer needed once the extract call has answered: drop it.
+            clip.audio_b64 = '';
+            clearRawClip(body);
+          }
         }
 
-        try {
-          await spaceWriter.provisionAndStoreTemplate({
-            userId,
-            ownerDid: ownerDidOf(key.address),
-            space: BIOMETRICS_SPACE,
-            path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
-            template,
-            keyRecord: key,
+        // The account row is held for the write, as a withdrawal, a voiceprint deletion or a purge commit takes it:
+        // none of them can run between the ledger row and the node write. The row is recorded before the write, so a
+        // template that may exist always has its ledger row, and it stays recorded when the write fails.
+        let writeFailure: { status: 502 | 503; code: string } | null = null;
+        await database.$transaction(async (tx) => {
+          await tx.$queryRawUnsafe('SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE', userId);
+          const current = deriveBiometricState(await biometricAuditLog(tx, userId), now()).activeRelease;
+          if (!current || current.id !== release.id) return fail(403, 'biometric_release_required');
+          await appendBiometricEvent(tx, release, {
+            eventType: 'template_stored',
+            signatureMethod: WITHDRAWAL_SIGNATURE_METHOD,
+            context,
+            modelId: template.model_id,
           });
-        } catch (error) {
-          if (error instanceof UnavailableError) return fail(503, error.code);
-          return fail(502, 'template_storage_failed');
-        } finally {
-          template.embedding_fp32_b64 = '';
-        }
+          try {
+            await spaceWriter.provisionAndStoreTemplate({
+              userId,
+              ownerDid: ownerDidOf(key.address),
+              space: BIOMETRICS_SPACE,
+              path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
+              template,
+              keyRecord: key,
+            });
+          } catch (error) {
+            writeFailure = error instanceof UnavailableError
+              ? { status: 503, code: error.code }
+              : { status: 502, code: 'template_storage_failed' };
+          } finally {
+            template.embedding_fp32_b64 = '';
+          }
+        }, { timeout: ENROLL_TRANSACTION_TIMEOUT_MS, maxWait: 10_000 });
+        const failed = writeFailure as { status: 502 | 503; code: string } | null;
+        if (failed) return fail(failed.status, failed.code);
 
         const metadata: EnrolledTemplateMetadata = {
           modelId: template.model_id,
@@ -774,14 +1113,27 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
           },
         };
       } finally {
-        if (clip) clip.audio_b64 = '';
+        if (input?.kind === 'clip') input.clip.audio_b64 = '';
+        if (input?.kind === 'template') input.template.embedding_fp32_b64 = '';
         clearRawClip(body);
+        clearRawTemplate(body);
       }
     },
 
-    async approve(linkId: string, userId: string, body: unknown, context: RequestContext) {
+    /** The passkey challenge for approving this link, when the account's passkey approval mode asks for one. */
+    async passkeyOffer(linkId: string, userId: string, sessionId: string | null) {
+      await pendingInvite(linkId);
+      return await approvalPasskeyOffer(database, { userId, sessionId }, consentLinkApprovalBinding(linkId, userId), 'sensitive');
+    },
+
+    async approve(linkId: string, userId: string, body: unknown, context: RequestContext, sessionId: string | null = null) {
       // Refusals that need no lock come first; everything that decides the grant is read again under the locks.
       validateApproval(body, await pendingInvite(linkId));
+      // The account's passkey approval mode applies here as on every other signing approval.
+      const passkeyRefusal = await approvalPasskey({
+        userId, sessionId, linkId, assertion: isPlainObject(body) ? body.passkeyAssertion : undefined,
+      });
+      if (passkeyRefusal) return fail(403, passkeyRefusal.code, { message: passkeyRefusal.error });
       const key = await ownerKey(userId);
 
       const granted = await database.$transaction(async (tx) => {
@@ -794,9 +1146,12 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         const invite = await pendingInvite(linkId, txStore);
         const approval = validateApproval(body, invite);
         const issuedAt = now();
+        const signingRefusal = await signingAllowed(userId, tx);
+        if (signingRefusal) return fail(403, signingRefusal);
         const release = deriveBiometricState(await biometricAuditLog(tx, userId), issuedAt).activeRelease;
         if (!release) return fail(403, 'biometric_release_required');
-        if (!await enrolledFor(userId, release, txStore)) return fail(409, 'enrollment_required');
+        const enrolled = await enrolledFor(userId, release, txStore);
+        if (!enrolled) return fail(409, 'enrollment_required');
         if (!key) return fail(409, 'managed_key_required');
 
         const expiresAt = new Date(issuedAt.getTime() + approval.durationSeconds * 1000);
@@ -812,7 +1167,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
           },
         };
         const refusal: BiometricRefusal | null = await enforceBiometricGuards({
-          siwe, userId, autoSign: false, now: issuedAt.getTime(),
+          siwe, userId, autoSign: false, consentLinkGrant: true, now: issuedAt.getTime(),
           entries: [{ service: BIOMETRICS_VOICEPRINT_SERVICE, space: BIOMETRICS_SPACE, path: BIOMETRICS_VOICEPRINT_KEY_PATH, actions: [BIOMETRICS_VOICEPRINT_MATCH] }],
         }, lockedRelease);
         if (refusal) return fail(403, refusal.code, { message: refusal.message });
@@ -830,7 +1185,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         await txStore.update({ ...invite, status: 'approved', delegationCid, answeredBy: userId });
         await tx.biometricConsentRecord.create({
           data: {
-            id: randomUUID(),
+            id: biometricLedgerId(),
             userId,
             eventType: 'delegation_granted',
             purpose: invite.purpose,
@@ -841,10 +1196,12 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
             signatureMethod: 'openkey_esign_checkbox',
             appVersion: appVersion(),
             processingSurface: invite.processingSurface,
-            modelId: release.modelId,
+            modelId: enrolled.modelId ?? release.modelId,
             requesterDid: invite.requesterDid,
             requesterName: invite.requesterName,
             requesterLegalEntity: invite.requesterLegalEntity,
+            requesterUserId: invite.createdBy,
+            requesterClientId: invite.requesterClientId ?? null,
             delegationCid,
             expiresAt,
             ...context,
@@ -865,24 +1222,79 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         biometricOnly: true,
         linkId: invite.linkId,
       };
-      const state = approval.callbackState ?? invite.state;
+      // The requester's own state, as it sent it: the approver cannot replace it.
+      const state = invite.state;
+      const cleanCallback = sanitizeCallback(callback);
+      if (store.putResult && invite.createdBy) {
+        await store.putResult(
+          invite.linkId,
+          { callback: cleanCallback, approvedByUserId: userId, approvedAt: now().toISOString() },
+          new Date(invite.expiresAt),
+        );
+      }
+      notify(invite, 'approved', state);
       return {
         callback,
         redirectUrl: invite.callbackUrl ? callbackRedirectUrl(invite.callbackUrl, callback, state) : null,
       };
     },
 
+    /**
+     * The creator's claim of the answer, for a guest who approved on another device: the same account (through the
+     * same OAuth client when one created the link) gets the sanitized match-only callback; anyone else gets
+     * `404 not_found`. The live ledger is checked before an approved grant is returned.
+     */
+    async readResult(linkId: string, principal: ConsentLinkPrincipal) {
+      const invite = await ownInvite(linkId, principal);
+      if (invite.status === 'pending') {
+        return { status: 'pending' as const, linkId: invite.linkId, expiresAt: invite.expiresAt };
+      }
+      if (invite.status === 'declined') {
+        return { status: 'declined' as const, linkId: invite.linkId };
+      }
+      const stored = store.getResult ? await store.getResult(invite.linkId) : null;
+      if (!stored) {
+        return { status: 'claimed' as const, linkId: invite.linkId };
+      }
+      // Fail closed if the guest already withdrew consent or revoked this delegation before the creator claimed it.
+      const ledger = await biometricAuditLog(database, stored.approvedByUserId);
+      const cid = stored.callback.delegationCid;
+      const live = evaluateUserDelegations(ledger, new Set([cid]), now()).get(cid) === 'active';
+      const expired = Date.parse(stored.callback.expiresAt) <= now().getTime();
+      if (!live || expired) {
+        if (store.deleteResult) await store.deleteResult(invite.linkId);
+        return { status: 'revoked' as const, linkId: invite.linkId };
+      }
+      return {
+        status: 'approved' as const,
+        linkId: invite.linkId,
+        callback: sanitizeCallback(stored.callback),
+      };
+    },
+
+    /** The creator's acknowledgement: deletes the stored result once it has it. */
+    async consumeResult(linkId: string, principal: ConsentLinkPrincipal) {
+      const invite = await ownInvite(linkId, principal);
+      if (store.deleteResult) await store.deleteResult(invite.linkId);
+      return { consumed: true as const, linkId: invite.linkId };
+    },
+
     async decline(linkId: string, userId: string | null) {
       await openInvite(linkId);
+      let changed = false;
       const invite = await database.$transaction(async (tx) => {
         await lockInvite(tx, linkId);
         const txStore = storeIn(tx);
         const locked = await openInvite(linkId, txStore);
         if (locked.status === 'approved') return fail(409, 'consent_link_already_answered', { status: locked.status });
-        if (locked.status === 'pending') await txStore.update({ ...locked, status: 'declined', answeredBy: userId });
+        if (locked.status === 'pending') {
+          await txStore.update({ ...locked, status: 'declined', answeredBy: userId });
+          changed = true;
+        }
         return locked;
       });
       const state = invite.state;
+      if (changed) notify(invite, 'declined', state);
       let redirectUrl: string | null = null;
       if (invite.callbackUrl) {
         const url = new URL(invite.callbackUrl);
@@ -1002,6 +1414,7 @@ export function callbackRedirectUrl(callbackUrl: string, callback: BiometricCons
 /** Only the callback fields, in order; anything else (template, embedding, audio) is dropped. */
 export function sanitizeCallback(callback: BiometricConsentLinkCallback): BiometricConsentLinkCallback {
   const out: Record<string, unknown> = {};
+  // Match-only: no template material of any kind, sealed or not, goes back to a requester.
   for (const field of BIOMETRIC_CONSENT_CALLBACK_FIELDS) out[field] = callback[field];
   return out as BiometricConsentLinkCallback;
 }

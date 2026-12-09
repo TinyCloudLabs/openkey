@@ -68,7 +68,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
 
   const context = { surface: 'web', requestOrigin: null };
   /** The default template paths for a voiceprint enrollment. */
-  const PATHS = ['voiceprint/v1/active.json', 'voiceprint/'];
+  const PATHS = ['biometrics/voiceprint/v1/active.json'];
 
   async function enrolled(input: Partial<Consent.ReleaseInput> = {}) {
     const userId = `retention-user-${randomUUID()}`;
@@ -91,7 +91,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
 
   // The rows one commit appends (`delegation_revoked`, then `template_purged`) can share a PGlite instant too; either
   // order derives the same state, and assertions read them in the order the sweep wrote them.
-  const RANK = ['release_granted', 'delegation_granted', 'consent_withdrawn', 'delegation_revoked', 'template_purged'];
+  const RANK = ['release_granted', 'template_stored', 'delegation_granted', 'consent_withdrawn', 'delegation_revoked', 'template_purged'];
   const ledger = async (userId: string) => (await prisma.biometricConsentRecord.findMany({
     where: { userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   })).map((row, index) => ({ row, index })).sort((a, b) => a.row.createdAt.getTime() - b.row.createdAt.getTime()
@@ -147,7 +147,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
       expect(sweeper.resolveInactivityRetentionMs(1.5)).toBe(1);
     });
 
-    test('template paths default to the active template and the type prefix, or BIOMETRIC_TEMPLATE_PATHS', async () => {
+    test('template paths default to the active template, or BIOMETRIC_TEMPLATE_PATHS', async () => {
       const { userId } = await enrolled();
       const release = (await ledger(userId))[0]!;
       expect(sweeper.defaultTemplatePaths(release, {})).toEqual(PATHS);
@@ -176,7 +176,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
       expect(await events(userId)).toEqual(['release_granted', 'consent_withdrawn']);
     });
 
-    test('open delegations with no revocation endpoint configured: fails closed before the node or the ledger', async () => {
+    test('open delegations with no revocation endpoint configured: the ledger rows are the revocation', async () => {
       const { userId, release, t0 } = await enrolled({
         purpose: 'voiceprint_app_match', requesterDid: 'did:web:app.example', requesterName: 'App',
       });
@@ -184,18 +184,34 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
         eventType: 'delegation_granted', signatureMethod: 'passkey', context, delegationCid: 'bafy-unrevoked',
       });
       await append(prisma, release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
-      const before = await events(userId);
       const mock = node();
       // No `revokeActiveDelegations` and no TINYCLOUD_BIOMETRIC_REVOKE_URL.
       const report = await sweeper.runBiometricRetentionSweepOnce(prisma, mock.deps(t0 + DAY, { revokeActiveDelegations: undefined }));
-      expect(report).toMatchObject({ purgesSucceeded: 0, purgesFailed: 1 });
+      expect(report).toMatchObject({ purgesSucceeded: 1, purgesFailed: 0 });
       expect(report.actions).toEqual([{
-        userId, trigger: 'withdrawal_or_deletion', delegationCidsRevoked: [], errorCode: 'biometric_delegation_revoke_failed',
+        userId, trigger: 'withdrawal_or_deletion', delegationCidsRevoked: ['bafy-unrevoked'], deletedPaths: PATHS,
       }]);
-      expect(mock.calls).toEqual([]);
-      expect(await events(userId)).toEqual(before);
-      expect(before).not.toContain('delegation_revoked');
-      expect(before).not.toContain('template_purged');
+      expect(await events(userId)).toEqual([
+        'release_granted', 'delegation_granted', 'consent_withdrawn', 'delegation_revoked', 'template_purged',
+      ]);
+    });
+
+    test('the default erasure: nothing stored means no node call; a stored template with no node fails closed', async () => {
+      const unenrolled = await enrolled();
+      await append(prisma, unenrolled.release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
+      const stored = await enrolled();
+      await append(prisma, stored.release, { eventType: 'template_stored', signatureMethod: 'openkey_session', context });
+      await append(prisma, stored.release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
+      // No purgeNodeTemplate, no TINYCLOUD_BIOMETRIC_PURGE_URL and no TINYCLOUD_BIOMETRICS_NODE_URL.
+      const deps = { now: () => new Date(Math.max(unenrolled.t0, stored.t0) + DAY), env: {}, revokeActiveDelegations: async () => undefined };
+      expect(await sweeper.purgeBiometricsForAccountDeletion(prisma, unenrolled.userId, deps)).toEqual({
+        status: 'purged', action: { userId: unenrolled.userId, trigger: 'withdrawal_or_deletion', delegationCidsRevoked: [], deletedPaths: [] },
+      });
+      expect(await events(unenrolled.userId)).toEqual(['release_granted', 'consent_withdrawn', 'template_purged']);
+      const error = await sweeper.purgeBiometricsForAccountDeletion(prisma, stored.userId, deps).then(() => null, (e) => e);
+      expect(error).toBeInstanceOf(sweeper.BiometricRetentionError);
+      expect(error.code).toBe('biometric_purge_failed');
+      expect(await events(stored.userId)).toEqual(['release_granted', 'template_stored', 'consent_withdrawn']);
     });
 
     test('no open delegations: no revocation endpoint is needed', async () => {
@@ -253,7 +269,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
     }]);
     expect(mock.revocations).toEqual([{ userId, delegationCids: ['bafy-open'], reason: 'withdrawal_or_deletion' }]);
     expect(mock.calls).toEqual([{
-      userId, ownerDid: null, space: 'biometrics', paths: PATHS, reason: 'withdrawal_or_deletion',
+      userId, ownerDid: null, space: 'biometrics', paths: PATHS, reason: 'withdrawal_or_deletion', templateStored: false,
     }]);
     const rows = await ledger(userId);
     expect(rows.map((r) => r.eventType)).toEqual([
@@ -700,8 +716,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
       expect(await client()(params)).toEqual({ deletedPaths: PATHS, remainingTombstones: 0 });
       expect(requests).toEqual([
         { method: 'POST', path: '/node/purge', auth: 'Bearer node-token', body: { userId: 'u', ownerDid: 'did:key:z6Mk', space: 'biometrics', paths: PATHS, reason: 'inactivity_cap' } },
-        { method: 'HEAD', path: '/node/objects/biometrics/voiceprint/v1/active.json', auth: 'Bearer node-token', body: null },
-        { method: 'HEAD', path: '/node/objects/biometrics/voiceprint', auth: 'Bearer node-token', body: null },
+        { method: 'HEAD', path: '/node/objects/biometrics/biometrics/voiceprint/v1/active.json', auth: 'Bearer node-token', body: null },
       ]);
       expect(sweeper.encodeObjectPath('voice print/v1//a b.json')).toBe('voice%20print/v1/a%20b.json');
     });
