@@ -19,6 +19,9 @@ export const ENROLLMENT_PASSPHRASE =
   'My voice is my own, and I choose when it is used. Today I am setting up voice recognition so the people ' +
   'I meet with can label what I say. I can change my mind at any time in my OpenKey settings.';
 
+/** Largest audio file the guest may pick for enrollment (it is decoded in memory and never kept). */
+export const ENROLLMENT_MAX_FILE_BYTES = 25 * 1024 * 1024;
+
 export type ConsentLinkPurpose = 'voiceprint_peer_match' | 'voiceprint_app_match';
 export type ConsentLinkSurface = 'attested_tee' | 'on_device';
 
@@ -280,6 +283,41 @@ export async function startRecorder(): Promise<Recorder> {
   };
 }
 
+export type DecodedClip = { samples: Float32Array; sampleRate: number; seconds: number };
+
+/**
+ * Decodes an uploaded audio file in memory into mono samples, keeping at most ENROLLMENT_MAX_SECONDS of it.
+ * Throws when the file is too large, cannot be decoded, or holds less than ENROLLMENT_MIN_SECONDS of audio.
+ * The file bytes and the decoded copies are zeroed before returning; the caller zeroes the returned samples.
+ */
+export async function decodeEnrollmentFile(file: Blob): Promise<DecodedClip> {
+  if (file.size > ENROLLMENT_MAX_FILE_BYTES) throw new Error('That file is too large. Pick a clip under 25 MB.');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const AudioContextClass = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const context = new AudioContextClass();
+  try {
+    // decodeAudioData takes (and detaches) its own copy, so the original bytes can be zeroed afterwards.
+    const decoded = await context.decodeAudioData(bytes.slice().buffer).catch(() => {
+      throw new Error('We could not read that file. Try a WAV, MP3 or M4A recording.');
+    });
+    const seconds = decoded.duration;
+    if (seconds < ENROLLMENT_MIN_SECONDS) {
+      throw new Error(`That recording is too short. Use at least ${ENROLLMENT_MIN_SECONDS} seconds of speech.`);
+    }
+    const length = Math.min(decoded.length, Math.floor(ENROLLMENT_MAX_SECONDS * decoded.sampleRate));
+    const samples = new Float32Array(length);
+    for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
+      const data = decoded.getChannelData(channel);
+      for (let i = 0; i < length; i++) samples[i] = (samples[i] ?? 0) + (data[i] ?? 0) / decoded.numberOfChannels;
+      zeroAudioBuffer(data);
+    }
+    return { samples, sampleRate: decoded.sampleRate, seconds: Math.min(seconds, ENROLLMENT_MAX_SECONDS) };
+  } finally {
+    zeroAudioBuffer(bytes);
+    void context.close().catch(() => undefined);
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Durations, labels and the callback
 // ---------------------------------------------------------------------------------------------------------------
@@ -366,11 +404,11 @@ export function consentLinkErrorMessage(error: unknown): string {
     case 'consent_link_expired': return 'This link has expired. Ask the requester for a new one.';
     case 'consent_link_already_answered': return 'This link has already been answered.';
     case 'biometric_release_required': return 'Please agree to the biometric release first.';
-    case 'enrollment_required': return 'Please record your voice sample first.';
+    case 'enrollment_required': return 'Please record or upload your voice sample first.';
     case 'terms_required': return 'Please accept the OpenKey Terms in your account first, then come back to this link.';
     case 'voiceprint_extract_unavailable':
     case 'template_storage_unavailable': return 'Voice enrollment is not available right now. Nothing was kept. Please try again later.';
-    case 'voiceprint_extract_failed': return 'We could not read that sample. Nothing was kept. Please record again.';
+    case 'voiceprint_extract_failed': return 'We could not read that sample. Nothing was kept. Please try again with a clearer recording.';
     case 'managed_key_required': return 'Your account needs an OpenKey key first. Finish setting up your account, then open this link again.';
     case 'biometric_expiry_exceeds_limit': return 'That duration is longer than this request allows.';
     default: return error instanceof Error && error.message && !/^[a-z_]+$/.test(error.message)

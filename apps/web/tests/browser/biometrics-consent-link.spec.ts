@@ -182,6 +182,8 @@ test('a first-time guest signs in, releases, records a sample and allows match-o
   // Step 2b: read-aloud sample from the fixture microphone.
   const enroll = page.getByTestId('step-enroll');
   await expect(page.getByTestId('passphrase')).toBeVisible();
+  await expect(page.getByTestId('passphrase')).toContainText('My voice is my own');
+  await expect(enroll.getByTestId('enroll-upload')).toHaveCount(1);
   await expect(page.getByTestId('record-clock')).toHaveText('00:00 / 00:15');
   await enroll.getByRole('button', { name: 'Start Recording' }).click();
   await expect(page.getByTestId('record-clock')).toHaveText(/00:1[0-5] \/ 00:15/, { timeout: 20_000 });
