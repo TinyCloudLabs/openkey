@@ -1,0 +1,629 @@
+// Biometric consent links through the API on PGlite (the tracked migrations, real sessions): the feature flag,
+// invite validation, first-time onboarding (release, enrollment into the biometrics space, match-only approval),
+// the returning-guest path that skips enrollment, and a non-blocking decline. The extract service, the space
+// writer and the signing key are test doubles. Runs in a child process, as the other full-API tests do.
+// Details: TC-4610
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { PGlite } from '@electric-sql/pglite';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { Hono } from 'hono';
+import { serializeSignedCookie } from 'better-call';
+import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts';
+import { verifyMessage } from 'viem';
+import { parseRecapFromSiwe, parseVerifiedRecapFromSiwe, siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
+import { classifyBiometricCapabilities, parseCapabilityReview } from '@openkey/capability-review';
+import type { PrismaClient } from '@openkey/db';
+import type * as ConsentLink from '../services/biometrics-consent-link';
+import { mockModules } from './mock-module';
+
+const root = resolve(import.meta.dir, '../../../..');
+if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
+  test('biometric consent links across the API', async () => {
+    const child = Bun.spawn([process.execPath, 'test', import.meta.path], {
+      cwd: root,
+      env: {
+        ...process.env,
+        OPENKEY_BIOMETRICS_LINK_TEST_CHILD: '1',
+        NODE_ENV: 'test',
+        TEE_MODE: 'development',
+        BETTER_AUTH_URL: 'https://api.openkey.test',
+        BETTER_AUTH_SECRET: 'biometrics-consent-link-isolated-test-secret',
+        WEBAUTHN_RP_ID: 'openkey.test',
+        WEBAUTHN_ORIGIN: 'https://openkey.test',
+        CORS_ORIGIN: 'https://openkey.test',
+        BIOMETRICS_ENABLED: 'false',
+        PTX_BIOMETRICS_URL: '',
+        RESEND_API_KEY: '',
+        GOOGLE_CLIENT_ID: '',
+        GOOGLE_CLIENT_SECRET: '',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(exitCode, stdout + stderr).toBe(0);
+  }, 300_000);
+} else {
+  const api = 'https://api.openkey.test';
+  const web = 'https://openkey.test';
+  let directory: string;
+  let prisma: PrismaClient;
+  let indexApp: { fetch: (request: Request) => Response | Promise<Response> };
+  let app: Hono;
+  let secret: string;
+  let cookieName: string;
+  let counter = 0;
+  let consentLink: typeof ConsentLink;
+  let current: { policyVersion: string; copySha256: string };
+
+  const EMBEDDING = Buffer.from(new Float32Array([0.125, -0.5, 0.75, 0.0625]).buffer).toString('base64');
+  const extractCalls: Array<Record<string, unknown>> = [];
+  const writes: Array<{ userId: string; ownerDid: string; space: string; path: string; template: { embedding_fp32_b64: string }; embeddingAtWrite: string }> = [];
+  const spaces = new Set<string>();
+  const keys = new Map<string, { address: `0x${string}`; privateKey: `0x${string}` }>();
+
+  const termsReleaseFile: Record<string, unknown> = {
+    version: null, requiredVersion: null, textSha256: null, whatChanged: null, privacyChanged: false,
+  };
+  await mockModules({ '../terms-release.json': () => ({ default: termsReleaseFile }) });
+
+  /** A 16 kHz mono 16-bit WAV of `seconds` of a quiet tone: an enrollment fixture. */
+  function fixtureWav(seconds: number): string {
+    const samples = 16_000 * seconds;
+    const buffer = Buffer.alloc(44 + samples * 2);
+    buffer.write('RIFF', 0); buffer.writeUInt32LE(36 + samples * 2, 4); buffer.write('WAVE', 8);
+    buffer.write('fmt ', 12); buffer.writeUInt32LE(16, 16); buffer.writeUInt16LE(1, 20); buffer.writeUInt16LE(1, 22);
+    buffer.writeUInt32LE(16_000, 24); buffer.writeUInt32LE(32_000, 28); buffer.writeUInt16LE(2, 32); buffer.writeUInt16LE(16, 34);
+    buffer.write('data', 36); buffer.writeUInt32LE(samples * 2, 40);
+    for (let i = 0; i < samples; i++) buffer.writeInt16LE(Math.round(Math.sin(i / 8) * 3000), 44 + i * 2);
+    return buffer.toString('base64');
+  }
+  const WAV = fixtureWav(12);
+
+  beforeAll(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'openkey-biometrics-link-'));
+    const database = new PGlite(directory);
+    try {
+      const migrations = (await readdir(join(root, 'packages/db/prisma/migrations'), { withFileTypes: true }))
+        .filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+      for (const migration of migrations) {
+        await database.exec(await readFile(join(root, 'packages/db/prisma/migrations', migration, 'migration.sql'), 'utf8'));
+      }
+    } finally {
+      await database.close();
+    }
+    process.env.DATABASE_URL = `pglite:${directory}`;
+    delete process.env.OPENKEY_DATABASE_SCHEMA;
+    const authModule = await import('../auth');
+    prisma = authModule.prisma;
+    indexApp = (await import('../index')).default;
+    consentLink = await import('../services/biometrics-consent-link');
+    current = (await import('../services/biometrics-consent-copy')).currentBiometricConsentCopy();
+    const { createBiometricsConsentLinkRouter } = await import('../routes/biometrics-consent-link');
+    const { createBiometricsConsentRouter } = await import('../routes/biometrics-consent');
+
+    const deps: ConsentLink.BiometricsConsentLinkDeps = {
+      extractClient: {
+        async extract(request) {
+          extractCalls.push({ ...request, audioLength: request.audio_b64.length, audio_b64: undefined });
+          expect(request.sample_rate).toBe(16000);
+          expect(request.audio_b64).toBe(WAV);
+          return {
+            schema: 'tinycloud.biometrics.voiceprint/v1', embedding_fp32_b64: EMBEDDING, dim: 4,
+            model_id: 'ecapa-test', model_version: '1.0.0', channel_type: request.channel_type,
+            enrolled_speech_secs: 12, calibration_version: 'cal-1', consent_record_id: request.consent_record_id,
+          };
+        },
+      },
+      spaceWriter: {
+        async provisionAndStoreTemplate(input) {
+          // Lazy space creation: the first write for an owner creates their `biometrics` space.
+          spaces.add(`${input.ownerDid}:${input.space}`);
+          writes.push({ ...input, embeddingAtWrite: input.template.embedding_fp32_b64 });
+        },
+      },
+      signer: {
+        async sign({ key, siwe }) {
+          const held = [...keys.values()].find((k) => k.address.toLowerCase() === key.address.toLowerCase())!;
+          return await privateKeyToAccount(held.privateKey).signMessage({ message: siwe });
+        },
+      },
+      ownerKey: async (userId) => {
+        const held = keys.get(userId);
+        // Stored lower-case on purpose: the service must checksum it (EIP-55) before it names a resource or DID.
+        return held ? { id: `key-${userId}`, userId, address: held.address.toLowerCase(), sealedBlob: 'sealed', sealingContext: null } : null;
+      },
+    };
+    app = new Hono();
+    app.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(prisma, deps));
+    app.route('/api/biometrics', createBiometricsConsentRouter(prisma));
+
+    const context = await authModule.auth.$context;
+    secret = context.secret;
+    cookieName = context.authCookies.sessionToken.name;
+  }, 120_000);
+
+  afterAll(async () => {
+    await prisma?.$disconnect();
+    if (directory) await rm(directory, { recursive: true, force: true });
+  });
+
+  const flag = (enabled: boolean) => { process.env.BIOMETRICS_ENABLED = enabled ? 'true' : 'false'; };
+  const call = (target: { fetch: (request: Request) => Response | Promise<Response> }, path: string, init: RequestInit = {}, cookie?: string) =>
+    target.fetch(new Request(`${api}${path}`, { ...init, headers: { ...(cookie ? { cookie, origin: web } : {}), ...init.headers } }));
+  const get = (path: string, cookie?: string) => call(app, path, {}, cookie);
+  const post = (path: string, body: unknown, cookie?: string) => call(app, path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }, cookie);
+  const json = async (response: Response, status: number) => {
+    expect(response.status, await response.clone().text()).toBe(status);
+    return await response.json() as Record<string, any>;
+  };
+
+  async function signedIn(withKey = true) {
+    const n = ++counter;
+    const userId = `biometrics-link-user-${n}-${randomUUID()}`;
+    const token = randomUUID();
+    await prisma.user.create({ data: { id: userId, email: `${userId}@example.test`, name: userId, emailVerified: true } });
+    await prisma.session.create({ data: { id: `biometrics-link-session-${n}`, userId, token, expiresAt: new Date(Date.now() + 86_400_000) } });
+    if (withKey) {
+      const privateKey = generatePrivateKey();
+      keys.set(userId, { privateKey, address: privateKeyToAccount(privateKey).address });
+    }
+    const cookie = (await serializeSignedCookie(cookieName, token, secret)).split(';')[0]!;
+    return { userId, cookie };
+  }
+
+  const invite = (extra: Record<string, unknown> = {}) => ({
+    schema: 'tinycloud.biometrics.consent-link/request/v1',
+    requesterDid: 'did:key:z6MkRequesterExample',
+    requesterName: 'Example Meetings',
+    requesterLegalEntity: 'Example Meetings Ltd',
+    purpose: 'voiceprint_peer_match',
+    processingSurface: 'attested_tee',
+    scopePreset: 'recurring_calls',
+    durationSeconds: 7_776_000,
+    meetingId: 'weekly-sync',
+    callbackUrl: 'https://requester.example/consent/return',
+    state: 'requester-state-1',
+    capability: { space: 'biometrics', path: 'biometrics/voiceprint/v1', actions: ['tinycloud.biometrics.voiceprint/match'] },
+    displayNameOnly: true,
+    noAppInstall: true,
+    biometricOnly: true,
+    ...extra,
+  });
+
+  async function createInvite(extra: Record<string, unknown> = {}) {
+    const requester = await signedIn(false);
+    return await json(await post('/api/biometrics/consent-links', invite(extra), requester.cookie), 201) as {
+      linkId: string; path: string; consentLinkPath: string; expiresAt: string;
+    };
+  }
+
+  const releaseBody = {
+    ageVerified18Plus: true, policyVersion: '', copySha256: '', signatureMethod: 'openkey_esign_checkbox',
+    purpose: 'voiceprint_peer_match', processingSurface: 'attested_tee',
+    requesterDid: 'did:key:z6MkRequesterExample', requesterName: 'Example Meetings', requesterLegalEntity: 'Example Meetings Ltd',
+  };
+  const release = async (cookie: string) => json(await post('/api/biometrics/release', {
+    ...releaseBody, policyVersion: current.policyVersion, copySha256: current.copySha256,
+  }, cookie), 201);
+  const enroll = (linkId: string, cookie: string) => post(`/api/biometrics/consent-links/${linkId}/enroll`, {
+    clip: { encoding: 'wav', sample_rate: 16000, channel_type: 'close_talk', audio_b64: WAV },
+  }, cookie);
+  const approve = (linkId: string, cookie: string, extra: Record<string, unknown> = {}) => post(
+    `/api/biometrics/consent-links/${linkId}/approve`,
+    { consentConfirmed: true, ageAndExplicitConfirmed: true, expiresInSeconds: 86_400, optionalDisplayName: '  Alex R.  ', ...extra },
+    cookie,
+  );
+
+  /** Every string in the stored rows of an account, to check nothing of the audio or template was kept. */
+  async function storedText(userId: string): Promise<string> {
+    const verification = await prisma.verification.findMany({});
+    const ledger = await prisma.biometricConsentRecord.findMany({ where: { userId } });
+    return JSON.stringify({ verification, ledger });
+  }
+
+  describe('the feature flag', () => {
+    test('off: every consent-link route answers 404 biometrics_disabled, through the mounted API too', async () => {
+      flag(false);
+      const { cookie } = await signedIn();
+      for (const target of [app, indexApp]) {
+        for (const [method, path] of [
+          ['POST', '/api/biometrics/consent-links'],
+          ['GET', '/api/biometrics/consent-links/abc'],
+          ['POST', '/api/biometrics/consent-links/abc/enroll'],
+          ['POST', '/api/biometrics/consent-links/abc/approve'],
+          ['POST', '/api/biometrics/consent-links/abc/decline'],
+        ] as const) {
+          const response = await call(target, path, { method, headers: { 'content-type': 'application/json' }, ...(method === 'POST' ? { body: '{}' } : {}) }, cookie);
+          expect({ path, status: response.status }).toEqual({ path, status: 404 });
+          expect(await response.json()).toEqual({ error: 'biometrics_disabled' });
+          expect(response.headers.get('cache-control')).toBe('no-store');
+        }
+      }
+    });
+
+    test('on: the router is mounted in the API ahead of the ledger session gate', async () => {
+      flag(true);
+      const response = await call(indexApp, '/api/biometrics/consent-links/unknownLinkId');
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ error: 'not_found' });
+    });
+  });
+
+  describe('invites', () => {
+    test('a valid invite is stored as a verification row and returns the hosted paths', async () => {
+      flag(true);
+      const created = await createInvite();
+      expect(created.linkId.startsWith('bcl_')).toBe(true);
+      expect(created.linkId).toMatch(/^bcl_[A-Za-z0-9_-]{24}$/);
+      expect(created.path).toBe(`/a/${created.linkId}`);
+      expect(created.consentLinkPath).toBe(`/biometrics/consent-link/${created.linkId}`);
+      const row = await prisma.verification.findFirst({ where: { identifier: `biometric:consent-link:${created.linkId}` } });
+      expect(row).not.toBeNull();
+      expect(row!.expiresAt.toISOString()).toBe(created.expiresAt);
+
+      const preview = await json(await get(`/api/biometrics/consent-links/${created.linkId}`), 200);
+      expect(preview.signedIn).toBe(false);
+      expect(preview.invite).toMatchObject({
+        linkId: created.linkId, requesterName: 'Example Meetings', requesterLegalEntity: 'Example Meetings Ltd',
+        purpose: 'voiceprint_peer_match', processingSurface: 'attested_tee', durationSeconds: 7_776_000,
+        hasCallback: true, biometricOnly: true, displayNameOnly: true, noAppInstall: true, status: 'pending',
+        capability: { space: 'biometrics', path: 'biometrics/voiceprint/v1', actions: ['tinycloud.biometrics.voiceprint/match'] },
+      });
+      expect(JSON.stringify(preview)).not.toContain('requester.example');
+      expect(JSON.stringify(preview)).not.toContain('requester-state-1');
+    });
+
+    test('creating an invite needs a session', async () => {
+      flag(true);
+      expect((await post('/api/biometrics/consent-links', invite())).status).toBe(401);
+    });
+
+    test('refuses an invalid invite, raw capabilities, bundling and durations past 365 days, storing nothing', async () => {
+      flag(true);
+      const requester = await signedIn(false);
+      const before = await prisma.verification.count();
+      const cases: Array<[Record<string, unknown>, number, string]> = [
+        [invite({ requesterDid: 'not-a-did' }), 400, 'invalid_request'],
+        [invite({ requesterName: '   ' }), 400, 'invalid_request'],
+        [invite({ requesterLegalEntity: '' }), 400, 'invalid_request'],
+        [invite({ requesterName: 'x'.repeat(257) }), 400, 'invalid_request'],
+        [invite({ purpose: 'voiceprint_self' }), 400, 'invalid_request'],
+        [invite({ purpose: 'voiceprint_marketing' }), 400, 'invalid_request'],
+        [invite({ processingSurface: 'third_party_cloud' }), 400, 'invalid_request'],
+        [invite({ durationSeconds: 0 }), 400, 'invalid_request'],
+        [invite({ durationSeconds: 1.5 }), 400, 'invalid_request'],
+        [invite({ durationSeconds: 31_536_001 }), 403, 'biometric_expiry_exceeds_limit'],
+        [invite({ callbackUrl: 'http://requester.example/return' }), 400, 'invalid_request'],
+        [invite({ callbackUrl: 'https://requester.example/return#frag' }), 400, 'invalid_request'],
+        [invite({ webhookUrl: 'javascript:alert(1)' }), 400, 'invalid_request'],
+        [invite({ capability: { space: 'biometrics', path: 'biometrics/voiceprint/v1', actions: ['tinycloud.kv/get'] } }), 403, 'biometric_scope_not_grantable'],
+        [invite({ capability: { space: 'biometrics', path: 'biometrics/voiceprint/v1', actions: ['tinycloud.biometrics.voiceprint/match', 'tinycloud.kv/put'] } }), 403, 'biometric_scope_not_grantable'],
+        [invite({ capability: { space: 'default', path: 'notes', actions: ['tinycloud.kv/get'] } }), 403, 'biometric_scope_not_grantable'],
+        [invite({ capabilities: [{ space: 'default', path: '', actions: ['tinycloud.kv/get'] }] }), 403, 'biometric_scope_not_grantable'],
+        [invite({ permissions: [] }), 403, 'biometric_scope_not_grantable'],
+        [invite({ biometricOnly: false }), 403, 'biometric_scope_not_grantable'],
+        [invite({ displayNameOnly: false }), 403, 'biometric_scope_not_grantable'],
+        [invite({ email: 'guest@example.test' }), 400, 'invalid_request'],
+        [invite({ schema: 'other/v1' }), 400, 'invalid_request'],
+      ];
+      for (const [body, status, error] of cases) {
+        const response = await post('/api/biometrics/consent-links', body, requester.cookie);
+        expect({ body, status: response.status }).toEqual({ body, status });
+        expect((await response.json() as { error: string }).error).toBe(error);
+      }
+      expect(await prisma.verification.count()).toBe(before);
+    });
+  });
+
+  describe('first-time onboarding', () => {
+    test('release, enrollment into the biometrics space, then a match-only delegation back to the requester', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+
+      expect(await json(await get(`/api/biometrics/consent-links/${linkId}`, guest.cookie), 200)).toMatchObject({
+        signedIn: true, hasActiveRelease: false, hasEnrolledVoiceprint: false,
+      });
+
+      // Enrollment and approval need a release first.
+      expect(await json(await enroll(linkId, guest.cookie), 403)).toEqual({ error: 'biometric_release_required' });
+      expect(extractCalls).toHaveLength(0);
+      expect((await approve(linkId, guest.cookie)).status).toBe(403);
+
+      const { record: releaseRecord } = await release(guest.cookie);
+      expect(await json(await get(`/api/biometrics/consent-links/${linkId}`, guest.cookie), 200)).toMatchObject({
+        hasActiveRelease: true, hasEnrolledVoiceprint: false,
+      });
+      // Approving before enrolling is refused.
+      expect(await json(await approve(linkId, guest.cookie), 409)).toEqual({ error: 'enrollment_required' });
+
+      const enrolled = await json(await enroll(linkId, guest.cookie), 200);
+      expect(enrolled).toEqual({
+        enrolled: true,
+        metadata: {
+          modelId: 'ecapa-test', processingSurface: 'attested_tee', channelType: 'close_talk', enrolledSpeechSecs: 12,
+          consentRecordId: releaseRecord.id,
+        },
+      });
+      expect(extractCalls.at(-1)).toMatchObject({ consent_record_id: releaseRecord.id, encoding: 'wav', sample_rate: 16000, audioLength: WAV.length });
+      const write = writes.at(-1)!;
+      const ownerDid = `did:pkh:eip155:1:${keys.get(guest.userId)!.address}`;
+      expect(write).toMatchObject({ userId: guest.userId, ownerDid, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json' });
+      expect(write.embeddingAtWrite).toBe(EMBEDDING);
+      expect(spaces.has(`${ownerDid}:biometrics`)).toBe(true);
+      // The template the service held is cleared once written.
+      expect(write.template.embedding_fp32_b64).toBe('');
+
+      const status = await json(await get(`/api/biometrics/consent-links/${linkId}`, guest.cookie), 200);
+      expect(status).toMatchObject({ hasActiveRelease: true, hasEnrolledVoiceprint: true, enrolledMetadata: { modelId: 'ecapa-test', modelVersion: '1.0.0' } });
+      expect(JSON.stringify(status)).not.toContain(EMBEDDING);
+
+      // A duration longer than the invite allows, a profile field, or a missing confirmation is refused.
+      expect(await json(await approve(linkId, guest.cookie, { expiresInSeconds: 7_776_001 }), 403))
+        .toMatchObject({ error: 'biometric_expiry_exceeds_limit' });
+      expect((await json(await approve(linkId, guest.cookie, { email: 'a@example.test' }), 400)).field).toBe('email');
+      expect((await json(await approve(linkId, guest.cookie, { optionalDisplayName: 'x'.repeat(101) }), 400)).field).toBe('optionalDisplayName');
+      expect((await json(await approve(linkId, guest.cookie, { consentConfirmed: 'true' }), 400)).error).toBe('biometric_explicit_consent_required');
+      expect((await json(await approve(linkId, guest.cookie, { ageAndExplicitConfirmed: false }), 400)).error).toBe('biometric_explicit_consent_required');
+
+      const approved = await json(await approve(linkId, guest.cookie), 200);
+      const callback = approved.callback as Record<string, any>;
+      expect(Object.keys(callback)).toEqual([...consentLink.BIOMETRIC_CONSENT_CALLBACK_FIELDS]);
+      expect(callback).toMatchObject({ ownerDid, optionalDisplayName: 'Alex R.', purpose: 'voiceprint_peer_match', biometricOnly: true, linkId });
+      expect(callback.delegationCid).toMatch(/^bafkrei[a-z2-7]{52}$/);
+      const expiresIn = Date.parse(callback.expiresAt) - Date.now();
+      expect(expiresIn).toBeGreaterThan(86_300_000);
+      expect(expiresIn).toBeLessThanOrEqual(86_400_000);
+
+      // The delegation is a SIWE signed by the owner's key, granting only voiceprint match on the biometrics space.
+      const { siwe, signature } = JSON.parse(Buffer.from(callback.delegation, 'base64url').toString('utf8')) as { siwe: string; signature: `0x${string}` };
+      expect(await verifyMessage({ address: keys.get(guest.userId)!.address, message: siwe, signature })).toBe(true);
+      expect(siwe).toContain('URI: did:key:z6MkRequesterExample');
+      const recap = JSON.parse(Buffer.from(/urn:recap:(\S+)/.exec(siwe)![1]!, 'base64url').toString('utf8')) as { att: Record<string, Record<string, unknown>> };
+      expect(Object.keys(recap.att)).toHaveLength(1);
+      const [resource, abilities] = Object.entries(recap.att)[0]!;
+      const address = keys.get(guest.userId)!.address;
+      expect(resource).toBe(`tinycloud:pkh:eip155:1:${address}:biometrics/biometrics.voiceprint/biometrics/voiceprint/v1`);
+      expect(Object.keys(abilities)).toEqual(['tinycloud.biometrics.voiceprint/match']);
+      expect(siwe.split('\n')[1]).toBe(address);
+      // EIP-5573: the statement ends with the ReCap clause.
+      expect(siwe.split('\n')[3]).toBe(
+        `Voiceprint match only (peer). I further authorize the stated URI to perform the following actions on my behalf: (1) 'tinycloud.biometrics.voiceprint': 'match' for '${resource}'.`,
+      );
+
+      // The SDK reads the signed delegation as one match-only grant on the voiceprint key path, and its verified
+      // reader accepts the statement as the exact ReCap clause.
+      const sdkEntry = { service: 'biometrics.voiceprint', space: `tinycloud:pkh:eip155:1:${address}:biometrics`, path: 'biometrics/voiceprint/v1', actions: ['tinycloud.biometrics.voiceprint/match'] };
+      expect(parseRecapFromSiwe(siwe)).toEqual([sdkEntry]);
+      expect(parseVerifiedRecapFromSiwe(siwe)).toEqual([{ ...sdkEntry, caveats: [] }]);
+      expect(siweToDelegationHeaders({ siwe, signature } as never)).toHaveProperty('Authorization');
+
+      // The OpenKey review parser reads it with no warnings, as a match-only biometric grant and nothing else.
+      const review = parseCapabilityReview({ message: siwe, signer: { kind: 'managed', address } } as never);
+      expect(review.protocol).toBe('tinycloud-siwe-recap');
+      expect(review.parseWarnings).toEqual([]);
+      expect(review.permissions).toHaveLength(1);
+      expect(review.permissions[0]).toMatchObject({
+        service: 'tinycloud.biometrics.voiceprint', resourceService: 'biometrics.voiceprint',
+        space: `tinycloud:pkh:eip155:1:${address}:biometrics`, path: 'biometrics/voiceprint/v1',
+      });
+      expect(classifyBiometricCapabilities(review.permissions.map((permission) => ({
+        service: permission.service, space: permission.space, path: permission.path,
+        actions: permission.actions.map((action) => action.ability),
+      })))).toMatchObject({ matchOnly: true, mixed: false, hasBiometric: true });
+
+      // Nothing of the audio or the template reaches the callback, the redirect or the database.
+      const everything = JSON.stringify(approved);
+      for (const forbidden of [EMBEDDING, WAV.slice(0, 64), 'embedding', 'template', 'audio']) {
+        expect(everything).not.toContain(forbidden);
+      }
+      const stored = await storedText(guest.userId);
+      expect(stored).not.toContain(WAV.slice(100, 200));
+      expect(stored).not.toContain(EMBEDDING);
+
+      const redirect = new URL(approved.redirectUrl);
+      expect(`${redirect.origin}${redirect.pathname}`).toBe('https://requester.example/consent/return');
+      expect(redirect.searchParams.get('state')).toBe('requester-state-1');
+      expect(redirect.searchParams.get('linkId')).toBe(linkId);
+      const fromFragment = JSON.parse(Buffer.from(redirect.hash.replace('#biometric_consent=', ''), 'base64url').toString('utf8'));
+      expect(fromFragment).toEqual(callback);
+
+      // The ledger records the delegation for the requester, with its CID and expiry.
+      const ledger = await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+      expect(ledger.map((row) => row.eventType)).toEqual(['release_granted', 'delegation_granted']);
+      expect(ledger[1]).toMatchObject({
+        delegationCid: callback.delegationCid, requesterDid: 'did:key:z6MkRequesterExample', requesterName: 'Example Meetings',
+        requesterLegalEntity: 'Example Meetings Ltd', purpose: 'voiceprint_peer_match', processingSurface: 'attested_tee',
+        surface: 'web', requestOrigin: web,
+      });
+      expect(ledger[1]!.expiresAt!.toISOString()).toBe(callback.expiresAt);
+
+      // The link is answered: a second approval or a decline is refused.
+      expect((await approve(linkId, guest.cookie)).status).toBe(409);
+      expect((await post(`/api/biometrics/consent-links/${linkId}/decline`, {}, guest.cookie)).status).toBe(409);
+    });
+
+    test('enrollment and approval need a session; an over-long or malformed clip is refused before extraction', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      expect((await enroll(linkId, '')).status).toBe(401);
+      expect((await approve(linkId, '')).status).toBe(401);
+      const guest = await signedIn();
+      await release(guest.cookie);
+      const calls = extractCalls.length;
+      for (const clip of [
+        { encoding: 'mp3', sample_rate: 16000, audio_b64: WAV },
+        { encoding: 'wav', sample_rate: 44100, audio_b64: WAV },
+        { encoding: 'wav', sample_rate: 16000, audio_b64: 'not base64!' },
+        { encoding: 'wav', sample_rate: 16000, audio_b64: 'QUJD' + 'QQ' },
+        { encoding: 'wav', sample_rate: 16000, audio_b64: WAV, embedding: 'x' },
+      ]) {
+        expect((await post(`/api/biometrics/consent-links/${linkId}/enroll`, { clip }, guest.cookie)).status).toBe(400);
+      }
+      expect(extractCalls.length).toBe(calls);
+    });
+
+    test('without an extract service or template storage, enrollment fails closed', async () => {
+      flag(true);
+      const { createBiometricsConsentLinkRouter } = await import('../routes/biometrics-consent-link');
+      const bare = new Hono();
+      bare.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(prisma, {
+        spaceWriter: { async provisionAndStoreTemplate() { throw new Error('unreachable'); } },
+        ownerKey: async (userId) => ({ id: 'k', userId, address: '0x0000000000000000000000000000000000000001', sealedBlob: 's', sealingContext: null }),
+      }));
+      bare.route('/api/biometrics', (await import('../routes/biometrics-consent')).createBiometricsConsentRouter(prisma));
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+      await release(guest.cookie);
+      const response = await call(bare, `/api/biometrics/consent-links/${linkId}/enroll`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ clip: { encoding: 'wav', sample_rate: 16000, audio_b64: WAV } }),
+      }, guest.cookie);
+      expect(await json(response, 503)).toEqual({ error: 'voiceprint_extract_unavailable' });
+
+      const noWriter = new Hono();
+      noWriter.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(prisma, {}));
+      const refused = await call(noWriter, `/api/biometrics/consent-links/${linkId}/enroll`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ clip: { encoding: 'wav', sample_rate: 16000, audio_b64: WAV } }),
+      }, guest.cookie);
+      expect(await json(refused, 503)).toEqual({ error: 'template_storage_unavailable' });
+    });
+  });
+
+  describe('returning guests', () => {
+    test('a guest already enrolled under their active release skips enrollment and approves straight away', async () => {
+      flag(true);
+      const guest = await signedIn();
+      await release(guest.cookie);
+      const first = await createInvite();
+      await json(await enroll(first.linkId, guest.cookie), 200);
+      const extractions = extractCalls.length;
+
+      const second = await createInvite({ requesterName: 'Another Requester', purpose: 'voiceprint_app_match', scopePreset: 'this_meeting', durationSeconds: undefined, callbackUrl: undefined });
+      const status = await json(await get(`/api/biometrics/consent-links/${second.linkId}`, guest.cookie), 200);
+      expect(status).toMatchObject({ signedIn: true, hasActiveRelease: true, hasEnrolledVoiceprint: true });
+      expect(status.invite.durationSeconds).toBe(86_400);
+
+      const approved = await json(await approve(second.linkId, guest.cookie, { expiresInSeconds: undefined, optionalDisplayName: null }), 200);
+      expect(approved.callback).toMatchObject({ purpose: 'voiceprint_app_match', optionalDisplayName: null, biometricOnly: true });
+      expect(approved.redirectUrl).toBeNull();
+      expect(extractCalls.length).toBe(extractions);
+    });
+
+    test('a withdrawal ends the enrolled state: the next link asks for a release and enrollment again', async () => {
+      flag(true);
+      const guest = await signedIn();
+      await release(guest.cookie);
+      const first = await createInvite();
+      await json(await enroll(first.linkId, guest.cookie), 200);
+      await json(await post('/api/biometrics/withdraw', {}, guest.cookie), 200);
+      const second = await createInvite();
+      expect(await json(await get(`/api/biometrics/consent-links/${second.linkId}`, guest.cookie), 200)).toMatchObject({
+        hasActiveRelease: false, hasEnrolledVoiceprint: false,
+      });
+      expect((await approve(second.linkId, guest.cookie)).status).toBe(403);
+    });
+  });
+
+  describe('concurrent answers', () => {
+    async function enrolledGuest() {
+      const guest = await signedIn();
+      await release(guest.cookie);
+      const { linkId } = await createInvite();
+      await json(await enroll(linkId, guest.cookie), 200);
+      return { guest, linkId };
+    }
+
+    test('two approvals of the same link at once: one 200, one 409, and a single delegation in the ledger', async () => {
+      flag(true);
+      const { guest, linkId } = await enrolledGuest();
+      const statuses = (await Promise.all([approve(linkId, guest.cookie), approve(linkId, guest.cookie)])).map((r) => r.status).sort();
+      expect(statuses).toEqual([200, 409]);
+      const ledger = await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId } });
+      expect(ledger.filter((row) => row.eventType === 'delegation_granted')).toHaveLength(1);
+    });
+
+    test('two accounts approving the same link at once: only one delegation is minted', async () => {
+      flag(true);
+      const { guest, linkId } = await enrolledGuest();
+      const other = await signedIn();
+      await release(other.cookie);
+      await json(await enroll((await createInvite()).linkId, other.cookie), 200);
+      const statuses = (await Promise.all([approve(linkId, guest.cookie), approve(linkId, other.cookie)])).map((r) => r.status).sort();
+      expect(statuses).toEqual([200, 409]);
+      const granted = await prisma.biometricConsentRecord.count({
+        where: { userId: { in: [guest.userId, other.userId] }, eventType: 'delegation_granted' },
+      });
+      expect(granted).toBe(1);
+    });
+
+    test('an approval racing a withdrawal never records a grant after the withdrawal', async () => {
+      flag(true);
+      const { guest, linkId } = await enrolledGuest();
+      const [approved, withdrawn] = await Promise.all([approve(linkId, guest.cookie), post('/api/biometrics/withdraw', {}, guest.cookie)]);
+      expect(withdrawn.status).toBe(200);
+      const events = (await prisma.biometricConsentRecord.findMany({
+        where: { userId: guest.userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      })).map((row) => row.eventType);
+      if (approved.status === 200) {
+        expect(events).toEqual(['release_granted', 'delegation_granted', 'consent_withdrawn']);
+      } else {
+        expect(approved.status).toBe(403);
+        expect(events).toEqual(['release_granted', 'consent_withdrawn']);
+      }
+    });
+
+    test('an approval and a decline at once: the link ends with exactly one answer', async () => {
+      flag(true);
+      const { guest, linkId } = await enrolledGuest();
+      const [approved, declined] = await Promise.all([
+        approve(linkId, guest.cookie), post(`/api/biometrics/consent-links/${linkId}/decline`, {}),
+      ]);
+      const status = (await json(await get(`/api/biometrics/consent-links/${linkId}`), 200)).invite.status;
+      const granted = await prisma.biometricConsentRecord.count({ where: { userId: guest.userId, eventType: 'delegation_granted' } });
+      if (approved.status === 200) {
+        expect(declined.status).toBe(409);
+        expect(status).toBe('approved');
+        expect(granted).toBe(1);
+      } else {
+        expect(approved.status).toBe(409);
+        expect(declined.status).toBe(200);
+        expect(status).toBe('declined');
+        expect(granted).toBe(0);
+      }
+    });
+  });
+
+  describe('decline', () => {
+    test('anyone holding the link may decline, signed in or not; nothing is recorded in the ledger', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      const declined = await json(await post(`/api/biometrics/consent-links/${linkId}/decline`, {}), 200);
+      expect(declined.declined).toBe(true);
+      const redirect = new URL(declined.redirectUrl);
+      expect(redirect.searchParams.get('error')).toBe('access_denied');
+      expect(redirect.searchParams.get('state')).toBe('requester-state-1');
+      expect(redirect.hash).toBe('');
+      expect((await json(await get(`/api/biometrics/consent-links/${linkId}`), 200)).invite.status).toBe('declined');
+      // Declining twice is harmless.
+      expect((await post(`/api/biometrics/consent-links/${linkId}/decline`, {})).status).toBe(200);
+
+      const guest = await signedIn();
+      await release(guest.cookie);
+      expect((await approve(linkId, guest.cookie)).status).toBe(409);
+      expect((await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId } })).map((row) => row.eventType))
+        .toEqual(['release_granted']);
+    });
+  });
+}
