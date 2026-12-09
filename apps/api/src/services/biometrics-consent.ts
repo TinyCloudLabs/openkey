@@ -13,7 +13,7 @@ import {
 } from './biometrics-consent-copy';
 
 export const BIOMETRIC_EVENT_TYPES = [
-  'release_granted', 'delegation_granted', 'delegation_revoked', 'consent_withdrawn', 'template_purged',
+  'release_granted', 'template_stored', 'delegation_granted', 'delegation_revoked', 'consent_withdrawn', 'template_purged',
 ] as const;
 export const BIOMETRIC_PURPOSES = ['voiceprint_self', 'voiceprint_peer_match', 'voiceprint_app_match'] as const;
 export const BIOMETRIC_TYPES = ['voiceprint'] as const;
@@ -174,6 +174,8 @@ export async function appendBiometricEvent(
     signatureMethod: string;
     context: RequestContext;
     delegationCid?: string | null;
+    /** The model of a stored template, when it differs from the release's. */
+    modelId?: string | null;
   },
 ): Promise<BiometricConsentRecordRow> {
   return await database.biometricConsentRecord.create({
@@ -189,7 +191,7 @@ export async function appendBiometricEvent(
       signatureMethod: event.signatureMethod,
       appVersion: appVersion(),
       processingSurface: release.processingSurface,
-      modelId: release.modelId,
+      modelId: event.modelId ?? release.modelId,
       requesterDid: release.requesterDid,
       requesterName: release.requesterName,
       requesterLegalEntity: release.requesterLegalEntity,
@@ -268,6 +270,7 @@ export function serializeRecord(record: BiometricConsentRecordRow) {
     requesterDid: record.requesterDid,
     requesterName: record.requesterName,
     requesterLegalEntity: record.requesterLegalEntity,
+    requesterClientId: record.requesterClientId,
     delegationCid: record.delegationCid,
     expiresAt: record.expiresAt?.toISOString() ?? null,
     createdAt: record.createdAt.toISOString(),

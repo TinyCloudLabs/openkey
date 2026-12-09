@@ -1,6 +1,9 @@
-// BiometricsSpaceWriter implementation: lazily provisions the owner's reserved `:biometrics` Space and writes
-// an encrypted `tinycloud.biometrics.voiceprint/v1` template record under `biometrics/voiceprint/v1/active.json`
-// using a narrow, write-only TinyCloudNode session (no `get` or `decrypt` grant).
+// The owner's reserved `:biometrics` Space on the TinyCloud node. Each operation runs in its own short-lived
+// TinyCloudNode session with the narrowest manifest that operation needs:
+//   - write: lazily provisions the space and writes the encrypted `tinycloud.biometrics.voiceprint/v1` template at
+//     `biometrics/voiceprint/v1/active.json` (kv `put` plus `network.create`; no `get` or `decrypt`);
+//   - read (match only): kv `get` plus `decrypt` on that one key;
+//   - delete (withdrawal, revoke-all, account deletion): kv `del` on that one key.
 import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk';
 import { Wallet } from 'ethers';
 import {
@@ -26,10 +29,16 @@ export interface StoredVoiceprintRecordV1 extends VoiceprintTemplateV1 {
 
 export interface BiometricsNodeSession {
   signIn(): Promise<unknown>;
+  /** Raw KV of the signed-in session; used for delete, where it tells not-found apart from other failures. */
+  readonly kv?: {
+    delete(key: string, options?: { prefix?: string }): Promise<{ ok: boolean; error?: { code?: string; message?: string } }>;
+  };
   ensureEncryptionNetwork(): Promise<unknown>;
   vault: {
     unlock(signer: Wallet): Promise<unknown>;
     put(key: string, value: unknown): Promise<{ ok: boolean; error?: { message?: string } }>;
+    get?(key: string): Promise<{ ok: boolean; data?: { value?: unknown }; error?: { code?: string; message?: string } }>;
+    delete?(key: string): Promise<{ ok: boolean; error?: { code?: string; message?: string } }>;
   };
 }
 
@@ -37,7 +46,7 @@ export interface TinyCloudBiometricsSpaceWriterDeps {
   nodeUrl: string;
   now?: () => Date;
   unsealKey?: (key: OwnerKey, sealedBlob: string) => Promise<string>;
-  createNode?: (input: { host: string; privateKey: string; manifest: Manifest }) => BiometricsNodeSession;
+  createNode?: (input: { host: string; privateKey: string; manifest: Manifest; autoCreateSpace?: boolean }) => BiometricsNodeSession;
 }
 
 function allowInsecureLocalhost(env: Record<string, string | undefined>): boolean {
@@ -87,14 +96,49 @@ export function biometricsSpaceManifest(address: string): Manifest {
   };
 }
 
-function defaultCreateNode(input: { host: string; privateKey: string; manifest: Manifest }): BiometricsNodeSession {
+/** Read-only manifest for a match: kv `get` and network `decrypt` on the template key, nothing else. */
+export function biometricsSpaceReadManifest(address: string): Manifest {
+  return {
+    name: 'OpenKey Biometrics',
+    app_id: 'so.openkey.biometrics',
+    space: BIOMETRICS_SPACE,
+    prefix: '',
+    defaults: false,
+    includePublicSpace: false,
+    permissions: [
+      { service: 'tinycloud.kv', path: `vault/${BIOMETRICS_VOICEPRINT_TEMPLATE_PATH}`, actions: ['get'] },
+      {
+        service: 'tinycloud.encryption',
+        path: `urn:tinycloud:encryption:did:pkh:eip155:1:${address}:default`,
+        actions: ['decrypt'],
+      },
+    ],
+  };
+}
+
+/** Delete-only manifest: kv `del` on the template key, nothing else. */
+export function biometricsSpaceDeleteManifest(): Manifest {
+  return {
+    name: 'OpenKey Biometrics',
+    app_id: 'so.openkey.biometrics',
+    space: BIOMETRICS_SPACE,
+    prefix: '',
+    defaults: false,
+    includePublicSpace: false,
+    permissions: [
+      { service: 'tinycloud.kv', path: `vault/${BIOMETRICS_VOICEPRINT_TEMPLATE_PATH}`, actions: ['del'] },
+    ],
+  };
+}
+
+function defaultCreateNode(input: { host: string; privateKey: string; manifest: Manifest; autoCreateSpace?: boolean }): BiometricsNodeSession {
   return new TinyCloudNode({
     host: input.host,
     privateKey: input.privateKey,
     prefix: BIOMETRICS_SPACE,
     manifest: input.manifest,
     sessionExpirationMs: EPHEMERAL_SESSION_MS,
-    autoCreateSpace: true,
+    autoCreateSpace: input.autoCreateSpace ?? true,
     includeAccountRegistryPermissions: false,
     ...({ autoBootstrapAccount: false } as object),
   }) as unknown as BiometricsNodeSession;
@@ -173,4 +217,71 @@ export function biometricsSpaceWriterFromEnv(
   const nodeUrl = parseBiometricsNodeUrl(env.TINYCLOUD_BIOMETRICS_NODE_URL, env);
   if (!nodeUrl) return unavailableSpaceWriter;
   return createTinyCloudBiometricsSpaceWriter({ nodeUrl });
+}
+
+/** Reads and deletes the owner's stored template (the read is for a server-side match only; it is never returned). */
+export interface BiometricsTemplateStore {
+  readTemplate(keyRecord: OwnerKey): Promise<StoredVoiceprintRecordV1 | null>;
+  /** Deletes the template; `absent` when there was none. */
+  deleteTemplate(keyRecord: OwnerKey): Promise<'deleted' | 'absent'>;
+}
+
+export const unavailableTemplateStore: BiometricsTemplateStore = {
+  async readTemplate() {
+    throw new UnavailableError('template_storage_unavailable');
+  },
+  async deleteTemplate() {
+    throw new UnavailableError('template_storage_unavailable');
+  },
+};
+
+export function createTinyCloudBiometricsTemplateStore(
+  deps: Omit<TinyCloudBiometricsSpaceWriterDeps, 'now'>,
+): BiometricsTemplateStore {
+  const unsealKey = deps.unsealKey ?? (async (key, blob) => await unsealManagedKey(key, blob));
+  const createNode = deps.createNode ?? defaultCreateNode;
+
+  async function session(keyRecord: OwnerKey, manifestFor: (address: string) => Manifest) {
+    if (!keyRecord.sealedBlob) throw new UnavailableError('managed_key_required');
+    const rawPrivateKey = stripHexPrefix(await unsealKey(keyRecord, keyRecord.sealedBlob));
+    const wallet = new Wallet(`0x${rawPrivateKey}`);
+    const node = createNode({ host: deps.nodeUrl, privateKey: rawPrivateKey, manifest: manifestFor(wallet.address), autoCreateSpace: false });
+    await node.signIn();
+    await node.vault.unlock(wallet);
+    return node;
+  }
+
+  return {
+    async readTemplate(keyRecord) {
+      const node = await session(keyRecord, biometricsSpaceReadManifest);
+      if (!node.vault.get) throw new Error('biometrics vault get is not available');
+      const result = await node.vault.get(BIOMETRICS_VOICEPRINT_TEMPLATE_PATH);
+      if (!result.ok) {
+        if (result.error?.code === 'KEY_NOT_FOUND') return null;
+        throw new Error(`biometrics vault get failed: ${result.error?.code ?? 'unknown error'}`);
+      }
+      const value = result.data?.value;
+      if (typeof value !== 'object' || value === null) return null;
+      return value as StoredVoiceprintRecordV1;
+    },
+    async deleteTemplate(keyRecord) {
+      const node = await session(keyRecord, () => biometricsSpaceDeleteManifest());
+      // `vault.delete` reports every failure as not-found, so the one stored entry (`vault/<path>`; network-encrypted
+      // vaults keep nothing else) is deleted through the raw KV, which keeps a 404 apart from other failures.
+      if (!node.kv) throw new Error('biometrics kv is not available');
+      const result = await node.kv.delete(`vault/${BIOMETRICS_VOICEPRINT_TEMPLATE_PATH}`, { prefix: '' });
+      if (result.ok) return 'deleted';
+      if (result.error?.code === 'KV_NOT_FOUND') return 'absent';
+      throw new Error(`biometrics vault delete failed: ${result.error?.code ?? 'unknown error'}`);
+    },
+  };
+}
+
+/** The template store for the configured node, or the fail-closed default when none is configured. */
+export function biometricsTemplateStoreFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): BiometricsTemplateStore {
+  const nodeUrl = parseBiometricsNodeUrl(env.TINYCLOUD_BIOMETRICS_NODE_URL, env);
+  if (!nodeUrl) return unavailableTemplateStore;
+  return createTinyCloudBiometricsTemplateStore({ nodeUrl });
 }

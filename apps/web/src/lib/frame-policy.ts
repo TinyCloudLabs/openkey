@@ -8,7 +8,12 @@
 const UNFRAMEABLE_PATHS: Record<string, true> = {
   '/auth/login': true, '/widget/account-setup': true, '/export/cancel': true, '/dashboard/settings': true,
 };
-const UNFRAMEABLE_PATTERNS: readonly RegExp[] = [/^\/dashboard\/keys\/[^/]+\/export$/];
+const UNFRAMEABLE_PATTERNS: readonly RegExp[] = [
+  /^\/dashboard\/keys\/[^/]+\/export$/,
+  // The biometric consent page: its Allow button is never shown inside another site's frame.
+  /^\/biometrics\/consent-link\/[^/]+$/,
+  /^\/a\/bcl_[^/]+$/,
+];
 
 /** The `Content-Security-Policy` value that forbids framing for this path, or null when the page's headers are left as they are. */
 export function framePolicyFor(pathname: string): string | null {

@@ -13,9 +13,11 @@
 //   5. No raw template export: an app may hold only match-only abilities (`biometrics.<modality>/match`) over
 //      biometric data. Reads, writes, listing and decryption of the stored template are refused, except in the
 //      owner's own enrollment flow.
+//   6. Consent link only: a biometric match grant is issued only by the hosted consent-link flow, which binds it to
+//      one requester and purpose and records it in the consent ledger. Every general signing route refuses one.
 //
-// The guard order is fixed (1, 5, 2, 4, 3) so a request breaking several invariants always gets the same code, and
-// the release lookup (the only I/O) runs last.
+// The guard order is fixed (1, 5, 2, 6, 4, 3) so a request breaking several invariants always gets the same code,
+// and the release lookup (the only I/O) runs last.
 import {
   classifyBiometricCapabilities,
   parseSiweFields,
@@ -33,6 +35,7 @@ export type BiometricGuardCode =
   | 'biometric_explicit_consent_required'
   | 'biometric_unbundled_consent_required'
   | 'biometric_release_required'
+  | 'biometric_consent_link_required'
   | 'biometric_expiry_exceeds_limit'
   | 'biometric_raw_template_export_forbidden';
 
@@ -48,6 +51,8 @@ export const BIOMETRIC_GUARD_MESSAGES: Record<BiometricGuardCode, string> = {
     'Biometric access must be requested on its own, not together with other permissions.',
   biometric_release_required:
     'Biometric access needs an active biometric release on your account.',
+  biometric_consent_link_required:
+    'Biometric access is granted only through an OpenKey biometric consent link.',
   biometric_expiry_exceeds_limit:
     'Biometric access lasts at most 12 months and is never renewed automatically.',
   biometric_raw_template_export_forbidden:
@@ -189,6 +194,8 @@ export interface BiometricGuardContext {
   autoSign?: boolean;
   /** The owner enrolling their own template in OpenKey's own flow; apps never set this. */
   ownerSelfEnrollment?: boolean;
+  /** The grant is issued by the hosted consent-link flow (bound to its requester and recorded in the ledger). */
+  consentLinkGrant?: boolean;
   /** The grant would be renewed without a fresh approval (a renewal lease). */
   silentRenewal?: boolean;
   /**
@@ -283,7 +290,7 @@ export function biometricExpiryCap(issuedAt: string | number | Date = Date.now()
 }
 
 /**
- * Invariants 1, 5, 2 and 4 over a request's entries, in that order. Null when nothing touches biometric data or
+ * Invariants 1, 5, 2, 6 and 4 over a request's entries, in that order. Null when nothing touches biometric data or
  * nothing is refused. Does no I/O.
  */
 export function biometricPolicyRefusal(
@@ -298,6 +305,7 @@ export function biometricPolicyRefusal(
     return refusal('biometric_raw_template_export_forbidden');
   }
   if (classified.mixed) return refusal('biometric_unbundled_consent_required');
+  if (context.consentLinkGrant !== true && context.ownerSelfEnrollment !== true) return refusal('biometric_consent_link_required');
   if (context.expiryPickedLater === true && context.silentRenewal !== true) return null;
   return biometricExpiryRefusal(lifetime, context);
 }
@@ -332,7 +340,7 @@ export function requestTouchesBiometrics(input: { siwe?: string; entries?: reado
   return classifyBiometricCapabilities(entries).hasBiometric;
 }
 
-/** All five invariants; the release lookup runs only for a request that passes the other four. */
+/** All six invariants; the release lookup runs only for a request that passes the other four. */
 export async function enforceBiometricGuards(
   input: BiometricGuardInput,
   provider: BiometricReleaseProvider = releaseProvider,

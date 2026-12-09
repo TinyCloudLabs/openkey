@@ -13,6 +13,7 @@ import {
   sanitizeCallback,
   unavailableSpaceWriter,
   type ConsentLinkInvite,
+  type ConsentLinkRequester,
   type ConsentLinkStore,
   type EnrolledTemplateMetadata,
   type SealedVoiceprintV1,
@@ -69,6 +70,8 @@ function ledgerRow(overrides: Partial<BiometricConsentRecordRow>): BiometricCons
     requesterName: 'TinyChat',
     requesterLegalEntity: 'TinyCloud Inc.',
     delegationCid: null,
+    requesterUserId: null,
+    requesterClientId: null,
     expiresAt: new Date('2027-12-01T00:00:00Z'),
     createdAt: new Date('2026-12-01T00:00:00Z'),
     ...overrides,
@@ -337,7 +340,7 @@ describe('sealed voiceprint envelope propagation', () => {
     expect(parseSealedVoiceprint({ ...validSealed, alg: 'none' })).toBeUndefined();
   });
 
-  test('sanitizeCallback preserves valid sealedVoiceprint and drops malformed or plaintext template fields', () => {
+  test('sanitizeCallback keeps only the match-only fields: no sealed or plaintext template material', () => {
     const base = {
       delegationCid: 'bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       delegation: 'abc',
@@ -349,7 +352,8 @@ describe('sealed voiceprint envelope propagation', () => {
       linkId: 'bcl_test123',
     };
     const withSealed = sanitizeCallback({ ...base, sealedVoiceprint: validSealed });
-    expect(withSealed.sealedVoiceprint).toEqual(validSealed);
+    expect(withSealed.sealedVoiceprint).toBeUndefined();
+    expect(Object.keys(withSealed)).toEqual(Object.keys(base));
 
     const withPlain = sanitizeCallback({ ...base, sealedVoiceprint: { schema: 'tinycloud.biometrics.voiceprint/v1', embedding_fp32_b64: 'AAAA' } as unknown as SealedVoiceprintV1 });
     expect(withPlain.sealedVoiceprint).toBeUndefined();
@@ -372,12 +376,17 @@ describe('cross-device consent-link result claim & webhook delivery', () => {
     tag_b64: Buffer.alloc(16, 3).toString('base64'),
   };
 
+  const ROMAN: ConsentLinkRequester = {
+    kind: 'oauth', userId: 'user-roman', clientId: 'client-roman', appName: 'Roman App', appOrigins: ['https://requester.example'],
+  };
+  const ROMAN_PRINCIPAL = { userId: 'user-roman', clientId: 'client-roman' };
+
   function makeHarness() {
     const invites = new Map<string, ConsentLinkInvite>();
     const enrolled = new Map<string, EnrolledTemplateMetadata>();
     const results = new Map<string, StoredConsentLinkResult>();
     const ledger: BiometricConsentRecordRow[] = [];
-    const webhooks: Array<{ url: string; payload: unknown }> = [];
+    const webhooks: Array<{ url: string; secret: string; event: { event: string; linkId: string; status: string } }> = [];
 
     const store: ConsentLinkStore = {
       put: async (inv) => { invites.set(inv.linkId, inv); },
@@ -418,6 +427,8 @@ describe('cross-device consent-link result claim & webhook delivery', () => {
       ownerKey: async (userId) => ({ id: 'k1', userId, address: TEST_WALLET.address, sealedBlob: 'sealed', sealingContext: null }),
       signer: { sign: async ({ siwe }) => await TEST_WALLET.signMessage(siwe) },
       webhookDeliverer: async (w) => { webhooks.push(w); },
+      approvalPasskey: async () => null,
+      signingAllowed: async () => null,
     });
 
     return { service, ledger, enrolled, results, webhooks };
@@ -435,11 +446,11 @@ describe('cross-device consent-link result claim & webhook delivery', () => {
       scopePreset: 'recurring_calls',
       webhookUrl: 'https://requester.example/webhook/bio',
       state: 'st-1',
-    }, 'user-roman');
+    }, ROMAN);
 
     // Pending before guest answers; non-creator gets 404.
-    expect(await service.readResult(created.linkId, 'user-roman')).toMatchObject({ status: 'pending', linkId: created.linkId });
-    await expect(service.readResult(created.linkId, 'user-stranger')).rejects.toMatchObject({ failure: { status: 404 } });
+    expect(await service.readResult(created.linkId, ROMAN_PRINCIPAL)).toMatchObject({ status: 'pending', linkId: created.linkId });
+    await expect(service.readResult(created.linkId, { userId: 'user-stranger', clientId: null })).rejects.toMatchObject({ failure: { status: 404 } });
 
     // Guest has active release + enrolled sealed template, then approves on their own device.
     ledger.push(ledgerRow({ id: 'rel-1', userId: 'user-hunter', eventType: 'release_granted', createdAt: new Date('2026-12-08T11:00:00Z') }));
@@ -462,21 +473,24 @@ describe('cross-device consent-link result claim & webhook delivery', () => {
       optionalDisplayName: 'Hunter Horsfall',
     }, { surface: 'web', requestOrigin: 'https://openkey.so' });
 
-    // Webhook fired with sanitized callback + sealedVoiceprint.
+    // The webhook only says the link was answered; the creator claims the delegation itself.
+    await Promise.resolve();
     expect(webhooks).toHaveLength(1);
     expect(webhooks[0]!.url).toBe('https://requester.example/webhook/bio');
-    expect((webhooks[0]!.payload as { callback: { sealedVoiceprint?: unknown } }).callback.sealedVoiceprint).toEqual(validSealed);
+    expect(webhooks[0]!.secret).toBe(created.webhookSecret!);
+    expect(webhooks[0]!.event).toMatchObject({ event: 'biometric.consent_link.answered', linkId: created.linkId, status: 'approved', state: 'st-1' });
+    expect(JSON.stringify(webhooks[0]!.event)).not.toContain('ciphertext');
 
     // Guest cannot read creator's result either; creator claims it cleanly.
-    await expect(service.readResult(created.linkId, 'user-hunter')).rejects.toMatchObject({ failure: { status: 404 } });
-    const claimed = await service.readResult(created.linkId, 'user-roman') as { status: string; callback?: { optionalDisplayName: string; sealedVoiceprint?: unknown } };
+    await expect(service.readResult(created.linkId, { userId: 'user-hunter', clientId: null })).rejects.toMatchObject({ failure: { status: 404 } });
+    const claimed = await service.readResult(created.linkId, ROMAN_PRINCIPAL) as { status: string; callback?: { optionalDisplayName: string; sealedVoiceprint?: unknown } };
     expect(claimed.status).toBe('approved');
     expect(claimed.callback?.optionalDisplayName).toBe('Hunter Horsfall');
-    expect(claimed.callback?.sealedVoiceprint).toEqual(validSealed);
+    expect(claimed.callback?.sealedVoiceprint).toBeUndefined();
 
     // Creator acknowledges -> row scrubbed -> subsequent read reports claimed.
-    expect(await service.consumeResult(created.linkId, 'user-roman')).toEqual({ consumed: true, linkId: created.linkId });
-    expect(await service.readResult(created.linkId, 'user-roman')).toEqual({ status: 'claimed', linkId: created.linkId });
+    expect(await service.consumeResult(created.linkId, ROMAN_PRINCIPAL)).toEqual({ consumed: true, linkId: created.linkId });
+    expect(await service.readResult(created.linkId, ROMAN_PRINCIPAL)).toEqual({ status: 'claimed', linkId: created.linkId });
   });
 
   test('readResult fails closed as revoked and deletes stored result if guest withdrew before creator claimed', async () => {
@@ -489,7 +503,7 @@ describe('cross-device consent-link result claim & webhook delivery', () => {
       purpose: 'voiceprint_peer_match',
       processingSurface: 'attested_tee',
       scopePreset: 'recurring_calls',
-    }, 'user-roman');
+    }, ROMAN);
 
     ledger.push(ledgerRow({ id: 'rel-1', userId: 'user-hunter', eventType: 'release_granted', createdAt: new Date('2026-12-08T11:00:00Z') }));
     enrolled.set('user-hunter', {
@@ -503,7 +517,7 @@ describe('cross-device consent-link result claim & webhook delivery', () => {
 
     // Guest withdraws before Roman claims.
     ledger.push(ledgerRow({ id: 'wd-1', userId: 'user-hunter', eventType: 'consent_withdrawn', createdAt: new Date('2026-12-08T12:00:10Z') }));
-    expect(await service.readResult(created.linkId, 'user-roman')).toEqual({ status: 'revoked', linkId: created.linkId });
+    expect(await service.readResult(created.linkId, ROMAN_PRINCIPAL)).toEqual({ status: 'revoked', linkId: created.linkId });
     expect(results.size).toBe(0);
   });
 });

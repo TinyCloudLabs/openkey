@@ -154,8 +154,9 @@ describe('POST /api/keys/:keyId/sign', () => {
     ['raw template read', () => siweFor({ ...MATCH, ...RAW_READ }), 'biometric_raw_template_export_forbidden', true],
     ['raw template decrypt', () => siweFor(RAW_DECRYPT), 'biometric_raw_template_export_forbidden', true],
     ['biometric match bundled with a notes read', () => siweFor({ ...MATCH, ...NOTES_READ }), 'biometric_unbundled_consent_required', true],
-    ['match for more than 365 days', () => siweFor(MATCH, 366 * DAY_MS), 'biometric_expiry_exceeds_limit', true],
-    ['match without an active biometric release', () => siweFor(MATCH), 'biometric_release_required', false],
+    // A biometric grant is signed only through a consent link; general signing refuses it whatever its terms.
+    ['match-only access with an active biometric release', () => siweFor(MATCH), 'biometric_consent_link_required', true],
+    ['match without an active biometric release', () => siweFor(MATCH), 'biometric_consent_link_required', false],
   ];
   test.each(REFUSED)('%s is refused as text and as hex, before the key lookup and unseal', async (_name, build, code, release) => {
     releaseActive = release;
@@ -167,12 +168,6 @@ describe('POST /api/keys/:keyId/sign', () => {
     expect(prisma.ethereumKey.findFirst).not.toHaveBeenCalled();
     expect(unseal).not.toHaveBeenCalled();
     expect(calls).toEqual([]);
-  });
-
-  test('match-only access with an active biometric release passes the biometric guard', async () => {
-    const reply = await sign(siweFor(MATCH), 'personal_sign');
-    expect(reply.body.code === undefined || !String(reply.body.code).startsWith('biometric_')).toBe(true);
-    expect(prisma.ethereumKey.findFirst).toHaveBeenCalled();
   });
 
   test('a request without biometric data is not held by the biometric guard', async () => {
@@ -199,11 +194,11 @@ describe('POST /api/approval-requests/:id/load', () => {
     expect(reply.status).toBe(403);
     expect(reply.body.code).toBe('biometric_unbundled_consent_required');
   });
-  test('a biometric grant longer than 365 days is refused', async () => {
-    approvalValue = approvalRequest([match], 366 * 86_400);
+  test('a biometric grant is refused: it is granted only through a consent link', async () => {
+    approvalValue = approvalRequest([match], 3600);
     const reply = await load();
     expect(reply.status).toBe(403);
-    expect(reply.body.code).toBe('biometric_expiry_exceeds_limit');
+    expect(reply.body.code).toBe('biometric_consent_link_required');
   });
 });
 
@@ -215,8 +210,8 @@ describe('POST /api/delegate/authorize-sign-prepare and -preview', () => {
   test.each([
     ['raw template read', () => siweFor({ ...MATCH, ...RAW_READ }), 'biometric_raw_template_export_forbidden', true],
     ['biometric match bundled with a notes read', () => siweFor({ ...MATCH, ...NOTES_READ }), 'biometric_unbundled_consent_required', true],
-    ['match for more than 365 days', () => siweFor(MATCH, 366 * DAY_MS), 'biometric_expiry_exceeds_limit', true],
-    ['match without an active biometric release', () => siweFor(MATCH), 'biometric_release_required', false],
+    ['match-only access with an active biometric release', () => siweFor(MATCH), 'biometric_consent_link_required', true],
+    ['match without an active biometric release', () => siweFor(MATCH), 'biometric_consent_link_required', false],
   ] as Array<[string, () => string, string, boolean]>)('prepare refuses %s before a context is issued', async (_name, build, code, release) => {
     releaseActive = release;
     const reply = await prepare(build());
@@ -226,33 +221,12 @@ describe('POST /api/delegate/authorize-sign-prepare and -preview', () => {
     expect(unseal).not.toHaveBeenCalled();
   });
 
-  test('when the owner picks the expiry, prepare leaves the lifetime to the preview, which refuses more than 365 days', async () => {
+  test('an owner-picked expiry does not get a biometric grant past prepare either', async () => {
     const prepared = await prepare(siweFor(MATCH, 400 * DAY_MS), { expiryChangeable: true });
-    expect(prepared.status, JSON.stringify(prepared.body)).toBe(200);
-    const preview = async (expirationTime?: string) => json(await post(delegateRouter, '/authorize-sign-preview', {
-      authorizationContextToken: prepared.body.authorizationContextToken, selectedActionIds: prepared.body.allowedActionIds,
-      ...(expirationTime ? { expirationTime } : {}),
-    }));
-    const kept = await preview();
-    expect(kept.status).toBe(403);
-    expect(kept.body.code).toBe('biometric_expiry_exceeds_limit');
-    const picked = await preview(new Date(Date.now() + 366 * DAY_MS).toISOString());
-    expect(picked.status).toBe(403);
-    expect(picked.body.code).toBe('biometric_expiry_exceeds_limit');
-    const shortened = await preview(new Date(Date.now() + 30 * DAY_MS).toISOString());
-    expect(shortened.status, JSON.stringify(shortened.body)).toBe(200);
+    expect(prepared.status).toBe(403);
+    expect(prepared.body.code).toBe('biometric_consent_link_required');
+    expect(prepared.body.authorizationContextToken).toBeUndefined();
     expect(unseal).not.toHaveBeenCalled();
-  });
-
-  test('the preview refuses when the biometric release ended after prepare', async () => {
-    const prepared = await prepare(siweFor(MATCH));
-    expect(prepared.status, JSON.stringify(prepared.body)).toBe(200);
-    releaseActive = false;
-    const reply = await json(await post(delegateRouter, '/authorize-sign-preview', {
-      authorizationContextToken: prepared.body.authorizationContextToken, selectedActionIds: prepared.body.allowedActionIds,
-    }));
-    expect(reply.status).toBe(403);
-    expect(reply.body.code).toBe('biometric_release_required');
   });
 });
 

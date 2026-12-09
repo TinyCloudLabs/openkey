@@ -4,12 +4,14 @@ import type { PrismaClient } from '@openkey/db';
 import { auth } from '../auth';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
 import { requireSession, type SessionContext } from '../middleware/session';
+import { requireBiometricRequester, type BiometricRequesterContext, type BiometricRequesterDeps } from '../middleware/biometric-requester';
 import { biometricsEnabled, type RequestContext } from '../services/biometrics-consent';
 import {
   ConsentLinkError,
   createBiometricsConsentLinkService,
   MAX_ENROLLMENT_AUDIO_B64,
   type BiometricsConsentLinkDeps,
+  type ConsentLinkPrincipal,
 } from '../services/biometrics-consent-link';
 
 const NO_STORE = { 'Cache-Control': 'no-store' } as const;
@@ -25,11 +27,22 @@ const clipBody = bodyLimit({
  * in, enroll a voiceprint once (kept in their own `biometrics` space) and approve a match-only delegation that
  * goes back to the requester. All routes answer 404 `biometrics_disabled` unless `BIOMETRICS_ENABLED=true`.
  * Reading an invite and declining it need no session, so a signed-out guest can see who asks and say no.
+ * The requester (an OpenKey OAuth client with an access token, or a session on the account origin) creates the
+ * link and claims its result; only the account holder's own session on the account origin enrolls and approves.
  * Details: TC-4610
  */
-export function createBiometricsConsentLinkRouter(database: PrismaClient, deps: BiometricsConsentLinkDeps = {}) {
+export function createBiometricsConsentLinkRouter(
+  database: PrismaClient,
+  deps: BiometricsConsentLinkDeps = {},
+  requesterDeps: Partial<BiometricRequesterDeps> = {},
+) {
   const service = createBiometricsConsentLinkService(database, deps);
-  const router = new Hono<SessionContext>();
+  const router = new Hono<SessionContext & BiometricRequesterContext>();
+  const requester = requireBiometricRequester({ database: database as never, ...requesterDeps });
+  const principal = (c: Context<SessionContext & BiometricRequesterContext>): ConsentLinkPrincipal => {
+    const who = c.get('biometricRequester');
+    return { userId: who.userId, clientId: who.kind === 'oauth' ? who.clientId : null };
+  };
 
   router.use('*', async (c, next) => {
     if (!biometricsEnabled()) {
@@ -48,9 +61,9 @@ export function createBiometricsConsentLinkRouter(database: PrismaClient, deps: 
     return c.json({ error: 'internal_error' }, 500);
   });
 
-  router.post('/', smallBody, requireSession, async (c) => {
+  router.post('/', smallBody, requester, async (c) => {
     const body = await c.req.json().catch(() => null);
-    return c.json(await service.create(body, c.get('user').id), 201);
+    return c.json(await service.create(body, c.get('biometricRequester')), 201);
   });
 
   router.get('/:id', async (c) => {
@@ -65,27 +78,31 @@ export function createBiometricsConsentLinkRouter(database: PrismaClient, deps: 
 
   router.post('/:id/enroll', clipBody, requireAccountOriginForBearer, requireSession, async (c) => {
     const body = await c.req.json().catch(() => null);
-    return c.json(await service.enroll(c.req.param('id'), c.get('user').id, body));
+    return c.json(await service.enroll(c.req.param('id'), c.get('user').id, body, requestContext(c)));
+  });
+
+  router.post('/:id/passkey', smallBody, requireAccountOriginForBearer, requireSession, async (c) => {
+    return c.json(await service.passkeyOffer(c.req.param('id'), c.get('user').id, c.get('session').id));
   });
 
   router.post('/:id/approve', smallBody, requireAccountOriginForBearer, requireSession, async (c) => {
     const body = await c.req.json().catch(() => null);
-    return c.json(await service.approve(c.req.param('id'), c.get('user').id, body, requestContext(c)));
+    return c.json(await service.approve(c.req.param('id'), c.get('user').id, body, requestContext(c), c.get('session').id));
   });
 
-  router.get('/:id/result', requireSession, async (c) => {
-    return c.json(await service.readResult(c.req.param('id'), c.get('user').id));
+  router.get('/:id/result', requester, async (c) => {
+    return c.json(await service.readResult(c.req.param('id'), principal(c)));
   });
 
-  router.delete('/:id/result', requireSession, async (c) => {
-    return c.json(await service.consumeResult(c.req.param('id'), c.get('user').id));
+  router.delete('/:id/result', requester, async (c) => {
+    return c.json(await service.consumeResult(c.req.param('id'), principal(c)));
   });
 
   return router;
 }
 
 /** The signed-in account, or null for a guest who has not signed in yet. */
-async function optionalUserId(c: Context<SessionContext>): Promise<string | null> {
+async function optionalUserId(c: Context): Promise<string | null> {
   try {
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     return session?.user.id ?? null;
@@ -94,7 +111,7 @@ async function optionalUserId(c: Context<SessionContext>): Promise<string | null
   }
 }
 
-function requestContext(c: Context<SessionContext>): RequestContext {
+function requestContext(c: Context): RequestContext {
   return {
     surface: c.req.header('authorization') !== undefined ? 'bearer' : 'web',
     requestOrigin: c.req.header('origin')?.slice(0, 2048) ?? null,
