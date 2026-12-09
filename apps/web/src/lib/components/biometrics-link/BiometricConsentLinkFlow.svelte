@@ -8,6 +8,7 @@
   import {
     consentLinkApi,
     consentLinkErrorMessage,
+    decodeEnrollmentFile,
     ConsentLinkApiError,
     durationChoices,
     durationLabel,
@@ -201,7 +202,7 @@
     } finally { busy = false; }
   }
 
-  // ------------------------------------------------------------------ Step 2b: read-aloud sample
+  // ------------------------------------------------------------------ Step 2b: read-aloud sample (or upload a file)
   async function startRecording() {
     errorText = '';
     let acquired: Recorder;
@@ -245,6 +246,30 @@
       step = 'permission';
     } catch (error) {
       errorText = consentLinkErrorMessage(error);
+    } finally {
+      zeroAudioBuffer(samples);
+      samples = null;
+      busy = false;
+    }
+  }
+
+  async function uploadFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    // Drop the browser's reference to the file at once; only the decoded copy below is used.
+    input.value = '';
+    if (!file || recording) return;
+    busy = true; errorText = '';
+    let samples: Float32Array | null = null;
+    try {
+      const clip = await decodeEnrollmentFile(file);
+      samples = clip.samples;
+      if (destroyed) return;
+      await submitEnrollmentClip(linkId, samples, clip.sampleRate);
+      enrolledNow = true;
+      step = 'permission';
+    } catch (error) {
+      errorText = error instanceof ConsentLinkApiError ? consentLinkErrorMessage(error) : (error as Error).message;
     } finally {
       zeroAudioBuffer(samples);
       samples = null;
@@ -427,6 +452,12 @@
               <button class="rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={elapsed < ENROLLMENT_MIN_SECONDS} onclick={stopRecording}>Stop &amp; Use Sample</button>
             {/if}
           </div>
+          {#if !recording}
+            <label class="mt-3 block text-center text-sm text-surface-600">
+              <span class="underline">Or upload an audio file</span>
+              <input class="sr-only" type="file" accept="audio/*" disabled={busy} onchange={uploadFile} data-testid="enroll-upload" />
+            </label>
+          {/if}
         </section>
       {:else if step === 'permission'}
         {#if view?.hasEnrolledVoiceprint && !enrolledNow}
