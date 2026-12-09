@@ -25,6 +25,8 @@ import { createAccountBootstrapRouter } from './routes/account-bootstrap';
 import { accountSetupRouter } from './routes/account-setup';
 import { createAccountTermsRouter } from './routes/account-terms';
 import { createBiometricsConsentRouter } from './routes/biometrics-consent';
+import { biometricAuditLog, deriveBiometricState } from './services/biometrics-consent';
+import { setBiometricReleaseProvider } from './services/biometric-guards';
 import { termsRelease } from './services/terms';
 import { allowBeforeTerms, allowBeforeTermsWhen, allowBrowserBeforeTerms, createTermsSessionGuard, createTermsSubjectGuard } from './middleware/terms';
 import { oauthAdminRouter } from './routes/oauth-admin';
@@ -391,6 +393,7 @@ const WAYS_OUT: Array<['GET' | 'POST' | 'DELETE', string, MiddlewareHandler?]> =
   ['GET', '/api/account/exports/active', allowBrowserBeforeTerms],
   ['POST', '/api/keys/exports/:exportId/cancel'],
   // TC-4605: biometric consent can always be seen, its receipts downloaded, and withdrawn, Terms or not.
+  ['GET', '/api/biometrics/copy', allowBrowserBeforeTerms],
   ['GET', '/api/biometrics/status', allowBrowserBeforeTerms],
   ['GET', '/api/biometrics/audit-log', allowBrowserBeforeTerms],
   ['GET', '/api/biometrics/receipt/:id', allowBrowserBeforeTerms],
@@ -433,7 +436,11 @@ app.route(
 app.route('/api/account', accountRouter);
 // OpenKey's own account setup page: a session from an OpenKey origin only (a bearer token on its five setup routes).
 app.route('/api/account-setup', accountSetupRouter);
-// Biometric consent ledger (TC-4605); new releases only with BIOMETRICS_ENABLED=true.
+// Biometric consent ledger (TC-4605) & server guard release provider (TC-4606); new releases only with BIOMETRICS_ENABLED=true.
+setBiometricReleaseProvider({
+  hasActiveBiometricRelease: async (userId) =>
+    deriveBiometricState(await biometricAuditLog(authPrisma, userId)).activeRelease !== null,
+});
 app.route('/api/biometrics', createBiometricsConsentRouter(authPrisma));
 
 // Passkey proxy routes (for iframe embed mode)
