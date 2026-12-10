@@ -65,7 +65,11 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
 
   const EMBEDDING = Buffer.from(new Float32Array([0.125, -0.5, 0.75, 0.0625]).buffer).toString('base64');
   const extractCalls: Array<Record<string, unknown>> = [];
-  const writes: Array<{ userId: string; ownerDid: string; space: string; path: string; template: { embedding_fp32_b64: string }; embeddingAtWrite: string }> = [];
+  const writes: Array<{ userId: string; ownerDid: string; space: string; path: string; template: { embedding_fp32_b64: string }; embeddingAtWrite: string; storageHost?: string | null }> = [];
+  /** The other nodes in each owner's space registry, by owner DID (TinyCloud's node is always offered). */
+  const registryHosts = new Map<string, string[]>();
+  const registeredHosts: Array<string | null | undefined> = [];
+  const TINYCLOUD_NODE = 'https://node.tinycloud.xyz';
   const spaces = new Set<string>();
   /** Registry steps, each with whether the account row could be taken at once (the enroll lock was released). */
   const registrations: Array<{ ownerDid: string; userId: string | null; rowFree: boolean }> = [];
@@ -130,7 +134,8 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
           spaces.add(`${input.ownerDid}:${input.space}`);
           writes.push({ ...input, embeddingAtWrite: input.template.embedding_fp32_b64 });
         },
-        async registerSpace({ ownerDid, keyRecord }) {
+        async registerSpace({ ownerDid, keyRecord, storageHost }) {
+          registeredHosts.push(storageHost);
           let rowFree = true;
           try {
             await prisma.$transaction(async (tx) => {
@@ -140,6 +145,10 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
             rowFree = false;
           }
           registrations.push({ ownerDid, userId: keyRecord.userId, rowFree });
+        },
+        async storageOptions({ ownerDid }) {
+          const { storageOptionsFromHosts } = await import('../services/biometrics-storage-host');
+          return storageOptionsFromHosts([TINYCLOUD_NODE, ...(registryHosts.get(ownerDid) ?? [])], TINYCLOUD_NODE);
         },
       },
       signer: {
@@ -776,6 +785,92 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
         expect(status).toBe('declined');
         expect(granted).toBe(0);
       }
+    });
+  });
+
+  describe('where the template is stored', () => {
+    const storage = async (linkId: string, cookie: string) => await json(await get(`/api/biometrics/consent-links/${linkId}/storage`, cookie), 200);
+    const ownerDidOfGuest = (userId: string) => consentLink.ownerDidOf(keys.get(userId)!.address);
+
+    test('TinyCloud only: no choice is offered, and the template goes to TinyCloud\'s node', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+      await release(guest.cookie);
+      expect((await get(`/api/biometrics/consent-links/${linkId}/storage`)).status).toBe(401);
+      expect(await storage(linkId, guest.cookie)).toEqual({
+        defaultHost: TINYCLOUD_NODE,
+        hosts: [{ host: TINYCLOUD_NODE, hostname: 'node.tinycloud.xyz', tinycloud: true }],
+        choose: false,
+        fixed: false,
+      });
+      await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template: clientTemplate() }, guest.cookie), 200);
+      expect(writes.at(-1)).toMatchObject({ userId: guest.userId, storageHost: null });
+      expect(registeredHosts.at(-1)).toBeNull();
+      const stored = (await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId, eventType: 'template_stored' } }));
+      expect(stored.map((row) => row.storageHost)).toEqual([null]);
+    });
+
+    test('an owner with their own node chooses it; the ledger, the write and the registry record name it', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+      registryHosts.set(ownerDidOfGuest(guest.userId), ['https://tee.node.tinycloud.xyz', 'https://node.example.org']);
+      await release(guest.cookie);
+      expect(await storage(linkId, guest.cookie)).toEqual({
+        defaultHost: TINYCLOUD_NODE,
+        hosts: [
+          { host: TINYCLOUD_NODE, hostname: 'node.tinycloud.xyz', tinycloud: true },
+          { host: 'https://node.example.org', hostname: 'node.example.org', tinycloud: false },
+        ],
+        choose: true,
+        fixed: false,
+      });
+
+      const written = writes.length;
+      // A host that is not one of the owner's options is refused before anything is recorded or written.
+      for (const storageHost of ['https://attacker.example', 'http://node.example.org', 'https://127.0.0.1', 42]) {
+        const refused = await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template: clientTemplate(), storageHost }, guest.cookie);
+        expect(refused.status).toBe(400);
+        expect((await refused.json()).error).toBe(typeof storageHost === 'string' ? 'storage_host_not_offered' : 'invalid_request');
+      }
+      expect(writes).toHaveLength(written);
+      expect((await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId } })).map((row) => row.eventType))
+        .toEqual(['release_granted']);
+
+      await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, {
+        template: clientTemplate(), storageHost: 'https://node.example.org',
+      }, guest.cookie), 200);
+      expect(writes.at(-1)).toMatchObject({ userId: guest.userId, storageHost: 'https://node.example.org' });
+      expect(registeredHosts.at(-1)).toBe('https://node.example.org');
+      const stored = await prisma.biometricConsentRecord.findFirst({ where: { userId: guest.userId, eventType: 'template_stored' } });
+      expect(stored?.storageHost).toBe('https://node.example.org');
+
+      // Once stored, the node is fixed: shown, not offered, and another one is refused.
+      expect(await storage(linkId, guest.cookie)).toEqual({
+        defaultHost: TINYCLOUD_NODE,
+        hosts: [{ host: 'https://node.example.org', hostname: 'node.example.org', tinycloud: false }],
+        choose: false,
+        fixed: true,
+      });
+      const moved = await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template: clientTemplate(), storageHost: TINYCLOUD_NODE }, guest.cookie);
+      expect(moved.status).toBe(409);
+      expect((await moved.json()).error).toBe('storage_host_fixed');
+      // Re-enrolling without naming a node keeps the stored one.
+      await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template: clientTemplate() }, guest.cookie), 200);
+      expect(writes.at(-1)).toMatchObject({ userId: guest.userId, storageHost: 'https://node.example.org' });
+    });
+
+    test('choosing TinyCloud\'s node when there is a choice records no host', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+      registryHosts.set(ownerDidOfGuest(guest.userId), ['https://node.example.org']);
+      await release(guest.cookie);
+      await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, {
+        template: clientTemplate(), storageHost: TINYCLOUD_NODE,
+      }, guest.cookie), 200);
+      expect(writes.at(-1)).toMatchObject({ userId: guest.userId, storageHost: null });
     });
   });
 

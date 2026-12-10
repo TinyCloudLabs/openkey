@@ -1317,7 +1317,8 @@ async function seedBootstrapSpaces(
       });
     },
   );
-  await registerMissingBootstrapSpaces(store, seedStep.spaces, ownerDid, now);
+  // Each record names the node the bootstrap created the space on.
+  await registerMissingBootstrapSpaces(store, seedStep.spaces.map((space) => ({ ...space, host })), ownerDid, now);
   log('info', 'tinycloud_bootstrap_space_registry_completed');
 }
 

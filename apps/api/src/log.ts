@@ -81,6 +81,7 @@ const EVENTS = {
   biometric_retention_sweep_purged: true, biometric_retention_sweep_review_notices: true,
   biometric_retention_sweep_purge_failed: true, biometric_retention_sweep_failed: true,
   biometrics_space_registry_updated: true, biometrics_space_registry_failed: true,
+  biometrics_storage_hosts_unavailable: true,
   tinycloud_bootstrap_space_registry_completed: true, tinycloud_bootstrap_skipped_own_node: true,
   tinycloud_bootstrap_registry_published: true, tinycloud_bootstrap_registry_publish_failed: true,
   tinycloud_default_account_failed: true,
@@ -237,6 +238,11 @@ export function logBiometricsSpaceRegistry(
     return;
   }
   emit('info', 'biometrics_space_registry_updated', { operation, result: outcome.result });
+}
+
+/** The owner's registry could not be read for storage choices; TinyCloud's node is offered alone. Never the hosts. */
+export function logBiometricsStorageHostsUnavailable(error: unknown): void {
+  emit('warn', 'biometrics_storage_hosts_unavailable', { ...safeErrorFields(error) });
 }
 
 /** Event with numeric fields only (status, count): never ids, addresses or tokens. */

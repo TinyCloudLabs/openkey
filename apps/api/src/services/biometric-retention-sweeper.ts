@@ -29,7 +29,12 @@
 import { randomUUID } from 'node:crypto';
 import type { PrismaClient } from '@openkey/db';
 import { logError, logMetric, withScheduledLogContext } from '../log';
-import { appendBiometricEvent, biometricAuditLog, type BiometricConsentRecordRow } from './biometrics-consent';
+import {
+  appendBiometricEvent,
+  biometricAuditLog,
+  type BiometricConsentRecordRow,
+  type BiometricStorageOutcome,
+} from './biometrics-consent';
 import { BIOMETRICS_VOICEPRINT_TEMPLATE_PATH } from './biometrics-consent-link';
 import { nodeTemplateEraser } from './biometrics-template-erasure';
 
@@ -88,7 +93,9 @@ export type PurgeNodeTemplate = (params: {
   reason: BiometricPurgeTrigger;
   /** Whether the ledger shows a template stored since the last purge; when false there is nothing to erase. */
   templateStored?: boolean;
-}) => Promise<{ deletedPaths: string[]; remainingTombstones: number }>;
+  /** The template's ledger host (null or absent: TinyCloud's configured node). */
+  storageHost?: string | null;
+}) => Promise<{ deletedPaths: string[]; remainingTombstones: number; outcome?: 'deleted' | 'absent' }>;
 
 export type RevokeActiveDelegations = (params: { userId: string; delegationCids: string[]; reason: string }) => Promise<void>;
 export type NotifyAnnualReview = (params: { userId: string; releaseId: string; purgeDeadline: Date }) => Promise<void>;
@@ -168,6 +175,8 @@ export type BiometricEnrollment = {
   templateStored: boolean;
   /** The latest such `template_stored` row: a newer one means a template was written after this was read. */
   templateStoredId: string | null;
+  /** That row's ledger host: the node the template is on (null: TinyCloud's configured node). */
+  templateHost: string | null;
 };
 
 /**
@@ -183,11 +192,13 @@ export function pendingEnrollment(records: readonly BiometricConsentRecordRow[])
   let revokedAt = new Map<string, Date>();
   let templateStored = false;
   let templateStoredId: string | null = null;
+  let templateHost: string | null = null;
   for (const record of records) {
     switch (record.eventType) {
       case 'template_stored':
         templateStored = true;
         templateStoredId = record.id;
+        templateHost = record.storageHost ?? null;
         break;
       case 'release_granted':
         release = record;
@@ -209,12 +220,13 @@ export function pendingEnrollment(records: readonly BiometricConsentRecordRow[])
         revokedAt = new Map();
         templateStored = false;
         templateStoredId = null;
+        templateHost = null;
         break;
     }
   }
   if (!release) return null;
   const openDelegations = delegations.filter((d) => d.delegationCid && !revokedAt.has(d.delegationCid));
-  return { release, withdrawal, delegations, openDelegations, revokedAt, templateStored, templateStoredId };
+  return { release, withdrawal, delegations, openDelegations, revokedAt, templateStored, templateStoredId, templateHost };
 }
 
 /**
@@ -417,14 +429,18 @@ export function createHttpBiometricPurgeClient(options: {
  */
 export function createNodeBiometricPurge(db: Pick<PrismaClient, 'ethereumKey'>): PurgeNodeTemplate {
   const erase = nodeTemplateEraser(db);
-  return async ({ userId, templateStored }) => {
+  return async ({ userId, templateStored, storageHost }) => {
     let result: 'deleted' | 'absent';
     try {
-      result = await erase({ userId, templateStored: templateStored !== false });
+      result = await erase({ userId, templateStored: templateStored !== false, storageHost: storageHost ?? null });
     } catch {
       throw new BiometricRetentionError('biometric_purge_failed');
     }
-    return { deletedPaths: result === 'deleted' ? [BIOMETRICS_VOICEPRINT_TEMPLATE_PATH] : [], remainingTombstones: 0 };
+    return {
+      deletedPaths: result === 'deleted' ? [BIOMETRICS_VOICEPRINT_TEMPLATE_PATH] : [],
+      remainingTombstones: 0,
+      outcome: result,
+    };
   };
 }
 
@@ -573,16 +589,24 @@ async function purgeEnrollment(
   }
 
   let deletedPaths: string[];
+  // The node the template is on, and its answer, go on the `template_purged` row.
+  const storageHost = enrollment.templateStored ? enrollment.templateHost : null;
+  let storageOutcome: BiometricStorageOutcome = 'not_stored';
   try {
+    // A template on the owner's own node is deleted there, with their key: the configured erasure endpoint only
+    // reaches TinyCloud's node.
     const purge = deps.purgeNodeTemplate
-      ?? (env.TINYCLOUD_BIOMETRIC_PURGE_URL ? defaultPurgeNodeTemplate(env) : createNodeBiometricPurge(db as never));
+      ?? (env.TINYCLOUD_BIOMETRIC_PURGE_URL && storageHost === null
+        ? defaultPurgeNodeTemplate(env)
+        : createNodeBiometricPurge(db as never));
     const ownerDid = deps.resolveOwnerDid ? await deps.resolveOwnerDid(userId) : null;
     const paths = deps.templatePaths ? deps.templatePaths(enrollment.release) : defaultTemplatePaths(enrollment.release, env);
     const result = await purge({
-      userId, ownerDid, space: BIOMETRIC_SPACE, paths, reason: trigger, templateStored: enrollment.templateStored,
+      userId, ownerDid, space: BIOMETRIC_SPACE, paths, reason: trigger, templateStored: enrollment.templateStored, storageHost,
     });
     if (result.remainingTombstones !== 0) throw new BiometricRetentionError('biometric_purge_residual');
     deletedPaths = result.deletedPaths;
+    if (enrollment.templateStored) storageOutcome = result.outcome ?? (deletedPaths.length > 0 ? 'deleted' : 'absent');
   } catch (error) {
     throw new FailedPurge({ ...action, errorCode: errorCodeOf(error, 'biometric_purge_failed') });
   }
@@ -609,6 +633,8 @@ async function purgeEnrollment(
       eventType: 'template_purged',
       signatureMethod: RETENTION_SWEEPER_SIGNATURE_METHOD,
       context: SYSTEM_CONTEXT,
+      storageHost,
+      storageOutcome,
     });
     return { status: 'purged', action: { ...action, deletedPaths } };
   }, { timeout: COMMIT_TRANSACTION_TIMEOUT_MS, maxWait: COMMIT_TRANSACTION_TIMEOUT_MS });

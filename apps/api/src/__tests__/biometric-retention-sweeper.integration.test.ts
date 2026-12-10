@@ -100,7 +100,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
   const events = async (userId: string) => (await ledger(userId)).map((r) => r.eventType);
 
   type Call = Parameters<Sweeper.PurgeNodeTemplate>[0];
-  function node(behaviour: (call: Call) => Promise<{ deletedPaths: string[]; remainingTombstones: number }> = async (call) => ({
+  function node(behaviour: (call: Call) => ReturnType<Sweeper.PurgeNodeTemplate> = async (call) => ({
     deletedPaths: call.paths, remainingTombstones: 0,
   })) {
     const calls: Call[] = [];
@@ -214,6 +214,47 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
       expect(await events(stored.userId)).toEqual(['release_granted', 'template_stored', 'consent_withdrawn']);
     });
 
+    test('the purge row records the node the template was on and its answer', async () => {
+      const ownNode = await enrolled();
+      await append(prisma, ownNode.release, {
+        eventType: 'template_stored', signatureMethod: 'openkey_session', context, storageHost: 'https://node.example.org',
+      });
+      await append(prisma, ownNode.release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
+      const tinycloud = await enrolled();
+      await append(prisma, tinycloud.release, { eventType: 'template_stored', signatureMethod: 'openkey_session', context });
+      await append(prisma, tinycloud.release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
+      const unenrolled = await enrolled();
+      await append(prisma, unenrolled.release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
+      const mock = node(async (call) => (call.userId === tinycloud.userId
+        ? { deletedPaths: [], remainingTombstones: 0, outcome: 'absent' as const }
+        : { deletedPaths: call.paths, remainingTombstones: 0 }));
+      const at = Math.max(ownNode.t0, tinycloud.t0, unenrolled.t0) + DAY;
+      expect((await sweeper.runBiometricRetentionSweepOnce(prisma, mock.deps(at))).purgesSucceeded).toBe(3);
+
+      // The delete goes to the node the ledger names.
+      expect(mock.calls.find((call) => call.userId === ownNode.userId)?.storageHost).toBe('https://node.example.org');
+      expect(mock.calls.find((call) => call.userId === tinycloud.userId)?.storageHost).toBeNull();
+      const purgeRow = async (userId: string) => (await ledger(userId)).find((row) => row.eventType === 'template_purged');
+      expect(await purgeRow(ownNode.userId)).toMatchObject({ storageHost: 'https://node.example.org', storageOutcome: 'deleted' });
+      expect(await purgeRow(tinycloud.userId)).toMatchObject({ storageHost: null, storageOutcome: 'absent' });
+      expect(await purgeRow(unenrolled.userId)).toMatchObject({ storageHost: null, storageOutcome: 'not_stored' });
+      // The receipt carries them.
+      const receipt = consent.buildReceipt((await purgeRow(ownNode.userId))!);
+      expect(receipt.record).toMatchObject({ storageHost: 'https://node.example.org', storageOutcome: 'deleted' });
+    });
+
+    test('a failed delete on the owner\'s node records nothing (fails closed)', async () => {
+      const { userId, release, t0 } = await enrolled();
+      await append(prisma, release, {
+        eventType: 'template_stored', signatureMethod: 'openkey_session', context, storageHost: 'https://node.example.org',
+      });
+      await append(prisma, release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
+      const mock = node(async () => { throw new Error('node unreachable'); });
+      const report = await sweeper.runBiometricRetentionSweepOnce(prisma, mock.deps(t0 + DAY));
+      expect(report).toMatchObject({ purgesSucceeded: 0, purgesFailed: 1 });
+      expect(await events(userId)).toEqual(['release_granted', 'template_stored', 'consent_withdrawn']);
+    });
+
     test('no open delegations: no revocation endpoint is needed', async () => {
       const { userId, release, t0 } = await enrolled();
       await append(prisma, release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
@@ -270,6 +311,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
     expect(mock.revocations).toEqual([{ userId, delegationCids: ['bafy-open'], reason: 'withdrawal_or_deletion' }]);
     expect(mock.calls).toEqual([{
       userId, ownerDid: null, space: 'biometrics', paths: PATHS, reason: 'withdrawal_or_deletion', templateStored: false,
+      storageHost: null,
     }]);
     const rows = await ledger(userId);
     expect(rows.map((r) => r.eventType)).toEqual([

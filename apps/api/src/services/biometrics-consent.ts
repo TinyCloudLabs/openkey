@@ -52,6 +52,8 @@ export const BIOMETRIC_PROCESSING_SURFACES = ['attested_tee', 'on_device'] as co
 export const WITHDRAWAL_SIGNATURE_METHOD = 'openkey_session';
 
 export type BiometricEventType = typeof BIOMETRIC_EVENT_TYPES[number];
+/** The node's answer to a template delete: deleted, there was none, or no template was ever stored. */
+export type BiometricStorageOutcome = 'deleted' | 'absent' | 'not_stored';
 export type BiometricPurpose = typeof BIOMETRIC_PURPOSES[number];
 
 type BiometricsDatabase = Pick<PrismaClient, 'biometricConsentRecord'>;
@@ -205,6 +207,13 @@ export async function appendBiometricEvent(
     delegationCid?: string | null;
     /** The model of a stored template, when it differs from the release's. */
     modelId?: string | null;
+    /**
+     * `template_stored` / `template_purged`: the node the template is on, when it is not TinyCloud's configured node
+     * (null means that node).
+     */
+    storageHost?: string | null;
+    /** `template_purged`: the node's answer to the delete. */
+    storageOutcome?: BiometricStorageOutcome | null;
   },
 ): Promise<BiometricConsentRecordRow> {
   return await database.biometricConsentRecord.create({
@@ -225,6 +234,8 @@ export async function appendBiometricEvent(
       requesterName: release.requesterName,
       requesterLegalEntity: release.requesterLegalEntity,
       delegationCid: event.delegationCid ?? null,
+      storageHost: event.storageHost ?? null,
+      storageOutcome: event.storageOutcome ?? null,
       ...event.context,
     },
   });
@@ -303,6 +314,9 @@ export function serializeRecord(record: BiometricConsentRecordRow) {
     delegationCid: record.delegationCid,
     expiresAt: record.expiresAt?.toISOString() ?? null,
     createdAt: record.createdAt.toISOString(),
+    // Only on rows that carry them, so a receipt for an earlier row keeps the same digest.
+    ...(record.storageHost !== null ? { storageHost: record.storageHost } : {}),
+    ...(record.storageOutcome !== null ? { storageOutcome: record.storageOutcome } : {}),
   };
 }
 

@@ -13,14 +13,19 @@ import { PrivateKeySigner, TinyCloudNode, type Manifest } from '@tinycloud/node-
 import { BIOMETRICS_SPACE } from './biometrics-consent-link';
 import {
   markSpaceDeleted,
+  normalizeSpaceHost,
   registerMissingSpaces,
   spaceIndexUpsert,
+  spaceRecordHost,
   type SpaceRegistryStore,
 } from './tinycloud-space-registry';
 import { logBiometricsSpaceRegistry } from '../log';
 
 const EPHEMERAL_SESSION_MS = 10 * 60 * 1000;
 const ACCOUNT_INDEX_DATABASE = 'account';
+const SPACE_RECORD_PREFIX = 'spaces/';
+/** The most space records read when listing the hosts an owner uses; an account has a handful. */
+export const SPACE_HOSTS_READ_LIMIT = 200;
 /** Bounds the registry step so it cannot hold up the enrollment or purge it follows. */
 export const BIOMETRICS_SPACE_REGISTRY_TIMEOUT_MS = 15_000;
 
@@ -32,6 +37,8 @@ export interface SpaceRegistryNodeSession {
   kv: {
     get(key: string, options: { prefix: string; raw: true }): Promise<SdkResult<{ data?: unknown; headers?: { etag?: string } }>>;
     put(key: string, value: string, options: { prefix: string; ifNoneMatch?: '*'; ifMatch?: string }): Promise<SdkResult>;
+    /** Only used by `readAccountSpaceHosts`, whose session allows it. */
+    list?(options: { prefix: string; path: string; limit: number }): Promise<SdkResult<{ keys: string[]; truncated?: boolean }>>;
   };
   sql: {
     db(name: string): { execute(sql: string, params: Array<string | null>): Promise<SdkResult> };
@@ -53,6 +60,11 @@ export interface BiometricsSpaceRegistryInput {
   /** The owner's DID, `did:pkh:eip155:<chain>:<address>`: the key's own account. */
   ownerDid: string;
   now: Date;
+  /**
+   * The node holding the `:biometrics` space, written as the record's `host` when the record is created or turned
+   * back to `active`. Omitted: the record carries no host, which reads as TinyCloud's configured node.
+   */
+  spaceHost?: string;
   createNode?: CreateSpaceRegistryNode;
 }
 
@@ -95,6 +107,21 @@ export function biometricsSpaceRegistryManifest(owner: Pick<PkhOwner, 'chainId' 
   };
 }
 
+/** kv list and get on the owner's `spaces/` records, nothing else: what `readAccountSpaceHosts` needs. */
+export function accountSpaceHostsManifest(): Manifest {
+  return {
+    name: 'OpenKey Biometrics',
+    app_id: 'so.openkey.biometrics',
+    space: ACCOUNT_REGISTRY_SPACE,
+    prefix: '',
+    defaults: false,
+    includePublicSpace: false,
+    permissions: [
+      { service: 'tinycloud.kv', path: SPACE_RECORD_PREFIX, actions: [KV.LIST, KV.GET] },
+    ],
+  };
+}
+
 function defaultCreateNode(input: Parameters<CreateSpaceRegistryNode>[0]): SpaceRegistryNodeSession {
   const node = new TinyCloudNode({
     host: input.host,
@@ -113,6 +140,7 @@ function defaultCreateNode(input: Parameters<CreateSpaceRegistryNode>[0]): Space
     kv: {
       get: (key, options) => node.kv.get(key, options),
       put: (key, value, options) => node.kv.put(key, value, options),
+      list: (options) => node.kv.list(options),
     },
     sql: { db: (name) => node.sql.db(name) },
   };
@@ -167,6 +195,60 @@ async function registrySession(input: BiometricsSpaceRegistryInput, owner: PkhOw
   return nodeSpaceRegistryStore(node);
 }
 
+export interface AccountSpaceHostsInput {
+  /** The node hosting the owner's account registry space. */
+  host: string;
+  /** The owner's managed key (raw hex, no `0x`), already unsealed by the caller. */
+  privateKey: string;
+  ownerDid: string;
+  /** The host a record without one is on: TinyCloud's configured node. */
+  defaultHost: string;
+  createNode?: CreateSpaceRegistryNode;
+}
+
+/**
+ * The distinct nodes the owner's active space records say their spaces are on, in record order. A record without a
+ * `host` counts as `defaultHost` (written before the field existed). Records that are not `active`, or are not JSON
+ * objects, are skipped. Reads at most `SPACE_HOSTS_READ_LIMIT` records.
+ */
+export async function readAccountSpaceHosts(input: AccountSpaceHostsInput): Promise<string[]> {
+  const owner = requireOwner(input.ownerDid);
+  const createNode = input.createNode ?? defaultCreateNode;
+  const node = createNode({
+    host: input.host,
+    privateKey: input.privateKey,
+    chainId: owner.chainId,
+    manifest: accountSpaceHostsManifest(),
+  });
+  await node.signIn();
+  if (!node.kv.list) throw new Error('space registry session cannot list records');
+  const listed = await node.kv.list({ prefix: '', path: SPACE_RECORD_PREFIX, limit: SPACE_HOSTS_READ_LIMIT });
+  if (!listed.ok) throw failure('kv list', SPACE_RECORD_PREFIX, listed);
+  const keys = (listed.data?.keys ?? [])
+    .map((key) => (key.startsWith(SPACE_RECORD_PREFIX) ? key : `${SPACE_RECORD_PREFIX}${key}`))
+    .slice(0, SPACE_HOSTS_READ_LIMIT);
+  const store = nodeSpaceRegistryStore(node);
+  const hosts: string[] = [];
+  for (const key of keys) {
+    const record = await store.read(key);
+    if (!record.found || !isActiveRecord(record.body)) continue;
+    const host = spaceRecordHost(record.body, input.defaultHost);
+    if (!hosts.includes(host)) hosts.push(host);
+  }
+  return hosts;
+}
+
+function isActiveRecord(body: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const status = (parsed as { status?: unknown }).status;
+    return status === undefined || status === 'active';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Registers the owner's `:biometrics` space after a template write: create-only (an existing record is kept, a lost
  * create race reads back the winner) as `biometrics`, `owned`, `active`, and refreshes its index row.
@@ -178,9 +260,10 @@ async function registrySession(input: BiometricsSpaceRegistryInput, owner: PkhOw
 export async function registerBiometricsSpace(input: BiometricsSpaceRegistryInput) {
   const owner = requireOwner(input.ownerDid);
   const store = await registrySession(input, owner);
+  const spaceHost = normalizeSpaceHost(input.spaceHost);
   return registerMissingSpaces(
     store,
-    [{ name: BIOMETRICS_SPACE, spaceId: biometricsSpaceId(owner) }],
+    [{ name: BIOMETRICS_SPACE, spaceId: biometricsSpaceId(owner), ...(spaceHost ? { host: spaceHost } : {}) }],
     owner.did,
     input.now.toISOString(),
     { reactivateDeleted: true },

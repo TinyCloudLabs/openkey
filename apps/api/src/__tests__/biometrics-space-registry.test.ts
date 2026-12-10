@@ -194,6 +194,7 @@ describe('enrollment registers the :biometrics space', () => {
       status: 'active',
       registered_at: '2026-12-09T10:00:00.000Z',
       updated_at: '2026-12-09T10:00:00.000Z',
+      host: NODE_URL,
     });
     const puts = registry.calls.filter((call) => call.op === 'put');
     expect(puts).toEqual([{ op: 'put', key: RECORD_KEY, options: { prefix: '', ifNoneMatch: '*' } }]);
@@ -385,6 +386,7 @@ describe('template purge marks the :biometrics space deleted', () => {
       status: 'deleted',
       registered_at: '2026-12-09T10:00:00.000Z',
       updated_at: '2026-12-10T10:00:00.000Z',
+      host: NODE_URL,
     });
     expect(registry.calls.filter((call) => call.op === 'put').at(-1)!.options).toEqual({ prefix: '', ifMatch: expect.any(String) });
     expect(indexRow(registry.indexWrites.at(-1)!)).toMatchObject({ spaceId: SPACE_ID, status: 'deleted', updatedAt: '2026-12-10T10:00:00.000Z' });
