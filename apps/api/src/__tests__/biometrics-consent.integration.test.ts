@@ -158,11 +158,8 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       for (const phrase of [
         'a list of numbers made from a short sample of your own speech',
         'makes your voiceprint on your device, in your browser',
-        'only the voiceprint is sent, never the audio',
-        'Your audio is never kept',
-        ':biometrics space',
-        "TinyCloud's confidential-compute nodes",
-        'or on your device',
+        'OpenKey receives only a voiceprint, never audio',
+        ':biometrics space, on the storage node shown on this screen',
         'never sold, leased, traded or otherwise profited from',
         'never used to train shared AI models',
         'without your separate, explicit authorization',
@@ -177,6 +174,10 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
         'written release',
       ]) {
         expect(text).toContain(phrase);
+      }
+      // One way only: the voiceprint is made on the device, never from audio sent to a server.
+      for (const gone of ['confidential-compute', 'trusted execution', 'enclave', 'extracted', 'raw enrollment audio', 'on your device, as shown']) {
+        expect(text).not.toContain(gone);
       }
     });
   });

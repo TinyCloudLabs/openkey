@@ -1,16 +1,14 @@
-// Browser side of the biometric consent link: API calls, the in-memory 16 kHz WAV encoder for the enrollment
-// sample, buffer zeroing, and callback handling.
+// Browser side of the biometric consent link: API calls, the voiceprint hand-off from the app that opened the page,
+// and callback handling.
 //
-// Enrollment audio lives only in memory (Float32Array / Int16 / Uint8Array buffers) for as long as it takes to
-// encode and post it, and every buffer is zeroed in `finally` once the server answers. Nothing here touches
-// localStorage, sessionStorage, IndexedDB or the Cache API.
+// OpenKey never records or sends audio: the app that sent the link makes the voiceprint on the guest's device and
+// hands over only the voiceprint. Nothing here touches localStorage, sessionStorage, IndexedDB or the Cache API.
 // Details: TC-4610
 
 import type { ApprovalPasskeyAssertion, ApprovalPasskeyNeed } from './approval-passkey';
 
 const API_URL = import.meta.env?.VITE_API_URL || '';
 
-export const ENROLLMENT_SAMPLE_RATE = 16_000;
 export const ENROLLMENT_MIN_SECONDS = 10;
 export const ENROLLMENT_MAX_SECONDS = 15;
 export const MAX_DISPLAY_NAME = 100;
@@ -20,9 +18,6 @@ export const POLICY_URL = 'https://tinycloud.xyz/biometrics';
 export const ENROLLMENT_PASSPHRASE =
   'My voice is my own, and I choose when it is used. Today I am setting up voice recognition so the people ' +
   'I meet with can label what I say. I can change my mind at any time in my OpenKey settings.';
-
-/** Largest audio file the guest may pick for enrollment (it is decoded in memory and never kept). */
-export const ENROLLMENT_MAX_FILE_BYTES = 25 * 1024 * 1024;
 
 export type ConsentLinkPurpose = 'voiceprint_peer_match' | 'voiceprint_app_match';
 export type ConsentLinkSurface = 'attested_tee' | 'on_device';
@@ -67,8 +62,8 @@ export type ConsentLinkView = {
   hasActiveRelease?: boolean;
   hasEnrolledVoiceprint?: boolean;
   enrolledMetadata?: EnrolledMetadata;
-  /** Whether OpenKey can turn a clip into a voiceprint itself (absent counts as true). */
-  enrollment?: { serverExtraction: boolean };
+  /** Enrollment takes a voiceprint made on the guest's device. */
+  enrollment?: { clientTemplate: boolean };
 };
 
 const nonEmptyString = (value: unknown): string | null =>
@@ -101,11 +96,6 @@ export function normalizeInvite(raw: ConsentLinkInvite): ConsentLinkInvite {
 
 export function normalizeView(raw: ConsentLinkView): ConsentLinkView {
   return { ...raw, invite: normalizeInvite(raw.invite) };
-}
-
-/** OpenKey makes the voiceprint from a clip unless the API says it cannot. */
-export function serverExtractionEnabled(view: Pick<ConsentLinkView, 'enrollment'> | null | undefined): boolean {
-  return view?.enrollment?.serverExtraction !== false;
 }
 
 export type BiometricCopy = { enabled: boolean; policyVersion: string; copySha256: string; policyUrl: string; text: string };
@@ -205,120 +195,10 @@ export const consentLinkApi = {
     call<{ declined: true; redirectUrl: string | null }>(`${linkPath(linkId)}/decline`, { method: 'POST', body: '{}' }, fetcher),
 };
 
-// ---------------------------------------------------------------------------------------------------------------
-// Audio: encoding and zeroing
-// ---------------------------------------------------------------------------------------------------------------
-
-type AudioBuffer = Float32Array | Int16Array | Uint8Array;
-
-/** Overwrites every sample/byte with zero. Safe on null and detached buffers. */
-export function zeroAudioBuffer(buffer: AudioBuffer | null | undefined): void {
-  if (!buffer) return;
-  try {
-    buffer.fill(0);
-  } catch {
-    // A detached buffer holds nothing to clear.
-  }
-}
-
-/** Resamples PCM to 16 kHz (box-averaged anti-aliasing when downsampling, linear when upsampling). */
-export function resampleTo16k(input: Float32Array, inputRate: number): Float32Array {
-  if (inputRate === ENROLLMENT_SAMPLE_RATE) return input;
-  const ratio = inputRate / ENROLLMENT_SAMPLE_RATE;
-  const length = Math.floor(input.length / ratio);
-  const out = new Float32Array(length);
-  if (ratio > 1) {
-    for (let i = 0; i < length; i++) {
-      const start = Math.floor(i * ratio);
-      const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-      let sum = 0;
-      for (let j = start; j < end; j++) sum += input[j] ?? 0;
-      out[i] = sum / (end - start);
-    }
-    return out;
-  }
-  for (let i = 0; i < length; i++) {
-    const position = i * ratio;
-    const index = Math.floor(position);
-    const fraction = position - index;
-    const a = input[index] ?? 0;
-    const b = input[index + 1] ?? a;
-    out[i] = a + (b - a) * fraction;
-  }
-  return out;
-}
-
-/** 16 kHz mono 16-bit PCM WAV of `samples` (already at 16 kHz). The caller zeroes the result. */
-export function encodeWav16k(samples: Float32Array): Uint8Array {
-  const bytes = new Uint8Array(44 + samples.length * 2);
-  const view = new DataView(bytes.buffer);
-  const ascii = (offset: number, text: string) => { for (let i = 0; i < text.length; i++) bytes[offset + i] = text.charCodeAt(i); };
-  ascii(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); ascii(8, 'WAVE');
-  ascii(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-  view.setUint32(24, ENROLLMENT_SAMPLE_RATE, true); view.setUint32(28, ENROLLMENT_SAMPLE_RATE * 2, true);
-  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-  ascii(36, 'data'); view.setUint32(40, samples.length * 2, true);
-  for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]!));
-    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-  }
-  return bytes;
-}
-
-export function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
-
-/** Joins recorded chunks into one buffer and zeroes the chunks. */
-export function concatAndZero(chunks: Float32Array[]): Float32Array {
-  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  const out = new Float32Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-    zeroAudioBuffer(chunk);
-  }
-  chunks.length = 0;
-  return out;
-}
-
 export type EnrollResult = {
   enrolled: true;
   metadata: { modelId: string; processingSurface: ConsentLinkSurface; channelType: string; enrolledSpeechSecs: number; consentRecordId: string };
 };
-
-/**
- * Encodes the recorded samples as a 16 kHz WAV, posts it to `/enroll`, and zeroes the samples, the resampled
- * copy and the WAV bytes in `finally`, whatever the answer.
- */
-export async function submitEnrollmentClip(
-  linkId: string,
-  samples: Float32Array,
-  sampleRate: number,
-  fetcher: Fetcher = fetch,
-  storageHost: string | null = null,
-): Promise<EnrollResult> {
-  let resampled: Float32Array | null = null;
-  let wav: Uint8Array | null = null;
-  try {
-    resampled = resampleTo16k(samples, sampleRate);
-    wav = encodeWav16k(resampled);
-    const body = withStorageHost({
-      clip: { encoding: 'wav', sample_rate: ENROLLMENT_SAMPLE_RATE, channel_type: 'close_talk', audio_b64: bytesToBase64(wav) },
-    }, storageHost);
-    return await call<EnrollResult>(`${linkPath(linkId)}/enroll`, { method: 'POST', body }, fetcher);
-  } finally {
-    zeroAudioBuffer(wav);
-    zeroAudioBuffer(resampled);
-    zeroAudioBuffer(samples);
-  }
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Client-computed voiceprint hand-off (the app that sent the link computes the template in its own page)
@@ -422,97 +302,6 @@ export function originHost(origin: string): string {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Recorder (WebAudio, in memory only)
-// ---------------------------------------------------------------------------------------------------------------
-
-export type Recorder = {
-  sampleRate: number;
-  /** Stops capture and returns the joined samples; the internal chunks are zeroed. */
-  stop(): Float32Array;
-  /** Stops capture and zeroes everything without returning it. */
-  discard(): void;
-};
-
-export async function startRecorder(): Promise<Recorder> {
-  // Disable WebRTC AEC/NS/AGC so speaker-embedding formants are preserved (PTX normalizes quiet-mic gain server-side).
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-  });
-  const AudioContextClass = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  let context: AudioContext;
-  try {
-    context = new AudioContextClass({ sampleRate: ENROLLMENT_SAMPLE_RATE });
-  } catch {
-    context = new AudioContextClass();
-  }
-  const source = context.createMediaStreamSource(stream);
-  // ScriptProcessor keeps the capture on the main thread with no module to load; samples stay in this closure.
-  const processor = context.createScriptProcessor(4096, 1, 1);
-  const mute = context.createGain();
-  mute.gain.value = 0;
-  const chunks: Float32Array[] = [];
-  processor.onaudioprocess = (event) => {
-    chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-  };
-  source.connect(processor);
-  processor.connect(mute);
-  mute.connect(context.destination);
-  const close = () => {
-    processor.onaudioprocess = null;
-    try { source.disconnect(); processor.disconnect(); mute.disconnect(); } catch { /* already disconnected */ }
-    for (const track of stream.getTracks()) track.stop();
-    void context.close().catch(() => undefined);
-  };
-  return {
-    sampleRate: context.sampleRate,
-    stop() {
-      close();
-      return concatAndZero(chunks);
-    },
-    discard() {
-      close();
-      for (const chunk of chunks) zeroAudioBuffer(chunk);
-      chunks.length = 0;
-    },
-  };
-}
-
-export type DecodedClip = { samples: Float32Array; sampleRate: number; seconds: number };
-
-/**
- * Decodes an uploaded audio file in memory into mono samples, keeping at most ENROLLMENT_MAX_SECONDS of it.
- * Throws when the file is too large, cannot be decoded, or holds less than ENROLLMENT_MIN_SECONDS of audio.
- * The file bytes and the decoded copies are zeroed before returning; the caller zeroes the returned samples.
- */
-export async function decodeEnrollmentFile(file: Blob): Promise<DecodedClip> {
-  if (file.size > ENROLLMENT_MAX_FILE_BYTES) throw new Error('That file is too large. Pick a clip under 25 MB.');
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const AudioContextClass = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const context = new AudioContextClass();
-  try {
-    // decodeAudioData takes (and detaches) its own copy, so the original bytes can be zeroed afterwards.
-    const decoded = await context.decodeAudioData(bytes.slice().buffer).catch(() => {
-      throw new Error('We could not read that file. Try a WAV, MP3 or M4A recording.');
-    });
-    const seconds = decoded.duration;
-    if (seconds < ENROLLMENT_MIN_SECONDS) {
-      throw new Error(`That recording is too short. Use at least ${ENROLLMENT_MIN_SECONDS} seconds of speech.`);
-    }
-    const length = Math.min(decoded.length, Math.floor(ENROLLMENT_MAX_SECONDS * decoded.sampleRate));
-    const samples = new Float32Array(length);
-    for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
-      const data = decoded.getChannelData(channel);
-      for (let i = 0; i < length; i++) samples[i] = (samples[i] ?? 0) + (data[i] ?? 0) / decoded.numberOfChannels;
-      zeroAudioBuffer(data);
-    }
-    return { samples, sampleRate: decoded.sampleRate, seconds: Math.min(seconds, ENROLLMENT_MAX_SECONDS) };
-  } finally {
-    zeroAudioBuffer(bytes);
-    void context.close().catch(() => undefined);
-  }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // Durations, labels and the callback
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -549,12 +338,6 @@ export function purposeLabel(purpose: ConsentLinkPurpose): string {
 
 export function surfaceLabel(surface: ConsentLinkSurface): string {
   return surface === 'attested_tee' ? 'Processed in an attested secure enclave' : 'Processed on your device';
-}
-
-/** `00:07 / 00:15` */
-export function formatClock(seconds: number, max = ENROLLMENT_MAX_SECONDS): string {
-  const two = (n: number) => String(Math.max(0, Math.floor(n))).padStart(2, '0');
-  return `00:${two(seconds)} / 00:${two(max)}`;
 }
 
 /** Trims and bounds the display name; null when empty. Throws when too long. */
@@ -598,11 +381,9 @@ export function consentLinkErrorMessage(error: unknown): string {
     case 'consent_link_expired': return 'This link has expired. Ask the requester for a new one.';
     case 'consent_link_already_answered': return 'This link has already been answered.';
     case 'biometric_release_required': return 'Please agree to the biometric release first.';
-    case 'enrollment_required': return 'Please record or upload your voice sample first.';
+    case 'enrollment_required': return 'Please add your voiceprint first.';
     case 'terms_required': return 'Please accept the OpenKey Terms in your account first, then come back to this link.';
-    case 'voiceprint_extract_unavailable':
     case 'template_storage_unavailable': return 'Voice enrollment is not available right now. Nothing was kept. Please try again later.';
-    case 'voiceprint_extract_failed': return 'We could not read that sample. Nothing was kept. Please try again with a clearer recording.';
     case 'managed_key_required': return 'Your account needs an OpenKey key first. Finish setting up your account, then open this link again.';
     case 'biometric_expiry_exceeds_limit': return 'That duration is longer than this request allows.';
     case 'storage_host_not_offered': return 'That storage choice is not available. Pick one of the options shown.';

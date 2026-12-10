@@ -9,7 +9,7 @@ import { biometricsEnabled, type RequestContext } from '../services/biometrics-c
 import {
   ConsentLinkError,
   createBiometricsConsentLinkService,
-  MAX_ENROLLMENT_AUDIO_B64,
+  MAX_ENROLLMENT_BODY_BYTES,
   type BiometricsConsentLinkDeps,
   type ConsentLinkPrincipal,
 } from '../services/biometrics-consent-link';
@@ -17,9 +17,9 @@ import {
 const NO_STORE = { 'Cache-Control': 'no-store' } as const;
 
 const smallBody = bodyLimit({ maxSize: 16 * 1024, onError: (c) => c.json({ error: 'invalid_request' }, 400) });
-const clipBody = bodyLimit({
-  maxSize: MAX_ENROLLMENT_AUDIO_B64 + 4 * 1024,
-  onError: (c) => c.json({ error: 'invalid_request', field: 'clip.audio_b64' }, 413),
+const enrollBody = bodyLimit({
+  maxSize: MAX_ENROLLMENT_BODY_BYTES,
+  onError: (c) => c.json({ error: 'invalid_request', field: 'template' }, 413),
 });
 
 /**
@@ -80,7 +80,7 @@ export function createBiometricsConsentLinkRouter(
     return c.json(await service.storage(c.req.param('id'), c.get('user').id));
   });
 
-  router.post('/:id/enroll', clipBody, requireAccountOriginForBearer, requireSession, async (c) => {
+  router.post('/:id/enroll', enrollBody, requireAccountOriginForBearer, requireSession, async (c) => {
     const body = await c.req.json().catch(() => null);
     return c.json(await service.enroll(c.req.param('id'), c.get('user').id, body, requestContext(c)));
   });
