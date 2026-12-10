@@ -1,5 +1,11 @@
 # @openkey/sdk
 
+## 0.13.0-beta.8
+
+### Minor Changes
+
+- e3378a7: `TinyCloudWeb({ openkey: { client: new OpenKey() } }).signIn()` now works with one OpenKey window. `OpenKey` adds `supportsTinyCloudSignIn()`, `getContinuationProvider()` and `beginTinyCloudSignIn()`: the window opens in the click, shows the key choice, then the app's approval (and the voiceprint screen when the manifest asks for one) in the same window. The README's TinyCloud example now uses this flow and shows the voiceprint calls.
+
 ## 0.13.0-beta.7
 
 ### Minor Changes
