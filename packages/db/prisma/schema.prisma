@@ -62,6 +62,8 @@ model User {
   totpFactor                     UserTotpFactor?
   keyExportRequests              KeyExportRequest[]
   keyExportAuditEvents           KeyExportAuditEvent[]
+  // TC-4605: append-only biometric consent ledger
+  biometricConsentRecords        BiometricConsentRecord[]
 
   @@map("user")
 }
@@ -94,6 +96,61 @@ model TermsAcceptance {
 
   @@unique([userId, version])
   @@map("terms_acceptance")
+}
+
+// TC-4605: one row per biometric consent event. Append-only: the migration refuses updates, and deletes while
+// the account exists; rows go only with the account. The database stamps createdAt (microsecond precision), so
+// the ledger order is the server's.
+model BiometricConsentRecord {
+  id                   String    @id
+  userId               String
+  // release_granted | template_stored | delegation_granted | delegation_revoked | consent_withdrawn | template_purged
+  // | template_store_failed
+  eventType            String
+  // voiceprint_self | voiceprint_peer_match | voiceprint_app_match
+  purpose              String
+  // voiceprint
+  biometricType        String
+  ageVerified18Plus    Boolean
+  // The consent copy shown, by version and SHA-256 (hex) of its exact text.
+  policyVersion        String
+  copySha256           String
+  // How the person signed: openkey_esign_checkbox for a release; openkey_session for a withdrawal.
+  signatureMethod      String
+  // 'web' (browser session) or 'bearer' (session token); set by the server, never from the request body.
+  surface              String
+  // The API build that recorded the event.
+  appVersion           String
+  requestOrigin        String?
+  // Where the biometric is processed: attested_tee | on_device.
+  processingSurface    String
+  modelId              String?
+  // The app or peer the release or delegation is for.
+  requesterDid         String?
+  requesterName        String?
+  requesterLegalEntity String?
+  // For a delegation: the OpenKey account that created the consent link, and its OAuth client when one did.
+  requesterUserId      String?
+  requesterClientId    String?
+  // For a delegation granted at sign-in: the site origin, and the actions it carries (`match`, `enroll`).
+  requesterOrigin      String?
+  grantedActions       String[]
+  // The site's stated terms the person agreed to: {purpose, retention, exported, audioStored, durationSeconds}.
+  requesterTerms       Json?
+  delegationCid        String?
+  expiresAt            DateTime? @db.Timestamptz(6)
+  // template_stored, template_purged and template_store_failed: the base URL of the TinyCloud node holding the
+  // template. Null on rows written before it was recorded, which mean TinyCloud's configured node.
+  storageHost          String?
+  // template_purged and template_store_failed: the node's answer to the delete, deleted | absent | not_stored.
+  storageOutcome       String?
+  createdAt            DateTime  @default(now()) @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([delegationCid])
+  @@map("biometric_consent_record")
 }
 
 // Public, short-lived manual handoff of an already-signed CLI delegation.

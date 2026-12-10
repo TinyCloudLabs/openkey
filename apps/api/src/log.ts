@@ -78,6 +78,10 @@ const EVENTS = {
   tinycloud_bootstrap_sweep_failed: true,
   renewal_lease_sweep_stopped: true, renewal_lease_sweep_wallet_required: true,
   renewal_lease_sweep_not_stopped: true, renewal_lease_sweep_failed: true,
+  biometric_retention_sweep_purged: true, biometric_retention_sweep_review_notices: true,
+  biometric_retention_sweep_purge_failed: true, biometric_retention_sweep_failed: true,
+  biometrics_space_registry_updated: true, biometrics_space_registry_failed: true,
+  biometrics_storage_hosts_unavailable: true, biometrics_enrollment_cleanup_failed: true,
   tinycloud_bootstrap_space_registry_completed: true, tinycloud_bootstrap_skipped_own_node: true,
   tinycloud_bootstrap_registry_published: true, tinycloud_bootstrap_registry_publish_failed: true,
   tinycloud_default_account_failed: true,
@@ -219,6 +223,34 @@ export function logReviewer(
 ): void {
   const knownStore = ['openai', 'google', 'apple', 'all'].includes(store) ? store : 'unknown';
   emit('info', event, { store: knownStore, result });
+}
+
+/**
+ * TC-4648: the `:biometrics` space registry record after a template write (`register`) or purge (`mark_deleted`).
+ * Fixed fields only (operation, result, error class): never ids, addresses, keys or node responses.
+ */
+export function logBiometricsSpaceRegistry(
+  operation: 'register' | 'mark_deleted',
+  outcome: { result: 'created' | 'preserved' | 'reactivated' | 'deleted' | 'already_deleted' | 'absent' | 'malformed' } | { error: unknown },
+): void {
+  if ('error' in outcome) {
+    emit('warn', 'biometrics_space_registry_failed', { operation, ...safeErrorFields(outcome.error) });
+    return;
+  }
+  emit('info', 'biometrics_space_registry_updated', { operation, result: outcome.result });
+}
+
+/** The owner's own node could not be looked up for storage choices; TinyCloud's node is offered alone. Never hosts. */
+export function logBiometricsStorageHostsUnavailable(error: unknown): void {
+  emit('warn', 'biometrics_storage_hosts_unavailable', { ...safeErrorFields(error) });
+}
+
+/**
+ * An enrollment's template, written while a purge or withdrawal was recorded, could not be erased from its node.
+ * Error class only: never ids, addresses, hosts or node responses.
+ */
+export function logBiometricsEnrollmentCleanupFailed(error: unknown): void {
+  emit('error', 'biometrics_enrollment_cleanup_failed', { ...safeErrorFields(error) });
 }
 
 /** Event with numeric fields only (status, count): never ids, addresses or tokens. */

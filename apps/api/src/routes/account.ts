@@ -49,6 +49,11 @@ import { revokeStoredAppleTokens } from '../services/apple-revocation';
 import { appleRelayEmailUndeliverable } from '../services/apple-notifications';
 import { liveLeaseWhere, revokeRenewalLeases, type LeaseRevocationReport } from '../services/renewal-lease-revocation';
 import { createRenewalLeaseRouter } from './renewal-leases';
+import {
+  BiometricRetentionError,
+  hasPendingBiometricEnrollment,
+  purgeBiometricsForAccountDeletion,
+} from '../services/biometric-retention-sweeper';
 
 const prisma = createPrismaClient();
 
@@ -674,6 +679,14 @@ function renewalLeasesNotStopped(c: Context<SessionContext>, notStopped: LeaseRe
   }, 409);
 }
 
+/** Deletion refused because a stored biometric template could not be confirmed erased. Details: TC-4609. */
+function biometricsNotPurged(c: Context<SessionContext>) {
+  return c.json({
+    error: "OpenKey couldn't confirm your stored voice template was erased. Nothing was deleted. Try again.",
+    code: 'biometric_purge_failed',
+  }, 409);
+}
+
 // Delete account permanently
 // Requires: cookie session from an OpenKey origin, typed confirmation, and a
 // fresh step-up on this session: a verification by a passkey that counts for
@@ -711,17 +724,29 @@ accountRouter.post('/delete', async (c) => {
   const leases = await revokeRenewalLeases(prisma, user.id, { kind: 'all', includeNativeStops: true });
   if (leases.notStopped.length > 0) return renewalLeasesNotStopped(c, leases.notStopped);
 
+  // Erase any stored biometric template before the account goes (TC-4609): revoke its live delegations, have
+  // the node confirm erasure, then record `template_purged`. No enrollment means no network call. Any failure
+  // deletes nothing; a retry runs it again.
+  try {
+    await purgeBiometricsForAccountDeletion(prisma, user.id);
+  } catch (error) {
+    if (!(error instanceof BiometricRetentionError)) throw error;
+    return biometricsNotPurged(c);
+  }
+
   // Count and delete every user key. TC-488 removed tenant-managed keys.
   const keyCount = await prisma.ethereumKey.count({
     where: personalKeyWhere(user.id),
   });
 
   // Delete all user data in transaction
-  let appleTokens: { refreshToken: string | null; appleClientId: string | null }[] | 'PASSKEY' | 'EMAIL' | 'LEASES' | 'OWNER';
+  let appleTokens: { refreshToken: string | null; appleClientId: string | null }[] | 'PASSKEY' | 'EMAIL' | 'LEASES' | 'BIOMETRICS' | 'OWNER';
   try { appleTokens = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${user.id} FOR UPDATE`;
     // A lease approved since the revocations above would outlive the keys; a retry stops it first.
     if (await tx.renewalLease.count({ where: liveLeaseWhere(user.id, { kind: 'all', includeNativeStops: true }, new Date()) }) > 0) return 'LEASES';
+    // A biometric release granted since the purge above would leave a template behind; a retry erases it first.
+    if (await hasPendingBiometricEnrollment(tx, user.id)) return 'BIOMETRICS';
     const activeOwnerGrants = await tx.keyGrant.count({ where: { granteeUserId: user.id, role: 'OWNER', revokedAt: null } });
     if (activeOwnerGrants > 0) return 'OWNER';
     if (!passkeyStepUp) {
@@ -773,6 +798,7 @@ accountRouter.post('/delete', async (c) => {
   if (appleTokens === 'PASSKEY') return c.json(ACCOUNT_PASSKEY_STEP_UP_REQUIRED, 403);
   if (appleTokens === 'EMAIL') return c.json(EMAIL_STEP_UP_REQUIRED, 403);
   if (appleTokens === 'LEASES') return c.json({ error: 'A permission started renewing meanwhile. Nothing was deleted. Try again.', code: 'renewal_leases_not_stopped' }, 409);
+  if (appleTokens === 'BIOMETRICS') return biometricsNotPurged(c);
 
   await revokeStoredAppleTokens(appleTokens);
 

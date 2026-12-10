@@ -257,7 +257,46 @@ export interface TinyCloudAuthorizationRequestV1 {
    * and `renewal` from the result.
    */
   renewal?: TinyCloudRenewalRequestV1;
+  /**
+   * Also asks for voiceprint access to the owner's Biometrics space, on a second screen of the same popup. The
+   * grant is signed to the session key in `siwe`. Forces popup mode; on `POPUP_BLOCKED`, retry from a click.
+   */
+  biometrics?: TinyCloudBiometricsRequestV1;
 }
+
+/** The voiceprint ask. The voiceprint is never exported and no audio is stored; both are stated, not optional. */
+export interface TinyCloudBiometricsRequestV1 {
+  modality: 'voiceprint';
+  /** `match` checks a voice against the saved voiceprint; `enroll` saves (replaces) it. */
+  actions: Array<'match' | 'enroll'>;
+  /** Shown to the owner. Up to 280 characters each. */
+  purpose: string;
+  retention: string;
+  exported: false;
+  audioStored: false;
+  /** How long the grant lasts: 60 seconds to one year; 30 days when unset. */
+  durationSeconds?: number;
+  legalEntity?: string;
+}
+
+/** The owner's answer to the voiceprint ask. */
+export type TinyCloudBiometricsResultV1 =
+  | {
+      status: 'granted';
+      delegationCid: string;
+      /** base64url JSON `{siwe, signature}`. */
+      delegation: string;
+      ownerDid: string;
+      spaceId: string;
+      expiresAt: string;
+      actions: Array<'match' | 'enroll'>;
+      /** Base URL of `/match`, `/enroll`, `/status` and `/revoke`, called with session-key invocations. */
+      invokeUrl: string;
+      /** Host of the node that keeps the Biometrics space; null when OpenKey has none configured. */
+      storageHost: string | null;
+    }
+  | { status: 'declined' }
+  | { status: 'error'; code: string };
 
 export interface TinyCloudRenewalRequestV1 {
   version: 1;
@@ -313,9 +352,51 @@ export interface TinyCloudAuthorizationResultV1 {
    */
   renewalChoice?: 'finite' | 'leased';
   renewal?: TinyCloudSignedRenewalLeaseV1;
+  /** Set when the request asked for `biometrics`. Declining it does not fail the sign-in. */
+  biometrics?: TinyCloudBiometricsResultV1;
 }
 
 const MAX_RENEWAL_LEASE_SECONDS = 365 * 86_400;
+
+const BIOMETRICS_FIELDS = new Set(['modality', 'actions', 'purpose', 'retention', 'exported', 'audioStored', 'durationSeconds', 'legalEntity']);
+
+/** The widget's copy of `request.biometrics`, checked so a malformed ask fails in the app. OpenKey checks it again. */
+export function biometricsRequestField(request: Pick<TinyCloudAuthorizationRequestV1, 'biometrics'>): { biometrics?: TinyCloudBiometricsRequestV1 } {
+  const value = request.biometrics as unknown;
+  if (value === undefined) return {};
+  const bad = (what: string): never => { throw new Error(`authorizeTinyCloud: biometrics.${what}`); };
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return bad('must be an object');
+  const ask = value as Record<string, unknown>;
+  for (const key of Object.keys(ask)) if (!BIOMETRICS_FIELDS.has(key)) bad(`${key} is not a known field`);
+  if (ask.modality !== 'voiceprint') bad("modality must be 'voiceprint'");
+  const actions = ask.actions;
+  if (!Array.isArray(actions) || actions.length === 0 || new Set(actions).size !== actions.length
+    || !actions.every((action) => action === 'match' || action === 'enroll')) bad("actions must be 'match' and/or 'enroll'");
+  if (ask.exported !== false) bad('exported must be false');
+  if (ask.audioStored !== false) bad('audioStored must be false');
+  const text = (field: string, max: number) => {
+    const v = ask[field];
+    if (typeof v !== 'string' || v.trim() === '' || v.length > max) bad(`${field} must be 1-${max} characters`);
+    if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(v as string)) bad(`${field} must not contain control or format characters`);
+  };
+  text('purpose', 280);
+  text('retention', 280);
+  if (ask.legalEntity !== undefined) text('legalEntity', 200);
+  const seconds = ask.durationSeconds;
+  if (seconds !== undefined && (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds < 60 || seconds > MAX_RENEWAL_LEASE_SECONDS)) {
+    bad('durationSeconds must be 60 seconds to one year');
+  }
+  return { biometrics: value as TinyCloudBiometricsRequestV1 };
+}
+
+/** The biometrics part of an authorization result. A widget that did not answer the ask is an `unsupported` error. */
+function biometricsResult(asked: boolean, raw: { biometrics?: unknown }): Pick<TinyCloudAuthorizationResultV1, 'biometrics'> {
+  if (!asked) return {};
+  const answer = raw.biometrics as { status?: unknown; code?: unknown } | undefined;
+  if (answer?.status === 'granted' || answer?.status === 'declined') return { biometrics: answer as TinyCloudBiometricsResultV1 };
+  if (answer?.status === 'error' && typeof answer.code === 'string') return { biometrics: { status: 'error', code: answer.code } };
+  return { biometrics: { status: 'error', code: 'unsupported' } };
+}
 
 /**
  * The widget's copy of `request.renewal`, checked here so a malformed ask fails in the app, not in the window.
@@ -385,7 +466,7 @@ type MessageType =
   | { type: 'openkey:auth:request'; appName: string; requestId?: string; protocolVersion?: number }
   | { type: 'openkey:auth:response'; success: true; address: string; keyId: string; keyType?: 'MANAGED' | 'EXTERNAL'; requestId?: string; protocolVersion?: number }
   | { type: 'openkey:auth:response'; success: false; error: OpenKeyError; requestId?: string; protocolVersion?: number }
-  | { type: 'openkey:sign:request'; message: string; keyId?: string; presentation?: SignMessagePresentationV1; requestId?: string; protocolVersion?: number; authorizationProtocolVersion?: 1; expiryChangeable?: true; renewal?: TinyCloudRenewalRequestV1 }
+  | { type: 'openkey:sign:request'; message: string; keyId?: string; presentation?: SignMessagePresentationV1; requestId?: string; protocolVersion?: number; authorizationProtocolVersion?: 1; expiryChangeable?: true; renewal?: TinyCloudRenewalRequestV1; biometrics?: TinyCloudBiometricsRequestV1 }
   | { type: 'openkey:sign:response'; success: true; signature: string; address: string; requestId?: string; protocolVersion?: number }
   | {
       type: 'openkey:sign:response';
@@ -1344,6 +1425,8 @@ export class OpenKey {
     // below (the key list, the routing) can outlast it. In popup mode the window
     // is opened here, in the caller's own tick, and navigated to the widget once
     // the route is known. A request that fails the checks below opens nothing.
+    // The voiceprint screen is shown only in a popup.
+    if (request?.biometrics !== undefined) opts = { ...opts, mode: 'popup' };
     const reserved =
       request?.protocolVersion === 1 && typeof request.siwe === 'string' && request.siwe !== '' &&
       this.resolveMode(opts?.mode) === 'popup'
@@ -1449,6 +1532,7 @@ export class OpenKey {
       permissions?: TinyCloudAuthorizationResultV1['permissions'];
       renewalChoice?: TinyCloudAuthorizationResultV1['renewalChoice'];
       renewal?: TinyCloudSignedRenewalLeaseV1;
+      biometrics?: unknown;
     }>(
       'sign',
       {
@@ -1473,6 +1557,7 @@ export class OpenKey {
         // TC-2272: only an SDK that accepts a different signed expiry opts in; OpenKey then lets the user change it.
         ...(request.expiryChangeable === true ? { expiryChangeable: true as const } : {}),
         ...renewalRequestField(request),
+        ...biometricsRequestField(request),
       },
       opts?.mode,
       reserved,
@@ -1505,6 +1590,7 @@ export class OpenKey {
       selectedActionKeys: raw.selectedActionKeys,
       permissions: raw.permissions,
       ...signInRenewalResult(raw),
+      ...biometricsResult(request.biometrics !== undefined, raw),
     };
   }
 
@@ -1639,6 +1725,8 @@ export class OpenKey {
       selectedActionKeys: finalize.selectedActionKeys ?? [],
       permissions: finalize.permissions ?? [],
       ...renewal,
+      // Voiceprint grants are signed by an OpenKey-held key; a wallet sign-in gets none.
+      ...(request.biometrics !== undefined ? { biometrics: { status: 'error' as const, code: 'external_key' } } : {}),
     };
   }
 
@@ -2243,6 +2331,7 @@ export class OpenKey {
                     permissions: (data as any).permissions,
                     renewalChoice: (data as any).renewalChoice,
                     renewal: (data as any).renewal,
+                    biometrics: (data as any).biometrics,
                   } as T);
                 }
               } else {
@@ -2601,6 +2690,7 @@ export class OpenKey {
               permissions: (data as any).permissions,
               renewalChoice: (data as any).renewalChoice,
               renewal: (data as any).renewal,
+              biometrics: (data as any).biometrics,
             } as T);
           }
           } else {

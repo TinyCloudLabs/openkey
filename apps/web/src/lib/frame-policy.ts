@@ -8,11 +8,23 @@
 const UNFRAMEABLE_PATHS: Record<string, true> = {
   '/auth/login': true, '/widget/account-setup': true, '/export/cancel': true, '/dashboard/settings': true,
 };
-const UNFRAMEABLE_PATTERNS: readonly RegExp[] = [/^\/dashboard\/keys\/[^/]+\/export$/];
+const UNFRAMEABLE_PATTERNS: readonly RegExp[] = [
+  /^\/dashboard\/keys\/[^/]+\/export$/,
+  // The biometric consent page: its Allow button is never shown inside another site's frame.
+  /^\/biometrics\/consent-link\/[^/]+$/,
+  /^\/a\/bcl_[^/]+$/,
+];
 
 /** The `Content-Security-Policy` value that forbids framing for this path, or null when the page's headers are left as they are. */
 export function framePolicyFor(pathname: string): string | null {
-  const path = pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+  const trimmed = pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+  // Match the path the router sees: each segment percent-decoded (an undecodable path is treated as unframeable).
+  let path: string;
+  try {
+    path = trimmed.split('/').map((segment) => decodeURIComponent(segment)).join('/');
+  } catch {
+    return "frame-ancestors 'none'";
+  }
   return Object.hasOwn(UNFRAMEABLE_PATHS, path) || UNFRAMEABLE_PATTERNS.some((pattern) => pattern.test(path))
     ? "frame-ancestors 'none'" : null;
 }

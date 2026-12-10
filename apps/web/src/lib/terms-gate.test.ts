@@ -107,6 +107,28 @@ describe('the Terms gate', () => {
     expect(get(gate).phase).toBe('idle');
     expect(signedOut).toBe(1);
   });
+
+  test('seeding an accepted status opens the gate and avoids a duplicate read on follow', () => {
+    const { check, checks } = deferredChecks();
+    const gate = createTermsGate(check, releaseOn);
+    gate.seed('user_1', { ...STATUS, requiresAcceptance: false });
+    expect(get(gate)).toEqual({ phase: 'open', status: null });
+    gate.follow('user_1');
+    expect(checks).toHaveLength(0);
+  });
+
+  test('seeding a required status shows Terms immediately, and switching account or recheck still reads', async () => {
+    const { check, checks, answer } = deferredChecks();
+    const gate = createTermsGate(check, releaseOn);
+    gate.seed('user_1', STATUS);
+    expect(get(gate)).toEqual({ phase: 'required', status: STATUS });
+    gate.recheck();
+    expect(checks).toHaveLength(1);
+    await answer(0, { state: 'accepted' });
+    expect(get(gate).phase).toBe('open');
+    gate.follow('user_2');
+    expect(checks).toHaveLength(2);
+  });
 });
 
 describe('the Terms gate in a build with no Terms release', () => {

@@ -31,7 +31,7 @@ import type { PrismaClient } from '@openkey/db';
 import { DEFAULT_TINYCLOUD_BOOTSTRAP_HOST, TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS } from './tinycloud-hosts';
 import { ED25519_DID_KEY, OwnNodeError, canonicalOwnNodeOrigin, type OwnNodeFetch } from './own-node-egress';
 import { tinyCloudBootstrapNodeCallTimeoutMs, tinyCloudBootstrapNodeInvokeTimeoutMs } from './tinycloud-node-timeouts';
-import { kvSpaceRegistryStore, registerMissingBootstrapSpaces } from './tinycloud-space-registry';
+import { kvSpaceRegistryStore, registerMissingBootstrapSpaces, spaceIndexUpsert } from './tinycloud-space-registry';
 import { hostRequestedSpaceWithinBudget, SWEEP_RETRYABLE_CODES } from './tinycloud-bootstrap-budget';
 import { isTinyCloudSiweForSigner, parseTinyCloudSiwe, requestedOwnSpaceForSiwe } from './tinycloud-siwe';
 import { mayProvision, retryableStoredAuthorities, storedProvisionAuthority, type ProvisionAuthority, type StoredProvisionAuthority } from './provision-authority';
@@ -1306,8 +1306,6 @@ async function seedBootstrapSpaces(
     ({ path, action, body, headers }) => invokeResponse(host, session, 'kv', path, action, body, headers),
     async (rows) => {
       if (rows.length === 0) return;
-      const columns = '(space_id, name, owner_did, type, permissions_json, status, registered_at, updated_at, expires_at)';
-      const values = rows.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
       await invokeJsonWithActions(host, session, [{
         spaceId: session.spaceId,
         service: 'sql',
@@ -1315,24 +1313,12 @@ async function seedBootstrapSpaces(
         action: SQL.WRITE,
       }], {
         action: 'batch',
-        statements: [{
-          sql: `INSERT OR REPLACE INTO spaces ${columns} VALUES ${values}`,
-          params: rows.flatMap((row) => [
-            row.spaceId,
-            row.name,
-            row.ownerDid,
-            row.type,
-            row.permissionsJson,
-            row.status,
-            row.registeredAt,
-            row.updatedAt,
-            row.expiresAt,
-          ]),
-        }],
+        statements: [spaceIndexUpsert(rows)],
       });
     },
   );
-  await registerMissingBootstrapSpaces(store, seedStep.spaces, ownerDid, now);
+  // Each record names the node the bootstrap created the space on.
+  await registerMissingBootstrapSpaces(store, seedStep.spaces.map((space) => ({ ...space, host })), ownerDid, now);
   log('info', 'tinycloud_bootstrap_space_registry_completed');
 }
 

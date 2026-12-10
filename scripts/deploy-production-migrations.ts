@@ -108,6 +108,11 @@ const preTc488AdditiveMigrations: ReadonlyMap<string, string> = new Map([
   ['20261206_0001_better_auth_1_7_oauth_schema', 'f9795f8363adf2ed7e8f576a973dc4de0093ea790532397433a484be111cd46d'],
   ['20261206_0002_key_export_timelock_2fa', '70aa305da002823b595138d1dcc8096843ec3a96e1d5c9ebc0c1df5668c0f0bb'],
   ['20261206_0003_bootstrap_authority_openkey_account', 'be0a4bfb71c4beda0a44b156ef14983913ccc6de525ebda9c62b031102d216b4'],
+  ['20261206_0004_biometric_consent_record', 'daefb8b6081cc4893b5bf0e61d4d3e3cbbdf7b47c8bc2928cb4fe539d809de07'],
+  ['20261209_0001_biometric_requester_principal', '9e71053c63a3e0a1503bfa483e0b6d8cca9d07edd72d14fbd8176486c0aa166f'],
+  ['20261210_0001_biometric_storage_host', 'ce962ff6d1d708ec948f086d01a0c332ce7d4960cdc9afdca6dc7ce57a4749fd'],
+  ['20261210_0002_biometric_session_grant', '00091c854e4177b00c55e7ef32b9aa1ce0be5cd15824702925e3ac4afad2c179'],
+  ['20261210_0003_biometric_template_store_failed', 'e2dacfc8bb69244cc8ccbd8419413e9039361c2667dccb4bf8d45772d6a82472'],
 ]);
 
 export type MigrationRow = {
