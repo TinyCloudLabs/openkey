@@ -357,7 +357,7 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       const { userId, cookie } = await signedIn();
       await release(cookie);
       await post('/api/biometrics/withdraw', {}, cookie);
-      expect(await rows(userId)).toHaveLength(2);
+      expect(await rows(userId)).toHaveLength(3);
       await prisma.user.delete({ where: { id: userId } });
       expect(await rows(userId)).toEqual([]);
     });
@@ -410,9 +410,11 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
 
       const withdrawn = await post('/api/biometrics/withdraw', {}, cookie);
       expect(withdrawn.status).toBe(200);
-      const { status, record: withdrawal } = await withdrawn.json() as Record<string, any>;
+      const { status, record: withdrawal, purged } = await withdrawn.json() as Record<string, any>;
+      // The withdrawal purges at once: with no template stored there is no node call, only `template_purged`.
+      expect(purged).toBe(true);
       expect(status).toMatchObject({
-        hasActiveRelease: false, activeReleaseAt: null, withdrawnAt: withdrawal.createdAt, lastEventType: 'consent_withdrawn',
+        hasActiveRelease: false, activeReleaseAt: null, withdrawnAt: withdrawal.createdAt, lastEventType: 'template_purged',
       });
       expect(withdrawal).toMatchObject({
         eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', purpose: 'voiceprint_self',
@@ -438,10 +440,12 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       });
 
       const log = (await getJson('/api/biometrics/audit-log', cookie)).records as Array<Record<string, any>>;
-      expect(log.map((entry) => entry.eventType)).toEqual(['release_granted', 'consent_withdrawn', 'release_granted', 'template_purged']);
+      expect(log.map((entry) => entry.eventType)).toEqual([
+        'release_granted', 'consent_withdrawn', 'template_purged', 'release_granted', 'template_purged',
+      ]);
       expect(log[0]).toEqual(first.record);
       expect(log[1]).toEqual(withdrawal);
-      expect(log[2]).toEqual(second.record);
+      expect(log[3]).toEqual(second.record);
       expect(log.map((entry) => entry.createdAt)).toEqual([...log.map((entry) => entry.createdAt)].sort());
       // Each earlier receipt still verifies against the unchanged row.
       const receipt = await getJson(`/api/biometrics/receipt/${first.record.id}`, cookie);
@@ -460,7 +464,7 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       for (const response of responses.filter((r) => r.status === 409)) {
         expect(await response.json()).toEqual({ error: 'no_active_release' });
       }
-      expect((await rows(userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn']);
+      expect((await rows(userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn', 'template_purged']);
     });
 
     test('an expired release can still be withdrawn; a withdrawn one cannot be withdrawn again', async () => {
@@ -481,13 +485,13 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       const { record } = await withdrawn.json() as Record<string, any>;
       expect(record).toMatchObject({ eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', userId });
       expect((await rows(userId)).map((row) => [row.id, row.eventType])).toEqual([
-        [expired.id, 'release_granted'], [record.id, 'consent_withdrawn'],
+        [expired.id, 'release_granted'], [record.id, 'consent_withdrawn'], [expect.any(String), 'template_purged'],
       ]);
 
       const again = await post('/api/biometrics/withdraw', {}, cookie);
       expect(again.status).toBe(409);
       expect(await again.json()).toEqual({ error: 'no_active_release' });
-      expect((await rows(userId)).length).toBe(2);
+      expect((await rows(userId)).length).toBe(3);
     });
 
     test('an expired release is no longer active, but stays in the log', async () => {

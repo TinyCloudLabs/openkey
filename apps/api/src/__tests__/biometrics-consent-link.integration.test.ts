@@ -645,10 +645,24 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       const same = new Float32Array(64).map((_, i) => Math.sin(i + 1));
       const different = new Float32Array(64).map((_, i) => Math.cos(i * 7 + 3));
 
+      const useRows = () => prisma.verification.findMany({
+        where: { userId: guest.userId, OR: [{ identifier: `biometric-meta:${guest.userId}` }, { identifier: { startsWith: `biometric:activity:${guest.userId}:` } }] },
+        select: { identifier: true, value: true },
+      });
+      expect(await useRows()).toEqual([]);
       const yes = await json(await match(requester.bearer, probe(same)), 200);
       expect(yes).toEqual({ match: true });
+      // A match is a use: "last used" and the retention sweep's activity clock both move.
+      const used = await useRows();
+      expect(used.map((row) => row.identifier.split(':').slice(0, 2).join(':')).sort())
+        .toEqual(['biometric-meta:' + guest.userId, 'biometric:activity']);
+      expect(JSON.parse(used.find((row) => row.identifier.startsWith('biometric-meta:'))!.value)).toMatchObject({
+        lastUsedAt: expect.any(String), channelType: 'close_talk',
+      });
       const no = await json(await match(requester.bearer, probe(different)), 200);
       expect(no.match).toBe(false);
+      // A non-match is not a use.
+      expect(await useRows()).toEqual(used);
       expect(JSON.stringify(yes) + JSON.stringify(no)).not.toContain(template.embedding_fp32_b64);
       expect(reads).toEqual([guest.userId, guest.userId]);
 

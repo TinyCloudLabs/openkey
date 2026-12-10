@@ -14,6 +14,8 @@ import {
 } from './biometrics-consent-link';
 import { UnavailableError } from './biometrics-consent-link';
 import { evaluateUserDelegations } from './biometrics-delegation-verify';
+import { pendingEnrollment, recordBiometricTemplateUse } from './biometric-retention-sweeper';
+import { recordBiometricUse } from './biometrics-management';
 import { biometricsTemplateStoreFromEnv, type BiometricsTemplateStore } from './biometrics-space-writer';
 
 const CID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -38,7 +40,7 @@ function fail(status: MatchFailure['status'], error: string, field?: string): ne
   throw new MatchError({ status, body: field ? { error, field } : { error } });
 }
 
-type MatchDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'user' | 'ethereumKey'>;
+type MatchDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'user' | 'ethereumKey' | 'verification'>;
 type GrantRow = Awaited<ReturnType<PrismaClient['biometricConsentRecord']['findFirstOrThrow']>>;
 
 /**
@@ -57,6 +59,8 @@ export type BiometricsMatchDeps = {
   templateStore?: () => BiometricsTemplateStore;
   threshold?: () => number;
   ownerKey?: (userId: string) => Promise<OwnerKey | null>;
+  /** Records a successful match as a use of the voiceprint (last used, and the retention sweep's activity clock). */
+  recordUse?: (input: { userId: string; releaseId: string | null; at: Date; channelType: string | null }) => Promise<void>;
 };
 
 export function matchThreshold(env: Record<string, string | undefined> = process.env): number {
@@ -96,6 +100,10 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
     where: { userId, keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
     select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
   }));
+  const recordUse = deps.recordUse ?? (async ({ userId, releaseId, at, channelType }) => {
+    await recordBiometricUse(database, userId, { at, channelType });
+    if (releaseId) await recordBiometricTemplateUse(database, userId, releaseId, at);
+  });
   const attempts = new Map<string, number[]>();
 
   function within(key: string, at: number, windowMs: number, max: number): boolean {
@@ -182,7 +190,18 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
       template.embedding_fp32_b64 = '';
       if (!stored) fail(409, 'template_not_enrolled');
       // Only the answer: no score, so a requester cannot learn the template from its responses.
-      return { match: cosine(probe, stored) >= threshold() };
+      const match = cosine(probe, stored) >= threshold();
+      if (match) {
+        // A match is a use: it updates "last used" and restarts the inactivity clock. Failing to record it does
+        // not change the answer.
+        await recordUse({
+          userId: grant.userId,
+          releaseId: pendingEnrollment(records)?.release.id ?? null,
+          at,
+          channelType: typeof template.channel_type === 'string' ? template.channel_type : null,
+        }).catch(() => console.error('biometric match: use not recorded'));
+      }
+      return { match };
     } finally {
       probe.fill(0);
       stored?.fill(0);

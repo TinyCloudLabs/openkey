@@ -15,6 +15,25 @@ export function hasStoredTemplate(records: readonly BiometricConsentRecordRow[])
   return stored;
 }
 
+/**
+ * Deletes the `verification` rows that describe the owner's purged enrollment: use metadata (`biometric-meta:`),
+ * enrolled-template metadata (`biometric:enrolled:`), and the retention sweep's activity and annual-review markers.
+ * Called once `template_purged` is recorded; nothing in these rows is needed after that.
+ */
+export async function clearBiometricEnrollmentMetadata(database: Pick<PrismaClient, 'verification'>, userId: string): Promise<void> {
+  await database.verification.deleteMany({
+    where: {
+      userId,
+      OR: [
+        { identifier: `biometric-meta:${userId}` },
+        { identifier: `biometric:enrolled:${userId}` },
+        { identifier: { startsWith: `biometric:activity:${userId}:` } },
+        { identifier: { startsWith: `biometric:annual-review:${userId}:` } },
+      ],
+    },
+  });
+}
+
 export class BiometricTemplateEraseError extends Error {
   constructor(readonly code: 'managed_key_missing' | 'template_erase_failed', options?: { cause?: unknown }) {
     super(code, options);
