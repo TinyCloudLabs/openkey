@@ -13,6 +13,7 @@ import { PrivateKeySigner, TinyCloudNode, type Manifest } from '@tinycloud/node-
 import { BIOMETRICS_SPACE } from './biometrics-consent-link';
 import {
   markSpaceDeleted,
+  normalizeSpaceHost,
   registerMissingSpaces,
   spaceIndexUpsert,
   type SpaceRegistryStore,
@@ -53,6 +54,11 @@ export interface BiometricsSpaceRegistryInput {
   /** The owner's DID, `did:pkh:eip155:<chain>:<address>`: the key's own account. */
   ownerDid: string;
   now: Date;
+  /**
+   * The node holding the `:biometrics` space, written as the record's `host` when the record is created or turned
+   * back to `active`. Omitted: the record carries no host, which reads as TinyCloud's configured node.
+   */
+  spaceHost?: string;
   createNode?: CreateSpaceRegistryNode;
 }
 
@@ -173,17 +179,19 @@ async function registrySession(input: BiometricsSpaceRegistryInput, owner: PkhOw
  *
  * An existing record whose status is `deleted` (left by an earlier purge) is turned back to `active`, keeping its
  * other fields and its original `registered_at`: the space holds a template again, so a `deleted` record would be
- * wrong. Any other status (for example one the owner set to `archived`) is never changed here.
+ * wrong. An `active` record naming another node (left by a purge whose registry step did not complete) gets the
+ * node just written. Any other status (for example one the owner set to `archived`) is never changed here.
  */
 export async function registerBiometricsSpace(input: BiometricsSpaceRegistryInput) {
   const owner = requireOwner(input.ownerDid);
   const store = await registrySession(input, owner);
+  const spaceHost = normalizeSpaceHost(input.spaceHost);
   return registerMissingSpaces(
     store,
-    [{ name: BIOMETRICS_SPACE, spaceId: biometricsSpaceId(owner) }],
+    [{ name: BIOMETRICS_SPACE, spaceId: biometricsSpaceId(owner), ...(spaceHost ? { host: spaceHost } : {}) }],
     owner.did,
     input.now.toISOString(),
-    { reactivateDeleted: true },
+    { reactivateDeleted: true, refreshHost: true },
   );
 }
 

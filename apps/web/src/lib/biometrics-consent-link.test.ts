@@ -9,6 +9,7 @@ import {
   bytesToBase64,
   consentLinkApi,
   handoffAvailable,
+  initialStorageHost,
   HANDOFF_ENROLLED,
   HANDOFF_READY,
   normalizeInvite,
@@ -338,5 +339,35 @@ describe('passkey approval', () => {
     expect(message('passkey_approval_invalid')).toBe("Your passkey didn't confirm this. Tap Allow Biometric Access to try again.");
     expect(message('passkey_not_step_up_capable')).toBe("Your passkey didn't confirm this. Tap Allow Biometric Access to try again.");
     expect(message('user_exclusive')).toContain('exclusive mode');
+  });
+});
+
+describe('where the template is stored', () => {
+  const tinycloud = { host: 'https://node.tinycloud.xyz', hostname: 'node.tinycloud.xyz', tinycloud: true };
+  const own = { host: 'https://node.example.org', hostname: 'node.example.org', tinycloud: false };
+
+  test('TinyCloud is preselected only when there is a choice', () => {
+    expect(initialStorageHost({ defaultHost: tinycloud.host, hosts: [tinycloud, own], choose: true, fixed: false })).toBe(tinycloud.host);
+    expect(initialStorageHost({ defaultHost: tinycloud.host, hosts: [tinycloud], choose: false, fixed: false })).toBeNull();
+    expect(initialStorageHost({ defaultHost: tinycloud.host, hosts: [own], choose: false, fixed: true })).toBeNull();
+    expect(initialStorageHost(null)).toBeNull();
+  });
+
+  test('the enrollment sends storageHost only when one was chosen', async () => {
+    const bodies: any[] = [];
+    const fetcher = (async (url: string, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)));
+      const payload = url.endsWith('/storage')
+        ? { defaultHost: tinycloud.host, hosts: [tinycloud, own], choose: true, fixed: false }
+        : { enrolled: true, metadata: {} };
+      return new Response(JSON.stringify(payload), { status: 200 });
+    }) as unknown as typeof fetch;
+    const template = { schema: 'tinycloud.biometrics.voiceprint/v1', embedding_fp32_b64: 'AAAA', dim: 1 };
+    expect((await consentLinkApi.storage('link_1', fetcher)).choose).toBe(true);
+    await submitEnrollmentTemplate('link_1', { ...template }, fetcher);
+    await submitEnrollmentTemplate('link_1', { ...template }, fetcher, own.host);
+    expect(Object.keys(bodies[0])).toEqual(['template']);
+    expect(bodies[1].storageHost).toBe(own.host);
+    expect(consentLinkErrorMessage(new ConsentLinkApiError(400, 'storage_host_not_offered', {}))).toContain('not available');
   });
 });

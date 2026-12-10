@@ -3,6 +3,7 @@
   // guest has none, a separate biometric permission step, then the match-only delegation goes back to the
   // requester. Audio stays in memory and is zeroed after the sample is posted. Details: TC-4610
   import { onDestroy, onMount, untrack } from 'svelte';
+  import BiometricStorageHost from './BiometricStorageHost.svelte';
   import { answerApprovalPasskey, PasskeyPromptError, type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
   import { authClient, authErrorMessage, confirmEmailSignUp } from '$lib/auth-client';
   import { newAccountSignupToken } from '$lib/email-signup';
@@ -46,6 +47,8 @@
   type Step = 'loading' | 'unavailable' | 'error' | 'signin' | 'release' | 'enroll' | 'permission' | 'done' | 'declined';
   let step = $state<Step>('loading');
   let view = $state<ConsentLinkView | null>(null);
+  /** The node chosen for the template (null: the server's default, TinyCloud's node). */
+  let storageHost = $state<string | null>(null);
   let errorText = $state('');
   let busy = $state(false);
 
@@ -282,7 +285,7 @@
     let samples: Float32Array | null = active.stop();
     busy = true;
     try {
-      await submitEnrollmentClip(linkId, samples, active.sampleRate);
+      await submitEnrollmentClip(linkId, samples, active.sampleRate, fetch, storageHost);
       enrolledNow = true;
       step = 'permission';
     } catch (error) {
@@ -306,7 +309,7 @@
       const clip = await decodeEnrollmentFile(file);
       samples = clip.samples;
       if (destroyed) return;
-      await submitEnrollmentClip(linkId, samples, clip.sampleRate);
+      await submitEnrollmentClip(linkId, samples, clip.sampleRate, fetch, storageHost);
       enrolledNow = true;
       step = 'permission';
     } catch (error) {
@@ -335,7 +338,7 @@
     if (!offer || busy) return;
     busy = true; errorText = '';
     try {
-      await submitEnrollmentTemplate(linkId, offer.template);
+      await submitEnrollmentTemplate(linkId, offer.template, fetch, storageHost);
       if (opener) postHandoffEnrolled(opener, offer.origin, linkId);
       enrolledNow = true;
       step = 'permission';
@@ -559,6 +562,7 @@
             <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds.</p>
           {/if}
           <blockquote class="mt-3 break-words rounded-lg border border-surface-200 bg-surface-50 p-4 text-base leading-relaxed" data-testid="passphrase">{ENROLLMENT_PASSPHRASE}</blockquote>
+          <BiometricStorageHost {linkId} bind:value={storageHost} disabled={busy || recording} />
           {#if offeredTemplate}
             <div class="mt-4 rounded-lg border border-primary-200 bg-primary-50 p-3" data-testid="enroll-handoff">
               <p class="break-words text-sm font-medium">Use the voice sample from {appLabel ?? originHost(offeredTemplate.origin)}</p>

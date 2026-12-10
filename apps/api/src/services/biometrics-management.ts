@@ -19,6 +19,7 @@ import {
   serializeRecord,
   WITHDRAWAL_SIGNATURE_METHOD,
   type BiometricConsentRecordRow,
+  type BiometricStorageOutcome,
   type RequestContext,
 } from './biometrics-consent';
 import {
@@ -30,6 +31,7 @@ import {
   type BiometricWebhookDeliveryReport,
 } from './biometric-webhooks';
 import { hasStoredTemplate, nodeTemplateEraser } from './biometrics-template-erasure';
+import { lastTemplateHost } from './biometrics-storage-host';
 
 type Database = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | '$transaction'>;
 type Tx = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
@@ -58,7 +60,9 @@ export interface BiometricTemplatePurger {
     paths: string[];
     /** Whether the ledger shows a template stored since the last purge; when false there is nothing to erase. */
     templateStored?: boolean;
-  }): Promise<void>;
+    /** The template's ledger host (null: TinyCloud's configured node). Always named by the caller. */
+    storageHost: string | null;
+  }): Promise<BiometricStorageOutcome | void>;
 }
 
 /** The storage node could not confirm that it stopped honouring a delegation. Nothing is recorded. */
@@ -115,8 +119,9 @@ export const ledgerBiometricNodeRevoker: BiometricNodeRevoker = {
 export function nodeBiometricTemplatePurger(database: Pick<PrismaClient, 'ethereumKey'>): BiometricTemplatePurger {
   const erase = nodeTemplateEraser(database);
   return {
-    async purgeTemplates({ userId, templateStored }) {
-      await erase({ userId, templateStored: templateStored !== false });
+    async purgeTemplates({ userId, templateStored, storageHost }) {
+      if (templateStored === false) return 'not_stored';
+      return await erase({ userId, templateStored: true, storageHost });
     },
   };
 }
@@ -586,11 +591,14 @@ export async function deleteVoiceprint(
       let purgeFailed = false;
       if (stored) {
         try {
-          await purger.purgeTemplates({
-            userId, space: BIOMETRIC_TEMPLATE_SPACE, paths: [...BIOMETRIC_TEMPLATE_PATHS], templateStored: hasStoredTemplate(records),
+          const templateStored = hasStoredTemplate(records);
+          const storageHost = templateStored ? lastTemplateHost(records) : null;
+          const storageOutcome = await purger.purgeTemplates({
+            userId, space: BIOMETRIC_TEMPLATE_SPACE, paths: [...BIOMETRIC_TEMPLATE_PATHS], templateStored, storageHost,
           });
           purged = await appendBiometricEvent(tx, stored, {
             eventType: 'template_purged', signatureMethod: WITHDRAWAL_SIGNATURE_METHOD, context,
+            storageHost, storageOutcome: storageOutcome ?? (templateStored ? null : 'not_stored'),
           });
           appended.push(purged);
         } catch {

@@ -77,6 +77,8 @@ function ledgerRow(overrides: Partial<BiometricConsentRecordRow>): BiometricCons
     delegationCid: null,
     requesterUserId: null,
     requesterClientId: null,
+    storageHost: null,
+    storageOutcome: null,
     expiresAt: new Date('2027-12-01T00:00:00Z'),
     createdAt: new Date('2026-12-01T00:00:00Z'),
     ...overrides,
@@ -157,6 +159,7 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
       path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
       template,
       keyRecord: { id: 'k1', userId: 'user-1', address: TEST_WALLET.address, sealedBlob: 'sealed', sealingContext: null },
+      storageHost: null,
     });
 
     expect(steps).toEqual(['signIn', 'ensureEncryptionNetwork', 'vault.unlock', 'vault.put']);
@@ -201,6 +204,7 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
       path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
       template: sampleTemplate(),
       keyRecord: { id: 'k1', userId: 'user-1', address: TEST_WALLET.address, sealedBlob: null, sealingContext: null },
+      storageHost: null,
     })).rejects.toThrow(UnavailableError);
 
     await expect(writer.provisionAndStoreTemplate({
@@ -210,6 +214,7 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
       path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
       template: sampleTemplate(),
       keyRecord: { id: 'k1', userId: 'user-1', address: TEST_WALLET.address, sealedBlob: 'sealed', sealingContext: null },
+      storageHost: null,
     })).rejects.toThrow('biometrics vault put failed');
     expect(ref!.embedding_fp32_b64).toBe('');
   });

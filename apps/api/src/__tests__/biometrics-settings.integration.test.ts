@@ -70,7 +70,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
 
   // The node-side effects, recorded.
   const revoked: Array<{ userId: string; delegationCid: string; requesterDid: string | null }> = [];
-  const purges: Array<{ userId: string; space: string; paths: string[]; templateStored?: boolean }> = [];
+  const purges: Array<{ userId: string; space: string; paths: string[]; templateStored?: boolean; storageHost?: string | null }> = [];
   let revokerFails = false;
   let purgerFails = false;
 
@@ -514,7 +514,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
       const done = await response.json() as Record<string, any>;
       expect(done.purged).toBe(true);
       expect(done.records.map((record: { eventType: string }) => record.eventType)).toEqual(['template_purged']);
-      expect(purges).toEqual([{ userId, space: 'biometrics', paths: ['biometrics/voiceprint/v1/active.json'], templateStored: false }]);
+      expect(purges).toEqual([{ userId, space: 'biometrics', paths: ['biometrics/voiceprint/v1/active.json'], templateStored: false, storageHost: null }]);
       expect(done.webhooks).toHaveLength(2);
       for (const report of done.webhooks) expect(report).toMatchObject({ delivered: true, statusCode: 200, attempts: 1 });
       expect(received).toHaveLength(2);

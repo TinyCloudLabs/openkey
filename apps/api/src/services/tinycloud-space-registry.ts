@@ -1,6 +1,27 @@
 export interface BootstrapSpaceRef {
   name: string;
   spaceId: string;
+  /** Base URL of the node serving the space, recorded as the record's `host` (TC-4649). */
+  host?: string;
+}
+
+/**
+ * The canonical form of a registry record's `host`: an `https` origin (or `http` on a loopback name, for local
+ * development nodes), with no credentials, path, query or fragment. Anything else is not a host.
+ */
+export function normalizeSpaceHost(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048 || value.trim() !== value) return null;
+  if (value.includes('?') || value.includes('#')) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password || url.search || url.hash || url.pathname !== '/' || !url.hostname) return null;
+  if (url.protocol === 'https:') return url.origin;
+  if (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return url.origin;
+  return null;
 }
 
 export interface SpaceIndexRow {
@@ -94,6 +115,11 @@ export interface RegisterSpacesOptions {
    * other status, or one that is not a JSON object, is preserved byte for byte.
    */
   reactivateDeleted?: boolean;
+  /**
+   * With `reactivateDeleted`: an existing `active` record whose `host` is not the space's given host gets that host
+   * (keeping every other field). Only for a caller that has just written the space's content to that host.
+   */
+  refreshHost?: boolean;
 }
 
 /**
@@ -121,11 +147,15 @@ export async function registerMissingSpaces(
     if (existing.found) {
       finalBodies[index] = existing.body;
       const record = options.reactivateDeleted && store.replace ? recordObject(existing.body) : null;
-      if (record?.status === 'deleted') {
+      const host = normalizeSpaceHost(spaces[index]!.host);
+      const moved = options.refreshHost && host !== null && record?.status === 'active'
+        && normalizeSpaceHost(record.host) !== host;
+      if (record?.status === 'deleted' || moved) {
         reactivate.push({
           index,
           key: keys[index]!,
-          body: JSON.stringify({ ...record, status: 'active', updated_at: now }),
+          // The space holds content again, on the node it was just written to.
+          body: JSON.stringify({ ...record, status: 'active', ...(host ? { host } : {}), updated_at: now }),
           ...(existing.etag === undefined ? {} : { etag: existing.etag }),
         });
       } else {
@@ -134,6 +164,7 @@ export async function registerMissingSpaces(
       continue;
     }
     const { name, spaceId } = spaces[index]!;
+    const host = normalizeSpaceHost(spaces[index]!.host);
     missing.push({
       index,
       key: keys[index]!,
@@ -146,6 +177,7 @@ export async function registerMissingSpaces(
         status: 'active',
         registered_at: now,
         updated_at: now,
+        ...(host ? { host } : {}),
       }),
     });
   }
