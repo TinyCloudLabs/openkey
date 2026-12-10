@@ -15,12 +15,40 @@ export interface SpaceIndexRow {
   expiresAt: string | null;
 }
 
-export type RegistryRead = { found: true; body: string } | { found: false };
+/** `etag` is the record's version when the transport reports one; status updates send it back as `if-match`. */
+export type RegistryRead = { found: true; body: string; etag?: string } | { found: false };
 
 export interface SpaceRegistryStore {
   read(key: string): Promise<RegistryRead>;
   createOnly(key: string, body: string): Promise<void>;
+  /**
+   * Overwrites an existing record, only if it is still at version `ifMatch` (the etag of the read just before).
+   * Only status transitions use it (`markSpaceDeleted`, reactivation); a store without it never changes an existing
+   * record.
+   */
+  replace?(key: string, body: string, ifMatch: string): Promise<void>;
   writeIndex(rows: SpaceIndexRow[]): Promise<void>;
+}
+
+const SPACE_INDEX_COLUMNS = '(space_id, name, owner_did, type, permissions_json, status, registered_at, updated_at, expires_at)';
+
+/** The `INSERT OR REPLACE` that refreshes `spaces` index rows in the account database. */
+export function spaceIndexUpsert(rows: readonly SpaceIndexRow[]): { sql: string; params: Array<string | null> } {
+  const values = rows.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+  return {
+    sql: `INSERT OR REPLACE INTO spaces ${SPACE_INDEX_COLUMNS} VALUES ${values}`,
+    params: rows.flatMap((row) => [
+      row.spaceId,
+      row.name,
+      row.ownerDid,
+      row.type,
+      row.permissionsJson,
+      row.status,
+      row.registeredAt,
+      row.updatedAt,
+      row.expiresAt,
+    ]),
+  };
 }
 
 export function kvSpaceRegistryStore(
@@ -55,18 +83,54 @@ export async function registerMissingBootstrapSpaces(
   ownerDid: string,
   now: string,
 ): Promise<{ created: number; preserved: number }> {
+  const { created, preserved } = await registerMissingSpaces(store, spaces, ownerDid, now);
+  return { created, preserved };
+}
+
+export interface RegisterSpacesOptions {
+  /**
+   * Turn an existing record whose status is `deleted` back to `active` (keeping every other field). Only for a
+   * caller that has just re-created the space's content (re-enrolling biometrics after a purge); a record with any
+   * other status, or one that is not a JSON object, is preserved byte for byte.
+   */
+  reactivateDeleted?: boolean;
+}
+
+/**
+ * Registers each space as an owned `spaces/<spaceId>` record, create-only: an existing record (renamed, archived,
+ * customized, or written by a concurrent run) is kept, and a create that loses a race reads back the winner. The
+ * account index rows are refreshed from the final records.
+ */
+export async function registerMissingSpaces(
+  store: SpaceRegistryStore,
+  spaces: readonly BootstrapSpaceRef[],
+  ownerDid: string,
+  now: string,
+  options: RegisterSpacesOptions = {},
+): Promise<{ created: number; preserved: number; reactivated: number }> {
   const keys = spaces.map(({ spaceId }) => `spaces/${spaceId}`);
   // Read all keys before the first mutation. A failed read leaves the registry untouched.
   const initialRecords = await Promise.all(keys.map((key) => store.read(key)));
   const finalBodies = new Array<string>(spaces.length);
   const missing: Array<{ index: number; key: string; body: string }> = [];
+  const reactivate: Array<{ index: number; key: string; body: string; etag?: string }> = [];
   let preserved = 0;
 
   for (let index = 0; index < spaces.length; index += 1) {
     const existing = initialRecords[index]!;
     if (existing.found) {
       finalBodies[index] = existing.body;
-      preserved += 1;
+      const record = options.reactivateDeleted && store.replace ? recordObject(existing.body) : null;
+      if (record?.status === 'deleted') {
+        reactivate.push({
+          index,
+          key: keys[index]!,
+          body: JSON.stringify({ ...record, status: 'active', updated_at: now }),
+          ...(existing.etag === undefined ? {} : { etag: existing.etag }),
+        });
+      } else {
+        preserved += 1;
+      }
       continue;
     }
     const { name, spaceId } = spaces[index]!;
@@ -108,27 +172,77 @@ export async function registerMissingBootstrapSpaces(
   const failed = createResults.find((result) => 'error' in result);
   if (failed && 'error' in failed) throw failed.error;
 
+  // A failed conditional replace (the record changed since the read) throws: the caller retries on its next run.
+  for (const { index, key, body, etag } of reactivate) {
+    await store.replace!(key, body, requireEtag(key, etag));
+    finalBodies[index] = body;
+  }
+
   const rows = spaces.map(({ spaceId }, index) => spaceIndexRow(finalBodies[index]!, spaceId, now));
   await store.writeIndex(rows);
   return {
     created: createResults.filter((result) => result.created).length,
     preserved: preserved + createResults.filter((result) => 'preserved' in result).length,
+    reactivated: reactivate.length,
   };
 }
 
-function spaceIndexRow(body: string, fallbackSpaceId: string, now: string): SpaceIndexRow {
-  let record: Record<string, unknown> = {};
+/**
+ * Marks an existing `spaces/<spaceId>` record `deleted` (the record is kept, not removed, so its history stays) and
+ * refreshes its index row. A missing record is left missing, a malformed one is left as it is, and one already
+ * `deleted` only has its index row refreshed.
+ */
+export async function markSpaceDeleted(
+  store: SpaceRegistryStore,
+  spaceId: string,
+  now: string,
+): Promise<'deleted' | 'already_deleted' | 'absent' | 'malformed'> {
+  if (!store.replace) throw new Error('space registry store cannot update records');
+  const key = `spaces/${spaceId}`;
+  const existing = await store.read(key);
+  if (!existing.found) return 'absent';
+  const record = recordObject(existing.body);
+  if (!record) return 'malformed';
+  if (record.status === 'deleted') {
+    await store.writeIndex([spaceIndexRow(existing.body, spaceId, now)]);
+    return 'already_deleted';
+  }
+  const body = JSON.stringify({ ...record, status: 'deleted', updated_at: now });
+  await store.replace(key, body, requireEtag(key, existing.etag));
+  await store.writeIndex([spaceIndexRow(body, spaceId, now)]);
+  return 'deleted';
+}
+
+/**
+ * A record is only ever changed conditionally on the version it was read at. When the node reports no version the
+ * change is not made (the caller logs it and retries on its next run), so a concurrent change is never overwritten.
+ */
+function requireEtag(key: string, etag: string | undefined): string {
+  if (!etag) throw new Error(`TinyCloud kv ${key} has no version to update against`);
+  return etag;
+}
+
+function recordObject(body: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(body);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      record = parsed as Record<string, unknown>;
+      return parsed as Record<string, unknown>;
     }
   } catch {
-    // Keep malformed records intact in KV and use the SDK's normal fallbacks for the index.
+    // Not JSON: callers keep the bytes as they are.
   }
+  return null;
+}
 
-  const spaceId = stringValue(record.space_id ?? record.spaceId) ?? fallbackSpaceId;
-  const name = stringValue(record.name) ?? spaceId.split(':').at(-1) ?? fallbackSpaceId;
+/**
+ * The index row of the record at `spaces/<spaceId>`. The row's space is always the one in the key; a record body
+ * naming another space does not move its row.
+ */
+function spaceIndexRow(body: string, spaceId: string, now: string): SpaceIndexRow {
+  // Keep malformed records intact in KV and use the SDK's normal fallbacks for the index.
+  const record = recordObject(body) ?? {};
+
+  const name = stringValue(record.name) ?? spaceId.split(':').at(-1) ?? spaceId;
   const permissions = Array.isArray(record.permissions) ? record.permissions : [];
   const expiresAt = toIsoDate(record.expires_at ?? record.expiresAt);
   return {

@@ -573,6 +573,11 @@ export interface BiometricsSpaceWriter {
     template: VoiceprintTemplateV1;
     keyRecord: OwnerKey;
   }): Promise<void>;
+  /**
+   * Records the `:biometrics` space in the owner's space registry after a stored template. Create-only and safe to
+   * repeat; never throws. Called once the enroll lock is released, so it never holds the account row.
+   */
+  registerSpace?(input: { ownerDid: string; keyRecord: OwnerKey }): Promise<void>;
 }
 
 export type OwnerKey = {
@@ -827,6 +832,15 @@ const ENROLL_TRANSACTION_TIMEOUT_MS = 60_000;
 
 type ServiceDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | 'ethereumKey' | 'user' | 'passkey' | '$transaction'>;
 type ServiceTransaction = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
+
+/** The later of the last `template_stored` and the last `template_purged` in the ledger, if either. */
+function latestTemplateEvent(records: ReadonlyArray<{ eventType: string }>): 'template_stored' | 'template_purged' | null {
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const { eventType } = records[index]!;
+    if (eventType === 'template_stored' || eventType === 'template_purged') return eventType;
+  }
+  return null;
+}
 
 /** Drops the audio from a parsed enrollment request body, whatever its shape. */
 function clearRawClip(body: unknown): void {
@@ -1090,6 +1104,11 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         }, { timeout: ENROLL_TRANSACTION_TIMEOUT_MS, maxWait: 10_000 });
         const failed = writeFailure as { status: 502 | 503; code: string } | null;
         if (failed) return fail(failed.status, failed.code);
+        // Outside the account lock, so its node round trips never hold the row. The record is created only if
+        // missing, and changed only at the version just read. A purge recorded since this write is left alone.
+        if (spaceWriter.registerSpace && latestTemplateEvent(await biometricAuditLog(database, userId)) === 'template_stored') {
+          await spaceWriter.registerSpace({ ownerDid: ownerDidOf(key.address), keyRecord: key });
+        }
 
         const metadata: EnrolledTemplateMetadata = {
           modelId: template.model_id,
