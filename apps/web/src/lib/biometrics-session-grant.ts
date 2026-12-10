@@ -3,7 +3,14 @@
 // delegation to the site's session key) or declines (the sign-in still completes, without voiceprint access).
 // The server validates the request again; this module only checks the shape so a malformed ask shows no screen.
 
+import { isEmbedContext, withSessionCredential } from './embed-passkey';
 import type { StorageChoices } from './biometrics-consent-link';
+
+function sessionInit(init: RequestInit): RequestInit {
+  return typeof window !== 'undefined' && isEmbedContext()
+    ? withSessionCredential(init)
+    : { ...init, credentials: 'include' };
+}
 
 const API_URL = import.meta.env?.VITE_API_URL || '';
 
@@ -98,7 +105,7 @@ export async function loadBiometricsCopy(fetcher: Fetcher = fetch): Promise<Biom
 /** Records the consent and signs the voiceprint delegation. Never throws: a failure is `{status:'error'}`. */
 /** Where the owner's voiceprint would be kept, for the chooser on the grant screen; null when it cannot be read. */
 export async function loadBiometricsStorage(fetcher: Fetcher = fetch): Promise<StorageChoices | null> {
-  const response = await fetcher(`${API_URL}/api/biometrics/session-grants/storage`, { credentials: 'include', cache: 'no-store' });
+  const response = await fetcher(`${API_URL}/api/biometrics/session-grants/storage`, sessionInit({ cache: 'no-store' }));
   if (!response.ok) return null;
   return await response.json() as StorageChoices;
 }
@@ -116,9 +123,8 @@ export async function requestBiometricsGrant(
   fetcher: Fetcher = fetch,
 ): Promise<BiometricsAnswer> {
   try {
-    const response = await fetcher(`${API_URL}/api/biometrics/session-grants`, {
+    const response = await fetcher(`${API_URL}/api/biometrics/session-grants`, sessionInit({
       method: 'POST',
-      credentials: 'include',
       cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -134,7 +140,7 @@ export async function requestBiometricsGrant(
         },
         ...(input.storageHost ? { storageHost: input.storageHost } : {}),
       }),
-    });
+    }));
     const body = await response.json().catch(() => ({})) as Record<string, unknown>;
     if (!response.ok || body.status !== 'granted') {
       return { status: 'error', code: typeof body.error === 'string' ? body.error : `http_${response.status}` };

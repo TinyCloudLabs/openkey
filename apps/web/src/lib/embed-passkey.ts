@@ -18,6 +18,7 @@ export function isEmbedContext(): boolean {
 }
 
 export function getSessionToken(): string | null {
+  if (typeof sessionStorage === 'undefined') return null;
   return sessionStorage.getItem(SESSION_TOKEN_KEY);
 }
 

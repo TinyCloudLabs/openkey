@@ -1,7 +1,8 @@
 // The voiceprint ask on a sign request and the second-screen grant call.
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { describe, expect, test } from 'bun:test';
-import { describeDuration, readBiometricsAsk, requestBiometricsGrant } from './biometrics-session-grant';
+import { Window } from 'happy-dom';
+import { describeDuration, readBiometricsAsk, requestBiometricsGrant, loadBiometricsStorage } from './biometrics-session-grant';
 
 const ASK = {
   modality: 'voiceprint',
@@ -76,5 +77,34 @@ describe('requestBiometricsGrant', () => {
     expect(refused).toEqual({ status: 'error', code: 'origin_mismatch' });
     const offline = await requestBiometricsGrant(input, (async () => { throw new Error('offline'); }) as never);
     expect(offline).toEqual({ status: 'error', code: 'network_error' });
+  });
+
+  test('in an embedded iframe with a session token it sends Authorization Bearer and omits cookies', async () => {
+    const win = new Window({ url: 'https://openkey.so/widget/embed/sign' });
+    Object.defineProperty(win, 'top', { value: {} });
+    const prev = { window: (globalThis as any).window, sessionStorage: (globalThis as any).sessionStorage };
+    Object.assign(globalThis, { window: win, sessionStorage: win.sessionStorage });
+    win.sessionStorage.setItem('openkey_session_token', 'embed-tok-123');
+    try {
+      const calls: Array<{ url: string; init: RequestInit }> = [];
+      const fetcher = (async (url: string, init: RequestInit) => {
+        calls.push({ url, init });
+        if (url.endsWith('/storage')) {
+          return new Response(JSON.stringify({ defaultHost: 'https://node.example', hosts: [], choose: false, fixed: false }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ status: 'granted', delegationCid: 'bafy', storageHost: 'node.example' }), { status: 201 });
+      }) as never;
+
+      await loadBiometricsStorage(fetcher);
+      await requestBiometricsGrant(input, fetcher);
+
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        expect(call.init.credentials).toBe('omit');
+        expect((call.init.headers as Record<string, string>).Authorization).toBe('Bearer embed-tok-123');
+      }
+    } finally {
+      Object.assign(globalThis, prev);
+    }
   });
 });
