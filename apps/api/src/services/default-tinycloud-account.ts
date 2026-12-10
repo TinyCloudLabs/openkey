@@ -17,7 +17,7 @@ export function scheduleDefaultTinyCloudAccountForUser(prisma: DefaultAccountPri
   void Promise.resolve()
     .then(async () => {
       const key = await prisma.ethereumKey.findFirst({
-        where: { userId, isCanonicalTinyCloud: true, keyType: 'MANAGED', archivedAt: null, sealedBlob: { not: null } },
+        where: { custody: 'PERSONAL', userId, isCanonicalTinyCloud: true, keyType: 'MANAGED', archivedAt: null, sealedBlob: { not: null } },
         select: { id: true, userId: true, address: true, keyType: true, sealedBlob: true, sealingContext: true, isCanonicalTinyCloud: true },
       });
       if (!key?.sealedBlob) return;
