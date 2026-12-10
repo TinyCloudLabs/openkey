@@ -109,8 +109,15 @@ export function reviewerPermissionAllowed(binding: ReviewerBinding, entry: Recap
   return rest.length > 0 && reviewerApp(app) && within(KV_RECORDS);
 }
 
-export async function currentReviewerDelegate(database: PrismaClient, userId: string): Promise<ReviewerBinding | null> {
-  const binding = await reviewerForUser(database, userId);
+/** A `reviewerForUser` row the caller read moments ago in the same request (`null`: no reviewer); saves the re-read. */
+export type LoadedReviewer = { binding: ReviewerBinding | null };
+
+export async function currentReviewerDelegate(
+  database: PrismaClient,
+  userId: string,
+  loaded?: LoadedReviewer,
+): Promise<ReviewerBinding | null> {
+  const binding = loaded ? loaded.binding : await reviewerForUser(database, userId);
   if (!binding) return null;
   const captured = capturedReviewer();
   if (binding.store === 'apple' || !captured?.sessionId || captured.userId !== userId || !reviewerActive(binding, captured.epoch)
@@ -136,8 +143,9 @@ export async function assertReviewerSignedDelegation(
   userId: string,
   message: string,
   allowedSessionDid?: string,
+  loaded?: LoadedReviewer,
 ): Promise<void> {
-  const binding = await currentReviewerDelegate(database, userId);
+  const binding = await currentReviewerDelegate(database, userId, loaded);
   if (!binding) return;
   const expectedSessionDid = allowedSessionDid ?? binding.sessionDid;
   if (!expectedSessionDid) refuse();

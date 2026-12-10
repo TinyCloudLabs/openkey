@@ -1,5 +1,29 @@
 # @openkey/sdk
 
+## 0.13.0-beta.8
+
+### Minor Changes
+
+- e3378a7: `TinyCloudWeb({ openkey: { client: new OpenKey() } }).signIn()` now works with one OpenKey window. `OpenKey` adds `supportsTinyCloudSignIn()`, `getContinuationProvider()` and `beginTinyCloudSignIn()`: the window opens in the click, shows the key choice, then the app's approval (and the voiceprint screen when the manifest asks for one) in the same window. The README's TinyCloud example now uses this flow and shows the voiceprint calls.
+
+## 0.13.0-beta.7
+
+### Minor Changes
+
+- 0234a55: `authorizeTinyCloud({ biometrics })` asks for voiceprint access on a second screen of the sign-in popup. The result's `biometrics` is one of three things:
+  - the grant, a voiceprint-only delegation to the session key in the sign-in, with `invokeUrl` and `storageHost`;
+  - `declined`;
+  - an error code.
+  
+  Declining does not fail the sign-in. A `biometrics` ask always opens a popup.
+- a65c02a: `setupAccount()` can resolve with `{ outcome: 'skipped' }` when the owner chooses Skip on OpenKey's account setup step, and a sign request whose setup step the owner skipped rejects with the refusal code `ACCOUNT_SETUP_SKIPPED` (the app asks again without hosting the account's spaces). Apps that switch on `outcome` or on refusal codes should handle the new values.
+
+### Patch Changes
+
+- a1a9dd8: Add `REQUESTER_KEY` to `@openkey/sdk/approval-copy`: the label of the line that names the key that signed an approval request.
+  
+  Details: TC-4535
+
 ## 0.13.0-beta.6
 
 ### Patch Changes

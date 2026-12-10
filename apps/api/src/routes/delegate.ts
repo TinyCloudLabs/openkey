@@ -624,6 +624,23 @@ export function setDelegateSignerAuthMiddlewareForTests(
   activeDelegateSignerAuth = middleware;
 }
 
+/**
+ * Starts a read-only check now and returns a function that yields its outcome
+ * later. Independent checks run together while each refusal is still read in
+ * the route's original order, so the first refusal reported never changes.
+ */
+function startCheck<T>(run: () => Promise<T>): () => Promise<T> {
+  const settled = (async () => run())().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+  return async () => {
+    const outcome = await settled;
+    if (!outcome.ok) throw outcome.error;
+    return outcome.value;
+  };
+}
+
 export const delegateRouter = new Hono<DelegateSignerContext>();
 delegateRouter.onError((error, c) => {
   if (error instanceof HTTPException) return error.getResponse();
@@ -701,8 +718,9 @@ delegateRouter.use('*', async (c, next) => {
 // This policy runs after the common session resolver and before any delegate handler.
 delegateRouter.use('*', async (c, next) => {
   const user = c.get('user');
-  if (!user || !await reviewerForUser(prisma, user.id)) return next();
-  const binding = await currentReviewerDelegate(prisma, user.id);
+  const reviewer = user ? await reviewerForUser(prisma, user.id) : null;
+  if (!user || !reviewer) return next();
+  const binding = await currentReviewerDelegate(prisma, user.id, { binding: reviewer });
   if (!binding) throw new HTTPException(403);
   const key = await prisma.ethereumKey.findFirst({
     where: { custody: 'PERSONAL', id: binding.keyId!, userId: user.id, archivedAt: null, isCanonicalTinyCloud: true },
@@ -2068,28 +2086,35 @@ delegateRouter.post('/', async (c) => {
     if (!expirationTime) {
       return c.json({ error: 'prepared session must include a valid expirationTime or SIWE Expiration Time' }, 400);
     }
-    const deviceWindow = await deviceDelegationWindowError(body, { host, signedSiwe: bound.originalSiwe });
+    // The read-only checks below start together; each is still judged in this order.
+    const deviceWindowCheck = startCheck(() => deviceDelegationWindowError(body, { host, signedSiwe: bound.originalSiwe }));
+    const approvalCheck = startCheck(() => checkApprovalDelegation(body, { signedSiwe: bound.originalSiwe }));
+    const biometricCheck = startCheck(() => enforceBiometricGuards({
+      siwe: bound.originalSiwe, entries: preparedEntries, userId: user.id, silentRenewal: bound.renewal?.choice === 'leased',
+    }));
+    // The stored SIWE was built from the permissions and may host a space: the rule of POST /api/keys/:id/sign applies,
+    // from the authority the context was bound with (a checked origin, a still-valid approval or device request, or a
+    // loopback or paste link), before the context is spent. Any other link is another site.
+    const spaceHostCheck = startCheck(() => refusesSpaceHost({
+      message: bound.originalSiwe, key,
+      authority: () => boundProvisionAuthority({ bound, sessionUserId: user.id, body, host }),
+    }));
+    // Read once for the reviewer checks after admission (null: not a reviewer account).
+    const reviewerCheck = startCheck(() => reviewerForUser(prisma, user.id));
+    const deviceWindow = await deviceWindowCheck();
     if (deviceWindow) return c.json(deviceWindow.body, deviceWindow.status);
     assertDevicePreviewTransaction(bound.deviceTransactionId, body.deviceTransactionId);
     if (bound.deviceTransactionId && bound.renewal?.choice === 'leased' && !renewalLeasesEnabled()) {
       throw new ApprovalResultError('renewal_disabled', DEVICE_RENEWAL_UNAVAILABLE, 400);
     }
-    await checkApprovalDelegation(body, { signedSiwe: bound.originalSiwe });
+    await approvalCheck();
     const tokenAppKeyRefusal = appKeyRefusalForSiwe(bound.originalSiwe, preparedEntries);
     if (tokenAppKeyRefusal) return c.json(appKeyRefusalBody(tokenAppKeyRefusal, 'non_browser'), appKeyRefusalStatus(tokenAppKeyRefusal));
     const tokenLifetimeReach = exceedsSecretLifetime(bound.originalSiwe, Date.now());
     if (tokenLifetimeReach) return c.json(secretLifetimeBody(tokenLifetimeReach), 400);
-    const tokenBiometric = await enforceBiometricGuards({
-      siwe: bound.originalSiwe, entries: preparedEntries, userId: user.id, silentRenewal: bound.renewal?.choice === 'leased',
-    });
+    const tokenBiometric = await biometricCheck();
     if (tokenBiometric) return c.json(biometricRefusalBody(tokenBiometric), BIOMETRIC_REFUSAL_STATUS);
-    // The stored SIWE was built from the permissions and may host a space: the rule of POST /api/keys/:id/sign applies,
-    // from the authority the context was bound with (a checked origin, a still-valid approval or device request, or a
-    // loopback or paste link), before the context is spent. Any other link is another site.
-    if (await refusesSpaceHost({
-      message: bound.originalSiwe, key,
-      authority: () => boundProvisionAuthority({ bound, sessionUserId: user.id, body, host }),
-    })) {
+    if (await spaceHostCheck()) {
       return c.json(HOST_SIGNING_REFUSAL_BODY, 403);
     }
     // TC-3442: the account's passkey setting, before the context is spent or the key unsealed.
@@ -2120,8 +2145,8 @@ delegateRouter.post('/', async (c) => {
     // Sign the STORED originalSiwe verbatim. This is the entire point of
     // Blocker 1: never regenerate the SIWE at approval time.
     let reviewerAllowedSessionDid: string | undefined;
+    const reviewerBinding = await reviewerCheck();
     if (bound.approvalRequestId !== undefined) {
-      const reviewerBinding = await reviewerForUser(prisma, user.id);
       if (reviewerBinding) {
         const record = await approvalResultService().store.findById(bound.approvalRequestId);
         const approved = reviewerApprovedRequestTarget(reviewerBinding, record, bound.jwk);
@@ -2129,7 +2154,7 @@ delegateRouter.post('/', async (c) => {
         reviewerAllowedSessionDid = approved.sessionDid;
       }
     }
-    await assertReviewerSignedDelegation(prisma, user.id, bound.originalSiwe, reviewerAllowedSessionDid);
+    await assertReviewerSignedDelegation(prisma, user.id, bound.originalSiwe, reviewerAllowedSessionDid, { binding: reviewerBinding });
     const signature = await signManagedKey(key, key.sealedBlob, bound.originalSiwe);
 
     // Rebuild the session from the bound context only: the bound SIWE, its
@@ -2969,14 +2994,14 @@ delegateRouter.post('/complete', async (c) => {
     );
   }
 
-  // Whether the signer is the user's primary key, read from this user's
-  // record for the signing address. External wallets, and addresses this
-  // user does not hold, are never primary.
-  const signerKey = await prisma.ethereumKey.findFirst({
+  // The signer's key record, read now and judged once the checks below pass.
+  // Whether the signer is the user's primary key is read from this user's
+  // personal-custody record for the signing address. External wallets, and
+  // addresses this user does not hold, are never primary.
+  const signerKeyLookup = startCheck(() => prisma.ethereumKey.findFirst({
     where: { ...personalKeyWhere(user.id), address: { equals: preparedAddress, mode: 'insensitive' }, archivedAt: null },
     select: { keyType: true, isCanonicalTinyCloud: true, archivedAt: true },
-  });
-  const primary = signerKey ? isPrimaryKey(signerKey) : false;
+  }));
 
   // Report the lifetime the wallet signed, never caller-supplied metadata.
   const expirationTime = siweExpirationTime(body.prepared.siwe);
@@ -3111,10 +3136,16 @@ delegateRouter.post('/complete', async (c) => {
 
   // Device approvals: judge the session key and lifetime by the canonical
   // bytes the wallet signed, not the caller-supplied jwk or a line search.
-  const deviceWindow = await deviceDelegationWindowError(body, {
+  // The read-only checks below start together; each is still judged in this order.
+  const deviceWindowCheck = startCheck(() => deviceDelegationWindowError(body, {
     host: body.host,
     signedSiwe: String(body.prepared?.siwe ?? ''),
-  }, !body.authorizationContextToken);
+  }, !body.authorizationContextToken));
+  const approvalCheck = startCheck(() => checkApprovalDelegation(body, { signedSiwe: body.prepared.siwe }));
+  const biometricCheck = startCheck(() => enforceBiometricGuards({
+    siwe: body.prepared.siwe, userId: user.id, silentRenewal: boundRenewal?.choice === 'leased',
+  }));
+  const deviceWindow = await deviceWindowCheck();
   if (deviceWindow) return c.json(deviceWindow.body, deviceWindow.status);
   if (body.authorizationContextToken) {
     assertDevicePreviewTransaction(boundDeviceTransactionId, body.deviceTransactionId);
@@ -3125,11 +3156,14 @@ delegateRouter.post('/complete', async (c) => {
   if (body.approvalRequestId !== undefined && !body.authorizationContextToken) {
     return c.json({ error: 'Approval requests require the consent preview context' }, 400);
   }
-  await checkApprovalDelegation(body, { signedSiwe: body.prepared.siwe });
-  const completeBiometric = await enforceBiometricGuards({
-    siwe: body.prepared.siwe, userId: user.id, silentRenewal: boundRenewal?.choice === 'leased',
-  });
+  await approvalCheck();
+  const completeBiometric = await biometricCheck();
   if (completeBiometric) return c.json(biometricRefusalBody(completeBiometric), BIOMETRIC_REFUSAL_STATUS);
+  // Whether the signer is the user's primary key, read from this user's
+  // record for the signing address. External wallets, and addresses this
+  // user does not hold, are never primary. Settled before the context is spent.
+  const signerKey = await signerKeyLookup();
+  const primary = signerKey ? isPrimaryKey(signerKey) : false;
 
   // Token-less legacy callers still pass the echoed prepared block (with
   // the caller's JWK, a proper object with kty for WASM deserialization).
