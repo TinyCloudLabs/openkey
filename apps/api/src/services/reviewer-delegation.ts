@@ -141,7 +141,7 @@ export async function assertReviewerSignedDelegation(
   if (!binding) return;
   const expectedSessionDid = allowedSessionDid ?? binding.sessionDid;
   if (!expectedSessionDid) refuse();
-  const key = await database.ethereumKey.findFirst({ where: { id: binding.keyId!, userId, archivedAt: null } });
+  const key = await database.ethereumKey.findFirst({ where: { custody: 'PERSONAL', id: binding.keyId!, userId, archivedAt: null } });
   const parsed = parseStrictSiwe(message);
   if (!key || !parsed.ok) refuse();
   const siwe = parsed.siwe;
