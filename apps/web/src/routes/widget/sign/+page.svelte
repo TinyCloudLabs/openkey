@@ -1579,179 +1579,195 @@
     }
   }
 
+  const showingBiometrics = $derived(Boolean(biometricsHeld && biometricsAsk));
+  const showingReview = $derived(
+    !showingBiometrics &&
+    !siweRefusal &&
+    replyFailureStatus === null &&
+    !(accountSetupNeeded && key) &&
+    !!$session.data &&
+    !loading &&
+    !!key &&
+    !!reviewModel
+  );
+
 </script>
 
-<div class="min-h-screen bg-[#fafafa] flex flex-col items-center justify-center px-3 py-3">
+<div class="min-h-screen bg-[#fafafa] flex flex-col items-center justify-center px-3 py-2.5">
   <div class="w-full max-w-sm flex flex-col items-center gap-2">
-    <Card class="w-full p-4 flex flex-col">
-      <header class="flex justify-between items-center mb-2.5">
-        <div class="flex items-center gap-2">
-          <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm shrink-0">
-            <svg class="w-4 h-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" />
-            </svg>
-          </div>
-          <h1 class="text-base font-semibold text-surface-900">
-            {biometricsHeld && biometricsAsk ? 'Voiceprint access' : 'Sign Message'}
-          </h1>
+    <header class="w-full flex justify-between items-center px-1">
+      <div class="flex items-center gap-2">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm shrink-0">
+          <svg class="w-4 h-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" />
+          </svg>
         </div>
-        <button
-          class="bg-transparent border-none text-surface-400 text-xl cursor-pointer p-1 leading-none hover:text-surface-600 transition-colors rounded-lg hover:bg-surface-100"
-          onclick={cancel}
-          title="Close"
-        >
-          &times;
-        </button>
-      </header>
+        <h1 class="text-base font-semibold text-surface-900">
+          {showingBiometrics ? 'Voiceprint access' : 'Sign Message'}
+        </h1>
+      </div>
+      <button
+        class="bg-transparent border-none text-surface-400 text-xl cursor-pointer p-1 leading-none hover:text-surface-600 transition-colors rounded-lg hover:bg-surface-100"
+        onclick={cancel}
+        title="Close"
+      >
+        &times;
+      </button>
+    </header>
 
-  {#if biometricsHeld && biometricsAsk}
-    <BiometricSessionGrantScreen
-      ask={biometricsAsk}
-      requesterHost={originAuthority(origin) ?? origin}
-      busy={biometricsBusy}
-      showTitle={false}
-      onagree={agreeBiometrics}
-      ondecline={declineBiometrics}
-    />
-  {:else if siweRefusal}
-    {#if siweRefusal.registry}
-      <RegistryRecordRefusal variant="popup" onclose={closeRefused} />
-    {:else}
-      <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
-    {/if}
-  {:else if replyFailureStatus !== null}
-    <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
-  {:else if accountSetupNeeded && key}
-    <AccountSetupCard
-      {key}
-      requestOrigin={origin}
-      {passkeysSupported}
-      allowPopupFallback={false}
-      ondone={accountSetupFinished}
-      oncancel={cancel}
-      onskip={skipAccountSetup}
-    />
-  {:else if !$session.data}
-    <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
-      <p class="mb-4">Sign in to sign messages</p>
-      <Button
-        href={withPasskeysFlag(`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`, passkeysSupported)}
-        onclick={() => carryPopupSignFlow(webFlowId)}
-      >Sign In</Button>
-    </div>
-  {:else if loading}
-    <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
-      Loading...
-    </div>
-  {:else if !key && keyChoices.length > 1}
-    <KeyPicker
-      keys={keyChoices}
-      {expectedAddress}
-      onselect={chooseSigningKey}
-      listHeading="Select a key to sign:"
-      primaryHeading="Sign with your primary key:"
-    />
-    <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
-  {:else if !key && error}
-    <SigningKeyRefusal
-      message={error}
-      {requester}
-      onreconnect={reconnect}
-      onsignout={keyProblem === 'missing' ? signOutForKey : undefined}
-      onretry={keyProblem === 'transient' ? retryKey : undefined}
-    />
-  {:else if !key}
-    <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400" data-testid="signing-key-loading">
-      <p>Loading...</p>
-      <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
-    </div>
-  {:else if reviewModel}
-    <!--
-      Every parsed protocol renders through the shared approval content.
-      Editable TinyCloud ReCap requests use the server-preview step; plain
-      SIWE and legacy exact-byte requests approve directly, while malformed
-      ReCaps remain disabled by the shared component.
-    -->
-    <!--
-      PopupSigningAdapter is a substantive adapter that owns the review
-      selection/editing state, the approve decision (preview vs
-      exact-byte), the cancel wiring, and the invalidate-preview-on-edit
-      glue. The route only builds the model and hands the adapter a
-      widget-specific transport. The exact adapter used in production is
-      the exact adapter the parity test mounts — including the preview
-      routing decision and the invalidation-on-selection-change.
-    -->
-    <PopupSigningAdapter
-      model={reviewModel}
-      initialSelection={reviewSelection}
-      transport={{
-        approving: signing,
-        approveVisibility: coverOffered ? approveVisibility : undefined,
-        passkeyPending: exactByteGate.action === 'wait',
-        passkeyRequired: currentPreview()?.passkey?.required === true
-          || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
-        host: messageHost,
-        error: error || offerFailure,
-        approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
-          ? RENEWAL_ONLY_COPY.previewRequired(originAuthority(origin) ?? RENEWAL_ONLY_COPY.appFallback)
-          : null),
-        refused,
-        canUseAuthorizeSign: canUseAuthorizeSignFn(),
-        previewReady: currentPreview() !== null,
-        retryPreview: canUseAuthorizeSignFn() && error && !refused && !signing && !previewing && !heldPreview ? retryPreview : undefined,
-        approveAndSign,
-        cancel,
-        onSelectionEdited: (next) => {
-          // Route-side state mirror kept in sync so downstream fetches
-          // (e.g. sendResponse) still see the up-to-date selection.
-          reviewSelection = next;
-        },
-        expiry: canUseAuthorizeSignFn() && (expiryChangeable || onceTierRequest)
-          ? {
-              chosenMs: expiryChoiceMs,
-              onceDefault: true,
-              oncePickCapped: true,
-              onChange: (ms) => {
-                expiryChoiceMs = ms;
+    {#if showingReview && reviewModel}
+      <!--
+        Every parsed protocol renders through the shared approval content.
+        Editable TinyCloud ReCap requests use the server-preview step; plain
+        SIWE and legacy exact-byte requests approve directly, while malformed
+        ReCaps remain disabled by the shared component.
+      -->
+      <!--
+        PopupSigningAdapter is a substantive adapter that owns the review
+        selection/editing state, the approve decision (preview vs
+        exact-byte), the cancel wiring, and the invalidate-preview-on-edit
+        glue. The route only builds the model and hands the adapter a
+        widget-specific transport. The exact adapter used in production is
+        the exact adapter the parity test mounts — including the preview
+        routing decision and the invalidation-on-selection-change.
+      -->
+      <div class="w-full">
+        <PopupSigningAdapter
+          model={reviewModel}
+          initialSelection={reviewSelection}
+          transport={{
+            approving: signing,
+            approveVisibility: coverOffered ? approveVisibility : undefined,
+            passkeyPending: exactByteGate.action === 'wait',
+            passkeyRequired: currentPreview()?.passkey?.required === true
+              || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
+            host: messageHost,
+            error: error || offerFailure,
+            approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
+              ? RENEWAL_ONLY_COPY.previewRequired(originAuthority(origin) ?? RENEWAL_ONLY_COPY.appFallback)
+              : null),
+            refused,
+            canUseAuthorizeSign: canUseAuthorizeSignFn(),
+            previewReady: currentPreview() !== null,
+            retryPreview: canUseAuthorizeSignFn() && error && !refused && !signing && !previewing && !heldPreview ? retryPreview : undefined,
+            approveAndSign,
+            cancel,
+            onSelectionEdited: (next) => {
+              // Route-side state mirror kept in sync so downstream fetches
+              // (e.g. sendResponse) still see the up-to-date selection.
+              reviewSelection = next;
+            },
+            expiry: canUseAuthorizeSignFn() && (expiryChangeable || onceTierRequest)
+              ? {
+                  chosenMs: expiryChoiceMs,
+                  onceDefault: true,
+                  oncePickCapped: true,
+                  onChange: (ms) => {
+                    expiryChoiceMs = ms;
+                    invalidatePreviewForSelectionEdit();
+                  },
+                }
+              : undefined,
+            renewal: canUseAuthorizeSignFn() && renewalMaxLeaseMs !== null
+              ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
+              : undefined,
+            renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
+            // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
+            // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
+            // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.
+            elevated: {
+              splittable: canUseAuthorizeSignFn(),
+              onDecide: (allowed) => {
+                elevatedAllowed = allowed.map(serverActionId).sort();
                 invalidatePreviewForSelectionEdit();
               },
-            }
-          : undefined,
-        renewal: canUseAuthorizeSignFn() && renewalMaxLeaseMs !== null
-          ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
-          : undefined,
-        renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
-        // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
-        // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
-        // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.
-        elevated: {
-          splittable: canUseAuthorizeSignFn(),
-          onDecide: (allowed) => {
-            elevatedAllowed = allowed.map(serverActionId).sort();
-            invalidatePreviewForSelectionEdit();
-          },
-        },
-        invalidatePreview: invalidatePreviewForSelectionEdit,
-        claimedPresentation: claimedView,
-      }}
-    />
-  {:else}
-    <!--
-      Parser failure is fail-closed. `parseCapabilityReview` normally returns
-      a model even for arbitrary legacy text, so reaching this branch means
-      OpenKey cannot safely construct the shared approval content.
-    -->
-    <div class="flex flex-col gap-4 flex-1">
-      <Card class="bg-red-500/10 border-red-500 text-red-500 p-4" role="alert">
-        OpenKey could not build a signing review for this message, so it will not be signed.
-      </Card>
-
-      <div class="flex gap-3 mt-auto">
-        <Button variant="secondary" class="flex-1" onclick={cancel}>Cancel</Button>
+            },
+            invalidatePreview: invalidatePreviewForSelectionEdit,
+            claimedPresentation: claimedView,
+          }}
+        />
       </div>
-    </div>
-  {/if}
-    </Card>
+    {:else}
+      <Card class="w-full p-4 flex flex-col">
+        {#if showingBiometrics && biometricsAsk}
+          <BiometricSessionGrantScreen
+            ask={biometricsAsk}
+            requesterHost={originAuthority(origin) ?? origin}
+            busy={biometricsBusy}
+            showTitle={false}
+            onagree={agreeBiometrics}
+            ondecline={declineBiometrics}
+          />
+        {:else if siweRefusal}
+          {#if siweRefusal.registry}
+            <RegistryRecordRefusal variant="popup" onclose={closeRefused} />
+          {:else}
+            <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
+          {/if}
+        {:else if replyFailureStatus !== null}
+          <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
+        {:else if accountSetupNeeded && key}
+          <AccountSetupCard
+            {key}
+            requestOrigin={origin}
+            {passkeysSupported}
+            allowPopupFallback={false}
+            ondone={accountSetupFinished}
+            oncancel={cancel}
+            onskip={skipAccountSetup}
+          />
+        {:else if !$session.data}
+          <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
+            <p class="mb-4">Sign in to sign messages</p>
+            <Button
+              href={withPasskeysFlag(`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`, passkeysSupported)}
+              onclick={() => carryPopupSignFlow(webFlowId)}
+            >Sign In</Button>
+          </div>
+        {:else if loading}
+          <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
+            Loading...
+          </div>
+        {:else if !key && keyChoices.length > 1}
+          <KeyPicker
+            keys={keyChoices}
+            {expectedAddress}
+            onselect={chooseSigningKey}
+            listHeading="Select a key to sign:"
+            primaryHeading="Sign with your primary key:"
+          />
+          <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
+        {:else if !key && error}
+          <SigningKeyRefusal
+            message={error}
+            {requester}
+            onreconnect={reconnect}
+            onsignout={keyProblem === 'missing' ? signOutForKey : undefined}
+            onretry={keyProblem === 'transient' ? retryKey : undefined}
+          />
+        {:else if !key}
+          <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400" data-testid="signing-key-loading">
+            <p>Loading...</p>
+            <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
+          </div>
+        {:else}
+          <!--
+            Parser failure is fail-closed. `parseCapabilityReview` normally returns
+            a model even for arbitrary legacy text, so reaching this branch means
+            OpenKey cannot safely construct the shared approval content.
+          -->
+          <div class="flex flex-col gap-4 flex-1">
+            <Card class="bg-red-500/10 border-red-500 text-red-500 p-4" role="alert">
+              OpenKey could not build a signing review for this message, so it will not be signed.
+            </Card>
+
+            <div class="flex gap-3 mt-auto">
+              <Button variant="secondary" class="flex-1" onclick={cancel}>Cancel</Button>
+            </div>
+          </div>
+        {/if}
+      </Card>
+    {/if}
 
     <div class="flex items-center gap-1.5 text-surface-400">
       <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
