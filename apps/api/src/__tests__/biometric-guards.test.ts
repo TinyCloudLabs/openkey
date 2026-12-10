@@ -278,6 +278,25 @@ describe('invariant 4: 12-month expiry cap', () => {
   });
 });
 
+describe('invariant 5: a sign-in grant may also enroll', () => {
+  const VOICEPRINT = `${space('biometrics')}/biometrics.voiceprint/biometrics/voiceprint/v1`;
+  const ENROLL_AND_MATCH = { [VOICEPRINT]: { 'tinycloud.biometrics.voiceprint/match': [{}], 'tinycloud.biometrics.voiceprint/enroll': [{}] } };
+  test('voiceprint enroll passes only with enrollGrant on the consent flow', async () => {
+    expect(await guard(siwe(ENROLL_AND_MATCH), { enrollGrant: true })).toBeNull();
+    expect(await guard(siwe(ENROLL_AND_MATCH))).toMatchObject({ code: 'biometric_raw_template_export_forbidden' });
+    expect(await guard(siwe(ENROLL_AND_MATCH), { enrollGrant: true, consentLinkGrant: false }))
+      .toMatchObject({ code: 'biometric_raw_template_export_forbidden' });
+  });
+  test('enrollGrant allows no other non-match ability', async () => {
+    for (const ability of ['tinycloud.biometrics.voiceprint/extract', 'tinycloud.kv/get', 'tinycloud.biometrics.voiceprint/*', 'biometrics.voiceprint/enroll/read']) {
+      expect(await guard(siwe({ [VOICEPRINT]: { [ability]: [{}] } }), { enrollGrant: true }))
+        .toMatchObject({ code: 'biometric_raw_template_export_forbidden' });
+    }
+    expect(await guard(siwe({ ...ENROLL_AND_MATCH, ...DEFAULT_READ }), { enrollGrant: true }))
+      .toMatchObject({ code: 'biometric_unbundled_consent_required' });
+  });
+});
+
 describe('invariant 5: no raw template export', () => {
   test.each([
     ['kv/get', { [`${space('biometrics')}/kv/voiceprint/v1`]: { 'tinycloud.kv/get': [{}] } }],
