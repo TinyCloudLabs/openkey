@@ -36,7 +36,7 @@ import {
   type BiometricStorageOutcome,
 } from './biometrics-consent';
 import { BIOMETRICS_VOICEPRINT_TEMPLATE_PATH } from './biometrics-consent-link';
-import { nodeTemplateEraser } from './biometrics-template-erasure';
+import { clearBiometricEnrollmentMetadata, nodeTemplateEraser } from './biometrics-template-erasure';
 
 export const DAY_MS = 86_400_000;
 /** Purge 30 days after the stated purpose (the release's expiry) ends. */
@@ -562,7 +562,8 @@ type PurgeResult =
 
 /**
  * Revokes the enrollment's live delegations and erases its template (network, no lock held), then appends
- * `delegation_revoked` for each revoked delegation and `template_purged` in one short transaction. The commit is
+ * `delegation_revoked` for each revoked delegation and `template_purged` in one short transaction, which also deletes
+ * the enrollment's leftover metadata rows. The commit is
  * refused (`biometric_purge_superseded`) when, meanwhile, a new release was granted or a new live delegation
  * landed: the next pass revokes and erases again for the current state. Throws `BiometricRetentionError`.
  */
@@ -636,6 +637,7 @@ async function purgeEnrollment(
       storageHost,
       storageOutcome,
     });
+    await clearBiometricEnrollmentMetadata(tx, userId);
     return { status: 'purged', action: { ...action, deletedPaths } };
   }, { timeout: COMMIT_TRANSACTION_TIMEOUT_MS, maxWait: COMMIT_TRANSACTION_TIMEOUT_MS });
   if (committed === 'superseded') throw new FailedPurge({ ...action, errorCode: 'biometric_purge_superseded' });
@@ -787,6 +789,19 @@ export type AccountDeletionPurge =
  * any failure; nothing is appended then.
  */
 export async function purgeBiometricsForAccountDeletion(
+  db: BiometricRetentionDatabase,
+  userId: string,
+  deps: BiometricRetentionDeps = {},
+): Promise<AccountDeletionPurge> {
+  return await purgeBiometricsNow(db, userId, deps);
+}
+
+/**
+ * Erases the account's pending template now rather than on the next sweep pass (account deletion, and right after
+ * a withdrawal), with the sweep's own checks: `template_purged` is appended only once the node confirms erasure and
+ * the enrollment has not changed meanwhile. Throws `BiometricRetentionError`; a failure is left to the sweep.
+ */
+export async function purgeBiometricsNow(
   db: BiometricRetentionDatabase,
   userId: string,
   deps: BiometricRetentionDeps = {},
