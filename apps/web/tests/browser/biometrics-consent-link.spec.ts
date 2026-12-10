@@ -1,12 +1,10 @@
 // The hosted biometric consent link, end to end in the browser with the OpenKey API mocked: a first-time guest
-// (light sign-in, release, read-aloud sample from a fixture microphone, permission, callback), a returning guest
-// who skips enrollment, a 390 px phone layout, and the non-blocking decline. Raw audio never reaches browser
-// storage. Details: TC-4610
+// (light sign-in, release, the voiceprint made on the device by the app that opened the page, permission,
+// callback), a returning guest who skips enrollment, a 390 px phone layout, and the non-blocking decline. OpenKey
+// never records or sends audio. Details: TC-4610
 import { test, expect, type BrowserContext, type Page, type Route } from '@playwright/test';
 import { ORIGIN } from './e2e-port';
 import { TERMS_ACCEPTED } from './terms-fixtures';
-
-test.use({ launchOptions: { args: ['--autoplay-policy=no-user-gesture-required'] } });
 
 const LINK_ID = 'bcl_TestLink-0123456789';
 const REQUESTER_RETURN = 'https://requester.example/consent/return';
@@ -29,8 +27,7 @@ type MockState = {
   hasEnrolledVoiceprint: boolean;
   status: 'pending' | 'approved' | 'declined';
   requests: Array<{ path: string; body: any }>;
-  enrollAudioBytes: number;
-  serverExtraction?: boolean;
+  enrollAudio: boolean;
   appName?: string | null;
   appOrigins?: string[];
   callbackHost?: string | null;
@@ -90,7 +87,7 @@ async function mockApi(page: Page | BrowserContext, state: MockState) {
       return route.fulfill({ json: { token: 'session-token', user } });
     }
     if (path === `/api/biometrics/consent-links/${LINK_ID}`) {
-      const enrollment = { serverExtraction: state.serverExtraction ?? true };
+      const enrollment = { clientTemplate: true };
       return route.fulfill({
         headers: { 'cache-control': 'no-store' },
         json: state.signedIn
@@ -105,7 +102,7 @@ async function mockApi(page: Page | BrowserContext, state: MockState) {
     }
     if (path === `/api/biometrics/consent-links/${LINK_ID}/enroll`) {
       if (body.template) state.enrollTemplate = body.template;
-      else state.enrollAudioBytes = Buffer.from(body.clip.audio_b64, 'base64').length;
+      if (body.clip || JSON.stringify(body).includes('audio')) state.enrollAudio = true;
       state.hasEnrolledVoiceprint = true;
       return route.fulfill({ json: { enrolled: true, metadata: { modelId: 'ecapa-test', processingSurface: 'attested_tee', channelType: 'close_talk', enrolledSpeechSecs: 11, consentRecordId: 'release-1' } } });
     }
@@ -134,22 +131,27 @@ async function mockApi(page: Page | BrowserContext, state: MockState) {
   });
 }
 
-/** A fixture microphone: getUserMedia answers with a 220 Hz tone from WebAudio, so no device is needed. */
-async function fixtureMicrophone(page: Page) {
-  await page.addInitScript(() => {
-    const fake = async () => {
-      const context = new AudioContext();
-      const oscillator = context.createOscillator();
-      const gain = context.createGain();
-      gain.gain.value = 0.2;
-      oscillator.frequency.value = 220;
-      const destination = context.createMediaStreamDestination();
-      oscillator.connect(gain).connect(destination);
-      oscillator.start();
-      return destination.stream;
-    };
-    Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia: fake }, configurable: true });
-  });
+/** The requesting app: opens the link and, when OpenKey says ready, sends the voiceprint it made on the device. */
+async function requestingApp(context: BrowserContext, page: Page): Promise<Page> {
+  await context.route(`${APP_ORIGIN}/**`, (route) => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><title>App</title><button id="open">Open</button><script>
+      window.seen = [];
+      window.addEventListener('message', (event) => {
+        window.seen.push({ origin: event.origin, data: event.data });
+        if (event.data && event.data.type === 'openkey:biometrics:ready') {
+          // A message for another link and one with a non-object template are ignored by OpenKey.
+          event.source.postMessage({ type: 'openkey:biometrics:template', linkId: 'bcl_other', template: ${JSON.stringify(TEMPLATE)} }, event.origin);
+          event.source.postMessage({ type: 'openkey:biometrics:template', linkId: event.data.linkId, template: 'nope' }, event.origin);
+          event.source.postMessage({ type: 'openkey:biometrics:template', linkId: event.data.linkId, template: Object.assign(${JSON.stringify(TEMPLATE)}, { audio_b64: 'UklGRg==' }) }, event.origin);
+        }
+      });
+      document.getElementById('open').onclick = () => { window.open(${JSON.stringify(`${ORIGIN}/a/${LINK_ID}`)}); };
+    </script>`,
+  }));
+  await page.goto(`${APP_ORIGIN}/meeting`);
+  const [popup] = await Promise.all([page.waitForEvent('popup'), page.click('#open')]);
+  return popup;
 }
 
 async function noBrowserStorage(page: Page) {
@@ -167,17 +169,16 @@ async function noSideways(page: Page) {
 }
 
 const fresh = (): MockState => ({
-  signedIn: false, hasActiveRelease: false, hasEnrolledVoiceprint: false, status: 'pending', requests: [], enrollAudioBytes: 0,
+  signedIn: false, hasActiveRelease: false, hasEnrolledVoiceprint: false, status: 'pending', requests: [], enrollAudio: false,
 });
 
-test('a first-time guest signs in, releases, records a sample and allows match-only access in under 45 s', async ({ page }) => {
+test('a first-time guest signs in, releases, uses the voiceprint made on the device and allows match-only access in under 45 s', async ({ context, page: app }) => {
   test.setTimeout(90_000);
-  const state = fresh();
-  await mockApi(page, state);
-  await fixtureMicrophone(page);
+  const state: MockState = { ...fresh(), appOrigins: [APP_ORIGIN] };
+  await mockApi(context, state);
   const started = Date.now();
 
-  await page.goto(`/a/${LINK_ID}`);
+  const page = await requestingApp(context, app);
   const requester = page.getByTestId('requester');
   await expect(requester).toContainText('Example Meetings');
   await expect(requester).toContainText('Example Meetings Ltd');
@@ -210,16 +211,15 @@ test('a first-time guest signs in, releases, records a sample and allows match-o
   await page.getByTestId('release-checkbox').check();
   await release.getByRole('button', { name: 'I Agree & Electronically Sign Release' }).click();
 
-  // Step 2b: read-aloud sample from the fixture microphone.
+  // Step 2b: the app made the voiceprint on this device; OpenKey offers no recording or upload.
   const enroll = page.getByTestId('step-enroll');
-  await expect(page.getByTestId('passphrase')).toBeVisible();
   await expect(page.getByTestId('passphrase')).toContainText('My voice is my own');
-  await expect(enroll.getByTestId('enroll-upload')).toHaveCount(1);
-  await expect(page.getByTestId('record-clock')).toHaveText('00:00 / 00:15');
-  await enroll.getByRole('button', { name: 'Start Recording' }).click();
-  await expect(page.getByTestId('record-clock')).toHaveText(/00:1[0-5] \/ 00:15/, { timeout: 20_000 });
+  await expect(enroll).toContainText('Example Notetaker makes your voiceprint on this device. OpenKey receives only a voiceprint, never audio.');
+  await expect(enroll.getByRole('button', { name: 'Start Recording' })).toHaveCount(0);
+  await expect(enroll.getByTestId('enroll-upload')).toHaveCount(0);
+  await expect(page.getByTestId('enroll-handoff')).toContainText('Use the voiceprint Example Notetaker made on this device');
   await noBrowserStorage(page);
-  await enroll.getByRole('button', { name: 'Stop & Use Sample' }).click();
+  await enroll.getByRole('button', { name: 'Use this voiceprint' }).click();
 
   // Step 3: the separate biometric permission, unticked.
   const permission = page.getByTestId('step-permission');
@@ -254,16 +254,16 @@ test('a first-time guest signs in, releases, records a sample and allows match-o
   expect(delivered).toMatchObject({ optionalDisplayName: 'Alex R.', biometricOnly: true, purpose: 'voiceprint_peer_match' });
   expect(JSON.stringify(delivered)).not.toMatch(/embedding|template|audio/);
 
-  // What the page sent: one 16 kHz WAV of 10-15 s to /enroll, and an approval with only the allowed fields.
-  expect(state.enrollAudioBytes).toBeGreaterThanOrEqual(44 + 16_000 * 2 * 10 - 16_000);
-  expect(state.enrollAudioBytes).toBeLessThanOrEqual(44 + 16_000 * 2 * 16);
+  // What the page sent: only the voiceprint to /enroll (no audio), and an approval with only the allowed fields.
+  expect(state.enrollTemplate).toEqual(TEMPLATE);
+  expect(state.enrollAudio).toBe(false);
   const approval = state.requests.find((r) => r.path.endsWith('/approve'))!.body;
   expect(approval).toEqual({ consentConfirmed: true, ageAndExplicitConfirmed: true, expiresInSeconds: 86_400, optionalDisplayName: 'Alex R.' });
   // The passkey check ran before the approval and said none was needed, so no assertion was sent.
   const paths = state.requests.map((r) => r.path);
   expect(paths.indexOf(`/api/biometrics/consent-links/${LINK_ID}/passkey`)).toBeGreaterThanOrEqual(0);
   expect(paths.indexOf(`/api/biometrics/consent-links/${LINK_ID}/passkey`)).toBeLessThan(paths.indexOf(`/api/biometrics/consent-links/${LINK_ID}/approve`));
-  for (const sent of state.requests) expect(JSON.stringify(sent.body ?? {})).not.toContain(EMBEDDING_MARKER);
+  for (const sent of state.requests.filter((r) => !r.path.endsWith('/enroll'))) expect(JSON.stringify(sent.body ?? {})).not.toContain(EMBEDDING_MARKER);
   const releaseBody = state.requests.find((r) => r.path === '/api/biometrics/release')!.body;
   expect(releaseBody).toMatchObject({ ageVerified18Plus: true, signatureMethod: 'openkey_esign_checkbox', purpose: 'voiceprint_peer_match' });
 });
@@ -321,8 +321,8 @@ test.describe('at 390 px', () => {
   });
 });
 
-test('when OpenKey cannot make the voiceprint and no app opened the page, the passage stays and recording is hidden', async ({ page }) => {
-  const state: MockState = { ...fresh(), signedIn: true, hasActiveRelease: true, serverExtraction: false, appOrigins: [APP_ORIGIN], callbackHost: null };
+test('when no app opened the page, the passage stays and there is nothing to record or upload', async ({ page }) => {
+  const state: MockState = { ...fresh(), signedIn: true, hasActiveRelease: true, appOrigins: [APP_ORIGIN], callbackHost: null };
   await mockApi(page, state);
   await page.goto(`/a/${LINK_ID}`);
   await page.getByTestId('step-signin').getByRole('button', { name: 'Continue' }).click();
@@ -338,27 +338,9 @@ test('when OpenKey cannot make the voiceprint and no app opened the page, the pa
 });
 
 test('the app that opened the page hands over a voiceprint it computed, after the guest confirms', async ({ context, page }) => {
-  const state: MockState = { ...fresh(), signedIn: true, hasActiveRelease: true, serverExtraction: false, appOrigins: [APP_ORIGIN] };
+  const state: MockState = { ...fresh(), signedIn: true, hasActiveRelease: true, appOrigins: [APP_ORIGIN] };
   await mockApi(context, state);
-  // The requesting app: opens the link, answers "ready" with its template, and records what comes back.
-  await context.route(`${APP_ORIGIN}/**`, (route) => route.fulfill({
-    contentType: 'text/html',
-    body: `<!doctype html><title>App</title><button id="open">Open</button><script>
-      window.seen = [];
-      window.addEventListener('message', (event) => {
-        window.seen.push({ origin: event.origin, data: event.data });
-        if (event.data && event.data.type === 'openkey:biometrics:ready') {
-          // A message for another link and one with a non-object template are ignored by OpenKey.
-          event.source.postMessage({ type: 'openkey:biometrics:template', linkId: 'bcl_other', template: ${JSON.stringify(TEMPLATE)} }, event.origin);
-          event.source.postMessage({ type: 'openkey:biometrics:template', linkId: event.data.linkId, template: 'nope' }, event.origin);
-          event.source.postMessage({ type: 'openkey:biometrics:template', linkId: event.data.linkId, template: Object.assign(${JSON.stringify(TEMPLATE)}, { audio_b64: 'UklGRg==' }) }, event.origin);
-        }
-      });
-      document.getElementById('open').onclick = () => { window.open(${JSON.stringify(`${ORIGIN}/a/${LINK_ID}`)}); };
-    </script>`,
-  }));
-  await page.goto(`${APP_ORIGIN}/meeting`);
-  const [popup] = await Promise.all([page.waitForEvent('popup'), page.click('#open')]);
+  const popup = await requestingApp(context, page);
   await popup.getByTestId('step-signin').getByRole('button', { name: 'Continue' }).click();
   const enroll = popup.getByTestId('step-enroll');
   await expect(popup.getByTestId('passphrase')).toContainText('My voice is my own');
@@ -366,7 +348,7 @@ test('the app that opened the page hands over a voiceprint it computed, after th
   expect(state.requests.some((r) => r.path.endsWith('/enroll'))).toBe(false);
   await enroll.getByRole('button', { name: 'Use this voiceprint' }).click();
   await expect(popup.getByTestId('step-permission')).toBeVisible();
-  await expect(popup.getByText('Voiceprint saved to your TinyCloud. No audio was sent.')).toBeVisible();
+  await expect(popup.getByText('Voiceprint saved to your TinyCloud. OpenKey received only the voiceprint, never audio.')).toBeVisible();
 
   expect(state.enrollTemplate).toEqual(TEMPLATE);
   const enrollBody = state.requests.find((r) => r.path.endsWith('/enroll'))!.body;
@@ -382,7 +364,7 @@ test('the guest picks where the voiceprint lives only when they have a node besi
   const tinycloud = { host: 'https://node.tinycloud.xyz', hostname: 'node.tinycloud.xyz', tinycloud: true };
   const own = { host: 'https://node.example.org', hostname: 'node.example.org', tinycloud: false };
   const state: MockState = {
-    ...fresh(), signedIn: true, hasActiveRelease: true, serverExtraction: false, appOrigins: [APP_ORIGIN],
+    ...fresh(), signedIn: true, hasActiveRelease: true, appOrigins: [APP_ORIGIN],
     storage: { defaultHost: tinycloud.host, hosts: [tinycloud, own], choose: true, fixed: false },
   };
   await mockApi(context, state);
@@ -404,7 +386,7 @@ test('the guest picks where the voiceprint lives only when they have a node besi
   await expect(chooser).toContainText('Where should your biometric data live?');
   await expect(chooser.getByLabel('TinyCloud')).toBeChecked();
   await chooser.getByLabel('node.example.org').check();
-  await popup.getByTestId('step-enroll').getByRole('button', { name: 'Use this voice sample' }).click();
+  await popup.getByTestId('step-enroll').getByRole('button', { name: 'Use this voiceprint' }).click();
   await expect(popup.getByTestId('step-permission')).toBeVisible();
   const enrollBody = state.requests.find((r) => r.path.endsWith('/enroll'))!.body;
   expect(enrollBody.storageHost).toBe(own.host);
@@ -413,7 +395,7 @@ test('the guest picks where the voiceprint lives only when they have a node besi
 test('with TinyCloud\'s node only, there is no question, just where it is stored', async ({ page }) => {
   const tinycloud = { host: 'https://node.tinycloud.xyz', hostname: 'node.tinycloud.xyz', tinycloud: true };
   const state: MockState = {
-    ...fresh(), signedIn: true, hasActiveRelease: true, serverExtraction: false, appOrigins: [APP_ORIGIN], callbackHost: null,
+    ...fresh(), signedIn: true, hasActiveRelease: true, appOrigins: [APP_ORIGIN], callbackHost: null,
     storage: { defaultHost: tinycloud.host, hosts: [tinycloud], choose: false, fixed: false },
   };
   await mockApi(page, state);

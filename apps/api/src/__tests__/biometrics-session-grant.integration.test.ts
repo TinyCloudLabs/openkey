@@ -35,7 +35,6 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
         WEBAUTHN_ORIGIN: 'https://openkey.test',
         CORS_ORIGIN: 'https://openkey.test',
         BIOMETRICS_ENABLED: 'false',
-        PTX_BIOMETRICS_URL: '',
         RESEND_API_KEY: '',
         GOOGLE_CLIENT_ID: '',
         GOOGLE_CLIENT_SECRET: '',
