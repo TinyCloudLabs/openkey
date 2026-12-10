@@ -94,8 +94,17 @@ describe('host vetting', () => {
   });
 
   test('pins the first public address', async () => {
-    const result = await vetUserNodeHost('https://node.example.com:8443', { lookup: async () => [PUBLIC_IP, '1.1.1.1'] });
-    expect(result).toEqual({ ok: true, host: { origin: 'https://node.example.com:8443', hostname: 'node.example.com', port: 8443, address: PUBLIC_IP } });
+    const result = await vetUserNodeHost('https://node.example.com', { lookup: async () => [PUBLIC_IP, '1.1.1.1'] });
+    expect(result).toEqual({ ok: true, host: { origin: 'https://node.example.com', hostname: 'node.example.com', port: 443, address: PUBLIC_IP } });
+  });
+
+  test('port 443 only, named by the bare origin', async () => {
+    let lookups = 0;
+    const lookup = async () => { lookups += 1; return [PUBLIC_IP]; };
+    for (const host of ['https://node.example.com:8443', 'https://node.example.com:443', 'https://node.example.com:80', 'https://node.example.com:22/']) {
+      expect(await vetUserNodeHost(host, { lookup })).toEqual({ ok: false, reason: 'invalid_host' });
+    }
+    expect(lookups).toBe(0);
   });
 
   test('only node protocol paths are allowed', () => {

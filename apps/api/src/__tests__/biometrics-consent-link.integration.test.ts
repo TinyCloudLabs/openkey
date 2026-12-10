@@ -66,8 +66,12 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
   const EMBEDDING = Buffer.from(new Float32Array([0.125, -0.5, 0.75, 0.0625]).buffer).toString('base64');
   const extractCalls: Array<Record<string, unknown>> = [];
   const writes: Array<{ userId: string; ownerDid: string; space: string; path: string; template: { embedding_fp32_b64: string }; embeddingAtWrite: string; storageHost?: string | null }> = [];
-  /** The other nodes in each owner's space registry, by owner DID (TinyCloud's node is always offered). */
-  const registryHosts = new Map<string, string[]>();
+  /** Each template write, with whether the account row could be taken at once (no enroll lock is held over it). */
+  const writeLocks: Array<{ userId: string; rowFree: boolean }> = [];
+  /** Runs inside the next template write, once: a change that lands while the node call is in flight. */
+  let duringWrite: ((userId: string) => Promise<void>) | null = null;
+  /** Compensating deletes of a template whose enrollment did not stand. */
+  const erased: Array<{ userId: string; storageHost: string | null }> = [];
   const registeredHosts: Array<string | null | undefined> = [];
   const TINYCLOUD_NODE = 'https://node.tinycloud.xyz';
   const spaces = new Set<string>();
@@ -133,6 +137,18 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
           // Lazy space creation: the first write for an owner creates their `biometrics` space.
           spaces.add(`${input.ownerDid}:${input.space}`);
           writes.push({ ...input, embeddingAtWrite: input.template.embedding_fp32_b64 });
+          let rowFree = true;
+          try {
+            await prisma.$transaction(async (tx) => {
+              await tx.$queryRawUnsafe('SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE NOWAIT', input.userId);
+            }, { maxWait: 2_000, timeout: 2_000 });
+          } catch {
+            rowFree = false;
+          }
+          writeLocks.push({ userId: input.userId, rowFree });
+          const hook = duringWrite;
+          duringWrite = null;
+          if (hook) await hook(input.userId);
         },
         async registerSpace({ ownerDid, keyRecord, storageHost }) {
           registeredHosts.push(storageHost);
@@ -146,9 +162,9 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
           }
           registrations.push({ ownerDid, userId: keyRecord.userId, rowFree });
         },
-        async storageOptions({ ownerDid }) {
-          const { storageOptionsFromHosts } = await import('../services/biometrics-storage-host');
-          return storageOptionsFromHosts([TINYCLOUD_NODE, ...(registryHosts.get(ownerDid) ?? [])], TINYCLOUD_NODE);
+        async storageOptions({ ownNode }) {
+          const { storageOptionsFor } = await import('../services/biometrics-storage-host');
+          return storageOptionsFor(ownNode, TINYCLOUD_NODE);
         },
       },
       signer: {
@@ -156,6 +172,10 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
           const held = [...keys.values()].find((k) => k.address.toLowerCase() === key.address.toLowerCase())!;
           return await privateKeyToAccount(held.privateKey).signMessage({ message: siwe });
         },
+      },
+      eraseTemplate: async ({ userId, storageHost }) => {
+        erased.push({ userId, storageHost });
+        return 'deleted' as const;
       },
       ownerKey: async (userId) => {
         const held = keys.get(userId);
@@ -790,7 +810,22 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
 
   describe('where the template is stored', () => {
     const storage = async (linkId: string, cookie: string) => await json(await get(`/api/biometrics/consent-links/${linkId}/storage`, cookie), 200);
-    const ownerDidOfGuest = (userId: string) => consentLink.ownerDidOf(keys.get(userId)!.address);
+    /** The owner's approved account setup, as OpenKey's own-node flow records it: the source of their own node. */
+    const approvedSetup = async (userId: string, placement: 'custom' | 'tinycloud', nodeUrl: string) => {
+      const held = keys.get(userId)!;
+      const keyId = `key-${userId}`;
+      await prisma.ethereumKey.upsert({
+        where: { id: keyId }, update: {},
+        create: { id: keyId, userId, address: held.address, publicKey: 'p' },
+      });
+      const now = new Date();
+      await prisma.accountSetupRequest.create({
+        data: {
+          id: randomUUID(), userId, keyId, chainId: 1, placement, nodeUrl, nodeDid: 'did:web:node.example.org',
+          payload: '{}', payloadDigest: 'd', expiresAt: new Date(now.getTime() + 60_000), consumedAt: now, createdAt: now,
+        },
+      });
+    };
 
     test('TinyCloud only: no choice is offered, and the template goes to TinyCloud\'s node', async () => {
       flag(true);
@@ -815,7 +850,7 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       flag(true);
       const { linkId } = await createInvite();
       const guest = await signedIn();
-      registryHosts.set(ownerDidOfGuest(guest.userId), ['https://tee.node.tinycloud.xyz', 'https://node.example.org']);
+      await approvedSetup(guest.userId, 'custom', 'https://node.example.org');
       await release(guest.cookie);
       expect(await storage(linkId, guest.cookie)).toEqual({
         defaultHost: TINYCLOUD_NODE,
@@ -865,12 +900,60 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       flag(true);
       const { linkId } = await createInvite();
       const guest = await signedIn();
-      registryHosts.set(ownerDidOfGuest(guest.userId), ['https://node.example.org']);
+      await approvedSetup(guest.userId, 'custom', 'https://node.example.org/');
       await release(guest.cookie);
       await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, {
         template: clientTemplate(), storageHost: TINYCLOUD_NODE,
       }, guest.cookie), 200);
       expect(writes.at(-1)).toMatchObject({ userId: guest.userId, storageHost: null });
+    });
+
+    test('TinyCloud hosting, or a node only named elsewhere, offers TinyCloud\'s node alone', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+      await approvedSetup(guest.userId, 'tinycloud', TINYCLOUD_NODE);
+      await release(guest.cookie);
+      expect(await storage(linkId, guest.cookie)).toMatchObject({ choose: false, hosts: [{ host: TINYCLOUD_NODE }] });
+      const refused = await post(`/api/biometrics/consent-links/${linkId}/enroll`, {
+        template: clientTemplate(), storageHost: 'https://node.example.org',
+      }, guest.cookie);
+      expect(refused.status).toBe(400);
+      expect((await refused.json()).error).toBe('storage_host_not_offered');
+    });
+
+    test('the node write runs with the account row free', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+      await release(guest.cookie);
+      await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template: clientTemplate() }, guest.cookie), 200);
+      expect(writeLocks.filter((entry) => entry.userId === guest.userId)).toEqual([{ userId: guest.userId, rowFree: true }]);
+    });
+
+    test('a withdrawal during the node write: the enrollment does not stand and the written template is deleted', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+      await approvedSetup(guest.userId, 'custom', 'https://node.example.org');
+      await release(guest.cookie);
+      const registered = registeredHosts.length;
+      duringWrite = async () => {
+        expect((await post('/api/biometrics/withdraw', {}, guest.cookie)).status).toBe(200);
+      };
+      const interrupted = await post(`/api/biometrics/consent-links/${linkId}/enroll`, {
+        template: clientTemplate(), storageHost: 'https://node.example.org',
+      }, guest.cookie);
+      expect(interrupted.status).toBe(409);
+      expect((await interrupted.json()).error).toBe('enrollment_interrupted');
+      expect(erased.filter((entry) => entry.userId === guest.userId))
+        .toEqual([{ userId: guest.userId, storageHost: 'https://node.example.org' }]);
+      expect(registeredHosts).toHaveLength(registered);
+      const events = (await prisma.biometricConsentRecord.findMany({
+        where: { userId: guest.userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      })).map((row) => row.eventType);
+      expect(events.at(-1)).not.toBe('template_stored');
+      expect(events).toContain('consent_withdrawn');
     });
   });
 

@@ -253,6 +253,27 @@ describe('status transitions', () => {
     expect(memory.indexes[0]!.map((row) => row.status)).toEqual(['active', 'archived', 'active']);
   });
 
+  test('refreshHost moves an active record to the space\'s given host and leaves other records as they are', async () => {
+    const later = '2026-10-10T12:00:00.000Z';
+    const [first, second, third] = spaces;
+    const memory = memoryStore({
+      [key(first!)]: body(first!, { host: 'https://old.example.org', name: 'renamed' }),
+      [key(second!)]: body(second!, { status: 'archived', host: 'https://old.example.org' }),
+      [key(third!)]: body(third!, { host: 'https://node.example.org' }),
+    });
+    const host = 'https://node.example.org';
+    const result = await registerMissingSpaces(memory.store, [first!, second!, third!].map((space) => ({ ...space, host })), ownerDid, later,
+      { reactivateDeleted: true, refreshHost: true });
+    expect(result).toEqual({ created: 0, preserved: 2, reactivated: 1 });
+    expect(JSON.parse(memory.records.get(key(first!))!)).toMatchObject({ status: 'active', host, name: 'renamed', updated_at: later });
+    expect(memory.records.get(key(second!))).toBe(body(second!, { status: 'archived', host: 'https://old.example.org' }));
+    expect(memory.records.get(key(third!))).toBe(body(third!, { host }));
+
+    const plain = memoryStore({ [key(first!)]: body(first!, { host: 'https://old.example.org' }) });
+    await registerMissingSpaces(plain.store, [{ ...first!, host }], ownerDid, later, { reactivateDeleted: true });
+    expect(plain.calls.filter((call) => call.op === 'replace')).toHaveLength(0);
+  });
+
   test('markSpaceDeleted keeps the record with status deleted and refreshes only its index row', async () => {
     const later = '2026-10-10T12:00:00.000Z';
     const memory = memoryStore({ [key(target)]: body(target, { name: 'renamed' }) });
