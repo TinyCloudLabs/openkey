@@ -1006,7 +1006,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
       const result: Record<string, unknown> = {
         invite: publicInvite(invite),
         signedIn: false,
-        enrollment: { serverExtraction: serverExtraction(), clientTemplate: true },
+        enrollment: { serverExtraction: serverExtraction(), clientTemplate: false },
       };
       if (userId) {
         const release = await activeRelease(userId);
