@@ -80,8 +80,14 @@ async function main() {
     throw new Error('The single-CVM deployment requires exactly one stable running app instance');
   }
   const os = record(info.os);
-  if (os.is_dev !== false || os.name !== process.env.PHALA_OS_IMAGE || os.os_image_hash !== process.env.PHALA_OS_IMAGE_HASH) {
-    throw new Error('The serving CVM is not on the pinned production OS');
+  const runs = (name: string | undefined, hash: string | undefined) =>
+    Boolean(name) && os.is_dev === false && os.name === name && os.os_image_hash === hash;
+  // TC-962: a CVM on exactly PHALA_OS_SWITCH_FROM is one the next deploy moves to the pinned OS.
+  if (!runs(process.env.PHALA_OS_IMAGE, process.env.PHALA_OS_IMAGE_HASH)) {
+    if (!runs(process.env.PHALA_OS_SWITCH_FROM, process.env.PHALA_OS_SWITCH_FROM_HASH)) {
+      throw new Error('The serving CVM is not on the pinned production OS');
+    }
+    console.log(`The serving CVM runs ${process.env.PHALA_OS_SWITCH_FROM}; the next deploy moves it to ${process.env.PHALA_OS_IMAGE}`);
   }
 
   const manifest = record(phala(`/cvms/${encodeURIComponent(text(info.vm_uuid))}/compose_file`));

@@ -39,7 +39,7 @@
     "db:generate": "bun run scripts/generate-prisma.ts",
     "db:studio": "bun node_modules/.bin/prisma studio --schema=./packages/db/prisma/schema.prisma",
     "db:studio:prod": "env $(grep -v '^#' .env.prod | xargs) bun node_modules/.bin/prisma studio --schema=./packages/db/prisma/schema.prisma",
-    "phala:env": "phala deploy --cvm-id openkey-api -c \"$(pwd)/docker-compose.prod.yml\" -e \"$(pwd)/.env.prod\"",
+    "phala:env": "phala deploy --cvm-id openkey-api -c \"$(pwd)/docker-compose.prod.yml\" --pre-launch-script \"$(pwd)/ops/phala-prelaunch/prelaunch.sh\" -e \"$(pwd)/.env.prod\"",
     "oauth:register": "bun run scripts/register-oauth-client.ts",
     "oauth:list": "bun run scripts/register-oauth-client.ts --list",
     "publish": "./scripts/publish.sh",
