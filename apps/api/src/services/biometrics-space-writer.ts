@@ -8,9 +8,9 @@
 // (biometrics-space-registry.ts): `registerSpace` after a write (the caller runs it once its enroll lock is released)
 // and `deleteTemplate` after a delete. That step never fails the write or delete it follows.
 //
-// The node is per call (TC-4649): the ledger host of the template, null for TinyCloud's configured node
-// (`nodeUrl`). Any other node, one from the owner's own space registry, is reached only inside a node egress session
-// (biometrics-storage-host.ts, node-egress-gate.ts).
+// The node is per call and always named by the caller (TC-4649): the ledger host of the template, null for
+// TinyCloud's configured node (`nodeUrl`). Any other node, the one the owner chose for their account, is reached only
+// inside a node egress session (biometrics-storage-host.ts, node-egress-gate.ts).
 import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk';
 import { Wallet } from 'ethers';
 import {
@@ -28,17 +28,16 @@ import { unsealManagedKey } from './managed-key-signing';
 import { biometricAuditLog } from './biometrics-consent';
 import {
   parseOwnerDid,
-  readAccountSpaceHosts,
   updateBiometricsSpaceRegistry,
   type CreateSpaceRegistryNode,
 } from './biometrics-space-registry';
 import {
   egressUserNodeRunner,
   onStorageNode,
+  ownerChosenStorageNode,
   resolveStorageHost,
   storedTemplateHost,
-  storageOptionsFromHosts,
-  tinyCloudOnlyStorageOptions,
+  storageOptionsFor,
   type BiometricStorageOption,
   type BiometricStorageOptions,
   type UserNodeRunner,
@@ -76,7 +75,7 @@ export type CreateBiometricsNode = (input: {
   privateKey: string;
   manifest: Manifest;
   autoCreateSpace?: boolean;
-  /** A node from the owner's registry: the session talks to `host` alone (no registry lookup or fallback hosts). */
+  /** The owner's own node: the session talks to `host` alone (no registry lookup or fallback hosts). */
   userNode?: boolean;
 }) => BiometricsNodeSession;
 
@@ -86,10 +85,8 @@ export interface TinyCloudBiometricsSpaceWriterDeps {
   now?: () => Date;
   unsealKey?: (key: OwnerKey, sealedBlob: string) => Promise<string>;
   createNode?: CreateBiometricsNode;
-  /** Runs a session against a node from the owner's registry; defaults to a vetted node egress session. */
+  /** Runs a session against the owner's own node; defaults to a vetted node egress session. */
   runUserNode?: UserNodeRunner;
-  /** Reads the hosts of the owner's active space records; defaults to `readAccountSpaceHosts`. */
-  readSpaceHosts?: typeof readAccountSpaceHosts;
   /**
    * The node hosting the owner's account registry space, where the `:biometrics` space is registered. Defaults to
    * `nodeUrl`: today the biometrics space and the account registry space are on the same TinyCloud node.
@@ -212,7 +209,6 @@ export function createTinyCloudBiometricsSpaceWriter(
   const unsealKey = deps.unsealKey ?? (async (key, blob) => await unsealManagedKey(key, blob));
   const createNode = deps.createNode ?? defaultCreateNode;
   const runUserNode = deps.runUserNode ?? egressUserNodeRunner();
-  const readSpaceHosts = deps.readSpaceHosts ?? readAccountSpaceHosts;
 
   return {
     async provisionAndStoreTemplate({ space, path, template, keyRecord, storageHost }) {
@@ -260,7 +256,8 @@ export function createTinyCloudBiometricsSpaceWriter(
     },
 
     async registerSpace({ ownerDid, keyRecord, storageHost }) {
-      // Never throws: the template is already stored. A failure is logged and the next enroll retries.
+      // Never throws: the template is already stored. A failure is logged and the next enroll retries. The record's
+      // host is set to the node just written, so a record left `active` on an earlier node is moved to this one.
       try {
         const owner = parseOwnerDid(ownerDid);
         if (!keyRecord.sealedBlob || !owner || owner.address.toLowerCase() !== keyRecord.address.toLowerCase()) {
@@ -295,25 +292,8 @@ export function createTinyCloudBiometricsSpaceWriter(
       });
     },
 
-    async storageOptions({ ownerDid, keyRecord }): Promise<BiometricStorageOptions> {
-      try {
-        const owner = parseOwnerDid(ownerDid);
-        if (!keyRecord.sealedBlob || !owner || owner.address.toLowerCase() !== keyRecord.address.toLowerCase()) {
-          throw new Error('biometrics space registry owner does not match the managed key');
-        }
-        const rawPrivateKey = stripHexPrefix(await unsealKey(keyRecord, keyRecord.sealedBlob));
-        const hosts = await readSpaceHosts({
-          host: deps.registryNodeUrl ?? deps.nodeUrl,
-          privateKey: rawPrivateKey,
-          ownerDid,
-          defaultHost: deps.nodeUrl,
-          ...(deps.createRegistryNode ? { createNode: deps.createRegistryNode } : {}),
-        });
-        return storageOptionsFromHosts(hosts, deps.nodeUrl);
-      } catch (error) {
-        logBiometricsStorageHostsUnavailable(error);
-        return tinyCloudOnlyStorageOptions(deps.nodeUrl);
-      }
+    async storageOptions({ ownNode }): Promise<BiometricStorageOptions> {
+      return storageOptionsFor(ownNode, deps.nodeUrl);
     },
   };
 }
@@ -331,14 +311,30 @@ export function biometricsSpaceWriterFromEnv(
   return createTinyCloudBiometricsSpaceWriter({ nodeUrl });
 }
 
-export type EnsureBiometricsSpaceDatabase = Pick<PrismaClient, 'ethereumKey' | 'biometricConsentRecord'>;
+export type EnsureBiometricsSpaceDatabase = Pick<PrismaClient, 'ethereumKey' | 'biometricConsentRecord' | 'accountSetupRequest'>;
+
+/**
+ * The node the owner chose for their account (`ownerChosenStorageNode`), or null when the lookup fails: TinyCloud's
+ * node is then the only choice offered.
+ */
+export async function ownStorageNodeOrNone(
+  database: Pick<PrismaClient, 'accountSetupRequest'>,
+  key: { id: string; userId: string | null },
+): Promise<string | null> {
+  try {
+    return await ownerChosenStorageNode(database, key);
+  } catch (error) {
+    logBiometricsStorageHostsUnavailable(error);
+    return null;
+  }
+}
 
 /**
  * Makes sure the `:biometrics` space of `userDid` (the did:pkh of the account's canonical managed key) exists on
  * `host` and is in the owner's space registry with that host. `host` must be one of the owner's storage options
- * (TinyCloud's node, or a node of one of their active space records), checked here; with a template already stored,
- * only its node is accepted. Returns the chosen option. Throws `ConsentLinkError` (400/404/409/503) for a refused
- * request and the node's error when the space cannot be created there.
+ * (TinyCloud's node, or the node the owner chose for their account on OpenKey's account setup page), checked here;
+ * with a template already stored, only its node is accepted. Returns the chosen option. Throws `ConsentLinkError`
+ * (400/404/409/503) for a refused request and the node's error when the space cannot be created there.
  */
 export async function ensureBiometricsSpace(
   database: EnsureBiometricsSpaceDatabase,
@@ -363,7 +359,7 @@ export async function ensureBiometricsSpace(
   });
   if (!keyRecord?.userId) return refuse(404, 'not_found');
   const ownerDid = ownerDidOf(keyRecord.address);
-  const options = await writer.storageOptions({ ownerDid, keyRecord });
+  const options = await writer.storageOptions({ ownNode: await ownStorageNodeOrNone(database, keyRecord) });
   const resolved = resolveStorageHost({
     requested: input.host,
     storedHost: storedTemplateHost(await biometricAuditLog(database, keyRecord.userId)),
@@ -380,10 +376,10 @@ export async function ensureBiometricsSpace(
 
 /** Reads and deletes the owner's stored template (the read is for a server-side match only; it is never returned). */
 export interface BiometricsTemplateStore {
-  /** `storageHost`: the template's ledger host (null or absent: TinyCloud's configured node). */
-  readTemplate(keyRecord: OwnerKey, storageHost?: string | null): Promise<StoredVoiceprintRecordV1 | null>;
-  /** Deletes the template, with the owner's key, on its node; `absent` when there was none. */
-  deleteTemplate(keyRecord: OwnerKey, storageHost?: string | null): Promise<'deleted' | 'absent'>;
+  /** `storageHost`: the template's ledger host (null: TinyCloud's configured node). */
+  readTemplate(keyRecord: OwnerKey, storageHost: string | null): Promise<StoredVoiceprintRecordV1 | null>;
+  /** Deletes the template, with the owner's key, on its node (null: TinyCloud's); `absent` when there was none. */
+  deleteTemplate(keyRecord: OwnerKey, storageHost: string | null): Promise<'deleted' | 'absent'>;
 }
 
 export const unavailableTemplateStore: BiometricsTemplateStore = {
@@ -406,7 +402,7 @@ export function createTinyCloudBiometricsTemplateStore(
   /** Runs `fn` in a signed-in, unlocked session on the template's node. */
   async function withSession<T>(
     keyRecord: OwnerKey,
-    storageHost: string | null | undefined,
+    storageHost: string | null,
     manifestFor: (address: string) => Manifest,
     fn: (node: BiometricsNodeSession) => Promise<T>,
   ): Promise<{ value: T; rawPrivateKey: string; ownerDid: string }> {
@@ -460,7 +456,10 @@ export function createTinyCloudBiometricsTemplateStore(
         },
       );
       // The node holds no template now (every purge path ends here). The record is marked `deleted`, never removed;
-      // a missing record stays missing. A failure only logs and never blocks the erasure.
+      // a missing record stays missing. A failure only logs and never blocks the erasure: the next enrollment sets
+      // the record's host to the node it writes to (`registerSpace`), and the storage choices never come from it.
+      // The registry is on TinyCloud's configured node, so this runs once the owner's node session has ended: that
+      // session reaches the owner's node alone, and no request outside it can reach that node.
       await updateBiometricsSpaceRegistry('mark_deleted', {
         host: deps.registryNodeUrl ?? deps.nodeUrl,
         privateKey: rawPrivateKey,

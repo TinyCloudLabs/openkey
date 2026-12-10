@@ -742,7 +742,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
     });
     afterAll(() => server?.stop(true));
 
-    const params: Call = { userId: 'u', ownerDid: 'did:key:z6Mk', space: 'biometrics', paths: PATHS, reason: 'inactivity_cap' };
+    const params: Call = { userId: 'u', ownerDid: 'did:key:z6Mk', space: 'biometrics', paths: PATHS, reason: 'inactivity_cap', storageHost: null };
     const gone = () => new Response(null, { status: 404 });
     const confirmed = () => Response.json({ deletedPaths: PATHS, remainingTombstones: 0 });
     const client = () => sweeper.createHttpBiometricPurgeClient({ baseUrl: base, token: 'node-token' });

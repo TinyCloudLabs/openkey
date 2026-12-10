@@ -93,8 +93,8 @@ export type PurgeNodeTemplate = (params: {
   reason: BiometricPurgeTrigger;
   /** Whether the ledger shows a template stored since the last purge; when false there is nothing to erase. */
   templateStored?: boolean;
-  /** The template's ledger host (null or absent: TinyCloud's configured node). */
-  storageHost?: string | null;
+  /** The template's ledger host (null: TinyCloud's configured node). Always named by the caller. */
+  storageHost: string | null;
 }) => Promise<{ deletedPaths: string[]; remainingTombstones: number; outcome?: 'deleted' | 'absent' }>;
 
 export type RevokeActiveDelegations = (params: { userId: string; delegationCids: string[]; reason: string }) => Promise<void>;
@@ -432,7 +432,7 @@ export function createNodeBiometricPurge(db: Pick<PrismaClient, 'ethereumKey'>):
   return async ({ userId, templateStored, storageHost }) => {
     let result: 'deleted' | 'absent';
     try {
-      result = await erase({ userId, templateStored: templateStored !== false, storageHost: storageHost ?? null });
+      result = await erase({ userId, templateStored: templateStored !== false, storageHost });
     } catch {
       throw new BiometricRetentionError('biometric_purge_failed');
     }

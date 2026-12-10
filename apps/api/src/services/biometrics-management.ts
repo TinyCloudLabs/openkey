@@ -60,8 +60,8 @@ export interface BiometricTemplatePurger {
     paths: string[];
     /** Whether the ledger shows a template stored since the last purge; when false there is nothing to erase. */
     templateStored?: boolean;
-    /** The template's ledger host (null or absent: TinyCloud's configured node). */
-    storageHost?: string | null;
+    /** The template's ledger host (null: TinyCloud's configured node). Always named by the caller. */
+    storageHost: string | null;
   }): Promise<BiometricStorageOutcome | void>;
 }
 
@@ -121,7 +121,7 @@ export function nodeBiometricTemplatePurger(database: Pick<PrismaClient, 'ethere
   return {
     async purgeTemplates({ userId, templateStored, storageHost }) {
       if (templateStored === false) return 'not_stored';
-      return await erase({ userId, templateStored: true, storageHost: storageHost ?? null });
+      return await erase({ userId, templateStored: true, storageHost });
     },
   };
 }

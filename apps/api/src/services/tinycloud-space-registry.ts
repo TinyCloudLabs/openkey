@@ -24,14 +24,6 @@ export function normalizeSpaceHost(value: unknown): string | null {
   return null;
 }
 
-/**
- * The node a registry record says serves its space. A record without a valid `host` was written before the field
- * existed: it is on TinyCloud's configured node, `defaultHost`. Read-time only; the record is not rewritten.
- */
-export function spaceRecordHost(body: string, defaultHost: string): string {
-  return normalizeSpaceHost(recordObject(body)?.host) ?? defaultHost;
-}
-
 export interface SpaceIndexRow {
   spaceId: string;
   name: string;
@@ -123,6 +115,11 @@ export interface RegisterSpacesOptions {
    * other status, or one that is not a JSON object, is preserved byte for byte.
    */
   reactivateDeleted?: boolean;
+  /**
+   * With `reactivateDeleted`: an existing `active` record whose `host` is not the space's given host gets that host
+   * (keeping every other field). Only for a caller that has just written the space's content to that host.
+   */
+  refreshHost?: boolean;
 }
 
 /**
@@ -150,8 +147,10 @@ export async function registerMissingSpaces(
     if (existing.found) {
       finalBodies[index] = existing.body;
       const record = options.reactivateDeleted && store.replace ? recordObject(existing.body) : null;
-      if (record?.status === 'deleted') {
-        const host = normalizeSpaceHost(spaces[index]!.host);
+      const host = normalizeSpaceHost(spaces[index]!.host);
+      const moved = options.refreshHost && host !== null && record?.status === 'active'
+        && normalizeSpaceHost(record.host) !== host;
+      if (record?.status === 'deleted' || moved) {
         reactivate.push({
           index,
           key: keys[index]!,

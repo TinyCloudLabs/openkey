@@ -1,7 +1,7 @@
-// Outbound requests to a TinyCloud node the user chose (a host from their own space registry that is not one of
+// Outbound requests to a TinyCloud node the user chose (the node of their account setup, when it is not one of
 // TinyCloud's nodes from server config). The TinyCloud SDK makes its requests through `globalThis.fetch`, and has no
 // per-session transport, so a session for a user-chosen node runs inside `withUserNodeEgress`:
-//   - the host is vetted once: an `https` origin whose every DNS answer is a public address (no private, loopback,
+//   - the host is vetted once: an `https` origin on the default port (443) whose every DNS answer is a public address (no private, loopback,
 //     link-local, CGNAT, unique-local, multicast, reserved or unspecified IPv4/IPv6, including IPv4-mapped IPv6);
 //   - every request in the session goes to that one origin, over a socket opened to the vetted address (so a second
 //     DNS answer is never used), with the TLS identity of the hostname verified;
@@ -45,9 +45,10 @@ export function isNodeProtocolPath(pathname: string): boolean {
 }
 
 export type VettedNodeHost = {
-  /** `https://<hostname>[:port]` */
+  /** `https://<hostname>` */
   origin: string;
   hostname: string;
+  /** Always 443. */
   port: number;
   /** The one address every request of the session connects to. */
   address: string;
@@ -80,8 +81,9 @@ export class NodeEgressError extends TypeError {
 }
 
 /**
- * The origin of `raw` when it is a bare `https` origin (`https://host[:port]`, optionally with one trailing slash),
- * otherwise null. No credentials, path, query or fragment; no loopback name and no private or reserved address literal.
+ * The origin of `raw` when it is a bare `https` origin on the default port (`https://host`, optionally with one
+ * trailing slash), otherwise null. No port, credentials, path, query or fragment; no loopback name and no private or
+ * reserved address literal.
  */
 export function parseUserNodeHost(raw: unknown): URL | null {
   const parsed = parseHost(raw);
@@ -97,6 +99,8 @@ function parseHost(raw: unknown): { url: URL } | { reason: 'invalid_host' | 'pri
     return { reason: 'invalid_host' };
   }
   if (url.protocol !== 'https:') return { reason: 'invalid_host' };
+  // Port 443 only: `https://host:443` is normalised away by the URL parser, and refused below as not the origin.
+  if (url.port !== '') return { reason: 'invalid_host' };
   if (url.username || url.password || url.search || url.hash || raw.includes('?') || raw.includes('#')) return { reason: 'invalid_host' };
   if (url.pathname !== '/') return { reason: 'invalid_host' };
   if (raw !== url.origin && raw !== `${url.origin}/`) return { reason: 'invalid_host' };
@@ -144,7 +148,7 @@ export async function vetUserNodeHost(raw: unknown, options: Pick<NodeEgressOpti
   if (addresses.some((address) => isPrivateOrReservedAddress(address))) return { ok: false, reason: 'private_address' };
   return {
     ok: true,
-    host: { origin: url.origin, hostname, port: Number(url.port || 443), address: addresses[0]! },
+    host: { origin: url.origin, hostname, port: 443, address: addresses[0]! },
   };
 }
 

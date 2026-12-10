@@ -1,27 +1,26 @@
-// TC-4649: where the voiceprint template lives. The registry host read (with the default for records written
-// before the field), the storage choices (offered only when the owner has a node that is not TinyCloud's), the
-// server-side check of a chosen host, and the per-call node of the writer and template store.
+// TC-4649: where the voiceprint template lives. The owner's own node (from OpenKey's account setup records), the
+// storage choices (offered only when the owner chose a node that is not TinyCloud's), the server-side check of a
+// chosen host, and the per-call node of the writer and template store.
 import { describe, expect, test } from 'bun:test';
 import { Wallet } from 'ethers';
 import { BIOMETRICS_SPACE, BIOMETRICS_VOICEPRINT_TEMPLATE_PATH, validateEnrollment, ConsentLinkError } from '../services/biometrics-consent-link';
-import { readAccountSpaceHosts, type SpaceRegistryNodeSession } from '../services/biometrics-space-registry';
 import {
   createTinyCloudBiometricsSpaceWriter,
   createTinyCloudBiometricsTemplateStore,
   ensureBiometricsSpace,
+  ownStorageNodeOrNone,
   type BiometricsNodeSession,
   type CreateBiometricsNode,
 } from '../services/biometrics-space-writer';
 import {
   isTinyCloudStorageHost,
   lastTemplateHost,
-  MAX_OFFERED_STORAGE_HOSTS,
+  ownerChosenStorageNode,
   resolveStorageHost,
-  storageOptionsFromHosts,
+  storageOptionsFor,
   storedTemplateHost,
   type UserNodeRunner,
 } from '../services/biometrics-storage-host';
-import { spaceRecordHost } from '../services/tinycloud-space-registry';
 
 const TEST_PK = '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const ADDRESS = new Wallet(TEST_PK).address;
@@ -30,85 +29,75 @@ const NODE_URL = 'https://node.tinycloud.xyz';
 const OWN_NODE = 'https://node.example.org';
 const KEY_RECORD = { id: 'k1', userId: 'user-1', address: ADDRESS, sealedBlob: 'sealed', sealingContext: null };
 
-describe('the host of a registry record', () => {
-  test('a record without a host (written before the field) is on TinyCloud\'s configured node', () => {
-    const record = { space_id: 's', name: 'default', status: 'active' };
-    expect(spaceRecordHost(JSON.stringify(record), NODE_URL)).toBe(NODE_URL);
-    expect(spaceRecordHost(JSON.stringify({ ...record, host: OWN_NODE }), NODE_URL)).toBe(OWN_NODE);
-    expect(spaceRecordHost(JSON.stringify({ ...record, host: `${OWN_NODE}/` }), NODE_URL)).toBe(OWN_NODE);
-    for (const host of ['ftp://node.example.org', 'https://node.example.org/path', 'https://user:pw@node.example.org', 42, '']) {
-      expect(spaceRecordHost(JSON.stringify({ ...record, host }), NODE_URL)).toBe(NODE_URL);
-    }
-    expect(spaceRecordHost('not json', NODE_URL)).toBe(NODE_URL);
-  });
-
-  test('readAccountSpaceHosts lists active records, defaulting a missing host and skipping inactive ones', async () => {
-    const records: Record<string, string> = {
-      'spaces/a': JSON.stringify({ name: 'default', status: 'active' }),
-      'spaces/b': JSON.stringify({ name: 'photos', status: 'active', host: OWN_NODE }),
-      'spaces/c': JSON.stringify({ name: 'old', status: 'deleted', host: 'https://gone.example.org' }),
-      'spaces/d': JSON.stringify({ name: 'notes', host: OWN_NODE }),
-      'spaces/e': 'not json',
-    };
-    const listed: unknown[] = [];
-    const node: SpaceRegistryNodeSession = {
-      async signIn() {},
-      kv: {
-        async get(key) {
-          const body = records[key];
-          return body === undefined ? { ok: false, error: { code: 'KV_NOT_FOUND' } } : { ok: true, data: { data: body } };
-        },
-        async put() { return { ok: false }; },
-        async list(options) {
-          listed.push(options);
-          return { ok: true, data: { keys: Object.keys(records) } };
+/** An `accountSetupRequest` table holding `latest` as the key's most recently approved setup (or failing). */
+function setupRequests(latest: { placement: string; nodeUrl: string } | null | Error) {
+  const queries: unknown[] = [];
+  return {
+    queries,
+    database: {
+      accountSetupRequest: {
+        async findFirst(query: unknown) {
+          queries.push(query);
+          if (latest instanceof Error) throw latest;
+          return latest;
         },
       },
-      sql: { db: () => ({ async execute() { return { ok: false }; } }) },
-    };
-    const manifests: unknown[] = [];
-    const hosts = await readAccountSpaceHosts({
-      host: NODE_URL,
-      privateKey: TEST_PK.slice(2),
-      ownerDid: OWNER_DID,
-      defaultHost: NODE_URL,
-      createNode: ({ manifest }) => { manifests.push(manifest.permissions); return node; },
-    });
-    expect(hosts).toEqual([NODE_URL, OWN_NODE]);
-    expect(listed).toEqual([{ prefix: '', path: 'spaces/', limit: 200 }]);
-    // Reads the records only: kv list and get on `spaces/`, nothing else.
-    expect(manifests).toEqual([[{ service: 'tinycloud.kv', path: 'spaces/', actions: ['tinycloud.kv/list', 'tinycloud.kv/get'] }]]);
+    } as never,
+  };
+}
+
+describe('the owner\'s own node', () => {
+  test('the node of the key\'s latest approved account setup, when the owner chose their own node', async () => {
+    const own = setupRequests({ placement: 'custom', nodeUrl: `${OWN_NODE}/` });
+    expect(await ownerChosenStorageNode(own.database, KEY_RECORD)).toBe(OWN_NODE);
+    expect(own.queries).toEqual([{
+      where: { keyId: 'k1', userId: 'user-1', consumedAt: { not: null } },
+      orderBy: { consumedAt: 'desc' },
+      select: { placement: true, nodeUrl: true },
+    }]);
+  });
+
+  test('none for TinyCloud hosting, no approved setup, a key with no account, or a node that is not a public https name', async () => {
+    expect(await ownerChosenStorageNode(setupRequests({ placement: 'tinycloud', nodeUrl: OWN_NODE }).database, KEY_RECORD)).toBeNull();
+    expect(await ownerChosenStorageNode(setupRequests(null).database, KEY_RECORD)).toBeNull();
+    const orphan = setupRequests({ placement: 'custom', nodeUrl: OWN_NODE });
+    expect(await ownerChosenStorageNode(orphan.database, { ...KEY_RECORD, userId: null })).toBeNull();
+    expect(orphan.queries).toEqual([]);
+    for (const nodeUrl of ['http://node.example.org', 'https://node.example.org:8443', 'https://10.0.0.8', 'https://localhost', 'https://node.example.org/x']) {
+      expect(await ownerChosenStorageNode(setupRequests({ placement: 'custom', nodeUrl }).database, KEY_RECORD)).toBeNull();
+    }
+  });
+
+  test('a failed lookup offers TinyCloud\'s node alone', async () => {
+    expect(await ownStorageNodeOrNone(setupRequests(new Error('db down')).database, KEY_RECORD)).toBeNull();
   });
 });
 
 describe('the storage choices', () => {
-  test('no hosts, or TinyCloud hosts only: TinyCloud\'s node and no choice', () => {
+  test('no own node, or one of TinyCloud\'s: TinyCloud\'s node and no choice', () => {
     const only = { defaultHost: NODE_URL, hosts: [{ host: NODE_URL, hostname: 'node.tinycloud.xyz', tinycloud: true }], choose: false };
-    expect(storageOptionsFromHosts([], NODE_URL)).toEqual(only);
-    expect(storageOptionsFromHosts([NODE_URL, 'https://tee.node.tinycloud.xyz', 'https://NODE.tinycloud.xyz/'], NODE_URL)).toEqual(only);
+    expect(storageOptionsFor(null, NODE_URL)).toEqual(only);
+    for (const ownNode of [NODE_URL, 'https://tee.node.tinycloud.xyz', 'https://NODE.tinycloud.xyz/']) {
+      expect(storageOptionsFor(ownNode, NODE_URL)).toEqual(only);
+    }
   });
 
-  test('a host that is not TinyCloud\'s: a choice, TinyCloud first', () => {
-    const options = storageOptionsFromHosts([OWN_NODE, NODE_URL, OWN_NODE, 'https://other.example.net:8443'], NODE_URL);
+  test('an own node that is not TinyCloud\'s: a choice, TinyCloud first', () => {
+    const options = storageOptionsFor(OWN_NODE, NODE_URL);
     expect(options.choose).toBe(true);
     expect(options.hosts).toEqual([
       { host: NODE_URL, hostname: 'node.tinycloud.xyz', tinycloud: true },
       { host: OWN_NODE, hostname: 'node.example.org', tinycloud: false },
-      { host: 'https://other.example.net:8443', hostname: 'other.example.net', tinycloud: false },
     ]);
   });
 
-  test('hosts a node session would refuse are never offered', () => {
-    const options = storageOptionsFromHosts([
+  test('a node a node session would refuse is never offered', () => {
+    for (const ownNode of [
       'http://node.example.org', 'http://localhost:8000', 'https://127.0.0.1', 'https://10.0.0.8', 'https://[::1]',
-      'https://169.254.169.254', 'https://node.example.org/path', 'not a url',
-    ], NODE_URL);
-    expect(options).toMatchObject({ choose: false, hosts: [{ host: NODE_URL }] });
-  });
-
-  test('at most a fixed number of other hosts', () => {
-    const many = Array.from({ length: 40 }, (_, index) => `https://n${index}.example.org`);
-    expect(storageOptionsFromHosts(many, NODE_URL).hosts).toHaveLength(MAX_OFFERED_STORAGE_HOSTS + 1);
+      'https://169.254.169.254', 'https://node.example.org/path', 'https://node.example.org:8443', 'not a url',
+    ]) {
+      expect(storageOptionsFor(ownNode, NODE_URL)).toMatchObject({ choose: false, hosts: [{ host: NODE_URL }] });
+    }
   });
 
   test('a configured node that is not one of TinyCloud\'s names still counts as TinyCloud', () => {
@@ -117,37 +106,22 @@ describe('the storage choices', () => {
     expect(isTinyCloudStorageHost(OWN_NODE, NODE_URL)).toBe(false);
   });
 
-  test('the writer offers TinyCloud\'s node alone when the registry cannot be read', async () => {
+  test('the writer offers TinyCloud\'s node and the owner\'s own node, with no node call', async () => {
+    let sessions = 0;
     const spaceWriter = createTinyCloudBiometricsSpaceWriter({
       nodeUrl: NODE_URL,
-      unsealKey: async () => TEST_PK,
-      readSpaceHosts: async () => { throw new Error('registry unreachable'); },
+      unsealKey: async () => { throw new Error('not used'); },
+      createNode: () => { sessions += 1; throw new Error('not used'); },
+      createRegistryNode: () => { sessions += 1; throw new Error('not used'); },
     });
-    expect(await spaceWriter.storageOptions!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD })).toMatchObject({
-      choose: false, hosts: [{ host: NODE_URL, tinycloud: true }],
-    });
-    const withOwnNode = createTinyCloudBiometricsSpaceWriter({
-      nodeUrl: NODE_URL,
-      unsealKey: async () => TEST_PK,
-      readSpaceHosts: async (input) => {
-        expect(input).toMatchObject({ host: NODE_URL, ownerDid: OWNER_DID, defaultHost: NODE_URL });
-        return [NODE_URL, OWN_NODE];
-      },
-    });
-    expect(await withOwnNode.storageOptions!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD })).toMatchObject({ choose: true });
-    // An owner DID that is not the key's account reads nothing.
-    let read = false;
-    const mismatched = createTinyCloudBiometricsSpaceWriter({
-      nodeUrl: NODE_URL, unsealKey: async () => TEST_PK, readSpaceHosts: async () => { read = true; return [OWN_NODE]; },
-    });
-    const other = `did:pkh:eip155:1:${new Wallet(`0x${'2'.repeat(64)}`).address}`;
-    expect((await mismatched.storageOptions!({ ownerDid: other, keyRecord: KEY_RECORD })).choose).toBe(false);
-    expect(read).toBe(false);
+    expect(await spaceWriter.storageOptions!({ ownNode: null })).toMatchObject({ choose: false, hosts: [{ host: NODE_URL, tinycloud: true }] });
+    expect(await spaceWriter.storageOptions!({ ownNode: OWN_NODE })).toMatchObject({ choose: true });
+    expect(sessions).toBe(0);
   });
 });
 
 describe('the chosen host, checked server-side', () => {
-  const options = storageOptionsFromHosts([OWN_NODE], NODE_URL);
+  const options = storageOptionsFor(OWN_NODE, NODE_URL);
 
   test('only an offered host is accepted', () => {
     expect(resolveStorageHost({ requested: null, storedHost: undefined, options })).toEqual({ ok: true, host: null });
@@ -243,7 +217,7 @@ describe('the writer and template store use the template\'s node', () => {
   test('TinyCloud\'s node directly; the owner\'s node only inside a node session for it', async () => {
     const tinycloud = harness();
     await write(tinycloud.writer, null);
-    expect(await tinycloud.store.readTemplate(KEY_RECORD)).not.toBeNull();
+    expect(await tinycloud.store.readTemplate(KEY_RECORD, null)).not.toBeNull();
     expect(await tinycloud.store.deleteTemplate(KEY_RECORD, null)).toBe('deleted');
     expect(tinycloud.runs).toEqual([]);
     expect(tinycloud.sessions).toEqual(Array.from({ length: 3 }, () => ({ host: NODE_URL, userNode: false })));
@@ -278,19 +252,25 @@ describe('the writer and template store use the template\'s node', () => {
 });
 
 describe('ensureBiometricsSpace', () => {
-  function setup(options: { hosts?: string[]; ledger?: Array<{ eventType: string; storageHost: string | null }>; key?: boolean } = {}) {
+  function setup(options: { ownNode?: string | null; ledger?: Array<{ eventType: string; storageHost: string | null }>; key?: boolean } = {}) {
     const calls: string[] = [];
     const registered: Array<string | null | undefined> = [];
     const writer = {
       async provisionAndStoreTemplate() { throw new Error('not used'); },
-      async storageOptions() { return storageOptionsFromHosts(options.hosts ?? [OWN_NODE], NODE_URL); },
+      async storageOptions({ ownNode }: { ownNode: string | null }) { return storageOptionsFor(ownNode, NODE_URL); },
       async ensureSpace({ storageHost }: { storageHost: string | null }) { calls.push(storageHost ?? 'tinycloud'); },
-      async registerSpace({ storageHost }: { storageHost?: string | null }) { registered.push(storageHost); },
+      async registerSpace({ storageHost }: { storageHost: string | null }) { registered.push(storageHost); },
     };
     const keyQueries: unknown[] = [];
     const database = {
       ethereumKey: {
         async findFirst(query: unknown) { keyQueries.push(query); return options.key === false ? null : KEY_RECORD; },
+      },
+      accountSetupRequest: {
+        async findFirst() {
+          const ownNode = options.ownNode === undefined ? OWN_NODE : options.ownNode;
+          return ownNode === null ? null : { placement: 'custom', nodeUrl: ownNode };
+        },
       },
       biometricConsentRecord: {
         async findMany() {
@@ -311,7 +291,7 @@ describe('ensureBiometricsSpace', () => {
     expect(own.registered).toEqual([OWN_NODE]);
     expect(JSON.stringify(own.keyQueries[0])).toContain('"isCanonicalTinyCloud":true');
 
-    const tinycloud = setup({ hosts: [] });
+    const tinycloud = setup({ ownNode: null });
     expect(await ensureBiometricsSpace(tinycloud.database, { userDid: OWNER_DID, host: NODE_URL }, tinycloud.writer))
       .toMatchObject({ host: NODE_URL, tinycloud: true });
     expect(tinycloud.calls).toEqual(['tinycloud']);

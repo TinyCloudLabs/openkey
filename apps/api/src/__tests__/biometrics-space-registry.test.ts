@@ -144,8 +144,9 @@ async function enroll(registry: ReturnType<typeof fakeRegistryNode>, now?: Date,
     path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
     template: sampleTemplate(),
     keyRecord: KEY_RECORD,
+    storageHost: null,
   });
-  await spaceWriter.registerSpace!({ ownerDid, keyRecord: KEY_RECORD });
+  await spaceWriter.registerSpace!({ ownerDid, keyRecord: KEY_RECORD, storageHost: null });
 }
 
 function store(registry: ReturnType<typeof fakeRegistryNode>, deleteResult?: { ok: boolean; error?: { code?: string } }) {
@@ -247,7 +248,7 @@ describe('enrollment registers the :biometrics space', () => {
   test('re-enrolling after a purge reactivates a deleted record, conditionally and keeping its other fields', async () => {
     const registry = fakeRegistryNode();
     await enroll(registry);
-    await store(registry).deleteTemplate(KEY_RECORD);
+    await store(registry).deleteTemplate(KEY_RECORD, null);
     expect(registry.record()?.status).toBe('deleted');
 
     await enroll(registry, new Date('2026-12-12T10:00:00.000Z'));
@@ -292,7 +293,7 @@ describe('enrollment registers the :biometrics space', () => {
       createNode: () => fakeBiometricsNode(),
       createRegistryNode: registry.createNode,
       registryTimeoutMs: 5,
-    }).registerSpace!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD });
+    }).registerSpace!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD, storageHost: null });
     expect(registry.records.size).toBe(0);
   });
 
@@ -304,7 +305,7 @@ describe('enrollment registers the :biometrics space', () => {
       unsealKey: async () => TEST_PK,
       createNode: () => fakeBiometricsNode(),
       createRegistryNode: registry.createNode,
-    }).registerSpace!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD });
+    }).registerSpace!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD, storageHost: null });
     expect(registry.hosts).toEqual(['https://account-host.test']);
   });
 
@@ -317,6 +318,7 @@ describe('enrollment registers the :biometrics space', () => {
       path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
       template: sampleTemplate(),
       keyRecord: KEY_RECORD,
+      storageHost: null,
     });
     expect(registry.hosts).toHaveLength(0);
   });
@@ -365,6 +367,7 @@ describe('enrollment registers the :biometrics space', () => {
       path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
       template: sampleTemplate(),
       keyRecord: KEY_RECORD,
+      storageHost: null,
     })).rejects.toThrow('biometrics vault put failed');
     expect(registry.hosts).toHaveLength(0);
   });
@@ -375,7 +378,7 @@ describe('template purge marks the :biometrics space deleted', () => {
     const registry = fakeRegistryNode();
     await enroll(registry);
 
-    expect(await store(registry).deleteTemplate(KEY_RECORD)).toBe('deleted');
+    expect(await store(registry).deleteTemplate(KEY_RECORD, null)).toBe('deleted');
 
     expect(registry.record()).toEqual({
       space_id: SPACE_ID,
@@ -395,11 +398,11 @@ describe('template purge marks the :biometrics space deleted', () => {
   test('an already absent template still marks an existing record deleted; a missing record stays missing', async () => {
     const registered = fakeRegistryNode();
     await enroll(registered);
-    expect(await store(registered, { ok: false, error: { code: 'KV_NOT_FOUND' } }).deleteTemplate(KEY_RECORD)).toBe('absent');
+    expect(await store(registered, { ok: false, error: { code: 'KV_NOT_FOUND' } }).deleteTemplate(KEY_RECORD, null)).toBe('absent');
     expect(registered.record()?.status).toBe('deleted');
 
     const unregistered = fakeRegistryNode();
-    expect(await store(unregistered).deleteTemplate(KEY_RECORD)).toBe('deleted');
+    expect(await store(unregistered).deleteTemplate(KEY_RECORD, null)).toBe('deleted');
     expect(unregistered.records.size).toBe(0);
     expect(unregistered.calls.filter((call) => call.op === 'put' || call.op === 'sql')).toHaveLength(0);
   });
@@ -408,12 +411,12 @@ describe('template purge marks the :biometrics space deleted', () => {
     const registry = fakeRegistryNode();
     await enroll(registry);
     registry.faults.put = () => ({ code: 'KV_WRITE_FAILED' });
-    expect(await store(registry).deleteTemplate(KEY_RECORD)).toBe('deleted');
+    expect(await store(registry).deleteTemplate(KEY_RECORD, null)).toBe('deleted');
     expect(registry.record()?.status).toBe('active');
 
     registry.faults.put = undefined;
     registry.faults.signIn = new Error('node down');
-    expect(await store(registry).deleteTemplate(KEY_RECORD)).toBe('deleted');
+    expect(await store(registry).deleteTemplate(KEY_RECORD, null)).toBe('deleted');
   });
 
   test('without a record version from the node, the record is left as it is and the erasure still succeeds', async () => {
@@ -421,14 +424,14 @@ describe('template purge marks the :biometrics space deleted', () => {
     await enroll(registry);
     const before = registry.records.get(RECORD_KEY);
     registry.faults.noEtag = true;
-    expect(await store(registry).deleteTemplate(KEY_RECORD)).toBe('deleted');
+    expect(await store(registry).deleteTemplate(KEY_RECORD, null)).toBe('deleted');
     expect(registry.records.get(RECORD_KEY)).toEqual(before!);
     expect(registry.calls.filter((call) => call.op === 'put')).toHaveLength(1);
   });
 
   test('a failed template delete does not touch the registry', async () => {
     const registry = fakeRegistryNode();
-    await expect(store(registry, { ok: false, error: { code: 'NETWORK_ERROR' } }).deleteTemplate(KEY_RECORD)).rejects.toThrow('biometrics vault delete failed');
+    await expect(store(registry, { ok: false, error: { code: 'NETWORK_ERROR' } }).deleteTemplate(KEY_RECORD, null)).rejects.toThrow('biometrics vault delete failed');
     expect(registry.signIns()).toBe(0);
   });
 });

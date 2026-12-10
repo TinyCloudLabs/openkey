@@ -25,8 +25,8 @@ export class BiometricTemplateEraseError extends Error {
 export type EraseStoredTemplate = (input: {
   userId: string;
   templateStored: boolean;
-  /** The template's ledger host (null or absent: TinyCloud's configured node). */
-  storageHost?: string | null;
+  /** The template's ledger host (null: TinyCloud's configured node). Always named by the caller. */
+  storageHost: string | null;
 }) => Promise<'deleted' | 'absent'>;
 
 /**
@@ -46,7 +46,7 @@ export function nodeTemplateEraser(
     });
     if (!key) throw new BiometricTemplateEraseError('managed_key_missing');
     try {
-      return await store().deleteTemplate(key, storageHost ?? null);
+      return await store().deleteTemplate(key, storageHost);
     } catch (error) {
       throw new BiometricTemplateEraseError('template_erase_failed', { cause: error });
     }
