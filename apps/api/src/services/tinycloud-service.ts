@@ -76,7 +76,6 @@ export function createSessionNode(privateKey: string, prefix: string): TinyCloud
 interface TinyCloudSession {
   tc: TinyCloudNode;       // legacy OpenKey-internal space for KV/variables
   secretsTc: TinyCloudNode; // canonical bootstrap secrets space for vault/secrets
-  wallet: Wallet;
 }
 
 // In-memory cache of TinyCloud sessions per userId
@@ -87,8 +86,6 @@ async function getSession(userId: string, privateKey: string): Promise<TinyCloud
   if (existing) {
     return existing;
   }
-
-  const wallet = new Wallet(`0x${privateKey}`);
 
   // Main space for variables/KV
   const tc = createSessionNode(privateKey, OPENKEY_LEGACY_SPACE);
@@ -101,7 +98,7 @@ async function getSession(userId: string, privateKey: string): Promise<TinyCloud
   // does not, so the network is made here (a no-op when it exists) before the first `put` seals to it.
   await secretsTc.ensureEncryptionNetwork();
 
-  const session: TinyCloudSession = { tc, secretsTc, wallet };
+  const session: TinyCloudSession = { tc, secretsTc };
   sessions.set(userId, session);
   return session;
 }
