@@ -11,7 +11,9 @@
           window.self === window.top
         ) {
           var apiBase = %openkey.api_origin%;
-          window.__openkeyBootstrap = fetch(apiBase + '/api/account/bootstrap', {
+          // The dashboard also takes its admin link and renewal note from the same response.
+          var include = location.pathname === '/dashboard' ? '?include=dashboard' : '';
+          window.__openkeyBootstrap = fetch(apiBase + '/api/account/bootstrap' + include, {
             credentials: 'include',
             headers: { Accept: 'application/json' },
           }).catch(function () {
