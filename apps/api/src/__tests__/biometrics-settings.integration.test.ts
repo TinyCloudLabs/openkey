@@ -505,7 +505,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
       expect(response.status, await response.clone().text()).toBe(200);
       expect(((await response.json()) as Record<string, any>).purged).toBe(true);
       expect((await rows(userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn', 'template_purged']);
-      expect(purges).toEqual([{ userId, space: 'biometrics', paths: ['biometrics/voiceprint/v1/active.json'], templateStored: false }]);
+      expect(purges).toEqual([{ userId, space: 'biometrics', paths: ['biometrics/voiceprint/v1/active.json'], templateStored: false, storageHost: null }]);
       expect(await metadataRows(userId)).toEqual([]);
 
       // Erasure not confirmed: the withdrawal still stands, nothing is purged or deleted yet, and the sweep's next

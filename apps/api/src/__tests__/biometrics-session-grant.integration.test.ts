@@ -500,6 +500,61 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       expect(await json(await invokeOp(key, result, 'match', probe(6)), 403)).toEqual({ error: 'delegation_inactive' });
       expect(await json(await invokeOp(key, result, 'status', {}), 200)).toEqual({ enrolled: false, live: false, storageHost: null });
     });
+
+    describe('a deleted or purged voiceprint ends the site\'s enroll grant, even under a new release', () => {
+      const context = { surface: 'web', requestOrigin: web };
+      const purgeDeps = {
+        revokeActiveDelegations: async () => {},
+        purgeNodeTemplate: async () => ({ deletedPaths: ['biometrics/voiceprint/v1/active.json'], remainingTombstones: 0, outcome: 'deleted' as const }),
+      };
+      const endings: Record<string, (userId: string, cookie: string) => Promise<void>> = {
+        'Delete my voiceprint': async (userId) => {
+          const { deleteVoiceprint, ledgerBiometricNodeRevoker } = await import('../services/biometrics-management');
+          const deleted = await deleteVoiceprint(prisma, userId, context, {
+            revoker: ledgerBiometricNodeRevoker, purger: { async purgeTemplates() { return 'deleted' as const; } },
+          });
+          expect(deleted).toMatchObject({ ok: true, purgeFailed: false });
+        },
+        'a withdrawal': async (_userId, cookie) => {
+          const { setBiometricTemplatePurger } = await import('../services/biometrics-management');
+          const previous = setBiometricTemplatePurger({ async purgeTemplates() { return 'deleted' as const; } });
+          try {
+            expect(await json(await call(app, '/api/biometrics/withdraw', {
+              method: 'POST', headers: { cookie, origin: web, 'content-type': 'application/json' }, body: '{}',
+            }), 200)).toMatchObject({ purged: true });
+          } finally {
+            setBiometricTemplatePurger(previous);
+          }
+        },
+        'a retention purge': async (userId) => {
+          const { purgeBiometricsNow } = await import('../services/biometric-retention-sweeper');
+          expect(await purgeBiometricsNow(prisma, userId, purgeDeps)).toMatchObject({ status: 'purged' });
+        },
+        'the account deletion purge': async (userId) => {
+          const { purgeBiometricsForAccountDeletion } = await import('../services/biometric-retention-sweeper');
+          expect(await purgeBiometricsForAccountDeletion(prisma, userId, purgeDeps)).toMatchObject({ status: 'purged' });
+        },
+      };
+      for (const [ending, end] of Object.entries(endings)) {
+        test(ending, async () => {
+          flag(true);
+          const owner = await signedIn();
+          const first = await grant(owner);
+          await json(await invokeOp(first.key, first.result, 'enroll', { template: template(8) }), 200);
+          await end(owner.userId, owner.cookie);
+          expect(await json(await invokeOp(first.key, first.result, 'status', {}), 200)).toMatchObject({ enrolled: false, live: false });
+
+          // The owner agrees again for another site: the earlier grant stays ended, so its site cannot enroll a
+          // voiceprint into the space the owner emptied.
+          const second = await grant(owner);
+          const writesBefore = writes.length;
+          expect(await json(await invokeOp(first.key, first.result, 'enroll', { template: template(9) }), 403)).toEqual({ error: 'delegation_inactive' });
+          expect(writes).toHaveLength(writesBefore);
+          // Only the grant made under the new release can enroll.
+          expect(await json(await invokeOp(second.key, second.result, 'enroll', { template: template(9) }), 200)).toEqual({ enrolled: true });
+        });
+      }
+    });
   });
 
   describe('the storage host', () => {

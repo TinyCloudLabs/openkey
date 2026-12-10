@@ -10,7 +10,7 @@ export function hasStoredTemplate(records: readonly BiometricConsentRecordRow[])
   let stored = false;
   for (const record of records) {
     if (record.eventType === 'template_stored') stored = true;
-    if (record.eventType === 'template_purged') stored = false;
+    if (record.eventType === 'template_purged' || record.eventType === 'template_store_failed') stored = false;
   }
   return stored;
 }

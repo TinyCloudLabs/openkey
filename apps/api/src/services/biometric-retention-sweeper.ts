@@ -200,6 +200,12 @@ export function pendingEnrollment(records: readonly BiometricConsentRecordRow[])
         templateStoredId = record.id;
         templateHost = record.storageHost ?? null;
         break;
+      case 'template_store_failed':
+        // The write did not complete and its template was erased: none is stored. The release stays.
+        templateStored = false;
+        templateStoredId = null;
+        templateHost = null;
+        break;
       case 'release_granted':
         release = record;
         withdrawal = null;

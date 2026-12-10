@@ -182,6 +182,7 @@ const EVENT_LABELS: Record<string, string> = {
   delegation_revoked: 'Access revoked',
   consent_withdrawn: 'Consent withdrawn',
   template_purged: 'Voiceprint deleted',
+  template_store_failed: 'Voiceprint not saved',
 };
 
 const PURPOSE_LABELS: Record<string, string> = {
