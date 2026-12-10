@@ -244,6 +244,8 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
         [validRelease({ copySha256: current.copySha256.toUpperCase() }), 409, 'policy_version_mismatch'],
         [validRelease({ signatureMethod: '' }), 400, 'invalid_request'],
         [validRelease({ signatureMethod: 'scribble' }), 400, 'invalid_request'],
+        [validRelease({ signatureMethod: 'typed_name' }), 400, 'invalid_request'],
+        [validRelease({ signatureMethod: 'passkey' }), 400, 'invalid_request'],
         [validRelease({ signatureMethod: undefined }), 400, 'invalid_request'],
         [validRelease({ purpose: 'voiceprint_marketing' }), 400, 'invalid_request'],
         [validRelease({ processingSurface: 'third_party_cloud' }), 400, 'invalid_request'],
@@ -274,7 +276,7 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       const { userId, cookie } = await signedIn();
       const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
       const { record, receipt } = await release(cookie, {
-        purpose: 'voiceprint_app_match', signatureMethod: 'typed_name', processingSurface: 'on_device',
+        purpose: 'voiceprint_app_match', signatureMethod: 'openkey_esign_checkbox', processingSurface: 'on_device',
         requesterDid: 'did:key:z6MkExampleRequester', requesterName: ' Example App ', requesterLegalEntity: 'Example Ltd',
         modelId: 'voice-embed-v1', expiresAt,
       });
@@ -282,7 +284,7 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       expect(row).toMatchObject({
         id: record.id, userId, eventType: 'release_granted', purpose: 'voiceprint_app_match', biometricType: 'voiceprint',
         ageVerified18Plus: true, policyVersion: current.policyVersion, copySha256: current.copySha256,
-        signatureMethod: 'typed_name', surface: 'web', requestOrigin: web, processingSurface: 'on_device',
+        signatureMethod: 'openkey_esign_checkbox', surface: 'web', requestOrigin: web, processingSurface: 'on_device',
         modelId: 'voice-embed-v1', requesterDid: 'did:key:z6MkExampleRequester', requesterName: 'Example App',
         requesterLegalEntity: 'Example Ltd', delegationCid: null,
       });
@@ -414,7 +416,7 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       expect(again.status).toBe(409);
       expect(await again.json()).toEqual({ error: 'no_active_release' });
 
-      const second = await release(cookie, { signatureMethod: 'passkey' });
+      const second = await release(cookie);
       expect(await getJson('/api/biometrics/status', cookie)).toMatchObject({
         hasActiveRelease: true, activeReleaseAt: second.record.createdAt, withdrawnAt: withdrawal.createdAt,
       });
@@ -453,6 +455,33 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
         expect(await response.json()).toEqual({ error: 'no_active_release' });
       }
       expect((await rows(userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn']);
+    });
+
+    test('an expired release can still be withdrawn; a withdrawn one cannot be withdrawn again', async () => {
+      flag(true);
+      const { userId, cookie } = await signedIn();
+      const expired = await prisma.biometricConsentRecord.create({
+        data: {
+          id: randomUUID(), userId, eventType: 'release_granted', purpose: 'voiceprint_self', biometricType: 'voiceprint',
+          ageVerified18Plus: true, policyVersion: current.policyVersion, copySha256: current.copySha256,
+          signatureMethod: 'openkey_esign_checkbox', surface: 'web', appVersion: 'test', processingSurface: 'on_device',
+          expiresAt: new Date(Date.now() - 60_000),
+        },
+      });
+      expect((await getJson('/api/biometrics/status', cookie)).hasActiveRelease).toBe(false);
+
+      const withdrawn = await post('/api/biometrics/withdraw', {}, cookie);
+      expect(withdrawn.status, await withdrawn.clone().text()).toBe(200);
+      const { record } = await withdrawn.json() as Record<string, any>;
+      expect(record).toMatchObject({ eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', userId });
+      expect((await rows(userId)).map((row) => [row.id, row.eventType])).toEqual([
+        [expired.id, 'release_granted'], [record.id, 'consent_withdrawn'],
+      ]);
+
+      const again = await post('/api/biometrics/withdraw', {}, cookie);
+      expect(again.status).toBe(409);
+      expect(await again.json()).toEqual({ error: 'no_active_release' });
+      expect((await rows(userId)).length).toBe(2);
     });
 
     test('an expired release is no longer active, but stays in the log', async () => {

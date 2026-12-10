@@ -44,7 +44,9 @@ export const BIOMETRIC_EVENT_TYPES = [
 ] as const;
 export const BIOMETRIC_PURPOSES = ['voiceprint_self', 'voiceprint_peer_match', 'voiceprint_app_match'] as const;
 export const BIOMETRIC_TYPES = ['voiceprint'] as const;
-export const BIOMETRIC_SIGNATURE_METHODS = ['openkey_esign_checkbox', 'typed_name', 'passkey'] as const;
+// Only methods the server itself can attest to: the release route verifies no passkey assertion or typed name,
+// so those are refused rather than recorded on the client's word.
+export const BIOMETRIC_SIGNATURE_METHODS = ['openkey_esign_checkbox'] as const;
 export const BIOMETRIC_PROCESSING_SURFACES = ['attested_tee', 'on_device'] as const;
 /** The signature method of a withdrawal: the signed-in session itself, no signing ceremony. */
 export const WITHDRAWAL_SIGNATURE_METHOD = 'openkey_session';
