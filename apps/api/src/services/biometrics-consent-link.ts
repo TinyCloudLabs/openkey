@@ -772,7 +772,7 @@ export function verificationConsentLinkStore(database: VerificationDatabase, now
 
 /** The enrollment's ledger transactions make no network call: they take the account row and read or append rows. */
 const ENROLL_TRANSACTION_TIMEOUT_MS = 10_000;
-/** The whole node write of an enrollment (sign-in, encryption network, vault unlock and put), with no lock held. */
+/** The whole node write of an enrollment (sign-in, encryption network and vault put), with no lock held. */
 export const ENROLL_NODE_WRITE_TIMEOUT_MS = 30_000;
 
 type ServiceDatabase = Pick<
