@@ -56,6 +56,8 @@
     type WidgetTransport,
   } from '$lib/widget-transport';
   import type { WidgetRenewalAsk } from '$lib/widget-transport';
+  import BiometricSessionGrantScreen from '$lib/components/biometrics/BiometricSessionGrantScreen.svelte';
+  import { readBiometricsAsk, requestBiometricsGrant, type BiometricsAnswer, type BiometricsAsk, type BiometricsCopy } from '$lib/biometrics-session-grant';
 
   const session = authClient.useSession();
 
@@ -134,6 +136,11 @@
   // TC-2933: the app's renewal ask (only ever with expiryChangeable), sent at prepare. The box shows only where the
   // prepare answer offers it (`renewalMaxLeaseMs`); `renewalLeaseMs` is the owner's lease, null while unticked.
   let renewalAsk: WidgetRenewalAsk | null = null;
+  // The site's voiceprint ask, shown as a second screen once the sign-in is signed. `biometricsHeld` is the signed
+  // sign-in reply, held until the person agrees or declines; it is then sent with the `biometrics` answer.
+  let biometricsAsk = $state<BiometricsAsk | null>(null);
+  let biometricsHeld = $state<Record<string, unknown> | null>(null);
+  let biometricsBusy = $state(false);
   let renewalOnlyResources: string[] | undefined;
   let renewalTurnedOff = $state(false);
   let renewalMaxLeaseMs = $state<number | null>(null);
@@ -354,6 +361,7 @@
     // approval shows no expiry control and the app's own expiry is signed.
     expiryChangeable = data.expiryChangeable === true;
     renewalAsk = data.renewal && typeof data.renewal === 'object' ? (data.renewal as WidgetRenewalAsk) : null;
+    biometricsAsk = readBiometricsAsk(data.biometrics);
     renewalOnlyResources = Array.isArray(data.renewalOnlyResources) ? data.renewalOnlyResources : undefined;
     renewalTurnedOff = false;
     renewalMaxLeaseMs = null;
@@ -1198,7 +1206,7 @@
             'Server signed bytes differ from the previewed bytes — refusing to accept',
           );
         }
-        sendResponse({
+        const signedReply = {
           type: 'openkey:sign:response',
           success: true,
           signature: authorizeResult.signature,
@@ -1208,7 +1216,17 @@
           permissions: authorizeResult.permissions,
           ...(authorizeResult.renewalChoice === undefined ? {} : { renewalChoice: authorizeResult.renewalChoice }),
           ...(authorizeResult.renewal === undefined ? {} : { renewal: authorizeResult.renewal }),
-        });
+        };
+        if (biometricsAsk) {
+          // Only a verified site origin in a popup gets the voiceprint screen.
+          if (origin !== '*' && currentRequestId && window.opener) {
+            biometricsHeld = signedReply;
+            return;
+          }
+          finishWithBiometrics(signedReply, { status: 'error', code: 'popup_required' });
+          return;
+        }
+        sendResponse(signedReply);
         sendClose();
         return;
       }
@@ -1432,7 +1450,37 @@
     sendClose();
   }
 
+  function finishWithBiometrics(reply: Record<string, unknown>, biometrics: BiometricsAnswer) {
+    biometricsHeld = null;
+    sendResponse({ ...reply, biometrics });
+    sendClose();
+  }
+
+  async function agreeBiometrics(copy: BiometricsCopy) {
+    const reply = biometricsHeld;
+    if (!reply || !biometricsAsk || biometricsBusy) return;
+    biometricsBusy = true;
+    const answer = await requestBiometricsGrant({
+      siwe: String(reply.signedMessage),
+      signature: String(reply.signature),
+      requestOrigin: origin,
+      ask: biometricsAsk,
+      copy,
+    });
+    biometricsBusy = false;
+    finishWithBiometrics(reply, answer);
+  }
+
+  function declineBiometrics() {
+    if (biometricsHeld && !biometricsBusy) finishWithBiometrics(biometricsHeld, { status: 'declined' });
+  }
+
   function cancel() {
+    // On the voiceprint screen the sign-in is already signed: closing declines the voiceprint only.
+    if (biometricsHeld) {
+      declineBiometrics();
+      return;
+    }
     releaseFlow();
     if (!refusalSent) {
       sendResponse({
@@ -1543,7 +1591,15 @@
     </button>
   </header>
 
-  {#if siweRefusal}
+  {#if biometricsHeld && biometricsAsk}
+    <BiometricSessionGrantScreen
+      ask={biometricsAsk}
+      requesterHost={originAuthority(origin) ?? origin}
+      busy={biometricsBusy}
+      onagree={agreeBiometrics}
+      ondecline={declineBiometrics}
+    />
+  {:else if siweRefusal}
     {#if siweRefusal.registry}
       <RegistryRecordRefusal variant="popup" onclose={closeRefused} />
     {:else}

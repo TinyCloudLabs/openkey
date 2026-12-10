@@ -12,7 +12,8 @@
 //      past the cap, and no biometric grant is renewed silently.
 //   5. No raw template export: an app may hold only match-only abilities (`biometrics.<modality>/match`) over
 //      biometric data. Reads, writes, listing and decryption of the stored template are refused, except in the
-//      owner's own enrollment flow.
+//      owner's own enrollment flow. A grant made on OpenKey's biometric consent screen at sign-in may also carry
+//      the write-only voiceprint `enroll` ability, which never returns template material.
 //   6. Consent link only: a biometric match grant is issued only by the hosted consent-link flow, which binds it to
 //      one requester and purpose and records it in the consent ledger. Every general signing route refuses one.
 //
@@ -25,6 +26,9 @@ import {
 } from '@openkey/capability-review';
 import { recapResources } from './app-key-refusal';
 import { decodeHexUtf8 } from './siwe-origin';
+
+/** The only ability beside match a sign-in biometric grant may carry: write-only voiceprint enrollment. */
+const VOICEPRINT_ENROLL_ABILITY = 'tinycloud.biometrics.voiceprint/enroll';
 
 /** 365 days: the longest a biometric delegation (or a renewal of one) may last. */
 export const BIOMETRIC_MAX_LIFETIME_MS = 31_536_000_000;
@@ -196,6 +200,12 @@ export interface BiometricGuardContext {
   ownerSelfEnrollment?: boolean;
   /** The grant is issued by the hosted consent-link flow (bound to its requester and recorded in the ledger). */
   consentLinkGrant?: boolean;
+  /**
+   * The grant is made on OpenKey's own biometric consent screen at sign-in and may carry the write-only voiceprint
+   * `enroll` ability (the holder sends a template OpenKey validates and stores; nothing is read back). Only with
+   * `consentLinkGrant`.
+   */
+  enrollGrant?: boolean;
   /** The grant would be renewed without a fresh approval (a renewal lease). */
   silentRenewal?: boolean;
   /**
@@ -301,7 +311,10 @@ export function biometricPolicyRefusal(
   const classified = classifyBiometricCapabilities(entries);
   if (!classified.hasBiometric) return null;
   if (context.autoSign === true) return refusal('biometric_explicit_consent_required');
-  if (context.ownerSelfEnrollment !== true && classified.rawTemplateAccess.length > 0) {
+  const templateAccess = context.enrollGrant === true && context.consentLinkGrant === true
+    ? classified.rawTemplateAccess.filter((access) => access.ability !== VOICEPRINT_ENROLL_ABILITY)
+    : classified.rawTemplateAccess;
+  if (context.ownerSelfEnrollment !== true && templateAccess.length > 0) {
     return refusal('biometric_raw_template_export_forbidden');
   }
   if (classified.mixed) return refusal('biometric_unbundled_consent_required');
