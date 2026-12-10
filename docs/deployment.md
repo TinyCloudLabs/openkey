@@ -676,6 +676,34 @@ app-compose as `app-compose.<compose_hash>.json` to the release
 the attestation. A failure fails the publish run, not the deploy run, so the
 Share sender smoke and the next deploy's smoke gate are unaffected.
 
+#### OS image and pre-launch script (TC-962)
+
+The workflow pins the dstack OS in `PHALA_OS_IMAGE` / `PHALA_OS_IMAGE_HASH`
+(`dstack-0.6.6`) and stops before any change unless the CVM runs it. Phala moves
+a CVM forward only: once on 0.6.x it can't return to 0.5.x.
+
+While `PHALA_OS_SWITCH_FROM` is set, a CVM on exactly that image (`dstack-0.5.15`)
+is accepted too. The deploy then runs as usual, and right after `phala deploy`
+it moves the CVM to the pinned OS (`PATCH /cvms/openkey-api/os-image`) and waits
+up to 20 minutes until the CVM runs it. The OS check, the health check and the
+gateway port check that follow run on the new OS. The order matters: the deploy
+puts the 0.6-safe pre-launch script on the CVM first, and only then does the OS
+change. Remove `PHALA_OS_SWITCH_FROM` once the CVM runs the pin.
+
+Every deploy sends `ops/phala-prelaunch/prelaunch.sh`, Phala's official
+pre-launch script, with `--pre-launch-script`. dstack 0.6 runs it under
+`set -euo pipefail` with a read-only root filesystem, which older copies of the
+script fail on. The deploy checks its sha256 against
+`ops/phala-prelaunch/prelaunch.sh.sha256` first (see
+`ops/phala-prelaunch/README.md`). The script is part of the measured
+app-compose, so the first deploy with it changes the `compose_hash`.
+
+The app id, the v0 `GetKey` keys that seal every wallet and Nostr key, and the
+data disk carry over to 0.6 unchanged; `@phala/dstack-sdk` stays at `0.5.7`
+(see `docs/tee-overview.md`). After the move, rolling back the API image means
+re-running a deploy from this change onward: older runs pin 0.5.15 and stop at
+the OS check.
+
 #### Release order when web and API ship together
 
 When one release changes both the web and the API, release them as a pair, in
@@ -758,7 +786,7 @@ serving.
 
 4. Deploy via Phala CLI:
    ```bash
-   phala deploy -c docker-compose.prod.yml -n openkey-api --no-public-logs --no-public-sysinfo
+   phala deploy -c docker-compose.prod.yml -n openkey-api --pre-launch-script ops/phala-prelaunch/prelaunch.sh --no-public-logs --no-public-sysinfo
    ```
 
 5. Verify TEE attestation is working, with a signed-in session for a managed key you own:

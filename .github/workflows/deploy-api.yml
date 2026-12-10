@@ -20,9 +20,15 @@ concurrency:
 
 env:
   DOCKER_IMAGE: skgbafa/openkey-api
-  # Production dstack OS the openkey-api CVM must run (the Phala KMS only releases app keys to this image).
-  PHALA_OS_IMAGE: dstack-0.5.15
-  PHALA_OS_IMAGE_HASH: 4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca
+  # Production dstack OS the openkey-api CVM must run. Phala moves a CVM forward only: once on dstack 0.6.x it
+  # can't return to 0.5.x, so never pin an older image here.
+  PHALA_OS_IMAGE: dstack-0.6.6
+  PHALA_OS_IMAGE_HASH: 5aa762ee7cddc62174c13e1081d56f7ab2a9aebc513973a1d63b3775fda250ec
+  # TC-962: the one older production OS a deploy may move the CVM up from. A CVM on exactly this image gets the
+  # deploy (with the 0.6-safe pre-launch script) first, then moves to PHALA_OS_IMAGE. Remove these two lines once
+  # openkey-api runs PHALA_OS_IMAGE.
+  PHALA_OS_SWITCH_FROM: dstack-0.5.15
+  PHALA_OS_SWITCH_FROM_HASH: 4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca
 
 jobs:
   preflight:
@@ -132,18 +138,25 @@ jobs:
       - name: Install Phala CLI
         run: npm install -g phala@1.1.22
 
-      # Fail closed before any production change if the CVM is not on the pinned production OS.
-      # To fix it, set the OS by hand: `phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.5.15`.
+      # Fail closed before any production change if the CVM is not on the pinned production OS, or on exactly
+      # PHALA_OS_SWITCH_FROM (TC-962): then the deploy moves it to the pinned OS right after `phala deploy`.
+      # To fix anything else, set the OS by hand: `phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.6.6`.
       - name: Require production OS image on the CVM
         env:
           PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
         run: |
           set -euo pipefail
           os=$(phala cvms get openkey-api --api-token "$PHALA_CLOUD_API_KEY" --json | jq -c '.os')
-          if ! jq -e --arg name "$PHALA_OS_IMAGE" --arg hash "$PHALA_OS_IMAGE_HASH" \
+          if jq -e --arg name "$PHALA_OS_IMAGE" --arg hash "$PHALA_OS_IMAGE_HASH" \
             '.is_dev == false and .name == $name and .os_image_hash == $hash' <<<"$os" >/dev/null; then
+            echo "SWITCH_OS=0" >> "$GITHUB_ENV"
+          elif [ -n "${PHALA_OS_SWITCH_FROM:-}" ] && jq -e --arg name "$PHALA_OS_SWITCH_FROM" --arg hash "${PHALA_OS_SWITCH_FROM_HASH:-}" \
+            '.is_dev == false and .name == $name and .os_image_hash == $hash' <<<"$os" >/dev/null; then
+            echo "openkey-api runs ${PHALA_OS_SWITCH_FROM}; this deploy moves it to ${PHALA_OS_IMAGE} after the new compose is on it."
+            echo "SWITCH_OS=1" >> "$GITHUB_ENV"
+          else
             echo "::error::openkey-api is not on the production OS image ${PHALA_OS_IMAGE} (${PHALA_OS_IMAGE_HASH}). Found: ${os}"
-            echo "Set the OS first with PATCH /cvms/<id>/os-image (os_image_name=${PHALA_OS_IMAGE}), then re-run. CI does not change the OS." >&2
+            echo "Set the OS first with PATCH /cvms/<id>/os-image (os_image_name=${PHALA_OS_IMAGE}), then re-run. CI changes the OS only from PHALA_OS_SWITCH_FROM." >&2
             exit 1
           fi
 
@@ -201,21 +214,25 @@ jobs:
           IMAGE: ${{ steps.push.outputs.image }}
         run: sed -i "s|\${DOCKER_IMAGE}|${IMAGE}|g" docker-compose.prod.yml
 
-      # The guest runs docker compose v2.26.0 (dstack 0.5.15 base image). Its schema refuses long-form
-      # `devices` ("services.key-recovery.devices.0 must be a string"), which stopped the witness boot.
-      # Validate the exact bytes sent to Phala with that version, before the migrations and the CVM.
+      # The guest runs docker compose v2.26.1 (dstack 0.6 base image), or v2.26.0 on dstack 0.5.15. Their schema
+      # refuses long-form `devices` ("services.key-recovery.devices.0 must be a string"), which stopped the witness
+      # boot. Validate the exact bytes sent to Phala with both, before the migrations and the CVM: a deploy that
+      # moves the CVM from 0.5.15 boots the compose on both. Drop v2.26.0 with PHALA_OS_SWITCH_FROM.
       # `config -q` needs no Docker daemon; unset variables are only warnings.
       - name: Validate the compose with the guest's docker compose version
-        env:
-          COMPOSE_VERSION: v2.26.0
-          COMPOSE_SHA256: 59c6b262bedc4a02f46c8400e830e660935684899c770c3f5e804a2b7079fc16
         run: |
-          bin="$RUNNER_TEMP/docker-compose"
-          curl -fsSL -o "$bin" "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-x86_64"
-          echo "${COMPOSE_SHA256}  ${bin}" | sha256sum -c -
-          chmod +x "$bin"
-          "$bin" version | grep -q "${COMPOSE_VERSION}"
-          "$bin" -f docker-compose.prod.yml config -q
+          set -euo pipefail
+          while read -r version sha256; do
+            bin="$RUNNER_TEMP/docker-compose-${version}"
+            curl -fsSL -o "$bin" "https://github.com/docker/compose/releases/download/${version}/docker-compose-linux-x86_64"
+            echo "${sha256}  ${bin}" | sha256sum -c -
+            chmod +x "$bin"
+            grep -q -- "${version}" <<<"$("$bin" version)"
+            "$bin" -f docker-compose.prod.yml config -q
+          done <<'VERSIONS'
+          v2.26.1 2f61856d1b8c9de29ffdaedaa1c6d0a5fc5c79da45068f1f4310feed8d3a3f61
+          v2.26.0 59c6b262bedc4a02f46c8400e830e660935684899c770c3f5e804a2b7079fc16
+          VERSIONS
 
       # Apply the tracked migrations before shipping the code. Raw migration SQL
       # installs custody and tenant-boundary guards that `prisma db push` omits.
@@ -251,7 +268,10 @@ jobs:
         env:
           PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
           IMAGE: ${{ steps.push.outputs.image }}
+        # The pre-launch script must be Phala's official one recorded in ops/phala-prelaunch (dstack 0.6 safe).
         run: |
+          set -euo pipefail
+          (cd ops/phala-prelaunch && sha256sum -c prelaunch.sh.sha256)
           phala deploy \
             --api-token "$PHALA_CLOUD_API_KEY" \
             --cvm-id openkey-api \
@@ -260,6 +280,7 @@ jobs:
             --no-dev-os \
             --image "$PHALA_OS_IMAGE" \
             --compose docker-compose.prod.yml \
+            --pre-launch-script ops/phala-prelaunch/prelaunch.sh \
             --wait
           mkdir -p "$RUNNER_TEMP/api-deploy-record"
           jq -n --arg commit "$GITHUB_SHA" --arg image "$IMAGE" '{commit: $commit, image: $image}' \
@@ -275,6 +296,34 @@ jobs:
           path: ${{ runner.temp }}/api-deploy-record/record.json
           if-no-files-found: error
           retention-days: 90
+
+      # TC-962: `phala deploy` never changes the OS of an existing CVM. When the CVM was on PHALA_OS_SWITCH_FROM,
+      # move it now, after the deploy put the 0.6-safe pre-launch script on it (switching first is what stopped the
+      # witness boot). Phala shuts the CVM down, swaps the image and starts it again; the app id, keys and data
+      # disk stay. The checks below then run against the new OS.
+      - name: Move the CVM to the pinned OS
+        if: env.SWITCH_OS == '1'
+        env:
+          PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
+        run: |
+          set -euo pipefail
+          phala api -X PATCH /cvms/openkey-api/os-image -F "os_image_name=${PHALA_OS_IMAGE}" \
+            --api-token "$PHALA_CLOUD_API_KEY" --silent
+          # Up to 20 minutes for the shutdown, image swap and boot.
+          for i in $(seq 1 80); do
+            sleep 15
+            cvm=$(phala cvms get openkey-api --api-token "$PHALA_CLOUD_API_KEY" --json || true)
+            if jq -e --arg name "$PHALA_OS_IMAGE" --arg hash "$PHALA_OS_IMAGE_HASH" \
+              '.status == "running" and .os.is_dev == false and .os.name == $name and .os.os_image_hash == $hash' \
+              <<<"$cvm" >/dev/null 2>&1; then
+              echo "openkey-api runs ${PHALA_OS_IMAGE} (attempt $i/80)"
+              echo "### openkey-api moved to ${PHALA_OS_IMAGE}" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Waiting for openkey-api on ${PHALA_OS_IMAGE}: $(jq -c '{status, os: .os.name}' <<<"$cvm" 2>/dev/null || echo unreadable), attempt $i/80"
+          done
+          echo "::error::openkey-api did not come back running on ${PHALA_OS_IMAGE} within 20 minutes" >&2
+          exit 1
 
       # Fail closed if the deploy left the CVM on a different OS image.
       - name: Verify production OS image after deploy

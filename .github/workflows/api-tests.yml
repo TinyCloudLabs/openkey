@@ -42,6 +42,11 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
+      # TC-962: every production deploy sends this file as the CVM's pre-launch script; it must stay Phala's
+      # official script recorded in ops/phala-prelaunch/README.md.
+      - name: Phala pre-launch script checksum
+        run: cd ops/phala-prelaunch && sha256sum -c prelaunch.sh.sha256
+
       # Mirror the Dockerfile check so a migration PR missing the schema
       # contract fails during review rather than the deploy image build.
       - name: DB schema contract
