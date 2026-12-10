@@ -286,7 +286,9 @@ describe('the voiceprint screen on the popup sign page', () => {
     expect(result.sent).toHaveLength(0);
     expect(result.screenText).toContain('vp.tinycloud.xyz');
     expect(result.screenText).toContain('Sign in with your voice');
-    expect(result.screenText).toContain('No audio is stored');
+    expect(result.screenText).toContain('vp.tinycloud.xyz makes your voiceprint on your device. OpenKey receives only a voiceprint, never audio.');
+    expect(result.screenText).toContain('on the storage node shown on this screen');
+    for (const phrase of ['No audio is stored', 'enclave', 'confidential', 'extracted']) expect(result.screenText).not.toContain(phrase);
     expect(result.screenText).toContain('only if you do not have one yet');
     expect(result.screenText).not.toContain('operated by');
   });

@@ -1,7 +1,7 @@
 // Biometric consent links through the API on PGlite (the tracked migrations, real sessions): the feature flag,
 // invite validation, first-time onboarding (release, enrollment into the biometrics space, match-only approval),
-// the returning-guest path that skips enrollment, and a non-blocking decline. The extract service, the space
-// writer and the signing key are test doubles. Runs in a child process, as the other full-API tests do.
+// the returning-guest path that skips enrollment, and a non-blocking decline. The space writer and the signing
+// key are test doubles. Runs in a child process, as the other full-API tests do.
 // Details: TC-4610
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGlite } from '@electric-sql/pglite';
@@ -35,7 +35,6 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
         WEBAUTHN_ORIGIN: 'https://openkey.test',
         CORS_ORIGIN: 'https://openkey.test',
         BIOMETRICS_ENABLED: 'false',
-        PTX_BIOMETRICS_URL: '',
         RESEND_API_KEY: '',
         GOOGLE_CLIENT_ID: '',
         GOOGLE_CLIENT_SECRET: '',
@@ -63,8 +62,12 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
   let consentLink: typeof ConsentLink;
   let current: { policyVersion: string; copySha256: string };
 
-  const EMBEDDING = Buffer.from(new Float32Array([0.125, -0.5, 0.75, 0.0625]).buffer).toString('base64');
-  const extractCalls: Array<Record<string, unknown>> = [];
+  const EMBEDDING = Buffer.from(new Float32Array(64).map((_, i) => Math.cos(i / 3) + 0.125).buffer).toString('base64');
+  /** The template enrollment sends: made on the guest's device, never audio. */
+  const ENROLL_TEMPLATE = {
+    schema: 'tinycloud.biometrics.voiceprint/v1', embedding_fp32_b64: EMBEDDING, dim: 64,
+    model_id: 'ecapa-test', model_version: '1.0.0', channel_type: 'close_talk', enrolled_speech_secs: 12, calibration_version: 'cal-1',
+  };
   const writes: Array<{ userId: string; ownerDid: string; space: string; path: string; template: { embedding_fp32_b64: string }; embeddingAtWrite: string; storageHost?: string | null }> = [];
   /** Each template write, with whether the account row could be taken at once (no enroll lock is held over it). */
   const writeLocks: Array<{ userId: string; rowFree: boolean }> = [];
@@ -84,18 +87,6 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
   };
   await mockModules({ '../terms-release.json': () => ({ default: termsReleaseFile }) });
 
-  /** A 16 kHz mono 16-bit WAV of `seconds` of a quiet tone: an enrollment fixture. */
-  function fixtureWav(seconds: number): string {
-    const samples = 16_000 * seconds;
-    const buffer = Buffer.alloc(44 + samples * 2);
-    buffer.write('RIFF', 0); buffer.writeUInt32LE(36 + samples * 2, 4); buffer.write('WAVE', 8);
-    buffer.write('fmt ', 12); buffer.writeUInt32LE(16, 16); buffer.writeUInt16LE(1, 20); buffer.writeUInt16LE(1, 22);
-    buffer.writeUInt32LE(16_000, 24); buffer.writeUInt32LE(32_000, 28); buffer.writeUInt16LE(2, 32); buffer.writeUInt16LE(16, 34);
-    buffer.write('data', 36); buffer.writeUInt32LE(samples * 2, 40);
-    for (let i = 0; i < samples; i++) buffer.writeInt16LE(Math.round(Math.sin(i / 8) * 3000), 44 + i * 2);
-    return buffer.toString('base64');
-  }
-  const WAV = fixtureWav(12);
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), 'openkey-biometrics-link-'));
@@ -120,18 +111,6 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
     const { createBiometricsConsentRouter } = await import('../routes/biometrics-consent');
 
     const deps: ConsentLink.BiometricsConsentLinkDeps = {
-      extractClient: {
-        async extract(request) {
-          extractCalls.push({ ...request, audioLength: request.audio_b64.length, audio_b64: undefined });
-          expect(request.sample_rate).toBe(16000);
-          expect(request.audio_b64).toBe(WAV);
-          return {
-            schema: 'tinycloud.biometrics.voiceprint/v1', embedding_fp32_b64: EMBEDDING, dim: 4,
-            model_id: 'ecapa-test', model_version: '1.0.0', channel_type: request.channel_type,
-            enrolled_speech_secs: 12, calibration_version: 'cal-1', consent_record_id: request.consent_record_id,
-          };
-        },
-      },
       spaceWriter: {
         async provisionAndStoreTemplate(input) {
           // Lazy space creation: the first write for an owner creates their `biometrics` space.
@@ -277,7 +256,7 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
     ...releaseBody, policyVersion: current.policyVersion, copySha256: current.copySha256,
   }, cookie), 201);
   const enroll = (linkId: string, cookie: string) => post(`/api/biometrics/consent-links/${linkId}/enroll`, {
-    clip: { encoding: 'wav', sample_rate: 16000, channel_type: 'close_talk', audio_b64: WAV },
+    template: { ...ENROLL_TEMPLATE },
   }, cookie);
   const approve = (linkId: string, cookie: string, extra: Record<string, unknown> = {}) => post(
     `/api/biometrics/consent-links/${linkId}/approve`,
@@ -437,7 +416,7 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
 
       // Enrollment and approval need a release first.
       expect(await json(await enroll(linkId, guest.cookie), 403)).toEqual({ error: 'biometric_release_required' });
-      expect(extractCalls).toHaveLength(0);
+      expect(writes.filter((write) => write.userId === guest.userId)).toHaveLength(0);
       expect((await approve(linkId, guest.cookie)).status).toBe(403);
 
       const { record: releaseRecord } = await release(guest.cookie);
@@ -455,7 +434,6 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
           consentRecordId: releaseRecord.id,
         },
       });
-      expect(extractCalls.at(-1)).toMatchObject({ consent_record_id: releaseRecord.id, encoding: 'wav', sample_rate: 16000, audioLength: WAV.length });
       const write = writes.at(-1)!;
       const ownerDid = `did:pkh:eip155:1:${keys.get(guest.userId)!.address}`;
       expect(write).toMatchObject({ userId: guest.userId, ownerDid, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json' });
@@ -526,11 +504,10 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
 
       // Nothing of the audio or the template reaches the callback, the redirect or the database.
       const everything = JSON.stringify(approved);
-      for (const forbidden of [EMBEDDING, WAV.slice(0, 64), 'embedding', 'template', 'audio']) {
+      for (const forbidden of [EMBEDDING, 'embedding', 'template', 'audio']) {
         expect(everything).not.toContain(forbidden);
       }
       const stored = await storedText(guest.userId);
-      expect(stored).not.toContain(WAV.slice(100, 200));
       expect(stored).not.toContain(EMBEDDING);
 
       const redirect = new URL(approved.redirectUrl);
@@ -555,27 +532,29 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       expect((await post(`/api/biometrics/consent-links/${linkId}/decline`, {}, guest.cookie)).status).toBe(409);
     });
 
-    test('enrollment and approval need a session; an over-long or malformed clip is refused before extraction', async () => {
+    test('enrollment and approval need a session; audio or a malformed template is refused', async () => {
       flag(true);
       const { linkId } = await createInvite();
       expect((await enroll(linkId, '')).status).toBe(401);
       expect((await approve(linkId, '')).status).toBe(401);
       const guest = await signedIn();
       await release(guest.cookie);
-      const calls = extractCalls.length;
-      for (const clip of [
-        { encoding: 'mp3', sample_rate: 16000, audio_b64: WAV },
-        { encoding: 'wav', sample_rate: 44100, audio_b64: WAV },
-        { encoding: 'wav', sample_rate: 16000, audio_b64: 'not base64!' },
-        { encoding: 'wav', sample_rate: 16000, audio_b64: 'QUJD' + 'QQ' },
-        { encoding: 'wav', sample_rate: 16000, audio_b64: WAV, embedding: 'x' },
+      const before = writes.length;
+      // Enrollment takes a template only: an audio clip is refused, whatever its shape.
+      const audio = Buffer.alloc(32_000).toString('base64');
+      for (const body of [
+        { clip: { encoding: 'wav', sample_rate: 16000, audio_b64: audio } },
+        { template: { ...ENROLL_TEMPLATE }, clip: { encoding: 'wav', sample_rate: 16000, audio_b64: audio } },
+        { template: { ...ENROLL_TEMPLATE, audio_b64: audio } },
+        { template: { ...ENROLL_TEMPLATE, dim: 4 } },
+        { template: { ...ENROLL_TEMPLATE, embedding_fp32_b64: 'not base64!' } },
       ]) {
-        expect((await post(`/api/biometrics/consent-links/${linkId}/enroll`, { clip }, guest.cookie)).status).toBe(400);
+        expect((await post(`/api/biometrics/consent-links/${linkId}/enroll`, body, guest.cookie)).status).toBe(400);
       }
-      expect(extractCalls.length).toBe(calls);
+      expect(writes.length).toBe(before);
     });
 
-    test('without an extract service or template storage, enrollment fails closed', async () => {
+    test('without template storage, enrollment fails closed', async () => {
       flag(true);
       const { createBiometricsConsentLinkRouter } = await import('../routes/biometrics-consent-link');
       const bare = new Hono();
@@ -587,20 +566,12 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       const { linkId } = await createInvite();
       const guest = await signedIn();
       await release(guest.cookie);
-      const response = await call(bare, `/api/biometrics/consent-links/${linkId}/enroll`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ clip: { encoding: 'wav', sample_rate: 16000, audio_b64: WAV } }),
-      }, guest.cookie);
-      expect(await json(response, 503)).toEqual({ error: 'voiceprint_extract_unavailable' });
+      const view = await json(await call(bare, `/api/biometrics/consent-links/${linkId}`, {}, guest.cookie), 200);
+      expect(view.enrollment).toEqual({ clientTemplate: true });
 
       const noWriter = new Hono();
       noWriter.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(prisma, {}));
-      // No extract service configured: a clip is refused, and a template computed in the browser needs storage.
-      const clip = await call(noWriter, `/api/biometrics/consent-links/${linkId}/enroll`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ clip: { encoding: 'wav', sample_rate: 16000, audio_b64: WAV } }),
-      }, guest.cookie);
-      expect(await json(clip, 503)).toEqual({ error: 'voiceprint_extract_unavailable' });
+      // A template computed in the browser needs storage.
       const refused = await call(noWriter, `/api/biometrics/consent-links/${linkId}/enroll`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ template: clientTemplate() }),
@@ -616,12 +587,10 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       const guest = await signedIn();
       await release(guest.cookie);
 
-      // Enrollment takes a template computed in the browser; no extract call is made.
-      const calls = extractCalls.length;
+      // Enrollment takes a template computed in the browser.
       const template = clientTemplate();
       const enrolled = await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template }, guest.cookie), 200);
       expect(enrolled).toMatchObject({ enrolled: true, metadata: { modelId: 'browser-ecapa', channelType: 'close_talk' } });
-      expect(extractCalls).toHaveLength(calls);
       expect(writes.at(-1)).toMatchObject({ userId: guest.userId, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json' });
       expect(writes.at(-1)!.embeddingAtWrite).toBe(template.embedding_fp32_b64);
       const ledgerAfterEnroll = await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId } });
@@ -710,7 +679,6 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       await release(guest.cookie);
       const first = await createInvite();
       await json(await enroll(first.linkId, guest.cookie), 200);
-      const extractions = extractCalls.length;
 
       const second = await createInvite({ requesterName: 'Another Requester', purpose: 'voiceprint_app_match', scopePreset: 'this_meeting', durationSeconds: undefined, callbackUrl: undefined });
       const status = await json(await get(`/api/biometrics/consent-links/${second.linkId}`, guest.cookie), 200);
@@ -720,7 +688,6 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       const approved = await json(await approve(second.linkId, guest.cookie, { expiresInSeconds: undefined, optionalDisplayName: null }), 200);
       expect(approved.callback).toMatchObject({ purpose: 'voiceprint_app_match', optionalDisplayName: null, biometricOnly: true });
       expect(approved.redirectUrl).toBeNull();
-      expect(extractCalls.length).toBe(extractions);
     });
 
     test('a withdrawal ends the enrolled state: the next link asks for a release and enrollment again', async () => {

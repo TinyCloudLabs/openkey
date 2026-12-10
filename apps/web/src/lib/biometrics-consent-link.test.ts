@@ -1,12 +1,11 @@
-// Browser helpers of the biometric consent link: in-memory WAV encoding, buffer zeroing after the enrollment
-// post (on success and on failure), no browser storage during enrollment, and callback sanitizing.
+// Browser helpers of the biometric consent link: the voiceprint hand-off, no audio and no browser storage during
+// enrollment, and callback sanitizing.
 // Details: TC-4610
 // @ts-expect-error bun:test is supplied by the web test runner
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { readFile } from 'node:fs/promises';
 import {
   acceptTemplateMessage,
-  bytesToBase64,
   consentLinkApi,
   handoffAvailable,
   initialStorageHost,
@@ -16,31 +15,16 @@ import {
   postHandoffEnrolled,
   postHandoffReady,
   sanitizeTemplate,
-  serverExtractionEnabled,
   submitEnrollmentTemplate,
   type ConsentLinkInvite,
   CALLBACK_FIELDS,
-  concatAndZero,
   ConsentLinkApiError,
   consentLinkErrorMessage,
   durationChoices,
-  encodeWav16k,
-  formatClock,
   normalizeDisplayName,
-  resampleTo16k,
   safeRedirectUrl,
   sanitizeCallback,
-  submitEnrollmentClip,
-  zeroAudioBuffer,
 } from './biometrics-consent-link';
-
-const allZero = (buffer: ArrayLike<number>) => Array.prototype.every.call(buffer, (value: number) => value === 0);
-
-function tone(seconds: number, rate: number): Float32Array {
-  const samples = new Float32Array(Math.round(seconds * rate));
-  for (let i = 0; i < samples.length; i++) samples[i] = Math.sin(i / 7) * 0.4;
-  return samples;
-}
 
 /** Records every storage-like call made while a callback runs. */
 function storageSpy() {
@@ -74,97 +58,19 @@ function storageSpy() {
   };
 }
 
-describe('audio buffers', () => {
-  test('zeroAudioBuffer clears Float32Array, Int16Array and Uint8Array, and tolerates null', () => {
-    const f = new Float32Array([0.5, -0.25, 1]);
-    const i = new Int16Array([1, -2, 3]);
-    const u = new Uint8Array([1, 2, 3]);
-    for (const buffer of [f, i, u]) zeroAudioBuffer(buffer);
-    expect(allZero(f) && allZero(i) && allZero(u)).toBe(true);
-    expect(() => zeroAudioBuffer(null)).not.toThrow();
-    expect(() => zeroAudioBuffer(undefined)).not.toThrow();
-  });
-
-  test('encodes a 16 kHz mono 16-bit WAV', () => {
-    const samples = tone(0.5, 16_000);
-    const wav = encodeWav16k(samples);
-    const view = new DataView(wav.buffer);
-    expect(String.fromCharCode(...wav.subarray(0, 4))).toBe('RIFF');
-    expect(String.fromCharCode(...wav.subarray(8, 12))).toBe('WAVE');
-    expect(view.getUint16(22, true)).toBe(1);
-    expect(view.getUint32(24, true)).toBe(16_000);
-    expect(view.getUint16(34, true)).toBe(16);
-    expect(view.getUint32(40, true)).toBe(samples.length * 2);
-    expect(wav.length).toBe(44 + samples.length * 2);
-  });
-
-  test('resamples 48 kHz to 16 kHz, and returns 16 kHz input as is', () => {
-    const input = tone(1, 48_000);
-    expect(resampleTo16k(input, 48_000).length).toBe(16_000);
-    const same = tone(1, 16_000);
-    expect(resampleTo16k(same, 16_000)).toBe(same);
-  });
-
-  test('concatAndZero joins chunks and zeroes every chunk', () => {
-    const chunks = [new Float32Array([0.1, 0.2]), new Float32Array([0.3])];
-    const held = [...chunks];
-    const joined = concatAndZero(chunks);
-    expect(Array.from(joined).map((v) => Math.round(v * 10))).toEqual([1, 2, 3]);
-    expect(chunks).toHaveLength(0);
-    for (const chunk of held) expect(allZero(chunk)).toBe(true);
-  });
-
-  test('bytesToBase64 matches Buffer for large inputs', () => {
-    const bytes = new Uint8Array(100_000).map((_, i) => i % 251);
-    expect(bytesToBase64(bytes)).toBe(Buffer.from(bytes).toString('base64'));
-  });
-});
-
-describe('submitEnrollmentClip', () => {
+describe('enrollment', () => {
   let spy: ReturnType<typeof storageSpy>;
   beforeEach(() => { spy = storageSpy(); });
   afterEach(() => spy.restore());
 
-  test('posts one in-memory 16 kHz WAV, then zeroes the recorded, resampled and encoded buffers', async () => {
-    const samples = tone(12, 48_000);
-    const captured: { url: string; body: any; init: RequestInit }[] = [];
-    let encodedAtPost: Uint8Array | null = null;
-    const fetcher = (async (url: string, init: RequestInit) => {
-      const body = JSON.parse(String(init.body));
-      captured.push({ url, body, init });
-      encodedAtPost = Uint8Array.from(Buffer.from(body.clip.audio_b64, 'base64'));
-      // Samples are still intact while the request is in flight.
-      expect(allZero(samples)).toBe(false);
-      return new Response(JSON.stringify({ enrolled: true, metadata: { modelId: 'm', processingSurface: 'attested_tee', channelType: 'close_talk', enrolledSpeechSecs: 12, consentRecordId: 'r' } }), { status: 200 });
-    }) as unknown as typeof fetch;
-
-    const result = await submitEnrollmentClip('link_ABC-123', samples, 48_000, fetcher);
-    expect(result.enrolled).toBe(true);
-    expect(captured).toHaveLength(1);
-    expect(captured[0]!.url).toBe('/api/biometrics/consent-links/link_ABC-123/enroll');
-    expect(captured[0]!.init.credentials).toBe('include');
-    expect(captured[0]!.body.clip).toMatchObject({ encoding: 'wav', sample_rate: 16000, channel_type: 'close_talk' });
-    expect(Object.keys(captured[0]!.body)).toEqual(['clip']);
-    expect(encodedAtPost!.length).toBe(44 + 16_000 * 12 * 2);
-    expect(allZero(samples)).toBe(true);
-    expect(spy.calls).toEqual([]);
-  });
-
-  test('zeroes the samples when the server refuses, and surfaces the refusal code', async () => {
-    const samples = tone(11, 16_000);
-    const fetcher = (async () => new Response(JSON.stringify({ error: 'biometric_release_required' }), { status: 403 })) as unknown as typeof fetch;
-    const failure = await submitEnrollmentClip('abc', samples, 16_000, fetcher).catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(ConsentLinkApiError);
-    expect((failure as ConsentLinkApiError).code).toBe('biometric_release_required');
-    expect(allZero(samples)).toBe(true);
-    expect(spy.calls).toEqual([]);
-  });
-
-  test('zeroes the samples when the network fails', async () => {
-    const samples = tone(10, 16_000);
-    const fetcher = (async () => { throw new TypeError('network'); }) as unknown as typeof fetch;
-    await expect(submitEnrollmentClip('abc', samples, 16_000, fetcher)).rejects.toThrow('network');
-    expect(allZero(samples)).toBe(true);
+  test('the module has no audio path: nothing records, encodes or posts audio', async () => {
+    const module = await import('./biometrics-consent-link');
+    for (const name of ['submitEnrollmentClip', 'startRecorder', 'decodeEnrollmentFile', 'encodeWav16k', 'serverExtractionEnabled']) {
+      expect(name in module).toBe(false);
+    }
+    const source = await readFile(new URL('./biometrics-consent-link.ts', import.meta.url), 'utf8');
+    const code = source.replace(/\/\/.*$/gm, '');
+    for (const api of ['getUserMedia', 'AudioContext', 'audio_b64', 'clip:']) expect(code).not.toContain(api);
     expect(spy.calls).toEqual([]);
   });
 
@@ -219,8 +125,7 @@ describe('choices and labels', () => {
     expect(() => normalizeDisplayName('x'.repeat(101))).toThrow();
   });
 
-  test('clock and error copy', () => {
-    expect(formatClock(7.8)).toBe('00:07 / 00:15');
+  test('error copy', () => {
     expect(consentLinkErrorMessage(new ConsentLinkApiError(404, 'biometrics_disabled', {}))).toContain('not available');
     expect(consentLinkErrorMessage(new Error('internal_code'))).toBe('Something went wrong. Please try again.');
   });
@@ -245,13 +150,10 @@ describe('invite fields (backward compatible)', () => {
     expect(invite).toMatchObject({ requesterVerified: false, appName: 'Notetaker', callbackHost: 'app.example', appOrigins: ['https://app.example'] });
   });
 
-  test('read() normalizes the answer; serverExtraction is on unless the API says false', async () => {
+  test('read() normalizes the answer', async () => {
     const fetcher = (async () => new Response(JSON.stringify({ invite: base, signedIn: false }), { status: 200 })) as unknown as typeof fetch;
     const view = await consentLinkApi.read('bcl_1', fetcher);
     expect(view.invite.appOrigins).toEqual([]);
-    expect(serverExtractionEnabled(view)).toBe(true);
-    expect(serverExtractionEnabled({ enrollment: { serverExtraction: true } })).toBe(true);
-    expect(serverExtractionEnabled({ enrollment: { serverExtraction: false } })).toBe(false);
   });
 });
 

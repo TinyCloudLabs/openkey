@@ -63,7 +63,10 @@
     <div><span class="font-medium">Purpose:</span> {ask.purpose}</div>
     <div><span class="font-medium">Kept:</span> {ask.retention}</div>
     <div><span class="font-medium">For:</span> {describeDuration(ask.durationSeconds)}, unless you revoke it sooner</div>
-    <div>Your voiceprint stays in your Biometrics space. The site gets yes or no answers, never the voiceprint. No audio is stored.</div>
+    {#if canEnroll}
+      <div>{requesterHost} makes your voiceprint on your device. OpenKey receives only a voiceprint, never audio.</div>
+    {/if}
+    <div>Your voiceprint is kept in your Biometrics space, on the storage node shown on this screen. The site gets yes or no answers, never the voiceprint.</div>
     {#if canEnroll}
       <div>The site can save a voiceprint only if you do not have one yet. Replacing it is up to you, in OpenKey.</div>
     {/if}
