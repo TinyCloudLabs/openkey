@@ -2,7 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import { bootstrapSteps, KV } from '@tinycloud/bootstrap';
 import {
   kvSpaceRegistryStore,
+  markSpaceDeleted,
   registerMissingBootstrapSpaces,
+  registerMissingSpaces,
+  spaceIndexUpsert,
   type BootstrapSpaceRef,
   type SpaceIndexRow,
   type SpaceRegistryStore,
@@ -41,6 +44,9 @@ function memoryStore(initial: Record<string, string> = {}) {
   let createFault: ((key: string, value: string) => unknown) | undefined;
   let reads = 0;
   let indexFault: unknown;
+  let withEtags = true;
+  // A record's version is its body: any change gives a new one.
+  const etagOf = (body: string) => `"${Buffer.from(body).toString('base64url')}"`;
   const store: SpaceRegistryStore = {
     async read(recordKey) {
       calls.push({ op: 'read', key: recordKey });
@@ -48,13 +54,20 @@ function memoryStore(initial: Record<string, string> = {}) {
       const fault = readFault?.(recordKey, reads);
       if (fault) throw fault;
       const record = records.get(recordKey);
-      return record === undefined ? { found: false } : { found: true, body: record };
+      if (record === undefined) return { found: false };
+      return withEtags ? { found: true, body: record, etag: etagOf(record) } : { found: true, body: record };
     },
     async createOnly(recordKey, value) {
       calls.push({ op: 'createOnly', key: recordKey, body: value });
       const fault = createFault?.(recordKey, value);
       if (fault) throw fault;
       if (records.has(recordKey)) throw new Error('412 Precondition Failed');
+      records.set(recordKey, value);
+    },
+    async replace(recordKey, value, ifMatch) {
+      calls.push({ op: 'replace', key: recordKey, body: value });
+      const current = records.get(recordKey);
+      if (current === undefined || etagOf(current) !== ifMatch) throw new Error('412 Precondition Failed');
       records.set(recordKey, value);
     },
     async writeIndex(rows) {
@@ -66,6 +79,7 @@ function memoryStore(initial: Record<string, string> = {}) {
   return {
     store,
     records,
+    withoutEtags() { withEtags = false; },
     calls,
     indexes,
     setReadFault: (fault?: typeof readFault) => { readFault = fault; reads = 0; },
@@ -209,6 +223,105 @@ describe('registerMissingBootstrapSpaces', () => {
     await registerMissingBootstrapSpaces(memory.store, spaces, ownerDid, now);
     expect(memory.calls.filter((call) => call.op === 'createOnly')).toHaveLength(createsBeforeRetry);
     expect(memory.indexes).toHaveLength(1);
+  });
+});
+
+describe('status transitions', () => {
+  const target = spaces[0]!;
+
+  test('bootstrap registration never reactivates a deleted record', async () => {
+    const deleted = body(target, { status: 'deleted' });
+    const memory = memoryStore({ [key(target)]: deleted });
+    await registerMissingBootstrapSpaces(memory.store, spaces, ownerDid, now);
+    expect(memory.records.get(key(target))).toBe(deleted);
+    expect(memory.calls.filter((call) => call.op === 'replace')).toHaveLength(0);
+  });
+
+  test('reactivateDeleted turns only a deleted JSON record back to active, keeping its other fields', async () => {
+    const later = '2026-10-10T12:00:00.000Z';
+    const [first, second, third] = spaces;
+    const memory = memoryStore({
+      [key(first!)]: body(first!, { status: 'deleted', name: 'renamed' }),
+      [key(second!)]: body(second!, { status: 'archived' }),
+      [key(third!)]: 'not-json',
+    });
+    const result = await registerMissingSpaces(memory.store, [first!, second!, third!], ownerDid, later, { reactivateDeleted: true });
+    expect(result).toEqual({ created: 0, preserved: 2, reactivated: 1 });
+    expect(JSON.parse(memory.records.get(key(first!))!)).toMatchObject({ status: 'active', name: 'renamed', registered_at: now, updated_at: later });
+    expect(memory.records.get(key(second!))).toBe(body(second!, { status: 'archived' }));
+    expect(memory.records.get(key(third!))).toBe('not-json');
+    expect(memory.indexes[0]!.map((row) => row.status)).toEqual(['active', 'archived', 'active']);
+  });
+
+  test('markSpaceDeleted keeps the record with status deleted and refreshes only its index row', async () => {
+    const later = '2026-10-10T12:00:00.000Z';
+    const memory = memoryStore({ [key(target)]: body(target, { name: 'renamed' }) });
+    expect(await markSpaceDeleted(memory.store, target.spaceId, later)).toBe('deleted');
+    expect(JSON.parse(memory.records.get(key(target))!)).toMatchObject({ status: 'deleted', name: 'renamed', registered_at: now, updated_at: later });
+    expect(memory.indexes).toEqual([[expect.objectContaining({ spaceId: target.spaceId, status: 'deleted', updatedAt: later })]]);
+
+    expect(await markSpaceDeleted(memory.store, target.spaceId, later)).toBe('already_deleted');
+    expect(memory.calls.filter((call) => call.op === 'replace')).toHaveLength(1);
+    expect(memory.indexes).toHaveLength(2);
+  });
+
+  test('without a record version, status changes are refused and nothing is written', async () => {
+    const active = body(target);
+    const deleted = body(target, { status: 'deleted' });
+    const marking = memoryStore({ [key(target)]: active });
+    marking.withoutEtags();
+    await expect(markSpaceDeleted(marking.store, target.spaceId, now)).rejects.toThrow('no version');
+    expect(marking.records.get(key(target))).toBe(active);
+
+    const reactivating = memoryStore({ [key(target)]: deleted });
+    reactivating.withoutEtags();
+    await expect(registerMissingSpaces(reactivating.store, [target], ownerDid, now, { reactivateDeleted: true })).rejects.toThrow('no version');
+    expect(reactivating.records.get(key(target))).toBe(deleted);
+    expect(reactivating.calls.filter((call) => call.op === 'replace' || call.op === 'writeIndex')).toHaveLength(0);
+  });
+
+  test('a record changed since it was read is not overwritten', async () => {
+    const memory = memoryStore({ [key(target)]: body(target) });
+    const read = memory.store.read.bind(memory.store);
+    memory.store.read = async (recordKey) => {
+      const result = await read(recordKey);
+      memory.records.set(recordKey, body(target, { name: 'renamed meanwhile' }));
+      return result;
+    };
+    await expect(markSpaceDeleted(memory.store, target.spaceId, now)).rejects.toThrow('412');
+    expect(JSON.parse(memory.records.get(key(target))!)).toMatchObject({ name: 'renamed meanwhile', status: 'active' });
+  });
+
+  test('an index row names the space of its key, whatever the record body says', async () => {
+    const [first, second] = spaces;
+    const memory = memoryStore({ [key(first!)]: body(first!, { space_id: second!.spaceId, spaceId: second!.spaceId }) });
+    await registerMissingBootstrapSpaces(memory.store, [first!], ownerDid, now);
+    expect(memory.indexes[0]!.map((row) => row.spaceId)).toEqual([first!.spaceId]);
+    expect(await markSpaceDeleted(memory.store, first!.spaceId, now)).toBe('deleted');
+    expect(memory.indexes[1]!.map((row) => row.spaceId)).toEqual([first!.spaceId]);
+  });
+
+  test('markSpaceDeleted leaves a missing record missing and a malformed one untouched', async () => {
+    const missing = memoryStore();
+    expect(await markSpaceDeleted(missing.store, target.spaceId, now)).toBe('absent');
+    expect(missing.records.size).toBe(0);
+    expect(missing.indexes).toHaveLength(0);
+
+    const malformed = memoryStore({ [key(target)]: 'not-json' });
+    expect(await markSpaceDeleted(malformed.store, target.spaceId, now)).toBe('malformed');
+    expect(malformed.records.get(key(target))).toBe('not-json');
+    expect(malformed.indexes).toHaveLength(0);
+  });
+
+  test('spaceIndexUpsert writes every column in order', () => {
+    const row: SpaceIndexRow = {
+      spaceId: 's', name: 'n', ownerDid: 'o', type: 'owned', permissionsJson: '[]', status: 'active',
+      registeredAt: now, updatedAt: now, expiresAt: null,
+    };
+    expect(spaceIndexUpsert([row, row])).toEqual({
+      sql: 'INSERT OR REPLACE INTO spaces (space_id, name, owner_did, type, permissions_json, status, registered_at, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      params: ['s', 'n', 'o', 'owned', '[]', 'active', now, now, null, 's', 'n', 'o', 'owned', '[]', 'active', now, now, null],
+    });
   });
 });
 

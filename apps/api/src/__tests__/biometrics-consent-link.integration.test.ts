@@ -67,6 +67,8 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
   const extractCalls: Array<Record<string, unknown>> = [];
   const writes: Array<{ userId: string; ownerDid: string; space: string; path: string; template: { embedding_fp32_b64: string }; embeddingAtWrite: string }> = [];
   const spaces = new Set<string>();
+  /** Registry steps, each with whether the account row could be taken at once (the enroll lock was released). */
+  const registrations: Array<{ ownerDid: string; userId: string | null; rowFree: boolean }> = [];
   const keys = new Map<string, { address: `0x${string}`; privateKey: `0x${string}` }>();
 
   const termsReleaseFile: Record<string, unknown> = {
@@ -127,6 +129,17 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
           // Lazy space creation: the first write for an owner creates their `biometrics` space.
           spaces.add(`${input.ownerDid}:${input.space}`);
           writes.push({ ...input, embeddingAtWrite: input.template.embedding_fp32_b64 });
+        },
+        async registerSpace({ ownerDid, keyRecord }) {
+          let rowFree = true;
+          try {
+            await prisma.$transaction(async (tx) => {
+              await tx.$queryRawUnsafe('SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE NOWAIT', keyRecord.userId);
+            }, { maxWait: 2_000, timeout: 2_000 });
+          } catch {
+            rowFree = false;
+          }
+          registrations.push({ ownerDid, userId: keyRecord.userId, rowFree });
         },
       },
       signer: {
@@ -419,6 +432,8 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       expect(write).toMatchObject({ userId: guest.userId, ownerDid, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json' });
       expect(write.embeddingAtWrite).toBe(EMBEDDING);
       expect(spaces.has(`${ownerDid}:biometrics`)).toBe(true);
+      // The space is registered once the write is committed, with the account row no longer held.
+      expect(registrations.at(-1)).toEqual({ ownerDid, userId: guest.userId, rowFree: true });
       // The template the service held is cleared once written.
       expect(write.template.embedding_fp32_b64).toBe('');
 
