@@ -23,7 +23,9 @@ import {
   BIOMETRICS_VOICEPRINT_SERVICE,
   ConsentLinkError,
   biometricsVoiceprintResource,
+  chooseStorageHost,
   ownerDidOf,
+  registerStoredTemplateSpace,
   spaceWriterConfigured,
   storeTemplateUnderRelease,
   validateClientTemplate,
@@ -34,7 +36,8 @@ import {
   type OwnerKey,
 } from './biometrics-consent-link';
 import { evaluateUserDelegations } from './biometrics-delegation-verify';
-import { hasStoredTemplate } from './biometrics-template-erasure';
+import { hasStoredTemplate, nodeTemplateEraser, type EraseStoredTemplate } from './biometrics-template-erasure';
+import { storedTemplateHost } from './biometrics-storage-host';
 import { biometricsSpaceWriterFromEnv } from './biometrics-space-writer';
 import { createBiometricsMatchService, type BiometricsMatchDeps } from './biometrics-match';
 import {
@@ -115,7 +118,10 @@ export type VerifiedInvocation = {
   live: boolean;
 };
 
-type InvokeDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'user' | 'ethereumKey' | 'verification' | '$transaction'>;
+type InvokeDatabase = Pick<
+  PrismaClient,
+  'biometricConsentRecord' | 'user' | 'ethereumKey' | 'verification' | 'accountSetupRequest' | '$transaction'
+>;
 
 export type BiometricsInvokeDeps = {
   now?: () => Date;
@@ -125,7 +131,9 @@ export type BiometricsInvokeDeps = {
   match?: BiometricsMatchDeps;
   /** Records a nonce; false when it was already used. Defaults to a `verification` row keyed by the nonce. */
   useNonce?: (key: string, expiresAt: Date) => Promise<boolean>;
+  /** Host of TinyCloud's configured node, shown when the template is (or would be) kept there. */
   storageHost?: BiometricsStorageHostReader;
+  eraseTemplate?: EraseStoredTemplate;
   /** The audience an invocation names in its facts: the API's public origin. */
   audience?: () => string;
 };
@@ -139,6 +147,7 @@ export function createBiometricsInvokeService(database: InvokeDatabase, deps: Bi
     select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
   }));
   const storageHost = deps.storageHost ?? configuredBiometricsStorageHost();
+  const eraseTemplate = deps.eraseTemplate ?? nodeTemplateEraser(database);
   const audience = deps.audience ?? (() => new URL(biometricsInvokeUrl()).origin);
   const enrollAttempts = new Map<string, number[]>();
   const matcher = createBiometricsMatchService(database, { now, ownerKey, ...deps.match });
@@ -304,9 +313,13 @@ export function createBiometricsInvokeService(database: InvokeDatabase, deps: Bi
       if (!key) fail(409, 'managed_key_required');
       const stored = { ...template, consent_record_id: release.id };
       try {
+        // The node the owner chose on the grant screen, still one of their storage options.
+        const host = await chooseStorageHost(database, spaceWriter, grant.userId, key, grant.storageHost ?? null);
         await storeTemplateUnderRelease(database, spaceWriter, now, {
-          userId: grant.userId, release, key, template: stored, context, delegationCid: grant.delegationCid, createOnly: true,
+          userId: grant.userId, release, key, template: stored, context, storageHost: host, eraseTemplate,
+          delegationCid: grant.delegationCid, createOnly: true,
         });
+        await registerStoredTemplateSpace(database, spaceWriter, grant.userId, key, host);
       } catch (error) {
         if (error instanceof ConsentLinkError) rethrow(error);
         throw error;
@@ -331,10 +344,14 @@ export function createBiometricsInvokeService(database: InvokeDatabase, deps: Bi
     if (!verified.live) return { enrolled: false, live: false, storageHost: null };
     const { userId } = verified.grant;
     const key = await ownerKey(userId);
+    const records = await biometricAuditLog(database, userId);
+    // The stored template's node, else the node chosen on the grant screen (null: TinyCloud's configured node).
+    const stored = storedTemplateHost(records);
+    const ledgerHost = stored === undefined ? verified.grant.storageHost ?? null : stored;
     return {
-      enrolled: hasStoredTemplate(await biometricAuditLog(database, userId)),
+      enrolled: stored !== undefined,
       live: true,
-      storageHost: key ? await storageHost({ userId, ownerDid: ownerDidOf(key.address) }) : null,
+      storageHost: ledgerHost ? new URL(ledgerHost).host : key ? await storageHost({ userId, ownerDid: ownerDidOf(key.address) }) : null,
     };
   }
 

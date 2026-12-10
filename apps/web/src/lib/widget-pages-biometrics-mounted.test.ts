@@ -184,10 +184,19 @@ const ASK = {
   retention: 'Until you revoke access', exported: false, audioStored: false,
 };
 const GRANTED = { status: 'granted', delegationCid: 'bafy', storageHost: 'node.tinycloud.xyz' };
+const TINYCLOUD_ONLY = {
+  defaultHost: 'https://node.tinycloud.xyz', hosts: [{ host: 'https://node.tinycloud.xyz', hostname: 'node.tinycloud.xyz', tinycloud: true }],
+  choose: false, fixed: false,
+};
+const WITH_OWN_NODE = {
+  ...TINYCLOUD_ONLY,
+  hosts: [...TINYCLOUD_ONLY.hosts, { host: 'https://node.example.org', hostname: 'node.example.org', tinycloud: false }],
+  choose: true,
+};
 
 type Call = { name: string; body: Record<string, unknown> };
 
-async function run(options: { popup: boolean; ask?: Record<string, unknown>; act?: (target: HTMLElement) => void }) {
+async function run(options: { popup: boolean; ask?: Record<string, unknown>; storage?: unknown; act?: (target: HTMLElement) => void }) {
   reset();
   const calls: Call[] = [];
   const realFetch = globalThis.fetch;
@@ -226,6 +235,7 @@ async function run(options: { popup: boolean; ask?: Record<string, unknown>; act
       answer = { signature: SIGNATURE, address: ADDR, signedMessage: 'signed', selectedActionKeys: ['key-1'], permissions: [GRANT] };
     }
     if (name === 'copy') { status = 200; answer = COPY; }
+    if (name === 'storage') { status = 200; answer = options.storage ?? TINYCLOUD_ONLY; }
     if (name === 'session-grants') { status = 201; answer = GRANTED; }
     return { ok: status < 300, status, headers: new Headers({ Date: new Date().toUTCString() }), json: async () => answer };
   }) as unknown as typeof fetch;
@@ -250,6 +260,8 @@ async function run(options: { popup: boolean; ask?: Record<string, unknown>; act
     const screenText = screen?.textContent ?? null;
     if (screen && options.act) {
       await until(() => calls.some((call) => call.name === 'copy'), 'the consent copy');
+      await until(() => calls.some((call) => call.name === 'storage'), 'the storage choices');
+      flushSync();
       await until(() => !(target.querySelector('[data-testid="biometric-session-grant-check"]') as HTMLInputElement).disabled, 'the checkbox');
       options.act(target);
       await until(() => shared().sent.length > 0, 'the reply');
@@ -303,6 +315,24 @@ describe('the voiceprint screen on the popup sign page', () => {
     });
     expect(result.sent).toHaveLength(1);
     expect(result.sent[0]).toMatchObject({ success: true, data: { signature: SIGNATURE, signedMessage: 'signed', biometrics: GRANTED } });
+  });
+
+  test('an owner with their own node can keep the voiceprint there; the choice goes with the grant', async () => {
+    const result = await run({
+      popup: true,
+      ask: ASK,
+      storage: WITH_OWN_NODE,
+      act: (target) => {
+        const chooser = target.querySelector('[data-testid="storage-host-chooser"]');
+        expect(chooser?.textContent).toContain('node.example.org');
+        (target.querySelector('input[value="https://node.example.org"]') as HTMLInputElement).click();
+        (target.querySelector('[data-testid="biometric-session-grant-check"]') as HTMLInputElement).click();
+        flushSync();
+        button(target, 'Agree').click();
+      },
+    });
+    const grantBody = result.calls.find((call) => call.name === 'session-grants')!.body;
+    expect(grantBody.storageHost).toBe('https://node.example.org');
   });
 
   test('Decline sends the sign-in with declined and records nothing', async () => {

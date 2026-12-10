@@ -1456,7 +1456,7 @@
     sendClose();
   }
 
-  async function agreeBiometrics(copy: BiometricsCopy) {
+  async function agreeBiometrics(copy: BiometricsCopy, storageHost: string | null) {
     const reply = biometricsHeld;
     if (!reply || !biometricsAsk || biometricsBusy) return;
     biometricsBusy = true;
@@ -1466,6 +1466,7 @@
       requestOrigin: origin,
       ask: biometricsAsk,
       copy,
+      storageHost,
     });
     biometricsBusy = false;
     finishWithBiometrics(reply, answer);

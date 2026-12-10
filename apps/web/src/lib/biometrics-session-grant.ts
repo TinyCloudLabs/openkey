@@ -3,6 +3,8 @@
 // delegation to the site's session key) or declines (the sign-in still completes, without voiceprint access).
 // The server validates the request again; this module only checks the shape so a malformed ask shows no screen.
 
+import type { StorageChoices } from './biometrics-consent-link';
+
 const API_URL = import.meta.env?.VITE_API_URL || '';
 
 export type BiometricsAction = 'match' | 'enroll';
@@ -94,8 +96,23 @@ export async function loadBiometricsCopy(fetcher: Fetcher = fetch): Promise<Biom
 }
 
 /** Records the consent and signs the voiceprint delegation. Never throws: a failure is `{status:'error'}`. */
+/** Where the owner's voiceprint would be kept, for the chooser on the grant screen; null when it cannot be read. */
+export async function loadBiometricsStorage(fetcher: Fetcher = fetch): Promise<StorageChoices | null> {
+  const response = await fetcher(`${API_URL}/api/biometrics/session-grants/storage`, { credentials: 'include', cache: 'no-store' });
+  if (!response.ok) return null;
+  return await response.json() as StorageChoices;
+}
+
 export async function requestBiometricsGrant(
-  input: { siwe: string; signature: string; requestOrigin: string; ask: BiometricsAsk; copy: BiometricsCopy },
+  input: {
+    siwe: string;
+    signature: string;
+    requestOrigin: string;
+    ask: BiometricsAsk;
+    copy: BiometricsCopy;
+    /** The node chosen on the grant screen; absent for TinyCloud's node. */
+    storageHost?: string | null;
+  },
   fetcher: Fetcher = fetch,
 ): Promise<BiometricsAnswer> {
   try {
@@ -115,6 +132,7 @@ export async function requestBiometricsGrant(
           policyVersion: input.copy.policyVersion,
           copySha256: input.copy.copySha256,
         },
+        ...(input.storageHost ? { storageHost: input.storageHost } : {}),
       }),
     });
     const body = await response.json().catch(() => ({})) as Record<string, unknown>;
