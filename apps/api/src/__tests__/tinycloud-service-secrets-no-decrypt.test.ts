@@ -13,7 +13,6 @@ function fakeVault() {
     return result;
   };
   return {
-    unlock: record('unlock', { ok: true, data: undefined }),
     list: record('list', { ok: true, data: stored }),
     put: record('put', { ok: true, data: undefined }),
     delete: record('delete', { ok: true, data: undefined }),
@@ -40,11 +39,9 @@ const privateKey = '33'.repeat(32);
 const userId = 'user_no_decrypt';
 
 describe('the secrets session of the API', () => {
-  test('makes the default encryption network before it unlocks the vault', async () => {
+  test('makes the default encryption network when the session starts', async () => {
     await tinyCloudService.enableForUser(userId, privateKey);
-    const methods = vaultCalls.map((call) => call.method);
-    expect(methods.indexOf('ensureEncryptionNetwork')).toBeGreaterThanOrEqual(0);
-    expect(methods.indexOf('ensureEncryptionNetwork')).toBeLessThan(methods.indexOf('unlock'));
+    expect(vaultCalls.map((call) => call.method)).toEqual(['ensureEncryptionNetwork']);
   });
 
   test('lists the names without reading any value', async () => {
