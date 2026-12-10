@@ -3,6 +3,7 @@ import type { PrismaClient } from '@openkey/db';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
 import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tinycloud-account';
 import { listKeysForUser } from '../services/key-listing';
+import { liveLeaseWhere } from '../services/renewal-lease-revocation';
 import { termsRelease, termsStatus } from '../services/terms';
 
 export type BootstrapSessionRead = {
@@ -14,6 +15,42 @@ export type BootstrapSessionRead = {
 };
 
 export type BootstrapSessionResolver = (headers: Headers) => Promise<BootstrapSessionRead>;
+
+/** What the dashboard's first paint reads besides keys (`?include=dashboard`). */
+export type DashboardBootstrap = {
+  /** An active ADMIN membership: the same rows `GET /api/organizations` lists, reduced to the link's test. */
+  consoleAdmin: boolean;
+  /** A live lease this sign-out does not stop: `GET /api/account/renewal-leases` with `!endsOnSignOut`. */
+  renewing: boolean;
+};
+
+async function dashboardBootstrap(database: PrismaClient, userId: string, sessionId: string): Promise<DashboardBootstrap> {
+  const now = new Date();
+  const [admin, outlivingLease] = await Promise.all([
+    database.organizationMembership.findFirst({
+      where: {
+        userId,
+        role: 'ADMIN',
+        status: 'ACTIVE',
+        revokedAt: null,
+        validFrom: { lte: now },
+        OR: [{ validUntil: null }, { validUntil: { gt: now } }],
+      },
+      select: { role: true },
+    }),
+    // `endsOnSignOut` is a sign-in lease (no approval request) recorded under this session; any other live lease counts.
+    database.renewalLease.findFirst({
+      where: {
+        AND: [
+          liveLeaseWhere(userId, { kind: 'all' }, now),
+          { OR: [{ approvalRequestId: { not: null } }, { sessionId: null }, { sessionId: { not: sessionId } }] },
+        ],
+      },
+      select: { leaseCid: true },
+    }),
+  ]);
+  return { consoleAdmin: admin !== null, renewing: outlivingLease !== null };
+}
 
 /**
  * Combined session, Terms status, and conditional active key list for
@@ -62,12 +99,18 @@ export function createAccountBootstrapRouter(
     }
 
     scheduleDefaultTinyCloudAccountForUser(database, userId);
-    const keys = await listKeysForUser(database, userId, false);
+    // Only once the Terms are accepted, like the keys and like the routes these replace.
+    const includeDashboard = c.req.query('include') === 'dashboard';
+    const [keys, dashboard] = await Promise.all([
+      listKeysForUser(database, userId, false),
+      includeDashboard ? dashboardBootstrap(database, userId, resolved.response.session.id) : undefined,
+    ]);
     return c.json({
       authenticated: true,
       session,
       terms,
       keys,
+      ...(dashboard && { dashboard }),
     });
   });
 

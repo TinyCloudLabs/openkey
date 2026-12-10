@@ -6,6 +6,7 @@ import {
   consumeInitialBootstrapSession,
   parseAccountBootstrapPayload,
   resetAccountBootstrapForTests,
+  takeBootstrapDashboard,
   takeBootstrapKeys,
 } from './account-bootstrap';
 import type { TermsStatus } from './terms';
@@ -130,6 +131,37 @@ describe('consumeInitialBootstrapSession and termsGate.seedFromBootstrap', () =>
     // A second session read after consumption falls back to normal get-session.
     const second = await consumeInitialBootstrapSession(() => {});
     expect(second).toEqual({ hit: false });
+  });
+
+  test('hands each preloaded dashboard value once for the matching userId', async () => {
+    const preload = (body: unknown) => {
+      (globalThis as { __openkeyBootstrap?: Promise<Response | null> }).__openkeyBootstrap = Promise.resolve(
+        new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      );
+    };
+    const dashboard = { consoleAdmin: true, renewing: false };
+    preload({ authenticated: true, session: SESSION, terms: ACCEPTED_TERMS, keys: [KEY_0], dashboard });
+    await consumeInitialBootstrapSession(() => {});
+    expect(takeBootstrapDashboard('user_1', 'consoleAdmin')).toBe(true);
+    expect(takeBootstrapDashboard('user_1', 'consoleAdmin')).toBeNull();
+    expect(takeBootstrapDashboard('user_1', 'renewing')).toBe(false);
+    expect(takeBootstrapDashboard('user_1', 'renewing')).toBeNull();
+
+    // Another account never sees them; a malformed block is dropped; signing out clears them.
+    resetAccountBootstrapForTests();
+    preload({ authenticated: true, session: SESSION, terms: ACCEPTED_TERMS, keys: [KEY_0], dashboard });
+    await consumeInitialBootstrapSession(() => {});
+    expect(takeBootstrapDashboard('other_user', 'consoleAdmin')).toBeNull();
+    expect(takeBootstrapDashboard('user_1', 'consoleAdmin')).toBeNull();
+    resetAccountBootstrapForTests();
+    preload({ authenticated: true, session: SESSION, terms: ACCEPTED_TERMS, keys: [KEY_0], dashboard: { consoleAdmin: 'yes' } });
+    await consumeInitialBootstrapSession(() => {});
+    expect(takeBootstrapDashboard('user_1', 'consoleAdmin')).toBeNull();
+    resetAccountBootstrapForTests();
+    preload({ authenticated: true, session: SESSION, terms: ACCEPTED_TERMS, keys: [KEY_0], dashboard });
+    await consumeInitialBootstrapSession(() => {});
+    clearBootstrapKeys();
+    expect(takeBootstrapDashboard('user_1', 'renewing')).toBeNull();
   });
 
   test('seeds required termsGate without caching keys when Terms are unaccepted', async () => {
