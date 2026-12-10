@@ -1581,22 +1581,35 @@
 
 </script>
 
-<div class="flex-1 flex flex-col">
-  <header class="flex justify-between items-center mb-6">
-    <h1 class="text-xl font-semibold text-surface-900">Sign Message</h1>
-    <button
-      class="bg-transparent border-none text-surface-600 text-2xl cursor-pointer p-0 leading-none hover:text-surface-900 transition-colors"
-      onclick={cancel}
-    >
-      &times;
-    </button>
-  </header>
+<div class="min-h-screen bg-[#fafafa] flex flex-col items-center justify-center px-3 py-3">
+  <div class="w-full max-w-sm flex flex-col items-center gap-2">
+    <Card class="w-full p-4 flex flex-col">
+      <header class="flex justify-between items-center mb-2.5">
+        <div class="flex items-center gap-2">
+          <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm shrink-0">
+            <svg class="w-4 h-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" />
+            </svg>
+          </div>
+          <h1 class="text-base font-semibold text-surface-900">
+            {biometricsHeld && biometricsAsk ? 'Voiceprint access' : 'Sign Message'}
+          </h1>
+        </div>
+        <button
+          class="bg-transparent border-none text-surface-400 text-xl cursor-pointer p-1 leading-none hover:text-surface-600 transition-colors rounded-lg hover:bg-surface-100"
+          onclick={cancel}
+          title="Close"
+        >
+          &times;
+        </button>
+      </header>
 
   {#if biometricsHeld && biometricsAsk}
     <BiometricSessionGrantScreen
       ask={biometricsAsk}
       requesterHost={originAuthority(origin) ?? origin}
       busy={biometricsBusy}
+      showTitle={false}
       onagree={agreeBiometrics}
       ondecline={declineBiometrics}
     />
@@ -1738,4 +1751,13 @@
       </div>
     </div>
   {/if}
+    </Card>
+
+    <div class="flex items-center gap-1.5 text-surface-400">
+      <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" />
+      </svg>
+      <span class="text-xs">Protected by TEE hardware security</span>
+    </div>
+  </div>
 </div>

@@ -244,6 +244,8 @@ export interface TinyCloudSignInContinuation {
 export interface BeginTinyCloudSignInOptions {
   /** The chain of the signing key, or a function that resolves it once the key is known. */
   chainId: number | (() => Promise<number>);
+  /** UI mode: defaults to the OpenKey instance's resolved mode ('iframe' by default). */
+  mode?: OpenKeyMode;
   /**
    * Checks the signed result before `authorize` resolves. Return true to accept it; returning false or throwing
    * rejects the sign-in.
@@ -296,8 +298,8 @@ export interface TinyCloudAuthorizationRequestV1 {
    */
   renewal?: TinyCloudRenewalRequestV1;
   /**
-   * Also asks for voiceprint access to the owner's Biometrics space, on a second screen of the same popup. The
-   * grant is signed to the session key in `siwe`. Forces popup mode; on `POPUP_BLOCKED`, retry from a click.
+   * Also asks for voiceprint access to the owner's Biometrics space, on a second screen of the same approval window.
+   * The grant is signed to the session key in `siwe`.
    */
   biometrics?: TinyCloudBiometricsRequestV1;
 }
@@ -567,7 +569,7 @@ type MessageType =
   | { type: 'openkey:account-setup:request'; requestId: string; protocolVersion: 1; keyId?: string }
   | { type: 'openkey:account-setup:response'; success: true; requestId: string; protocolVersion: 1; outcome: 'published' | 'present' | 'skipped' }
   | { type: 'openkey:account-setup:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
-  | { type: 'openkey:resize'; height: number; requestId?: string; protocolVersion?: number; layoutId?: number }
+  | { type: 'openkey:resize'; height: number; requestId?: string; protocolVersion?: number; layoutId?: number; step?: 'biometrics' }
   | { type: 'openkey:layout-applied'; height: number; requestId: string; protocolVersion: 2; layoutId: number }
   | { type: 'openkey:layout-ready'; requestId: string; protocolVersion: 2; layoutId: number }
   | { type: 'openkey:layout-invalidated'; requestId: string; protocolVersion: 2; layoutId: number }
@@ -939,8 +941,10 @@ class IframeModal {
         }
         // Once Approve has been enabled, keep the visible surface fixed.
         // Later review revisions may invalidate consent, but must scroll
-        // inside this frame rather than move the host card.
-        if (!this.phaseV2 || !this.hasDisplayedLayout) {
+        // inside this frame rather than move the host card. The biometrics
+        // consent screen appears after Approve is already signed, so it may
+        // resize cleanly to fit its controls.
+        if (!this.phaseV2 || !this.hasDisplayedLayout || data.step === 'biometrics') {
           this.iframe.style.height = `${h}px`;
           if (this.phaseV2) this.displayedHeight = h;
         }
@@ -1468,8 +1472,6 @@ export class OpenKey {
     // below (the key list, the routing) can outlast it. In popup mode the window
     // is opened here, in the caller's own tick, and navigated to the widget once
     // the route is known. A request that fails the checks below opens nothing.
-    // The voiceprint screen is shown only in a popup.
-    if (request?.biometrics !== undefined) opts = { ...opts, mode: 'popup' };
     const reserved =
       request?.protocolVersion === 1 && typeof request.siwe === 'string' && request.siwe !== '' &&
       this.resolveMode(opts?.mode) === 'popup'
@@ -1486,11 +1488,15 @@ export class OpenKey {
   }
 
   /**
-   * Whether {@link beginTinyCloudSignIn} can run here. It needs a popup, so it is false in an embedded app webview,
-   * where popups do not open.
+   * Whether {@link beginTinyCloudSignIn} can run here. Embedded ('iframe') mode works in any browser; popup mode
+   * requires a non-embedded-webview environment where popups can open.
    */
-  async supportsTinyCloudSignIn(): Promise<boolean> {
-    return typeof window !== 'undefined' && !isEmbeddedAppWebView();
+  async supportsTinyCloudSignIn(opts?: { mode?: OpenKeyMode }): Promise<boolean> {
+    if (typeof window === 'undefined') return false;
+    const mode = this.resolveMode(opts?.mode);
+    if (mode === 'iframe') return true;
+    if (mode === 'redirect') return false;
+    return !isEmbeddedAppWebView();
   }
 
   /**
@@ -1512,37 +1518,62 @@ export class OpenKey {
   }
 
   /**
-   * Signs in to TinyCloud in one OpenKey window. Call it in the click handler: it opens the window at once. The
-   * person signs in to OpenKey and picks a key there; `authorize(prepare)` then builds the request for that key and
-   * shows its approval in the same window, so the app opens one window for the whole sign-in. A request with
-   * `biometrics` shows the voiceprint screen in that window too.
+   * Signs in to TinyCloud through OpenKey. Uses embedded ('iframe') mode by default, or opens one popup window in the
+   * click handler when configured with `mode: 'popup'`. The person signs in to OpenKey and picks a key; `authorize(prepare)`
+   * then builds the request for that key and shows its approval (in the embedded modal or the same popup window). A
+   * request with `biometrics` shows the voiceprint screen there too.
    *
-   * When the window cannot open (a blocked popup or an embedded webview), `authorize` rejects with `POPUP_BLOCKED`.
+   * When a popup is needed and cannot open (a blocked popup or an embedded webview), `authorize` rejects with `POPUP_BLOCKED`.
    */
   beginTinyCloudSignIn(options: BeginTinyCloudSignInOptions): TinyCloudSignInContinuation {
     if (typeof options?.verify !== 'function') throw new Error('beginTinyCloudSignIn requires verify');
-    const embedded = isEmbeddedAppWebView();
-    const reserved = embedded ? null : this.reservePopup('connect');
+    const mode = this.resolveMode(options.mode);
+    if (mode === 'redirect') throw new Error('beginTinyCloudSignIn does not support redirect mode');
+    const isPopup = mode === 'popup';
+    const embedded = isPopup ? isEmbeddedAppWebView() : false;
+    const reserved = isPopup && !embedded ? this.reservePopup('connect') : null;
     let started = false;
     let cancelled = false;
+    let cancelStep: (() => void) | null = null;
     const cancelledError = (): OpenKeyError => ({ code: 'USER_CANCELLED', message: 'Sign-in was cancelled' });
     const close = () => {
       if (!reserved) return;
       try { if (!reserved.window.closed) reserved.window.close(); } catch { /* the window is already gone */ }
     };
-    // disconnect() and sign-out close the window too, including while the app prepares its request.
-    const cancelFlow = () => { cancelled = true; close(); };
+    // disconnect() and sign-out close the window or embedded modal too, including while the app prepares its request.
+    const cancelFlow = () => {
+      cancelled = true;
+      const cancelCurrent = cancelStep;
+      cancelStep = null;
+      cancelCurrent?.();
+      close();
+    };
+    const registerStepCancel = (fn: () => void) => {
+      cancelStep = fn;
+      if (cancelled) {
+        cancelStep = null;
+        fn();
+      }
+    };
     const run = async (prepare: (identity: TinyCloudSignInIdentity) => Promise<TinyCloudAuthorizationRequestV1>) => {
-      if (!reserved || reserved.window.closed) {
+      if (isPopup && (!reserved || reserved.window.closed)) {
         if (!embedded && !reserved) showToast('Popup was blocked. Please allow popups for this site.', 'error');
         throw popupUnavailableError(embedded);
       }
-      // Step 1: the person signs in and picks a key in the window; it stays open for step 2.
-      reserved.keepOpen = true;
-      const auth = await this.openFlow<AuthResult>('connect', { type: 'openkey:auth:request', appName: this.appName }, 'popup', reserved);
+      // Step 1: the person signs in and picks a key. Popup mode keeps the window open for step 2; iframe mode runs embedded.
+      if (reserved) reserved.keepOpen = true;
+      const auth = await this.openFlow<AuthResult>(
+        'connect',
+        { type: 'openkey:auth:request', appName: this.appName },
+        mode,
+        reserved,
+        registerStepCancel,
+      );
+      cancelStep = null;
       this.lastAuth = auth;
       if (cancelled) throw cancelledError();
       const chainId = typeof options.chainId === 'function' ? await options.chainId() : options.chainId;
+      if (cancelled) throw cancelledError();
       const identity: TinyCloudSignInIdentity = Object.freeze({
         address: auth.address,
         chainId,
@@ -1555,16 +1586,23 @@ export class OpenKey {
       if (request?.keyId !== undefined && request.keyId !== identity.keyId) {
         throw new Error('beginTinyCloudSignIn: the prepared request names a different key');
       }
-      // The person closed the window while the app prepared its request.
-      if (reserved.window.closed) throw cancelledError();
-      // Step 2: the approval, in the same window (an external key signs in the person's wallet instead).
+      // The person closed the popup while the app prepared its request.
+      if (reserved?.window.closed) throw cancelledError();
+      // Step 2: the approval (in the embedded modal or the same popup; an external key signs in the person's wallet instead).
       this.lastAuth = auth;
-      const next: ReservedPopup = { window: reserved.window, used: false };
+      const step2Mode = this.resolveMode(mode);
+      const next: ReservedPopup | null = reserved ? { window: reserved.window, used: false } : null;
       let result: TinyCloudAuthorizationResultV1;
       try {
-        result = await this.authorizeTinyCloudFlow({ ...request, keyId: identity.keyId }, { mode: 'popup' }, next);
+        result = await this.authorizeTinyCloudFlow(
+          { ...request, keyId: identity.keyId },
+          { mode: step2Mode },
+          next,
+          registerStepCancel,
+        );
       } finally {
-        if (!next.used) close();
+        cancelStep = null;
+        if (next && !next.used) close();
       }
       if (cancelled) throw cancelledError();
       const accepted = await options.verify({ result, identity, request, origin: window.location.origin });
@@ -1594,6 +1632,7 @@ export class OpenKey {
     request: TinyCloudAuthorizationRequestV1,
     opts: { mode?: OpenKeyMode } | undefined,
     reserved: ReservedPopup | null,
+    registerCancel?: (cancel: () => void) => void,
   ): Promise<TinyCloudAuthorizationResultV1> {
     if (request.protocolVersion !== 1) {
       throw new Error(
@@ -1657,7 +1696,7 @@ export class OpenKey {
         : new Error('authorizeTinyCloud: failed to resolve target key type');
     }
     if (routing.route === 'external') {
-      return this.authorizeTinyCloudExternal(request, opts);
+      return this.authorizeTinyCloudExternal(request, opts, registerCancel);
     }
     // Sol CRITICAL-1: Send a DISTINCT versioned sign request so the widget
     // knows to route through the server-authoritative /authorize-sign
@@ -1709,6 +1748,7 @@ export class OpenKey {
       },
       opts?.mode,
       reserved,
+      registerCancel,
     );
     // Sol CRITICAL-1: NO silent fallback to `request.siwe`. If the widget
     // returned an authorization response without `signedMessage`, that is
@@ -1765,6 +1805,7 @@ export class OpenKey {
   private async authorizeTinyCloudExternal(
     request: TinyCloudAuthorizationRequestV1,
     opts?: { mode?: OpenKeyMode },
+    registerCancel?: (cancel: () => void) => void,
   ): Promise<TinyCloudAuthorizationResultV1> {
     const keyId = request.keyId ?? this.lastAuth?.keyId;
     if (!keyId) {
@@ -1813,6 +1854,8 @@ export class OpenKey {
         externalSign: true,
       } as unknown as MessageType,
       opts?.mode,
+      undefined,
+      registerCancel,
     );
     if (!approval?.previewApprovalToken || !approval?.signedMessage) {
       throw new Error(
@@ -2293,7 +2336,13 @@ export class OpenKey {
     return false;
   }
 
-  private async openFlow<T>(action: string, message: object, modeOverride?: OpenKeyMode, reserved?: ReservedPopup | null): Promise<T> {
+  private async openFlow<T>(
+    action: string,
+    message: object,
+    modeOverride?: OpenKeyMode,
+    reserved?: ReservedPopup | null,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<T> {
     // Account setup is OpenKey's own page, a popup by design with an embedded card only when the popup is blocked: it
     // neither switches the instance to popups nor follows that switch.
     const mode = action === 'account-setup' ? modeOverride ?? this.mode : this.resolveMode(modeOverride);
@@ -2303,7 +2352,7 @@ export class OpenKey {
 
     if (mode === 'popup') {
       const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}${passkeysFlag}`;
-      return new Promise((resolve, reject) => this.openPopup(action, url, message, resolve, reject, reserved ?? null));
+      return new Promise((resolve, reject) => this.openPopup(action, url, message, resolve, reject, reserved ?? null, registerCancel));
     }
 
     if (mode === 'redirect') {
@@ -2322,7 +2371,7 @@ export class OpenKey {
     const keyId = action === 'sign' && 'keyId' in message && typeof message.keyId === 'string'
       ? `&keyId=${encodeURIComponent(message.keyId)}` : '';
     const url = `${this.host}/widget/embed/${action}?origin=${origin}${eoaFlag}${passkeysFlag}${phase ? `&requestId=${encodeURIComponent(phase.requestId)}&protocolVersion=2${keyId}` : ''}`;
-    return this.openIframeModal<T>(url, action, message, origin, phase);
+    return this.openIframeModal<T>(url, action, message, origin, phase, registerCancel);
   }
 
   private openIframeModal<T>(
@@ -2331,6 +2380,7 @@ export class OpenKey {
     message: object,
     origin: string,
     phase: { requestId: string; protocolVersion: 2 } | null = null,
+    registerCancel?: (cancel: () => void) => void,
   ): Promise<T> {
     const outgoingRequestId = (message as { requestId?: unknown }).requestId;
     const outgoingProtocolVersion = (message as { protocolVersion?: unknown }).protocolVersion;
@@ -2505,7 +2555,7 @@ export class OpenKey {
       const popupUrl = `${this.host}/widget/${action}?origin=${origin}${passkeysQueryFlag(this.passkeysSupported)}`;
       const openInPopup = () => {
         cleanup();
-        this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)));
+        this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)), null, registerCancel);
       };
 
       // The only automatic popup: the page reported that its CSP blocked the frame, so nothing will ever load in it.
@@ -2557,6 +2607,7 @@ export class OpenKey {
         });
       };
       this.activeFlowCancellations.add(cancel);
+      registerCancel?.(cancel);
     });
   }
 
@@ -2668,6 +2719,7 @@ export class OpenKey {
     resolve: (value: T) => void,
     reject: (error: OpenKeyError) => void,
     reserved: ReservedPopup | null = null,
+    registerCancel?: (cancel: () => void) => void,
   ) {
     // Calculate popup position
     const left = window.screenX + (window.outerWidth - POPUP_WIDTH) / 2;
@@ -2857,6 +2909,7 @@ export class OpenKey {
       });
     };
     this.activeFlowCancellations.add(cancel);
+    registerCancel?.(cancel);
   }
 
   private handleWidgetError(error: OpenKeyError): OpenKeyError {
