@@ -76,6 +76,13 @@ import {
   evaluateBootstrapSigningScope,
 } from './delegate-autosign';
 import {
+  BIOMETRIC_GUARD_MESSAGES,
+  BIOMETRIC_REFUSAL_STATUS,
+  biometricRefusalBody,
+  enforceBiometricGuards,
+  requestTouchesBiometrics,
+} from '../services/biometric-guards';
+import {
   checkAuthorizationContext,
   consumeCheckedAuthorizationContext,
   checkPreviewApproval,
@@ -93,7 +100,7 @@ import {
   type AuthorizationContextClaim,
   type BoundRenewalChoice,
 } from '../services/authorization-signing';
-import { MIN_DELEGATION_EXPIRY_MS, MIN_EXPIRATION_LEAD_MS, siweBroadOnceTier, validateExpirationOverride, withExpirationTime } from '../services/approval-expiry';
+import { MIN_DELEGATION_EXPIRY_MS, MIN_EXPIRATION_LEAD_MS, exceedsBiometricExpiryCap, siweBroadOnceTier, validateExpirationOverride, withExpirationTime } from '../services/approval-expiry';
 import { narrowSiwePreservingImmutable } from '../services/siwe-narrow';
 import { checkSignedSubset, parseStrictSiwe, SIGNED_SUBSET_REFUSAL_CODE } from '../services/signed-subset';
 import { checkSiweOrigin } from '../services/siwe-origin';
@@ -162,10 +169,10 @@ import { preparedHandoffService } from './prepared-handoffs';
 import { normalizeAppOrigin, recordAppSignIn } from '../services/app-sign-in';
 import type { PreparedHandoffService } from '../services/prepared-handoff';
 import { admitApprovalDelegation, approvalResultService, bindApprovalRenewal, checkApprovalDelegation, checkApprovalLeaseGrant, confirmBoundRenewal, releaseApprovalDelegation, saveApprovalDelegation } from './approval-requests';
-import { ApprovalResultError } from '../services/approval-results';
+import { ApprovalResultError, type ApprovalRequestRecord } from '../services/approval-results';
 import { bindSignInRenewalRequest, recordedSignInLease, setUpSignInLease, signInRenewalFailure, takePendingSignInLease, type SignInLease } from '../services/signin-renewal';
 import type { SignInRenewalRequest } from '../services/authorization-signing';
-import { assertLeaseableGrant, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled, renewalUnavailableMessage, signLease } from '../services/renewal-lease';
+import { assertLeaseableGrant, leaseNeedsSensitiveConfirm, MAX_LEASE_SECONDS, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled, renewalUnavailableMessage, signLease } from '../services/renewal-lease';
 import {
   approvalPasskeyOffer,
   approvalPasskeyOfferInFlow,
@@ -1313,6 +1320,10 @@ delegateRouter.post('/sign', async (c) => {
         if (appKeyRefusal) throw new Error(`message_rejected:${appKeyRefusalMessage(appKeyRefusal, 'non_browser')}`);
         const lifetimeReach = exceedsSecretLifetime(candidate.message as string, Date.now());
         if (lifetimeReach) throw new Error(`message_rejected:${secretLifetimeMessage(lifetimeReach)}`);
+        // Signed by policy, with no approval screen: biometric access is never signed this way (TC-4606).
+        if (requestTouchesBiometrics({ siwe: candidate.message as string })) {
+          throw new Error(`message_rejected:${BIOMETRIC_GUARD_MESSAGES.biometric_explicit_consent_required}`);
+        }
         // The policy above lets an `applications` host message through. Hosting a space for a client that is not
         // TinyCloud's own is signed only once the owner's primary space is hosted (a complete stored bootstrap row).
         if (await refusesThirdPartySpaceHost({
@@ -1416,7 +1427,8 @@ delegateRouter.post('/sign', async (c) => {
     // A message that names an app key or key.delete, or asks for more than 7 days on secret keys, is outside
     // the approved storage records: it is denied and recorded like every other denial.
     if (typeof candidate.message === 'string' &&
-      (appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now()))) {
+      (appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now()) ||
+        requestTouchesBiometrics({ siwe: candidate.message }))) {
       return auditDenial('wrong_capability', policy.evidence);
     }
     if (!key || !key.sealedBlob || !policy.evidence.nonceDigest) {
@@ -1542,6 +1554,13 @@ delegateRouter.post('/sign', async (c) => {
   const signLifetimeReach = exceedsSecretLifetime(body.message, Date.now());
   if (signLifetimeReach) {
     return c.json({ approved: false, code: SECRET_LIFETIME_CODE, reason: secretLifetimeMessage(signLifetimeReach) }, 400);
+  }
+  // Auto-Sign never signs biometric access, whatever the account's setting: it goes to the approval screen (TC-4606).
+  if (requestTouchesBiometrics({ siwe: body.message })) {
+    return c.json(openKeyApprovalRequired(
+      BIOMETRIC_GUARD_MESSAGES.biometric_explicit_consent_required,
+      'biometric_explicit_consent_required',
+    ));
   }
 
   let address: string;
@@ -2060,6 +2079,10 @@ delegateRouter.post('/', async (c) => {
     if (tokenAppKeyRefusal) return c.json(appKeyRefusalBody(tokenAppKeyRefusal, 'non_browser'), appKeyRefusalStatus(tokenAppKeyRefusal));
     const tokenLifetimeReach = exceedsSecretLifetime(bound.originalSiwe, Date.now());
     if (tokenLifetimeReach) return c.json(secretLifetimeBody(tokenLifetimeReach), 400);
+    const tokenBiometric = await enforceBiometricGuards({
+      siwe: bound.originalSiwe, entries: preparedEntries, userId: user.id, silentRenewal: bound.renewal?.choice === 'leased',
+    });
+    if (tokenBiometric) return c.json(biometricRefusalBody(tokenBiometric), BIOMETRIC_REFUSAL_STATUS);
     // The stored SIWE was built from the permissions and may host a space: the rule of POST /api/keys/:id/sign applies,
     // from the authority the context was bound with (a checked origin, a still-valid approval or device request, or a
     // loopback or paste link), before the context is spent. Any other link is another site.
@@ -2264,6 +2287,8 @@ delegateRouter.post('/', async (c) => {
 
   const legacyAppKeyRefusal = appKeyRefusalForSiwe(preparedResult.prepared.siwe);
   if (legacyAppKeyRefusal) return c.json(appKeyRefusalBody(legacyAppKeyRefusal, 'non_browser'), appKeyRefusalStatus(legacyAppKeyRefusal));
+  const legacyBiometric = await enforceBiometricGuards({ siwe: preparedResult.prepared.siwe, userId: user.id });
+  if (legacyBiometric) return c.json(biometricRefusalBody(legacyBiometric), BIOMETRIC_REFUSAL_STATUS);
   // The SIWE was built from the permissions and may host a space. No origin is bound to this token-less request, so it
   // is another site: the rule of POST /api/keys/:id/sign signs only the owner's non-default spaces, once the owner's
   // primary space is hosted. A `default` target is refused: this request binds no context to check a row against.
@@ -2375,32 +2400,94 @@ delegateRouter.post('/', async (c) => {
  * signs the SIWE message with their browser wallet, then calls
  * POST /api/delegate/complete with the signature.
  */
-delegateRouter.post('/prepare', async (c) => {
-  const user = c.get('user');
-  const body = await readDelegateBody<{
-    keyId: string;
-    jwk: DelegationJwk;
-    host: string;
-    prefix?: string;
-    actionKeys?: unknown;
-    permissionKeys?: unknown;
-    permissions?: unknown;
-    expiry?: unknown;
-    /** TC-2272: true when `expiry` is the time the user picked on the approval screen, not a link parameter. */
-    expiryChosen?: unknown;
-    /** The link's own `expiry` (before any pick) and its `expiryChangeable=true` opt-in. */
-    linkExpiry?: unknown;
-    expiryChangeable?: unknown;
-    reason?: unknown;
-    /** Caller-reported attribution for ordinary links only; never verified app identity. */
-    requesterOrigin?: unknown;
-    deviceTransactionId?: unknown;
-    approvalRequestId?: string;
-    renewal?: unknown;
-    /** What a plain legacy link says about how it returns the delegation (`paste` or `callback`) and its callback URL. */
-    linkDelivery?: unknown;
-    linkCallback?: unknown;
-  }>(c);
+export type PrepareDelegationBody = {
+  keyId: string;
+  jwk: DelegationJwk;
+  host: string;
+  prefix?: string;
+  actionKeys?: unknown;
+  permissionKeys?: unknown;
+  permissions?: unknown;
+  expiry?: unknown;
+  /** TC-2272: true when `expiry` is the time the user picked on the approval screen, not a link parameter. */
+  expiryChosen?: unknown;
+  /** The link's own `expiry` (before any pick) and its `expiryChangeable=true` opt-in. */
+  linkExpiry?: unknown;
+  expiryChangeable?: unknown;
+  reason?: unknown;
+  /** Caller-reported attribution for ordinary links only; never verified app identity. */
+  requesterOrigin?: unknown;
+  deviceTransactionId?: unknown;
+  approvalRequestId?: string;
+  renewal?: unknown;
+  /** What a plain legacy link says about how it returns the delegation (`paste` or `callback`) and its callback URL. */
+  linkDelivery?: unknown;
+  linkCallback?: unknown;
+};
+
+export type PrepareDelegationKey = {
+  id: string;
+  address: string;
+  keyType: string;
+};
+
+export type PrepareDelegationPreloaded = {
+  key?: PrepareDelegationKey;
+  approvalRecord?: ApprovalRequestRecord | null;
+  isReviewer?: boolean;
+  defaultRenewalForStanding?: boolean;
+};
+
+export type PrepareDelegationPreviewResult =
+  | { ok: true; status: 200; body: Record<string, unknown>; renewal?: BoundRenewalChoice }
+  | { ok: false; status: 400 | 403 | 404 | 410 | 500; body: object };
+
+const DEFAULT_STANDING_LEASE_SECONDS = 90 * 86_400;
+
+async function resolveSpaceSetupNotice(input: {
+  userId: string;
+  keyId: string;
+  keyType: string;
+  host: string;
+  address: string;
+  chainId: number;
+  spaceId: string;
+  setsUpAccount: boolean;
+  isReviewer: boolean;
+}): Promise<{ space: string; plan: SpaceSetupPlan | 'no-setup' } | null> {
+  if (input.isReviewer) return null;
+  const setup = await managedSpaceSetupPlan({
+    userId: input.userId,
+    keyType: input.keyType,
+    host: input.host,
+    address: input.address,
+    chainId: input.chainId,
+    spaceId: input.spaceId,
+  });
+  // The notice must not promise a setup the approval will skip (`approvalSetsUpAccount`).
+  const disclosed = setup && {
+    space: setup.space,
+    plan: setup.plan === 'setup' && !input.setsUpAccount ? 'no-setup' as const : setup.plan,
+  };
+  if (setup?.plan !== 'setup') return disclosed;
+  if (process.env.TINYCLOUD_BOOTSTRAP_ON_SIGN !== 'off') {
+    const { isTinyCloudBootstrapComplete } = await import('../services/tinycloud-bootstrap');
+    if (!(await isTinyCloudBootstrapComplete(prisma, { keyId: input.keyId, chainId: input.chainId, host: setup.bootstrapHost }))) {
+      return disclosed;
+    }
+  }
+  return null;
+}
+
+/** Build a delegation preview, reusing preloaded records and running independent DB lookups in parallel. */
+export async function prepareDelegationPreview(input: {
+  user: { id: string; email: string; name?: string };
+  sessionId: string | null;
+  body: PrepareDelegationBody;
+  preloaded?: PrepareDelegationPreloaded;
+}): Promise<PrepareDelegationPreviewResult> {
+  const { user, sessionId, preloaded } = input;
+  const body = { ...input.body };
   const privateMembers = hasPrivateJwkMember(body.jwk);
   logSessionJwk('/api/delegate/prepare', privateMembers);
   if (privateMembers && !body.deviceTransactionId) countPrivateSessionJwk('/api/delegate/prepare');
@@ -2415,42 +2502,33 @@ delegateRouter.post('/prepare', async (c) => {
   }
 
   if (!body.keyId || !body.jwk || !body.host) {
-    return c.json({ error: 'keyId, jwk, and host are required' }, 400);
+    return { ok: false, status: 400, body: { error: 'keyId, jwk, and host are required' } };
   }
 
   let requesterDomain: string | undefined;
   if (body.requesterOrigin !== undefined) {
     if (body.deviceTransactionId !== undefined || body.approvalRequestId !== undefined) {
-      return c.json({ error: 'requesterOrigin cannot override a device or signed approval request', code: 'requester_origin_unsupported' }, 400);
+      return { ok: false, status: 400, body: { error: 'requesterOrigin cannot override a device or signed approval request', code: 'requester_origin_unsupported' } };
     }
     const origin = canonicalizeCoordinationosOrigin(body.requesterOrigin);
     const url = origin ? new URL(origin) : null;
     if (!url || origin !== body.requesterOrigin ||
       (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOCAL_HOSTNAMES.has(url.hostname)))) {
-      return c.json({ error: 'requesterOrigin must be a canonical HTTPS origin or HTTP loopback origin', code: 'invalid_requester_origin' }, 400);
+      return { ok: false, status: 400, body: { error: 'requesterOrigin must be a canonical HTTPS origin or HTTP loopback origin', code: 'invalid_requester_origin' } };
     }
     requesterDomain = url.host;
   }
 
-  const key = await prisma.ethereumKey.findFirst({
-    where: { id: body.keyId, userId: user.id, archivedAt: null },
-  });
-
-  if (!key) {
-    return c.json({ error: 'Key not found', code: 'key_not_found' }, 404);
-  }
-
-  const address = ensureEip55(key.address);
+  const host = body.host;
   const chainId = 1;
   const prefix = body.prefix || 'default';
-  const host = body.host;
   const reason = normalizeDelegateReason(body.reason);
   let permissions: PermissionEntry[] | undefined;
   if (body.permissions !== undefined) {
     try {
       permissions = validatePermissions(body.permissions);
     } catch (err) {
-      return c.json(delegateErrorResponse(err, 'Invalid permissions', 'invalid_permissions'), 400);
+      return { ok: false, status: 400, body: delegateErrorResponse(err, 'Invalid permissions', 'invalid_permissions') };
     }
   }
   let expiryMs: number;
@@ -2458,31 +2536,41 @@ delegateRouter.post('/prepare', async (c) => {
     // A grant on secret keys lasts 7 days at most.
     expiryMs = clampSecretExpiryMs(resolveRequestExpiryMs(body), permissions);
   } catch (err) {
-    return c.json(delegateErrorResponse(err, 'Invalid expiry', 'invalid_expiry'), 400);
+    return { ok: false, status: 400, body: delegateErrorResponse(err, 'Invalid expiry', 'invalid_expiry') };
   }
-  const device = await checkDeviceDelegationWindow(body, {
-    expirationTime: new Date(Date.now() + expiryMs).toISOString(),
-    host,
-  });
-  if (device.error) return c.json(device.error.body, device.error.status);
+
+  const [key, device, approvalCheck, isReviewer] = await Promise.all([
+    preloaded?.key
+      ? Promise.resolve(preloaded.key)
+      : prisma.ethereumKey.findFirst({
+          where: { id: body.keyId, userId: user.id, archivedAt: null },
+        }),
+    checkDeviceDelegationWindow(body, {
+      expirationTime: new Date(Date.now() + expiryMs).toISOString(),
+      host,
+    }),
+    checkApprovalDelegation(body, { expiryMs }, preloaded?.approvalRecord).then(
+      (record) => ({ ok: true as const, record }),
+      (error) => ({ ok: false as const, error }),
+    ),
+    preloaded?.isReviewer !== undefined
+      ? Promise.resolve(preloaded.isReviewer)
+      : (prisma.reviewerAccount
+          ? reviewerForUser(prisma, user.id).then(Boolean)
+          : Promise.resolve(false)),
+  ]);
+
+  if (!key) {
+    return { ok: false, status: 404, body: { error: 'Key not found', code: 'key_not_found' } };
+  }
+  if (device.error) return { ok: false, status: device.error.status, body: device.error.body };
   if (device.record && body.approvalRequestId !== undefined) {
     throw new ApprovalResultError('request_binding', 'Choose one approval request for this preview.', 400);
   }
-  await checkApprovalDelegation(body, { expiryMs });
-  let renewal: BoundRenewalChoice | undefined;
-  if (device.record) {
-    try {
-      renewal = parseRenewalChoice(body.renewal, device.record.renewal, renewalLeasesEnabled(), 'sign-in') ?? undefined;
-    } catch (error) {
-      if (!(error instanceof RenewalLeaseError)) throw error;
-      throw new ApprovalResultError(error.code, error.code === 'renewal_disabled' ? DEVICE_RENEWAL_UNAVAILABLE : error.message, error.status);
-    }
-    if (renewal?.choice === 'leased' && key.keyType !== 'MANAGED') {
-      throw new ApprovalResultError('request_binding', "Your wallet signs in for a set time, so this device's access ends at the time shown.", 400);
-    }
-  } else {
-    renewal = await bindApprovalRenewal(body);
-  }
+  if (!approvalCheck.ok) throw approvalCheck.error;
+  const approvalRecord = approvalCheck.record ?? preloaded?.approvalRecord;
+
+  const address = ensureEip55(key.address);
   let preparedResult: ReturnType<typeof prepareDelegationSession>;
   try {
     preparedResult = prepareDelegationSession({
@@ -2498,16 +2586,43 @@ delegateRouter.post('/prepare', async (c) => {
       domain: requesterDomain,
     });
   } catch (e) {
-    return c.json(delegateErrorResponse(e, 'Failed to prepare delegation', 'delegation_prepare_failed'), 400);
+    return { ok: false, status: 400, body: delegateErrorResponse(e, 'Failed to prepare delegation', 'delegation_prepare_failed') };
   }
-  // Device approvals: the bytes handed to the wallet are a subset of what the device requested.
-  const deviceSubset = await deviceDelegationWindowError(body, { host, signedSiwe: preparedResult.prepared.siwe });
-  if (deviceSubset) return c.json(deviceSubset.body, deviceSubset.status);
+
+  let renewal: BoundRenewalChoice | undefined;
+  if (device.record) {
+    try {
+      renewal = parseRenewalChoice(body.renewal, device.record.renewal, renewalLeasesEnabled(), 'sign-in') ?? undefined;
+    } catch (error) {
+      if (!(error instanceof RenewalLeaseError)) throw error;
+      throw new ApprovalResultError(error.code, error.code === 'renewal_disabled' ? DEVICE_RENEWAL_UNAVAILABLE : error.message, error.status);
+    }
+    if (renewal?.choice === 'leased' && key.keyType !== 'MANAGED') {
+      throw new ApprovalResultError('request_binding', "Your wallet signs in for a set time, so this device's access ends at the time shown.", 400);
+    }
+  } else if (preloaded?.defaultRenewalForStanding && approvalRecord) {
+    const signedRenewal = approvalRecord.request.renewal;
+    const defaultLeased = Boolean(
+      signedRenewal &&
+      renewalLeasesEnabled() &&
+      approvalRecord.request.purpose === 'standing' &&
+      !leaseNeedsSensitiveConfirm(preparedResult.prepared.siwe) &&
+      !siweBroadOnceTier(preparedResult.prepared.siwe, address),
+    );
+    const defaultChoice = signedRenewal && renewalLeasesEnabled()
+      ? (defaultLeased
+          ? { choice: 'leased', leaseLifetimeSeconds: Math.min(DEFAULT_STANDING_LEASE_SECONDS, signedRenewal.leaseLifetimeSeconds, MAX_LEASE_SECONDS) }
+          : { choice: 'finite' })
+      : undefined;
+    renewal = await bindApprovalRenewal({ approvalRequestId: body.approvalRequestId, renewal: defaultChoice }, approvalRecord);
+  } else {
+    renewal = await bindApprovalRenewal(body, approvalRecord);
+  }
+
   // TC-3821: a leased choice on a grant reaching secrets needs the owner's confirm and a window of at most 7 days.
   checkApprovalLeaseGrant(preparedResult.prepared.siwe, renewal);
 
   const ownerDid = `did:pkh:eip155:${chainId}:${address}`;
-
   // Ensure JWK is preserved as a plain object through JSON round-trip.
   // The WASM prepareSession may return JWK as a special object that
   // doesn't serialize correctly, so we merge the original JWK back in.
@@ -2517,7 +2632,13 @@ delegateRouter.post('/prepare', async (c) => {
   };
 
   const prepareAppKeyRefusal = appKeyRefusalForSiwe(preparedResult.prepared.siwe);
-  if (prepareAppKeyRefusal) return c.json(appKeyRefusalBody(prepareAppKeyRefusal, 'non_browser'), appKeyRefusalStatus(prepareAppKeyRefusal));
+  if (prepareAppKeyRefusal) {
+    return {
+      ok: false,
+      status: appKeyRefusalStatus(prepareAppKeyRefusal) as 400 | 403,
+      body: appKeyRefusalBody(prepareAppKeyRefusal, 'non_browser'),
+    };
+  }
 
   // A plain legacy link says how it returns its delegation. The server classifies that here, from what the page sent at
   // prepare time, and seals the result: the approval never supplies it (see `delegate-link-delivery.ts`).
@@ -2529,12 +2650,20 @@ delegateRouter.post('/prepare', async (c) => {
   // message that hosts a space is the ability to create it: the rule of POST /api/keys/:id/sign applies. The asker is
   // known only from what this prepare has just validated: an approval request, a device request or a loopback or
   // paste link (`approvalProvisionAuthority`); any other link is another site. Refused before a context is issued.
-  if (await refusesSpaceHost({
-    message: preparedResult.prepared.siwe, key,
-    authority: () => approvalProvisionAuthority({ approvalRequest: body.approvalRequestId !== undefined, device: device.record !== null, linkDelivery: linkDelivery !== undefined }),
-  })) {
-    return c.json(HOST_SIGNING_REFUSAL_BODY, 403);
-  }
+  const [deviceSubset, hostRefused] = await Promise.all([
+    deviceDelegationWindowError(body, { host, signedSiwe: preparedResult.prepared.siwe }),
+    refusesSpaceHost({
+      message: preparedResult.prepared.siwe,
+      key,
+      authority: () => approvalProvisionAuthority({
+        approvalRequest: body.approvalRequestId !== undefined,
+        device: device.record !== null,
+        linkDelivery: linkDelivery !== undefined,
+      }),
+    }),
+  ]);
+  if (deviceSubset) return { ok: false, status: deviceSubset.status, body: deviceSubset.body };
+  if (hostRefused) return { ok: false, status: 403, body: HOST_SIGNING_REFUSAL_BODY };
 
   // Issue an opaque single-use authorization context so /complete cannot
   // be replayed with a broader SIWE, a different key, or a different host.
@@ -2579,13 +2708,14 @@ delegateRouter.post('/prepare', async (c) => {
     logError('warn', 'delegate_authorization_context_issue_failed', issueErr);
     // If we cannot issue a context there is no safe /complete path — force
     // callers to retry.
-    return c.json(
-      {
+    return {
+      ok: false,
+      status: 500,
+      body: {
         error: 'Failed to issue authorization context',
         code: 'authorization_context_failed',
       },
-      500,
-    );
+    };
   }
 
   // Approving sets the account up only for an approval request, a device request or a loopback or paste link, and only
@@ -2595,66 +2725,74 @@ delegateRouter.post('/prepare', async (c) => {
     device: device.record !== null,
     linkDelivery: linkDelivery !== undefined,
   });
-  let spaceSetup: { space: string; plan: SpaceSetupPlan | 'no-setup' } | null = null;
-  try {
-    // A reviewer's spaces are hosted when the account is provisioned, so the notice would only mislead.
-    const setup = await reviewerForUser(prisma, user.id) ? null : await managedSpaceSetupPlan({
+
+  const [spaceSetup, passkey] = await Promise.all([
+    resolveSpaceSetupNotice({
       userId: user.id,
+      keyId: key.id,
       keyType: key.keyType,
       host,
       address,
       chainId,
       spaceId: preparedResult.spaceId,
-    });
-    // The notice must not promise a setup the approval will skip (`approvalSetsUpAccount`).
-    const disclosed = setup && { space: setup.space, plan: setup.plan === 'setup' && !setsUpAccount ? 'no-setup' as const : setup.plan };
-    if (setup?.plan !== 'setup') {
-      spaceSetup = disclosed;
-    } else if (process.env.TINYCLOUD_BOOTSTRAP_ON_SIGN !== 'off') {
-      const { isTinyCloudBootstrapComplete } = await import('../services/tinycloud-bootstrap');
-      if (!(await isTinyCloudBootstrapComplete(prisma, { keyId: key.id, chainId, host: setup.bootstrapHost }))) {
-        spaceSetup = disclosed;
-      }
-    }
-  } catch (error) {
-    logError('warn', 'delegate_space_setup_notice_failed', error);
-  }
+      setsUpAccount,
+      isReviewer,
+    }).catch((error) => {
+      logError('warn', 'delegate_space_setup_notice_failed', error);
+      return null;
+    }),
+    // TC-3442: a managed key approves through POST /api/delegate; say whether Approve needs the passkey, with the
+    // challenge for exactly the bytes bound here.
+    key.keyType === 'MANAGED'
+      ? approvalPasskeyOffer(
+          prisma,
+          { userId: user.id, sessionId },
+          delegatePasskeyBinding(authorizationContext.token, address, preparedResult.prepared.siwe),
+          messageApprovalSensitivity(preparedResult.prepared.siwe, address),
+        )
+      : Promise.resolve({ required: false as const }),
+  ]);
 
-  // TC-3442: a managed key approves through POST /api/delegate; say whether Approve needs the passkey, with the
-  // challenge for exactly the bytes bound here.
-  const passkey = key.keyType === 'MANAGED'
-    ? await approvalPasskeyOffer(
-      prisma,
-      { userId: user.id, sessionId: c.get('session')?.id ?? null },
-      delegatePasskeyBinding(authorizationContext.token, address, preparedResult.prepared.siwe),
-      messageApprovalSensitivity(preparedResult.prepared.siwe, address),
-    )
-    : { required: false as const };
-
-  return c.json({
-    prepared: preparedData,
-    spaceId: preparedResult.spaceId,
-    requestedSpaces: preparedResult.requestedSpaces.map(space => ({ ...space, spaceReady: null })),
-    spaceSetup,
-    ownerDid,
-    address,
-    chainId,
-    host,
-    jwk: body.jwk,
-    permissions: preparedResult.permissions,
-    selectedActionKeys: preparedResult.selectedActionKeys,
-    edited: preparedResult.edited,
-    ownFolderOnly: preparedResult.ownFolderOnly,
-    ownFolderShared: preparedResult.ownFolderShared,
-    reason,
-    // Versioned protocol: /complete MUST echo this token.
-    authorizationContext: {
-      token: authorizationContext.token,
-      expiresAt: authorizationContext.expiresAt,
-      baselineAbilitiesDigest: authorizationContext.baselineAbilitiesDigest,
+  return {
+    ok: true,
+    status: 200,
+    renewal,
+    body: {
+      prepared: preparedData,
+      spaceId: preparedResult.spaceId,
+      requestedSpaces: preparedResult.requestedSpaces.map(space => ({ ...space, spaceReady: null })),
+      spaceSetup,
+      ownerDid,
+      address,
+      chainId,
+      host,
+      jwk: body.jwk,
+      permissions: preparedResult.permissions,
+      selectedActionKeys: preparedResult.selectedActionKeys,
+      edited: preparedResult.edited,
+      ownFolderOnly: preparedResult.ownFolderOnly,
+      ownFolderShared: preparedResult.ownFolderShared,
+      reason,
+      // Versioned protocol: /complete MUST echo this token.
+      authorizationContext: {
+        token: authorizationContext.token,
+        expiresAt: authorizationContext.expiresAt,
+        baselineAbilitiesDigest: authorizationContext.baselineAbilitiesDigest,
+      },
+      passkey,
     },
-    passkey,
+  };
+}
+
+delegateRouter.post('/prepare', async (c) => {
+  const user = c.get('user');
+  const body = await readDelegateBody<PrepareDelegationBody>(c);
+  const result = await prepareDelegationPreview({
+    user,
+    sessionId: c.get('session')?.id ?? null,
+    body,
   });
+  return c.json(result.body, result.status);
 });
 
 /**
@@ -2988,6 +3126,10 @@ delegateRouter.post('/complete', async (c) => {
     return c.json({ error: 'Approval requests require the consent preview context' }, 400);
   }
   await checkApprovalDelegation(body, { signedSiwe: body.prepared.siwe });
+  const completeBiometric = await enforceBiometricGuards({
+    siwe: body.prepared.siwe, userId: user.id, silentRenewal: boundRenewal?.choice === 'leased',
+  });
+  if (completeBiometric) return c.json(biometricRefusalBody(completeBiometric), BIOMETRIC_REFUSAL_STATUS);
 
   // Token-less legacy callers still pass the echoed prepared block (with
   // the caller's JWK, a proper object with kty for WASM deserialization).
@@ -3265,6 +3407,13 @@ delegateRouter.post('/authorize-sign-prepare', async (c) => {
       400,
     );
   }
+  // TC-4606: biometric access is match-only, requested on its own, at most 12 months long, and needs an active
+  // biometric release. Refused before a context and a review screen are issued. When the app lets the owner pick the
+  // expiry, the lifetime is checked at the preview, against the bytes about to be signed.
+  const prepareBiometric = await enforceBiometricGuards({
+    siwe: body.siwe, userId: user.id, expiryPickedLater: body.expiryChangeable === true && !ticket,
+  });
+  if (prepareBiometric) return c.json(biometricRefusalBody(prepareBiometric), BIOMETRIC_REFUSAL_STATUS);
   // Messages that name key.delete, an unreadable recap or an unparsable
   // `apps/` key are refused here. A well-formed `apps/` grant from a browser
   // request is admitted or refused after the manifest bind below; a ticket
@@ -4083,6 +4232,12 @@ delegateRouter.post('/authorize-sign', async (c) => {
   if (sealedRenewal?.choice === 'leased' && !renewalLeasesEnabled()) {
     return c.json({ error: renewalUnavailableMessage('sign-in', 'before-signing'), code: 'renewal_disabled' }, 400);
   }
+  // TC-4606: biometric access is approved on its own, match-only, for at most 12 months, never renewed silently,
+  // and only while the account holds an active biometric release.
+  const signedBiometric = await enforceBiometricGuards({
+    siwe: signedMessage, userId: user.id, silentRenewal: sealedRenewal?.choice === 'leased',
+  });
+  if (signedBiometric) return c.json(biometricRefusalBody(signedBiometric), BIOMETRIC_REFUSAL_STATUS);
 
   // External signatures must recover to the bound signer over these exact
   // bytes before either single-use token is consumed.
@@ -4425,6 +4580,12 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
         400,
       );
     }
+    // TC-4606: a biometric grant lasts at most 12 months, whoever picks the time.
+    if (exceedsBiometricExpiryCap(bound.originalSiwe, checked.value)) {
+      return c.json(biometricRefusalBody({
+        code: 'biometric_expiry_exceeds_limit', message: BIOMETRIC_GUARD_MESSAGES.biometric_expiry_exceeds_limit,
+      }), BIOMETRIC_REFUSAL_STATUS);
+    }
     // A prepared handoff's CLI refuses a grant longer than it asked for: that time is the ceiling.
     if (ticket && Date.parse(checked.value) > Date.parse(immutable.expirationTime)) {
       return c.json(
@@ -4605,6 +4766,12 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
   if (previewEncryptionRefusal) {
     return c.json(appKeyRefusalBody(previewEncryptionRefusal, 'browser'), appKeyRefusalStatus(previewEncryptionRefusal));
   }
+  // TC-4606: the exact bytes of this preview (with the expiry the owner picked) and the renewal choice, before the
+  // owner is shown them.
+  const previewBiometric = await enforceBiometricGuards({
+    siwe: preparedSignedMessage, userId: user.id, silentRenewal: renewalChoice?.choice === 'leased',
+  });
+  if (previewBiometric) return c.json(biometricRefusalBody(previewBiometric), BIOMETRIC_REFUSAL_STATUS);
   // The extra permissions of the warning screen (TC-2927) are decided after this preview is first fetched, so the
   // preview records which ones the owner allowed and /authorize-sign refuses to sign any the preview did not
   // record as allowed. A rejected one is not in these bytes, so it needs nothing.

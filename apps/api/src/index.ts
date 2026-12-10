@@ -21,8 +21,24 @@ import { createReviewerAdminRouter } from './routes/reviewer-admin';
 import { keysRouter } from './routes/keys';
 import { nostrKeysRouter } from './routes/nostr-keys';
 import { accountRouter } from './routes/account';
+import { createAccountBootstrapRouter } from './routes/account-bootstrap';
 import { accountSetupRouter } from './routes/account-setup';
 import { createAccountTermsRouter } from './routes/account-terms';
+import { createBiometricsConsentRouter } from './routes/biometrics-consent';
+import { createBiometricsSettingsRouter } from './routes/biometrics-settings';
+import { createBiometricsConsentLinkRouter } from './routes/biometrics-consent-link';
+import { createBiometricsDelegationVerifyRouter } from './routes/biometrics-delegation-verify';
+import { createBiometricsMatchRouter } from './routes/biometrics-match';
+import { createBiometricsInvokeRouter, createBiometricsSessionGrantRouter } from './routes/biometrics-session';
+import { biometricRequesterAwareCors } from './middleware/biometric-requester';
+import { biometricAuditLog, deriveBiometricState } from './services/biometrics-consent';
+import { setBiometricReleaseProvider } from './services/biometric-guards';
+import {
+  ledgerBiometricNodeRevoker,
+  nodeBiometricTemplatePurger,
+  setBiometricNodeRevoker,
+  setBiometricTemplatePurger,
+} from './services/biometrics-management';
 import { termsRelease } from './services/terms';
 import { allowBeforeTerms, allowBeforeTermsWhen, allowBrowserBeforeTerms, createTermsSessionGuard, createTermsSubjectGuard } from './middleware/terms';
 import { oauthAdminRouter } from './routes/oauth-admin';
@@ -72,6 +88,7 @@ import { startRenewalLeaseStopSweep } from './services/renewal-lease-sweep';
 import { startRevokePendingSweep } from './services/native-delegation/revoke-pending';
 import { createAccountExportRouter, createKeyExportRouter, createPublicExportCancelRouter } from './routes/key-export';
 import { startKeyExportSweep } from './services/key-export-sweep';
+import { startBiometricRetentionSweep } from './services/biometric-retention-sweeper';
 import { createResendWebhookHandler } from './services/key-export-webhook';
 import { createResendExportMailer } from './services/key-export-notifications';
 import { stopRenewalLeasesBestEffort } from './services/renewal-lease-revocation';
@@ -134,6 +151,7 @@ app.use('/api/*', createReviewerRouteGuard(authPrisma, async (headers) => {
 app.use('/api/delegate/sign', cors({
   origin: '*',
   credentials: false,
+  maxAge: 86400,
 }));
 
 // OAuth discovery, public client branding, and public protocol endpoints
@@ -142,11 +160,14 @@ app.use('/api/delegate/sign', cors({
 // and PKCE plus session proofs, not cookies, authenticate them. Every other
 // route, including the cookie-authenticated consent routes, keeps the
 // restricted credentialed policy.
-app.use('*', protocolAwareCors(cors({
+// Biometric requester routes (creating a consent link, claiming its result, the match) also answer any other
+// origin without credentials: a third-party site calls them with its OpenKey OAuth access token.
+app.use('*', biometricRequesterAwareCors(protocolAwareCors(cors({
   origin: corsOriginPolicy('http://localhost:5173'),
   credentials: true,
   exposeHeaders: API_EXPOSED_HEADERS,
-})));
+  maxAge: 86400,
+}))));
 
 // Health check: traffic is accepted only when the database migration contract
 // required by this Prisma client is present and checksum-verified.
@@ -386,6 +407,16 @@ const WAYS_OUT: Array<['GET' | 'POST' | 'DELETE', string, MiddlewareHandler?]> =
   // TC-1441: a pending key export can always be seen and cancelled (or the account frozen), Terms or not.
   ['GET', '/api/account/exports/active', allowBrowserBeforeTerms],
   ['POST', '/api/keys/exports/:exportId/cancel'],
+  // TC-4605: biometric consent can always be seen, its receipts downloaded, and withdrawn, Terms or not.
+  ['GET', '/api/biometrics/copy', allowBrowserBeforeTerms],
+  ['GET', '/api/biometrics/status', allowBrowserBeforeTerms],
+  ['GET', '/api/biometrics/audit-log', allowBrowserBeforeTerms],
+  ['GET', '/api/biometrics/receipt/:id', allowBrowserBeforeTerms],
+  ['POST', '/api/biometrics/withdraw'],
+  // TC-4608: Settings -> Biometrics: the overview, 1-tap revocation of a delegation, and deleting the voiceprint.
+  ['GET', '/api/biometrics/manage/overview', allowBrowserBeforeTerms],
+  ['POST', '/api/biometrics/manage/delegations/:cid/revoke'],
+  ['POST', '/api/biometrics/manage/delete-voiceprint'],
 ];
 for (const [method, path, marker = allowBeforeTerms] of WAYS_OUT) app.on(method, path, marker);
 
@@ -410,12 +441,38 @@ app.route('/api/keys', keysRouter);
 // separate from the Ethereum/ECDSA routes above)
 app.route('/api/keys/nostr', nostrKeysRouter);
 
-// Account management routes. The Terms routes come first: the account router refuses an account
+// Account management routes. The Terms and bootstrap routes come first: the account router refuses an account
 // that has not accepted them.
 app.route('/api/account/terms', createAccountTermsRouter(authPrisma));
+app.route(
+  '/api/account/bootstrap',
+  createAccountBootstrapRouter(authPrisma, (headers) =>
+    auth.api.getSession({ headers, returnHeaders: true }) as Promise<
+      import('./routes/account-bootstrap').BootstrapSessionRead
+    >,
+  ),
+);
 app.route('/api/account', accountRouter);
 // OpenKey's own account setup page: a session from an OpenKey origin only (a bearer token on its five setup routes).
 app.route('/api/account-setup', accountSetupRouter);
+// Biometric consent ledger (TC-4605) & server guard release provider (TC-4606); new releases only with BIOMETRICS_ENABLED=true.
+setBiometricReleaseProvider({
+  hasActiveBiometricRelease: async (userId) =>
+    deriveBiometricState(await biometricAuditLog(authPrisma, userId)).activeRelease !== null,
+});
+// Settings -> Biometrics (TC-4608): overview, delegation revocation, voiceprint deletion, webhook receivers.
+// A revocation is its ledger row (the match route reads it); deletion erases the template from the owner's space.
+setBiometricNodeRevoker(ledgerBiometricNodeRevoker);
+setBiometricTemplatePurger(nodeBiometricTemplatePurger(authPrisma));
+app.route('/api/biometrics/manage', createBiometricsSettingsRouter(authPrisma));
+// Biometric consent links (TC-4610) & live delegation verification: mounted ahead of the ledger router, whose session gate covers its whole prefix.
+app.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(authPrisma));
+app.route('/api/biometrics/delegations', createBiometricsDelegationVerifyRouter(authPrisma));
+app.route('/api/biometrics/match', createBiometricsMatchRouter(authPrisma));
+// Sign-in with a biometric screen: the delegation to the site's session key, and the invocations it signs.
+app.route('/api/biometrics/session-grants', createBiometricsSessionGrantRouter(authPrisma));
+app.route('/api/biometrics/invoke', createBiometricsInvokeRouter(authPrisma));
+app.route('/api/biometrics', createBiometricsConsentRouter(authPrisma));
 
 // Passkey proxy routes (for iframe embed mode)
 app.route('/api/passkey', passkeyProxyRouter);
@@ -532,6 +589,9 @@ if (process.env.NODE_ENV !== 'test') startRenewalLeaseStopSweep(authPrisma);
 if (process.env.NODE_ENV !== 'test') startRevokePendingSweep(authPrisma);
 // Key export timelock sweep (TC-1441): stuck alerts, reminders, unlock, expiry. Kill switch OPENKEY_KEY_EXPORT_SWEEP=off.
 if (process.env.NODE_ENV !== 'test') startKeyExportSweep(keyExportDeps);
+// Biometric template retention and necessity review (TC-4609). Not behind BIOMETRICS_ENABLED: records already
+// written still expire on schedule. Kill switch OPENKEY_BIOMETRIC_RETENTION_SWEEP=off.
+if (process.env.NODE_ENV !== 'test') startBiometricRetentionSweep(authPrisma);
 
 export default {
   port,

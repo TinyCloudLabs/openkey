@@ -109,6 +109,27 @@ export function createTeeClient(): TeeClient {
   return resolveTeeMode() === 'production' ? createProductionClient() : createMockClient();
 }
 
+type DstackClientInstance = InstanceType<typeof import('@phala/dstack-sdk').DstackClient>;
+
+let sharedDstackClientPromise: Promise<DstackClientInstance> | null = null;
+
+/**
+ * Lazily constructs and shares a single DstackClient instance across the process
+ * to avoid per-call dynamic import and socket checks; clears the cached promise
+ * on rejection so transient initialization errors recover cleanly.
+ */
+function getSharedDstackClient(): Promise<DstackClientInstance> {
+  if (!sharedDstackClientPromise) {
+    sharedDstackClientPromise = import('@phala/dstack-sdk')
+      .then(({ DstackClient }) => new DstackClient())
+      .catch((error) => {
+        sharedDstackClientPromise = null;
+        throw error;
+      });
+  }
+  return sharedDstackClientPromise;
+}
+
 /**
  * Production client using @phala/dstack-sdk (DstackClient for dstack OS 0.5.x)
  *
@@ -118,14 +139,9 @@ export function createTeeClient(): TeeClient {
  * output; read it before touching this function or the SDK version (TC-964).
  */
 function createProductionClient(): TeeClient {
-  const getDstackClient = async () => {
-    const { DstackClient } = await import('@phala/dstack-sdk');
-    return new DstackClient();
-  };
-
   return {
     async deriveKey(path: string): Promise<Uint8Array> {
-      const client = await getDstackClient();
+      const client = await getSharedDstackClient();
       const result = await client.getKey(path);
       // getKey returns raw key bytes; hash to 32 bytes for AES-256-GCM
       const hash = createHash('sha256').update(result.key).digest();
@@ -134,7 +150,7 @@ function createProductionClient(): TeeClient {
 
     async getQuote(binding: string): Promise<TeeQuote> {
       const digest = createHash('sha256').update(binding, 'utf8').digest();
-      const client = await getDstackClient();
+      const client = await getSharedDstackClient();
       const result = await client.getQuote(digest);
       const expected = Buffer.concat([digest, Buffer.alloc(32)]);
       // The guest agent's echo is a cheap sanity check; the binding that

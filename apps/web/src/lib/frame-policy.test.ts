@@ -15,6 +15,16 @@ describe('which pages refuse framing', () => {
     }
   });
 
+  test('the biometric consent pages, including percent-encoded spellings of the same path', () => {
+    for (const path of [
+      '/biometrics/consent-link/abc', '/a/bcl_abc', '/a/bcl_abc/',
+      '/a/%62cl_abc', '/biometrics/%63onsent-link/abc', '/dashboard/keys/k1/%65xport', '/auth/%6Cogin', '/a/%E0%A4%A',
+    ]) {
+      expect(framePolicyFor(path), path).toBe(POLICY);
+    }
+    expect(framePolicyFor('/a/abc')).toBeNull();
+  });
+
   test('the sign pages stay framable, and so does every other page', () => {
     for (const path of [
       '/widget/sign', '/widget/sign/', '/widget/sign/extra',

@@ -25,6 +25,9 @@
     deviceRelayFailureText,
     DeviceRelayDeliveryError,
     OwnerMessageError,
+    biometricRefusalText,
+    biometricReleaseHref,
+    isBiometricRefusalCode,
   } from '$lib/delegate-failure-text';
   import { apiBusyOrEndedMessage } from '$lib/api-busy-or-ended';
   import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
@@ -32,6 +35,8 @@
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import SiweMessage from '$lib/components/ui/siwe-message.svelte';
   import CliSigningAdapter from '$lib/components/signing/cli-signing-adapter.svelte';
+  import BiometricPermissionView from '$lib/components/biometrics/BiometricPermissionView.svelte';
+  import { biometricDelegateDurations, biometricExpiryNeedsPrepare } from '$lib/biometrics-consent';
   import PreparedHandoff from './PreparedHandoff.svelte';
   import OwnerRevocationHandoff from './OwnerRevocationHandoff.svelte';
   import DeviceRequestNotice from '$lib/components/device/device-request-notice.svelte';
@@ -51,6 +56,7 @@
   } from '$lib/device-authorization';
   import DelegateLinkNotice from '$lib/components/delegate/delegate-link-notice.svelte';
   import {
+    CLI_REQUESTER,
     KNOWN_NODE_ORIGINS,
     REGISTERED_CALLBACK_ENDPOINTS,
     checkDelegateCallback,
@@ -83,16 +89,19 @@
   import { ownFolderOnlyLine } from '$lib/delegate-own-folder';
   import {
     approvalLifetimeCapSeconds,
+    biometricEntryOfGrant,
+    classifyBiometricCapabilities,
     parseCapabilityReview,
     defaultSelection,
     siweExpirationTime,
     type CapabilityReviewModel,
   } from '@openkey/capability-review';
-  import { renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
+  import { renewalNeedsSensitiveConfirm, renewalStartsTicked, initialApprovalRenewalStartsTicked } from '$lib/renewal-default';
   import { ServerReplyError } from '$lib/server-reply';
   import { compareWallets, shortWallet, stopKeyName } from '$lib/approval-stop';
   import { isTermsRequired } from '$lib/terms';
-  import { termsRefused } from '$lib/terms-gate';
+  import { clearApprovalPreload, consumeApprovalPreload } from '$lib/approval-preload';
+  import { termsGate, termsRefused } from '$lib/terms-gate';
 
   interface Props {
     /** Pre-verified device request passed directly by `/device` when the owner is already signed in. */
@@ -179,6 +188,13 @@
     // TC-3442: a dismissed passkey prompt and the API's passkey refusals each carry the words to show.
     if (cause instanceof PasskeyPromptError) return cause.message;
     if (cause instanceof DelegateResponseError && isPasskeyApprovalRefusal(cause)) return cause.message;
+    // TC-4607: a biometric guard refusal (403 `biometric_*`) is the request's answer, not a crash: it is shown
+    // inline (on the biometric screen when there is one), and a missing release links to the release page.
+    if (cause instanceof DelegateResponseError && isBiometricRefusalCode(cause.code)) {
+      const message = biometricRefusalText(cause.code, cause.serverMessage);
+      biometricRefusal = { code: cause.code, message };
+      return message;
+    }
     if (cause instanceof DelegateResponseError) {
       if (isDeviceRenewalSetupFailure(cause.code) && cause.serverMessage) return cause.serverMessage;
       const refusedOwner = cause.requestedSpaceOwner ? shortWallet(cause.requestedSpaceOwner) : '';
@@ -215,12 +231,16 @@
   }
 
   const session = authClient.useSession();
+  let bootstrapSession = $state<{ user: { id: string; email: string; name?: string }; session: { id: string; userId: string; expiresAt: string } } | null>(null);
+  let bootstrapSessionKnown = $state(false);
 
   let keys = $state<EthereumKey[]>([]);
   let loading = $state(true);
   let selectedKey = $state<EthereumKey | null>(null);
   let error = $state('');
   let failure = $state<{ view: StopView; retry?: () => void | Promise<void>; wantedWallet?: string } | null>(null);
+  // TC-4607: the last biometric guard refusal; its notice shows while its words are the error on screen.
+  let biometricRefusal = $state<{ code: string; message: string } | null>(null);
   let requestExpired = $state(false);
   let approveBlockedByFailure = $state(false);
   let keysLoaded = $state(false);
@@ -228,6 +248,8 @@
   let signingIn = $state(false);
   // The server answered 401 to an approval call: the sign-in card comes back with the signed-out heading.
   let sessionEnded = $state(false);
+  const effectiveSession = $derived(sessionEnded ? null : (!$session.isPending ? $session.data : bootstrapSession));
+  const effectiveSessionPending = $derived(!bootstrapSessionKnown && $session.isPending);
   let delegating = $state(false);
   let done = $state(false);
   let pasteCode = $state('');
@@ -292,6 +314,8 @@
   // disappear from the review UI. `reviewSelection` is the effective
   // subset the user picked; only that changes when the user narrows.
   let reviewModel = $state<CapabilityReviewModel | null>(null);
+  // TC-4607: a request that touches biometric data is reviewed on its own biometric screen, never the shared card.
+  const biometricClassification = $derived(reviewModel ? classifyBiometricCapabilities(reviewModel.permissions.map(biometricEntryOfGrant)) : null);
   let baselineSiweForReview = $state<string | null>(null);
   let reviewSelection = $state(new Set<string>());
   let reviewEditing = $state(false);
@@ -300,10 +324,19 @@
     requestedExpiryMs(reviewModel.immutable?.issuedAt, reviewModel.immutable?.expirationTime) !== null,
   );
   const approvalRequestMode = $page.route.id === '/a/[id]';
+  // TC-4607: the length the signed message carries as prepared (what SigningApproval shows as requested).
+  const immutableRequestedMs = $derived(
+    reviewModel?.immutable ? requestedExpiryMs(reviewModel.immutable.issuedAt, reviewModel.immutable.expirationTime) : null,
+  );
   const approvalRequestId = approvalRequestMode ? $page.params.id || '' : '';
   const delegateReturnTo = $derived(approvalRequestMode ? $page.url.pathname : $page.url.pathname + $page.url.search + $page.url.hash);
   const registerHref = $derived(`/auth/register?returnTo=${encodeURIComponent(delegateReturnTo)}`);
   const emailSignInHref = $derived(`/auth/login?redirect=${encodeURIComponent(delegateReturnTo)}`);
+  const biometricReleaseLink = $derived(
+    biometricRefusal?.code === 'biometric_release_required' && error === biometricRefusal.message
+      ? biometricReleaseHref(delegateReturnTo)
+      : null,
+  );
   let actionRow: HTMLDivElement | null = $state(null);
   let showScrollToApprove = $state(false);
 
@@ -458,8 +491,12 @@
   $effect(() => {
     if (renewalDefaulted || renewalMaxLeaseMs === null || !reviewModel) return;
     renewalDefaulted = true;
-    if (renewalStartsTicked(renewalPurpose, reviewModel.permissions)) {
+    // Biometric access never renews on its own (TC-4607).
+    const shouldTick = renewalStartsTicked(renewalPurpose, reviewModel.permissions) && !biometricClassification?.hasBiometric;
+    if (shouldTick && renewalLeaseMs === null) {
       void changeRenewal(defaultLeaseMs(renewalMaxLeaseMs));
+    } else if (!shouldTick && renewalLeaseMs !== null) {
+      void changeRenewal(null);
     }
   });
   // The owner's choice as /prepare binds it into the preview; null when the request did not ask for renewal.
@@ -532,6 +569,18 @@
   const deviceUserCode = deviceRecord ? formatDeviceUserCode(deviceRecord.userCode) : ($page.url.searchParams.get('deviceUserCode') || '');
   const deviceCodeFormatted = $derived(deviceUserCode ? formatDeviceUserCode(deviceUserCode) : '');
   const deviceMerged = $derived(Boolean(deviceTransactionId && deviceCodeFormatted));
+  // TC-4607: the biometric screen's starting length and its cap. A signed approval request starts on its
+  // (possibly cut) start length; any other request on the owner's pick, the signed cap, or the length the
+  // prepared message carries. A plain link whose CLI accepts a longer delegation has no cap here (the screen
+  // still caps at 12 months); every other request is bounded by what was signed or prepared.
+  const biometricDurations = $derived(biometricDelegateDurations({
+    approvalRequestStartMs,
+    approvalRequestAskedMs,
+    expiryChoiceMs,
+    expiryMaxMs,
+    immutableRequestedMs,
+    bounded: approvalRequestMode || Boolean(deviceTransactionId) || !linkExpiryChangeable,
+  }));
   const relayJwkB64 = $page.url.searchParams.get('relayJwk') || '';
 
   // Decode JWK from base64url (or use the verified device record directly).
@@ -817,23 +866,36 @@
       }
       const reference = location.pathname + fragment;
       approvalReference = reference;
-      const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/load`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'omit',
-        redirect: 'error',
-        cache: 'no-store',
-        referrerPolicy: 'no-referrer',
-        body: JSON.stringify({ reference }),
-      });
-      const result = await response.json().catch(() => null);
-      if (!response.ok) {
-        const view = stopForReply({ status: response.status, code: result?.code, phase: 'load' });
+      const preloaded = consumeApprovalPreload(approvalRequestId, reference);
+      let ok: boolean;
+      let status: number;
+      let result: any;
+      if (preloaded) {
+        const loaded = await preloaded;
+        ok = loaded.ok;
+        status = loaded.status;
+        result = loaded.data;
+      } else {
+        const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/load`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          redirect: 'error',
+          cache: 'no-store',
+          referrerPolicy: 'no-referrer',
+          body: JSON.stringify({ reference }),
+        });
+        ok = response.ok;
+        status = response.status;
+        result = await response.json().catch(() => null);
+      }
+      if (!ok) {
+        const view = stopForReply({ status, code: result?.code, phase: 'load' });
         if (view.id === 'S4') sessionStorage.removeItem(storageKey);
         stopApproval(view, loadApprovalRequest);
         return;
       }
-      if (!result?.request) throw new ServerReplyError(response.status);
+      if (!result?.request) throw new ServerReplyError(status);
       if (result.approved) {
         done = true;
         step = 'done';
@@ -863,6 +925,62 @@
       if (request.renewal && result.renewalAvailable === true) {
         renewalMaxLeaseMs = Math.min(request.renewal.leaseLifetimeSeconds * 1000, MAX_LEASE_MS);
         renewalPurpose = request.purpose;
+      }
+      const boot = result.bootstrap && typeof result.bootstrap === 'object' ? result.bootstrap : null;
+      let hydratedPrepared = false;
+      if (boot) {
+        if (boot.session === null) {
+          bootstrapSession = null;
+          bootstrapSessionKnown = true;
+        } else if (boot.session && typeof boot.session === 'object' && boot.session.user?.id) {
+          bootstrapSession = boot.session;
+          bootstrapSessionKnown = true;
+          if (boot.terms && typeof boot.terms === 'object') {
+            termsGate.seed(boot.session.user.id, boot.terms);
+          }
+          if (!done && !declined && Array.isArray(boot.keys)) {
+            keys = activeKeys(boot.keys);
+            keysLoaded = true;
+            loading = false;
+            if (
+              boot.prepared &&
+              typeof boot.prepared === 'object' &&
+              typeof boot.prepared.prepared?.siwe === 'string' &&
+              typeof boot.preparedKeyId === 'string'
+            ) {
+              const matched = keys.find((key) => key.id === boot.preparedKeyId) ?? null;
+              if (
+                matched &&
+                !linkStop &&
+                !permissionsParamError &&
+                !linkPolicyError &&
+                !requestOwnerError &&
+                (!expectedAddress || matched.address.toLowerCase() === expectedAddress)
+              ) {
+                selectedKey = matched;
+                preselectAttempted = true;
+                approvalRequestLoaded = true;
+                if (renewalMaxLeaseMs !== null) {
+                  if (
+                    boot.preparedRenewal?.choice === 'leased' &&
+                    typeof boot.preparedRenewal.leaseLifetimeSeconds === 'number'
+                  ) {
+                    renewalLeaseMs = Math.min(boot.preparedRenewal.leaseLifetimeSeconds * 1000, renewalMaxLeaseMs);
+                  } else {
+                    renewalLeaseMs = null;
+                  }
+                }
+                applyPreparedDelegation(boot.prepared);
+                editingPermissions = false;
+                step = 'consent';
+                hydratedPrepared = true;
+              }
+            }
+          }
+        }
+      }
+      if (!hydratedPrepared && renewalMaxLeaseMs !== null && initialApprovalRenewalStartsTicked(renewalPurpose, request.permissions)) {
+        renewalLeaseMs = defaultLeaseMs(renewalMaxLeaseMs);
       }
       approvalRequestLoaded = true;
     } catch (cause) {
@@ -936,7 +1054,7 @@
 
   // Reactively load keys when session becomes available
   $effect(() => {
-    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && $session.data && !keysLoaded) {
+    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && effectiveSession && !keysLoaded) {
       keysLoaded = true;
       loadKeys();
     }
@@ -945,7 +1063,7 @@
   async function loadKeys() {
     loading = true;
     try {
-      const reviewEmail = $session.data?.user.email.trim().toLowerCase();
+      const reviewEmail = effectiveSession?.user.email.trim().toLowerCase();
       if (reviewEmail && ['openai-review@tinycloud.xyz', 'google-review@tinycloud.xyz'].includes(reviewEmail)) {
         const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/delegate/prepare`, { credentials: 'include' });
         if (!response.ok) throw new Error('Could not load the review account.');
@@ -970,7 +1088,7 @@
   // Only runs on the initial 'select-key' step so revisiting the picker
   // doesn't trap the user in an auto-advance loop.
   $effect(() => {
-    if (!dispatchReady || (approvalRequestMode && !approvalRequestLoaded) || linkStop || deviceLinkPending || failure || done || preparedMode || loading || preselectAttempted || !$session.data) return;
+    if (!dispatchReady || (approvalRequestMode && !approvalRequestLoaded) || linkStop || deviceLinkPending || failure || done || preparedMode || loading || preselectAttempted || !effectiveSession) return;
     if (step !== 'select-key') return;
     preselectAttempted = true;
     const match = autoSelectKey(keys, expectedAddress);
@@ -1303,6 +1421,23 @@
   function getSigningProvider(): any {
     if (signingWallet) return signingWallet.provider;
     return (window as any).ethereum;
+  }
+
+  // TC-4607: Allow on the biometric screen. Renewal is turned off and the chosen length is prepared into the
+  // message before it is signed, so what is signed is exactly what was shown.
+  async function allowBiometricAccess(durationMs: number) {
+    if (renewalLeaseMs !== null) {
+      await changeRenewal(null);
+      if (error || renewalLeaseMs !== null) return;
+    }
+    // A fixed plain link already carries the requested length: picking that same length is not a change, and
+    // must not re-prepare it as an owner's pick (`expiryChosen`).
+    const fixedPlainLink = !linkExpiryChangeable && !approvalRequestMode && !deviceTransactionId;
+    if (biometricExpiryNeedsPrepare({ durationMs, expiryChoiceMs, immutableRequestedMs, fixedPlainLink })) {
+      await changeApprovalExpiry(durationMs);
+      if (error || expiryChoiceMs !== durationMs) return;
+    }
+    approveDelegate();
   }
 
   function approveDelegate() {
@@ -1980,7 +2115,7 @@
 
   const wanted = $derived(expectedAddress ? shortWallet(expectedAddress) : '');
   const stopValues: Record<string, string> = $derived({
-    email: $session.data?.user.email ?? '',
+    email: effectiveSession?.user.email ?? '',
     wanted,
     keyName: selectedKey ? stopKeyName(selectedKey) : '',
   });
@@ -2001,7 +2136,7 @@
     if (requestSigner.kind === 'conflict') return approvalStop('S8', { values: { owners: requestSigner.owners.join(', ') } });
     return null;
   });
-  const walletMissing = $derived(step === 'select-key' && preselectAttempted && !$session.isPending && $session.data &&
+  const walletMissing = $derived(step === 'select-key' && preselectAttempted && !effectiveSessionPending && effectiveSession &&
     expectedAddress && !keys.some((key) => key.address.toLowerCase() === expectedAddress));
   const stop = $derived(linkStop ?? failure?.view
     ?? (requestExpired ? approvalStop('S4', { requester: expiredRequesterName }) : null)
@@ -2015,6 +2150,9 @@
 
   function resumeSignIn() {
     if (sessionEnded) {
+      bootstrapSession = null;
+      bootstrapSessionKnown = false;
+      clearApprovalPreload();
       keys = [];
       keysLoaded = false;
       loading = true;
@@ -2027,6 +2165,9 @@
   async function switchAccount() {
     const result = await authClient.signOut().catch(() => null);
     if (!result || result.error) return;
+    bootstrapSession = null;
+    bootstrapSessionKnown = false;
+    clearApprovalPreload();
     keys = [];
     keysLoaded = false;
     loading = true;
@@ -2042,17 +2183,17 @@
     ? ['link', 'session', 'keys', 'prepare']
     : ['session', 'keys', 'prepare'];
   const showLoader = $derived(
-    step !== 'done' && (deviceLinkPending || $session.isPending || (!!$session.data && !sessionEnded && (loading || preparing))),
+    step !== 'done' && (deviceLinkPending || effectiveSessionPending || (!!effectiveSession && !sessionEnded && (loading || preparing))),
   );
-  const showSignIn = $derived(step !== 'done' && !showLoader && (!$session.data || sessionEnded));
+  const showSignIn = $derived(step !== 'done' && !showLoader && (!effectiveSession || sessionEnded));
   const loaderLit: LoaderPhase = $derived(
     deviceLinkPending || (approvalRequestMode && approvalRequestLoading) ? 'link'
-      : !dispatchReady || $session.isPending ? 'session'
+      : !dispatchReady || effectiveSessionPending ? 'session'
       : preparing ? 'prepare' : 'keys',
   );
   const slipAt = $derived(showLoader ? 0 : showSignIn ? 1 : step === 'done' ? (pasteCode ? 3 : 4) : 2);
   const slipLast = $derived(step === 'done' && pasteCode ? 'code' : deviceTransactionId ? 'terminal' : 'agent');
-  const chipEmail = $derived(!showLoader && !showSignIn && step !== 'done' ? ($session.data?.user.email ?? null) : null);
+  const chipEmail = $derived(!showLoader && !showSignIn && step !== 'done' ? (effectiveSession?.user.email ?? null) : null);
 </script>
 
 {#if approvalRequestMode && !approvalRequestLoaded && approvalRequestLoading}
@@ -2065,7 +2206,7 @@
   </Slip>
 {:else if stop}
   <Slip at={linkStop || !approvalRequestLoaded && approvalRequestMode ? 1 : 2} last={slipLast} stopped
-    email={linkStop ? null : $session.data?.user.email} onSignOut={switchAccount}>
+    email={linkStop ? null : effectiveSession?.user.email} onSignOut={switchAccount}>
     {#key stop}
       <StopPage {stop}
         wanted={stop.id === 'S18' ? (failure?.wantedWallet ?? wanted) : stop.id === 'S17' ? wanted : ''}
@@ -2082,7 +2223,7 @@
     <DonePage outcome="declined" requester={requesterName} line={requester ? '' : UNVERIFIED_REQUESTER.declinedLine} />
   </Slip>
 {:else if deviceCodeMismatch}
-  <Slip at={2} last="terminal" center email={$session.data?.user.email ?? null} onSignOut={() => { void authClient.signOut(); }}>
+  <Slip at={2} last="terminal" center email={effectiveSession?.user.email ?? null} onSignOut={() => { void authClient.signOut(); }}>
     <div class="mt-1 mb-[18px] grid h-[52px] w-[52px] place-items-center rounded-full border border-red-line bg-red-wash text-[#b42318]" aria-hidden="true">
       <Icon name="x" class="h-[26px] w-[26px] [stroke-width:2.2]" />
     </div>
@@ -2146,6 +2287,9 @@
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
+            {#if biometricReleaseLink}
+              <a class="ml-1 font-medium underline" href={biometricReleaseLink} data-testid="biometric-release-link">Sign the voiceprint release</a>
+            {/if}
           </div>
         {/if}
 
@@ -2195,6 +2339,9 @@
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
+            {#if biometricReleaseLink}
+              <a class="ml-1 font-medium underline" href={biometricReleaseLink} data-testid="biometric-release-link">Sign the voiceprint release</a>
+            {/if}
           </div>
         {/if}
 
@@ -2307,7 +2454,29 @@
         {/if}
         {/snippet}
 
-        {#if reviewModel}
+        {#if reviewModel && biometricClassification?.hasBiometric}
+          <!-- TC-4607: biometric access has its own screen: match-only, unbundled, at most 12 months, no renewal. -->
+          <!-- The same link, node and wallet facts as the shared card, including the node acknowledgment. -->
+          {#if deviceMerged}
+            <div class="mb-4">{@render deviceCodeBanner()}</div>
+          {/if}
+          <div class="mb-4 flex flex-col gap-3">{@render cliContext()}</div>
+          <div bind:this={actionRow}>
+            <BiometricPermissionView
+              reviewModel={reviewModelShown ?? reviewModel}
+              requester={requester ? { displayName: requester.displayName } : null}
+              verifiedRequester={Boolean(requester) && requester?.displayName !== CLI_REQUESTER.displayName}
+              requestedDurationMs={biometricDurations.requestedMs}
+              maxDurationMs={biometricDurations.maxMs}
+              approving={delegating || updatingPermissions}
+              {declining}
+              error={error || null}
+              releaseHref={biometricReleaseLink}
+              onallow={(choice) => void allowBiometricAccess(choice.durationMs)}
+              ondeny={() => (approvalRequestMode ? void declineRequest() : deviceMerged ? handleDeviceCodeMismatch() : goBack())}
+            />
+          </div>
+        {:else if reviewModel}
           <!--
             Shared authorization view: the same SigningApproval content as the
             widget popup and iframe. CliSigningAdapter owns the review
@@ -2400,6 +2569,9 @@
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
+            {#if biometricReleaseLink}
+              <a class="ml-1 font-medium underline" href={biometricReleaseLink} data-testid="biometric-release-link">Sign the voiceprint release</a>
+            {/if}
           </div>
         {/if}
 
@@ -2483,6 +2655,9 @@
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
+            {#if biometricReleaseLink}
+              <a class="ml-1 font-medium underline" href={biometricReleaseLink} data-testid="biometric-release-link">Sign the voiceprint release</a>
+            {/if}
           </div>
         {/if}
 
