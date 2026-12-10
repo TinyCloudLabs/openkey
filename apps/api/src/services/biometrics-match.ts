@@ -18,14 +18,14 @@ import { biometricsTemplateStoreFromEnv, type BiometricsTemplateStore } from './
 
 const CID = /^[A-Za-z0-9._:-]{1,128}$/;
 const MODEL_TEXT = /^[A-Za-z0-9._:/@+-]{1,128}$/;
-const MATCH_FIELDS = new Set(['delegationCid', 'embedding_fp32_b64', 'dim', 'model_id']);
 export const DEFAULT_MATCH_THRESHOLD = 0.5;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = 10;
 const DAY_MS = 86_400_000;
-/** Per grant and per owner, per day: a yes/no answer per call keeps what any requester learns small. */
+/** Per grant, and per owner for each app, per minute and per day: a yes/no answer per call keeps what any requester learns small. */
 const GRANT_DAILY_MAX = 100;
-const OWNER_DAILY_MAX = 300;
+const OWNER_APP_DAILY_MAX = 300;
+const PROBE_FIELDS = new Set(['embedding_fp32_b64', 'dim', 'model_id']);
 
 export type MatchFailure = { status: 400 | 403 | 404 | 409 | 422 | 429 | 503; body: { error: string; field?: string } };
 export class MatchError extends Error {
@@ -39,6 +39,18 @@ function fail(status: MatchFailure['status'], error: string, field?: string): ne
 }
 
 type MatchDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'user' | 'ethereumKey'>;
+type GrantRow = Awaited<ReturnType<PrismaClient['biometricConsentRecord']['findFirstOrThrow']>>;
+
+/**
+ * The app a grant was made to, for the per-app limits: its OAuth client, else the site origin of a sign-in grant,
+ * else the requester account, else the delegate DID.
+ */
+export function grantAppKey(grant: Pick<GrantRow, 'requesterClientId' | 'requesterOrigin' | 'requesterUserId' | 'requesterDid'>): string {
+  if (grant.requesterClientId) return `client:${grant.requesterClientId}`;
+  if (grant.requesterOrigin) return `origin:${grant.requesterOrigin}`;
+  if (grant.requesterUserId) return `account:${grant.requesterUserId}`;
+  return `did:${grant.requesterDid ?? ''}`;
+}
 
 export type BiometricsMatchDeps = {
   now?: () => Date;
@@ -92,14 +104,14 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
     return recent.filter((t) => at - t < windowMs).length < max;
   }
 
-  function rateLimited(cid: string, ownerId: string, at: number): boolean {
+  function rateLimited(cid: string, ownerId: string, appKey: string, at: number): boolean {
     if (attempts.size > 10_000) {
       for (const [key, times] of attempts) if (times.every((t) => at - t >= DAY_MS)) attempts.delete(key);
     }
     const grant = `grant:${cid}`;
-    const owner = `owner:${ownerId}`;
+    const owner = `owner:${ownerId}:${appKey}`;
     if (!within(grant, at, RATE_WINDOW_MS, RATE_MAX) || !within(grant, at, DAY_MS, GRANT_DAILY_MAX)
-      || !within(owner, at, DAY_MS, OWNER_DAILY_MAX)) {
+      || !within(owner, at, RATE_WINDOW_MS, RATE_MAX) || !within(owner, at, DAY_MS, OWNER_APP_DAILY_MAX)) {
       return true;
     }
     attempts.get(grant)!.push(at);
@@ -107,18 +119,81 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
     return false;
   }
 
+  /** A probe: `embedding_fp32_b64`, `dim` and `model_id`, and nothing else unless `extra` allows it. */
+  function readProbe(body: unknown, extra: ReadonlySet<string>): { b64: unknown; dim: number; modelId: string } {
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) fail(400, 'invalid_request');
+    const input = body as Record<string, unknown>;
+    for (const key of Object.keys(input)) if (!PROBE_FIELDS.has(key) && !extra.has(key)) fail(400, 'invalid_request', key);
+    const dim = input.dim;
+    if (typeof dim !== 'number' || !Number.isSafeInteger(dim) || dim < VOICEPRINT_MIN_DIM || dim > VOICEPRINT_MAX_DIM) {
+      fail(400, 'invalid_request', 'dim');
+    }
+    if (typeof input.model_id !== 'string' || !MODEL_TEXT.test(input.model_id)) fail(400, 'invalid_request', 'model_id');
+    return { b64: input.embedding_fp32_b64, dim, modelId: input.model_id };
+  }
+
+  /** Refuses a grant whose requester account (the one that created the consent link) is locked or held. */
+  async function requesterAllowed(grant: GrantRow): Promise<void> {
+    if (!grant.requesterUserId) return;
+    const requester = await database.user.findUnique({
+      where: { id: grant.requesterUserId }, select: { lockedAt: true, reviewerHoldAt: true },
+    });
+    if (!requester || requester.lockedAt || requester.reviewerHoldAt) fail(403, 'requester_unavailable');
+  }
+
+  async function matchUnder(grant: GrantRow, probeInput: { b64: unknown; dim: number; modelId: string }): Promise<{ match: boolean }> {
+    const cid = grant.delegationCid!;
+    const { dim } = probeInput;
+    await requesterAllowed(grant);
+    const at = now();
+    if (rateLimited(cid, grant.userId, grantAppKey(grant), at.getTime())) fail(429, 'rate_limited');
+
+    const records = await biometricAuditLog(database, grant.userId);
+    if (evaluateUserDelegations(records, new Set([cid]), at).get(cid) !== 'active') fail(403, 'delegation_inactive');
+    if (!hasStoredTemplate(records)) fail(409, 'template_not_enrolled');
+
+    const owner = await database.user.findUnique({
+      where: { id: grant.userId }, select: { lockedAt: true, reviewerHoldAt: true, tinyCloudManageKeyMode: true },
+    });
+    if (!owner || owner.lockedAt || owner.reviewerHoldAt) fail(403, 'access_denied');
+    if (owner.tinyCloudManageKeyMode === 'USER_CONTROLLED_EXCLUSIVE') fail(403, 'user_exclusive');
+
+    const probe = decodeEmbedding(probeInput.b64, dim);
+    if (!probe || !embeddingLike(probe)) {
+      probe?.fill(0);
+      fail(400, 'invalid_request', 'embedding_fp32_b64');
+    }
+    let stored: Float32Array | null = null;
+    try {
+      const key = await ownerKey(grant.userId);
+      if (!key) fail(409, 'template_not_enrolled');
+      let template;
+      try {
+        // On the node the ledger says the template was stored on.
+        template = await templateStore().readTemplate(key, storedTemplateHost(records) ?? null);
+      } catch (error) {
+        if (error instanceof UnavailableError) fail(503, error.code);
+        console.error('biometric match: template read failed', error instanceof Error ? error.name : 'unknown');
+        fail(503, 'template_storage_unavailable');
+      }
+      if (!template) fail(409, 'template_not_enrolled');
+      if (template.model_id !== probeInput.modelId || template.dim !== dim) fail(422, 'model_mismatch');
+      stored = decodeEmbedding(template.embedding_fp32_b64, template.dim);
+      template.embedding_fp32_b64 = '';
+      if (!stored) fail(409, 'template_not_enrolled');
+      // Only the answer: no score, so a requester cannot learn the template from its responses.
+      return { match: cosine(probe, stored) >= threshold() };
+    } finally {
+      probe.fill(0);
+      stored?.fill(0);
+    }
+  }
+
   return {
     async match(body: unknown, principal: ConsentLinkPrincipal): Promise<{ match: boolean }> {
-      if (typeof body !== 'object' || body === null || Array.isArray(body)) fail(400, 'invalid_request');
-      const input = body as Record<string, unknown>;
-      for (const key of Object.keys(input)) if (!MATCH_FIELDS.has(key)) fail(400, 'invalid_request', key);
-      const cid = input.delegationCid;
+      const probeInput = readProbe(body, new Set(['delegationCid']));
+      const cid = (body as Record<string, unknown>).delegationCid;
       if (typeof cid !== 'string' || !CID.test(cid)) fail(400, 'invalid_request', 'delegationCid');
-      const dim = input.dim;
-      if (typeof dim !== 'number' || !Number.isSafeInteger(dim) || dim < VOICEPRINT_MIN_DIM || dim > VOICEPRINT_MAX_DIM) {
-        fail(400, 'invalid_request', 'dim');
-      }
-      if (typeof input.model_id !== 'string' || !MODEL_TEXT.test(input.model_id)) fail(400, 'invalid_request', 'model_id');
 
       // Only the requester the delegation was granted to can use it; anyone else sees no such delegation.
       const grant = await database.biometricConsentRecord.findFirst({
@@ -128,48 +203,12 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
       if (!grant || grant.requesterUserId !== principal.userId || (grant.requesterClientId ?? null) !== principal.clientId) {
         fail(404, 'delegation_not_found');
       }
-      const at = now();
-      if (rateLimited(cid, grant.userId, at.getTime())) fail(429, 'rate_limited');
+      return await matchUnder(grant, probeInput);
+    },
 
-      const records = await biometricAuditLog(database, grant.userId);
-      if (evaluateUserDelegations(records, new Set([cid]), at).get(cid) !== 'active') fail(403, 'delegation_inactive');
-      if (!hasStoredTemplate(records)) fail(409, 'template_not_enrolled');
-
-      const owner = await database.user.findUnique({
-        where: { id: grant.userId }, select: { lockedAt: true, reviewerHoldAt: true, tinyCloudManageKeyMode: true },
-      });
-      if (!owner || owner.lockedAt || owner.reviewerHoldAt) fail(403, 'access_denied');
-      if (owner.tinyCloudManageKeyMode === 'USER_CONTROLLED_EXCLUSIVE') fail(403, 'user_exclusive');
-
-      const probe = decodeEmbedding(input.embedding_fp32_b64, dim);
-      if (!probe || !embeddingLike(probe)) {
-        probe?.fill(0);
-        fail(400, 'invalid_request', 'embedding_fp32_b64');
-      }
-      let stored: Float32Array | null = null;
-      try {
-        const key = await ownerKey(grant.userId);
-        if (!key) fail(409, 'template_not_enrolled');
-        let template;
-        try {
-          // On the node the ledger says the template was stored on.
-          template = await templateStore().readTemplate(key, storedTemplateHost(records) ?? null);
-        } catch (error) {
-          if (error instanceof UnavailableError) fail(503, error.code);
-          console.error('biometric match: template read failed', error instanceof Error ? error.name : 'unknown');
-          fail(503, 'template_storage_unavailable');
-        }
-        if (!template) fail(409, 'template_not_enrolled');
-        if (template.model_id !== input.model_id || template.dim !== dim) fail(422, 'model_mismatch');
-        stored = decodeEmbedding(template.embedding_fp32_b64, template.dim);
-        template.embedding_fp32_b64 = '';
-        if (!stored) fail(409, 'template_not_enrolled');
-        // Only the answer: no score, so a requester cannot learn the template from its responses.
-        return { match: cosine(probe, stored) >= threshold() };
-      } finally {
-        probe.fill(0);
-        stored?.fill(0);
-      }
+    /** A match under a grant its holder has already proved (the session-key invocation route). */
+    async matchGrant(grant: GrantRow, body: unknown): Promise<{ match: boolean }> {
+      return await matchUnder(grant, readProbe(body, new Set()));
     },
   };
 }

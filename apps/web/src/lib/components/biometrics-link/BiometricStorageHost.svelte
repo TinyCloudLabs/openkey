@@ -1,19 +1,24 @@
 <!--
   Where the voiceprint template is stored. Asks only when the owner has a node besides TinyCloud's (TinyCloud
   preselected, choices from their own space registry only); otherwise one line naming the node. The server checks
-  the chosen host again.
+  the chosen host again. The choices come from the consent link (`linkId`) or from `load`.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
   import { consentLinkApi, initialStorageHost, type StorageChoices } from '$lib/biometrics-consent-link';
 
-  let { linkId, value = $bindable(null), disabled = false }: { linkId: string; value?: string | null; disabled?: boolean } = $props();
+  let { linkId, load, value = $bindable(null), disabled = false }: {
+    linkId?: string;
+    load?: () => Promise<StorageChoices | null>;
+    value?: string | null;
+    disabled?: boolean;
+  } = $props();
 
   let choices = $state<StorageChoices | null>(null);
 
   onMount(() => {
     let cancelled = false;
-    consentLinkApi.storage(linkId).then((answer) => {
+    (load ? load() : consentLinkApi.storage(linkId ?? '')).then((answer) => {
       if (cancelled) return;
       if (!answer || !Array.isArray(answer.hosts)) return;
       choices = answer;

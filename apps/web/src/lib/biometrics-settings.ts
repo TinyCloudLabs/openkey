@@ -188,6 +188,7 @@ const PURPOSE_LABELS: Record<string, string> = {
   voiceprint_self: 'Recognising you',
   voiceprint_peer_match: 'Matching for another person',
   voiceprint_app_match: 'Matching for an app',
+  voiceprint_app_enroll: 'Enrolling and matching for an app',
 };
 
 const SURFACE_LABELS: Record<string, string> = {

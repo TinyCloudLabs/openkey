@@ -542,7 +542,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
     });
     const expired = await append.raw({
       ...release, id: randomUUID(), eventType: 'delegation_granted', signatureMethod: 'passkey', delegationCid: 'bafy-expired',
-      expiresAt: new Date(t0 + 2 * DAY), createdAt: undefined,
+      expiresAt: new Date(t0 + 2 * DAY), createdAt: undefined, requesterTerms: undefined,
     });
     await append(prisma, release, {
       eventType: 'delegation_granted', signatureMethod: 'passkey', context, delegationCid: 'bafy-live',
@@ -564,7 +564,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
     });
     await append.raw({
       ...release, id: randomUUID(), eventType: 'delegation_granted', signatureMethod: 'passkey', delegationCid: 'bafy-expired',
-      expiresAt: new Date(t0 + DAY), createdAt: undefined,
+      expiresAt: new Date(t0 + DAY), createdAt: undefined, requesterTerms: undefined,
     });
     await append(prisma, release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
     const mock = node();

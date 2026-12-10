@@ -80,9 +80,10 @@ export function requireBiometricRequester(deps: BiometricRequesterDeps): Middlew
   };
 }
 
-/** The requester paths: creating a consent link, claiming its result, and the match. */
+/** The requester paths: creating a consent link, claiming its result, the match, and the session-key invocations. */
 export function isBiometricRequesterPath(method: string, pathname: string): boolean {
   if (pathname === '/api/biometrics/match') return true;
+  if (/^\/api\/biometrics\/invoke\/(match|enroll|status|revoke)$/.test(pathname)) return true;
   if (pathname === '/api/biometrics/consent-links' || pathname === '/api/biometrics/consent-links/') {
     return method === 'POST' || method === 'OPTIONS';
   }
