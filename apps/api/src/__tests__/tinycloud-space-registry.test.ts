@@ -292,6 +292,15 @@ describe('status transitions', () => {
     expect(JSON.parse(memory.records.get(key(target))!)).toMatchObject({ name: 'renamed meanwhile', status: 'active' });
   });
 
+  test('an index row names the space of its key, whatever the record body says', async () => {
+    const [first, second] = spaces;
+    const memory = memoryStore({ [key(first!)]: body(first!, { space_id: second!.spaceId, spaceId: second!.spaceId }) });
+    await registerMissingBootstrapSpaces(memory.store, [first!], ownerDid, now);
+    expect(memory.indexes[0]!.map((row) => row.spaceId)).toEqual([first!.spaceId]);
+    expect(await markSpaceDeleted(memory.store, first!.spaceId, now)).toBe('deleted');
+    expect(memory.indexes[1]!.map((row) => row.spaceId)).toEqual([first!.spaceId]);
+  });
+
   test('markSpaceDeleted leaves a missing record missing and a malformed one untouched', async () => {
     const missing = memoryStore();
     expect(await markSpaceDeleted(missing.store, target.spaceId, now)).toBe('absent');

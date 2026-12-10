@@ -234,12 +234,15 @@ function recordObject(body: string): Record<string, unknown> | null {
   return null;
 }
 
-function spaceIndexRow(body: string, fallbackSpaceId: string, now: string): SpaceIndexRow {
+/**
+ * The index row of the record at `spaces/<spaceId>`. The row's space is always the one in the key; a record body
+ * naming another space does not move its row.
+ */
+function spaceIndexRow(body: string, spaceId: string, now: string): SpaceIndexRow {
   // Keep malformed records intact in KV and use the SDK's normal fallbacks for the index.
   const record = recordObject(body) ?? {};
 
-  const spaceId = stringValue(record.space_id ?? record.spaceId) ?? fallbackSpaceId;
-  const name = stringValue(record.name) ?? spaceId.split(':').at(-1) ?? fallbackSpaceId;
+  const name = stringValue(record.name) ?? spaceId.split(':').at(-1) ?? spaceId;
   const permissions = Array.isArray(record.permissions) ? record.permissions : [];
   const expiresAt = toIsoDate(record.expires_at ?? record.expiresAt);
   return {
