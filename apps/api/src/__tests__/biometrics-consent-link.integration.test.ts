@@ -551,38 +551,50 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
 
       const noWriter = new Hono();
       noWriter.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(prisma, {}));
-      // No extract service configured: a clip is refused, and a template computed in the browser needs storage.
+      // No extract service configured: a clip is refused.
       const clip = await call(noWriter, `/api/biometrics/consent-links/${linkId}/enroll`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ clip: { encoding: 'wav', sample_rate: 16000, audio_b64: WAV } }),
       }, guest.cookie);
       expect(await json(clip, 503)).toEqual({ error: 'voiceprint_extract_unavailable' });
-      const refused = await call(noWriter, `/api/biometrics/consent-links/${linkId}/enroll`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ template: clientTemplate() }),
-      }, guest.cookie);
-      expect(await json(refused, 503)).toEqual({ error: 'template_storage_unavailable' });
+    });
+
+    test('a voiceprint template computed by the requesting app is refused and nothing is stored', async () => {
+      flag(true);
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+      await release(guest.cookie);
+      const calls = extractCalls.length;
+      const writeCount = writes.length;
+      const ledgerBefore = await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId } });
+
+      const refused = await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template: clientTemplate() }, guest.cookie);
+      expect(await json(refused, 503)).toEqual({ error: 'voiceprint_extract_unavailable' });
+
+      expect(writes).toHaveLength(writeCount);
+      expect(extractCalls).toHaveLength(calls);
+      expect(await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId } })).toEqual(ledgerBefore);
+      expect(await json(await get(`/api/biometrics/consent-links/${linkId}`, guest.cookie), 200)).toMatchObject({ hasEnrolledVoiceprint: false });
     });
   });
 
   describe("the requester's side", () => {
-    test('a browser-computed template, the passkey offer, the result claimed by its creator only, then a match', async () => {
+    test('a server-extracted voiceprint, the passkey offer, the result claimed by its creator only, then a match', async () => {
       flag(true);
       const { linkId, requester } = await createInvite();
       const guest = await signedIn();
       await release(guest.cookie);
 
-      // Enrollment takes a template computed in the browser; no extract call is made.
+      // Enrollment is a clip the server extracts itself.
       const calls = extractCalls.length;
-      const template = clientTemplate();
-      const enrolled = await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template }, guest.cookie), 200);
-      expect(enrolled).toMatchObject({ enrolled: true, metadata: { modelId: 'browser-ecapa', channelType: 'close_talk' } });
-      expect(extractCalls).toHaveLength(calls);
+      const enrolled = await json(await enroll(linkId, guest.cookie), 200);
+      expect(enrolled).toMatchObject({ enrolled: true, metadata: { modelId: 'ecapa-test', channelType: 'close_talk' } });
+      expect(extractCalls).toHaveLength(calls + 1);
       expect(writes.at(-1)).toMatchObject({ userId: guest.userId, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json' });
-      expect(writes.at(-1)!.embeddingAtWrite).toBe(template.embedding_fp32_b64);
+      expect(writes.at(-1)!.embeddingAtWrite).toBe(EMBEDDING);
       const ledgerAfterEnroll = await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId } });
       expect(ledgerAfterEnroll.map((row) => row.eventType).sort()).toEqual(['release_granted', 'template_stored']);
-      expect(JSON.stringify(ledgerAfterEnroll)).not.toContain(template.embedding_fp32_b64);
+      expect(JSON.stringify(ledgerAfterEnroll)).not.toContain(EMBEDDING);
 
       // The passkey offer needs the account holder's session; without a passkey approval mode none is required.
       expect((await post(`/api/biometrics/consent-links/${linkId}/passkey`, {})).status).toBe(401);
@@ -636,7 +648,7 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       expect(yes).toEqual({ match: true });
       const no = await json(await match(requester.bearer, probe(different)), 200);
       expect(no.match).toBe(false);
-      expect(JSON.stringify(yes) + JSON.stringify(no)).not.toContain(template.embedding_fp32_b64);
+      expect(JSON.stringify(yes) + JSON.stringify(no)).not.toContain(EMBEDDING);
       expect(reads).toEqual([guest.userId, guest.userId]);
 
       // Only the requester the grant was made to; another one, or no token, gets nothing.

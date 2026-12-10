@@ -1027,34 +1027,30 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
       try {
         const invite = await pendingInvite(linkId);
         input = validateEnrollment(body);
-        if (input.kind === 'clip' && !serverExtraction()) return fail(503, 'voiceprint_extract_unavailable');
+        if (input.kind === 'template' || !serverExtraction()) return fail(503, 'voiceprint_extract_unavailable');
         const release = await activeRelease(userId);
         if (!release) return fail(403, 'biometric_release_required');
         if (!writerConfigured(spaceWriter)) return fail(503, 'template_storage_unavailable');
         const key = await ownerKey(userId);
         if (!key) return fail(409, 'managed_key_required');
 
+        const clip = input.clip;
         let template: VoiceprintTemplateV1;
-        if (input.kind === 'template') {
-          template = { ...input.template, consent_record_id: release.id };
-        } else {
-          const clip = input.clip;
-          try {
-            template = await extractClient.extract({
-              consent_record_id: release.id,
-              channel_type: clip.channel_type,
-              encoding: clip.encoding,
-              sample_rate: 16000,
-              audio_b64: clip.audio_b64,
-            });
-          } catch (error) {
-            if (error instanceof UnavailableError) return fail(503, error.code);
-            return fail(502, 'voiceprint_extract_failed');
-          } finally {
-            // The audio is no longer needed once the extract call has answered: drop it.
-            clip.audio_b64 = '';
-            clearRawClip(body);
-          }
+        try {
+          template = await extractClient.extract({
+            consent_record_id: release.id,
+            channel_type: clip.channel_type,
+            encoding: clip.encoding,
+            sample_rate: 16000,
+            audio_b64: clip.audio_b64,
+          });
+        } catch (error) {
+          if (error instanceof UnavailableError) return fail(503, error.code);
+          return fail(502, 'voiceprint_extract_failed');
+        } finally {
+          // The audio is no longer needed once the extract call has answered: drop it.
+          clip.audio_b64 = '';
+          clearRawClip(body);
         }
 
         // The account row is held for the write, as a withdrawal, a voiceprint deletion or a purge commit takes it:
