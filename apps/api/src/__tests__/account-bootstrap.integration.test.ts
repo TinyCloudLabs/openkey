@@ -221,6 +221,69 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
     expect(body.keys).toEqual(keysBody.keys);
   });
 
+  test('include=dashboard answers what GET /api/organizations and GET /api/account/renewal-leases would', async () => {
+    const { userId, cookie } = await createAccount('dashboard', true);
+    type Body = { dashboard?: { consoleAdmin: boolean; renewing: boolean } };
+    const dashboard = async () => {
+      const res = await call('/api/account/bootstrap?include=dashboard', { cookie });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Body;
+      const organizations = (await (await call('/api/organizations', { cookie })).json()) as { organizations: Array<{ role: string }> };
+      const leases = (await (await call('/api/account/renewal-leases', { cookie })).json()) as { leases: Array<{ endsOnSignOut: boolean }> };
+      expect(body.dashboard).toEqual({
+        consoleAdmin: organizations.organizations.some((organization) => organization.role === 'ADMIN'),
+        renewing: leases.leases.some((lease) => !lease.endsOnSignOut),
+      });
+      return body.dashboard!;
+    };
+
+    // Without the opt-in the payload keeps its shape.
+    expect(((await (await call('/api/account/bootstrap', { cookie })).json()) as Body).dashboard).toBeUndefined();
+    expect(await dashboard()).toEqual({ consoleAdmin: false, renewing: false });
+
+    const organization = await prisma.organization.create({ data: { name: 'Bootstrap org' } });
+    await prisma.organizationMembership.create({ data: { organizationId: organization.id, userId, role: 'MEMBER' } });
+    const adminOrganization = await prisma.organization.create({ data: { name: 'Bootstrap admin org' } });
+    await prisma.organizationMembership.create({
+      data: { organizationId: adminOrganization.id, userId, role: 'ADMIN', status: 'REVOKED', revokedAt: new Date() },
+    });
+    expect((await dashboard()).consoleAdmin).toBe(false);
+    await prisma.organizationMembership.create({
+      data: { organizationId: adminOrganization.id, userId, role: 'ADMIN', validFrom: new Date(Date.now() - 1000) },
+    });
+    expect((await dashboard()).consoleAdmin).toBe(true);
+
+    const lease = (leaseCid: string, extra: { sessionId?: string | null; approvalRequestId?: string | null; revokedAt?: Date }) =>
+      prisma.renewalLease.create({
+        data: {
+          leaseCid, userId, ownerDid: 'did:pkh:eip155:1:0x0', originalCid: `orig-${leaseCid}`, nodeOrigin: 'https://node.test',
+          nodeDid: 'did:key:node', renewerDid: 'did:key:renewer', leaseLifetimeSeconds: 3600, approvedAt: new Date(),
+          leaseExpiresAt: new Date(Date.now() + 3_600_000), grantSiwe: 'siwe', ...extra,
+        },
+      });
+    // A sign-in lease under this session ends on sign-out; a stopped lease no longer renews.
+    await lease(`signin-${userId}`, { sessionId: `session-${userId}` });
+    await lease(`stopped-${userId}`, { sessionId: null, revokedAt: new Date() });
+    expect((await dashboard()).renewing).toBe(false);
+    await lease(`other-${userId}`, { sessionId: 'another-session' });
+    expect((await dashboard()).renewing).toBe(true);
+    await prisma.renewalLease.delete({ where: { leaseCid: `other-${userId}` } });
+    await lease(`unsessioned-${userId}`, { sessionId: null });
+    expect((await dashboard()).renewing).toBe(true);
+  });
+
+  test.skipIf(!shipped.version)('include=dashboard reads nothing more before the Terms are accepted', async () => {
+    const { cookie } = await createAccount('dashboard-unaccepted', false);
+    executedSql.length = 0;
+    recordSql = true;
+    const res = await call('/api/account/bootstrap?include=dashboard', { cookie });
+    recordSql = false;
+    const body = (await res.json()) as { keys: unknown; dashboard?: unknown };
+    expect(body.keys).toBeNull();
+    expect(body.dashboard).toBeUndefined();
+    expect(executedSql.some((sql) => sql.includes('organization_membership') || sql.includes('renewal_lease'))).toBe(false);
+  });
+
   test('refuses foreign origins', async () => {
     const res = await app.fetch(
       new Request(`${api}/api/account/bootstrap`, { headers: { origin: 'https://evil.example' } }),
