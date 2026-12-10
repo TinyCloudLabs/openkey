@@ -161,7 +161,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
     flag(true);
     const response = await post('/api/biometrics/release', {
       ageVerified18Plus: true, policyVersion: current.policyVersion, copySha256: current.copySha256,
-      signatureMethod: 'passkey', purpose: 'voiceprint_app_match', processingSurface: 'attested_tee',
+      signatureMethod: 'openkey_esign_checkbox', purpose: 'voiceprint_app_match', processingSurface: 'attested_tee',
       modelId: 'voice-embed-v1', requesterDid: 'did:key:z6MkMeetingApp', requesterName: 'Meeting App',
     }, cookie);
     expect(response.status, await response.clone().text()).toBe(201);

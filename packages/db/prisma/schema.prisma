@@ -112,7 +112,7 @@ model BiometricConsentRecord {
   // The consent copy shown, by version and SHA-256 (hex) of its exact text.
   policyVersion        String
   copySha256           String
-  // How the person signed: openkey_esign_checkbox | typed_name | passkey; openkey_session for a withdrawal.
+  // How the person signed: openkey_esign_checkbox for a release; openkey_session for a withdrawal.
   signatureMethod      String
   // 'web' (browser session) or 'bearer' (session token); set by the server, never from the request body.
   surface              String
