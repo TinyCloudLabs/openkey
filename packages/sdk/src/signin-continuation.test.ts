@@ -181,6 +181,56 @@ describe('beginTinyCloudSignIn', () => {
     }
   });
 
+  test('disconnect while the app prepares its request closes the window and cancels', async () => {
+    const { openkey, opened, fromWidget, restore } = setup();
+    try {
+      let release!: () => void;
+      const handle = openkey.beginTinyCloudSignIn({ chainId: 1, verify: async () => true });
+      const signing = handle.authorize(async (identity) => { await new Promise<void>((r) => { release = r; }); return request(identity); });
+      signing.catch(() => {});
+      await settle();
+      const popup = opened[0]!.popup!;
+      fromWidget(popup, { type: 'openkey:ready' });
+      fromWidget(popup, { type: 'openkey:auth:response', success: true, address: ADDRESS, keyId: 'key-1', keyType: 'MANAGED' });
+      await settle();
+      expect(popup.closed).toBe(false);
+      openkey.disconnect();
+      expect(popup.closed).toBe(true);
+      release();
+      await expect(signing).rejects.toMatchObject({ code: 'USER_CANCELLED' });
+      expect(opened).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
+  test('a window the person closed while the app prepared its request cancels without opening another', async () => {
+    const { openkey, opened, fromWidget, restore } = setup();
+    try {
+      const handle = openkey.beginTinyCloudSignIn({ chainId: 1, verify: async () => true });
+      const signing = handle.authorize(async (identity) => { opened[0]!.popup!.close(); return request(identity); });
+      signing.catch(() => {});
+      await settle();
+      const popup = opened[0]!.popup!;
+      fromWidget(popup, { type: 'openkey:ready' });
+      fromWidget(popup, { type: 'openkey:auth:response', success: true, address: ADDRESS, keyId: 'key-1', keyType: 'MANAGED' });
+      await expect(signing).rejects.toMatchObject({ code: 'USER_CANCELLED' });
+      expect(opened).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
+  test('the continuation provider refuses other methods without opening anything', async () => {
+    const { openkey, opened, restore } = setup();
+    try {
+      await expect(openkey.getContinuationProvider().request({ method: 'eth_sendTransaction', params: [{}] })).rejects.toThrow('Unsupported method');
+      expect(opened).toHaveLength(0);
+    } finally {
+      restore();
+    }
+  });
+
   test('the continuation provider answers accounts and chain without opening anything', async () => {
     const { openkey, opened, restore } = setup();
     try {
