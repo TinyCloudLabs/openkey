@@ -397,7 +397,7 @@ export function createTinyCloudBiometricsTemplateStore(
   const createNode = deps.createNode ?? defaultCreateNode;
   const runUserNode = deps.runUserNode ?? egressUserNodeRunner();
 
-  /** Runs `fn` in a signed-in, unlocked session on the template's node. */
+  /** Runs `fn` in a signed-in session on the template's node. */
   async function withSession<T>(
     keyRecord: OwnerKey,
     storageHost: string | null,
