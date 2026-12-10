@@ -2543,7 +2543,7 @@ export async function prepareDelegationPreview(input: {
     preloaded?.key
       ? Promise.resolve(preloaded.key)
       : prisma.ethereumKey.findFirst({
-          where: { id: body.keyId, userId: user.id, archivedAt: null },
+          where: { id: body.keyId, ...personalKeyWhere(user.id), archivedAt: null },
         }),
     checkDeviceDelegationWindow(body, {
       expirationTime: new Date(Date.now() + expiryMs).toISOString(),

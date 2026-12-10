@@ -97,7 +97,7 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
   const templateStore = deps.templateStore ?? (() => biometricsTemplateStoreFromEnv());
   const threshold = deps.threshold ?? (() => matchThreshold());
   const ownerKey = deps.ownerKey ?? (async (userId: string) => await database.ethereumKey.findFirst({
-    where: { userId, keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
+    where: { userId, custody: 'PERSONAL', keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
     select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
   }));
   const recordUse = deps.recordUse ?? (async ({ userId, releaseId, at, channelType }) => {
