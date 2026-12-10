@@ -172,7 +172,7 @@ export interface WidgetTransport {
   /** Send a response to a completed request. */
   respond: (response: WidgetResponse) => void;
   /** Broadcast a new content height (iframe resize hook). */
-  emitResize: (height: number, layoutId?: number) => void;
+  emitResize: (height: number, layoutId?: number, step?: "biometrics") => void;
   /** V2-only layout freeze/invalidation signalling for the host. */
   emitLayoutSignal: (ready: boolean, layoutId: number) => void;
   /** Close the channel (caller-side cleanup). */
@@ -523,7 +523,7 @@ export function createWidgetTransport(opts: WidgetTransportOptions): WidgetTrans
         );
       }
     },
-    emitResize(height, layoutId) {
+    emitResize(height, layoutId, step) {
       // Sol final continuation contract requirement 5: resize messages MUST
       // correlate to the active request AND to the widget's protocol
       // version. A resize event that lacks the current `requestId` (or that
@@ -550,6 +550,7 @@ export function createWidgetTransport(opts: WidgetTransportOptions): WidgetTrans
           protocolVersion,
           requestId: activeRequestId,
           ...(protocolVersion === 2 ? { layoutId } : {}),
+          ...(step ? { step } : {}),
         },
         opts.origin,
       );

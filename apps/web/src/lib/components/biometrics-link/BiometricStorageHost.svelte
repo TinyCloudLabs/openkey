@@ -33,11 +33,11 @@
 </script>
 
 {#if choices?.choose}
-  <fieldset class="mt-4" data-testid="storage-host-chooser">
-    <legend class="text-sm font-medium">Where should your biometric data live?</legend>
-    <div class="mt-2 grid gap-2">
+  <fieldset class="mt-1" data-testid="storage-host-chooser">
+    <legend class="text-xs font-medium text-surface-800">Where should your biometric data live?</legend>
+    <div class="mt-1.5 grid gap-1.5">
       {#each choices.hosts as option (option.host)}
-        <label class="flex items-center gap-3 rounded-lg border border-surface-200 px-3 py-2 text-sm">
+        <label class="flex items-center gap-2.5 rounded-lg border border-surface-200 px-3 py-1.5 text-xs">
           <input type="radio" name="storage-host" value={option.host} bind:group={value} {disabled} />
           <span class="break-all">{option.tinycloud ? 'TinyCloud' : option.hostname}</span>
         </label>
@@ -45,5 +45,5 @@
     </div>
   </fieldset>
 {:else if stored}
-  <p class="mt-3 break-all text-sm text-surface-600" data-testid="storage-host">Stored on {stored.hostname}</p>
+  <p class="mt-1 break-all text-xs text-surface-600" data-testid="storage-host">Stored on {stored.hostname}</p>
 {/if}
