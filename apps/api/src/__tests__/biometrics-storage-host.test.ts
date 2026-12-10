@@ -165,6 +165,9 @@ describe('the chosen host, checked server-side', () => {
     expect(storedTemplateHost([row('template_stored', OWN_NODE)])).toBe(OWN_NODE);
     expect(storedTemplateHost([row('template_stored', OWN_NODE), row('template_purged')])).toBeUndefined();
     expect(storedTemplateHost([row('template_stored', OWN_NODE), row('template_purged'), row('template_stored')])).toBeNull();
+    // A write that did not complete, once erased, leaves no template stored.
+    expect(storedTemplateHost([row('template_stored', OWN_NODE), row('template_store_failed', OWN_NODE)])).toBeUndefined();
+    expect(storedTemplateHost([row('template_stored', OWN_NODE), row('template_store_failed', OWN_NODE), row('template_stored')])).toBeNull();
     expect(lastTemplateHost([row('template_stored', OWN_NODE), row('consent_withdrawn')])).toBe(OWN_NODE);
   });
 });
