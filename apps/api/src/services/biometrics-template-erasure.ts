@@ -22,14 +22,22 @@ export class BiometricTemplateEraseError extends Error {
   }
 }
 
-export type EraseStoredTemplate = (input: { userId: string; templateStored: boolean }) => Promise<'deleted' | 'absent'>;
+export type EraseStoredTemplate = (input: {
+  userId: string;
+  templateStored: boolean;
+  /** The template's ledger host (null: TinyCloud's configured node). Always named by the caller. */
+  storageHost: string | null;
+}) => Promise<'deleted' | 'absent'>;
 
-/** Deletes the template with the owner's managed key; throws unless the node confirms it is gone. */
+/**
+ * Deletes the template with the owner's managed key, on the node it was stored on; throws unless that node confirms
+ * it is gone (an unreachable or refused node fails the purge, so nothing is recorded).
+ */
 export function nodeTemplateEraser(
   database: Pick<PrismaClient, 'ethereumKey'>,
   store: () => BiometricsTemplateStore = () => biometricsTemplateStoreFromEnv(),
 ): EraseStoredTemplate {
-  return async ({ userId, templateStored }) => {
+  return async ({ userId, templateStored, storageHost }) => {
     if (!templateStored) return 'absent';
     const key = await database.ethereumKey.findFirst({
       where: { userId, keyType: 'MANAGED', isCanonicalTinyCloud: true },
@@ -38,7 +46,7 @@ export function nodeTemplateEraser(
     });
     if (!key) throw new BiometricTemplateEraseError('managed_key_missing');
     try {
-      return await store().deleteTemplate(key);
+      return await store().deleteTemplate(key, storageHost);
     } catch (error) {
       throw new BiometricTemplateEraseError('template_erase_failed', { cause: error });
     }

@@ -76,6 +76,10 @@ export function createBiometricsConsentLinkRouter(
     return c.json(await service.decline(c.req.param('id'), userId));
   });
 
+  router.get('/:id/storage', requireAccountOriginForBearer, requireSession, async (c) => {
+    return c.json(await service.storage(c.req.param('id'), c.get('user').id));
+  });
+
   router.post('/:id/enroll', clipBody, requireAccountOriginForBearer, requireSession, async (c) => {
     const body = await c.req.json().catch(() => null);
     return c.json(await service.enroll(c.req.param('id'), c.get('user').id, body, requestContext(c)));
