@@ -218,6 +218,44 @@ export interface OAuthTokenResponse {
 // the caller's original request. See `NodeUserAuthorization` in the
 // js-sdk for the consumer side of this contract.
 
+/** The key the person chose in the first step of {@link OpenKey.beginTinyCloudSignIn}. */
+export interface TinyCloudSignInIdentity {
+  readonly address: string;
+  readonly chainId: number;
+  readonly keyId: string;
+  readonly keyType: 'MANAGED' | 'EXTERNAL';
+  /** Fresh for each sign-in. */
+  readonly requestId: string;
+}
+
+/** A sign-in started by {@link OpenKey.beginTinyCloudSignIn}. */
+export interface TinyCloudSignInContinuation {
+  /**
+   * Runs the sign-in in the window opened at the start: the person picks a key, `prepare` builds the request for that
+   * key, and the same window shows the approval. Resolves only after the `verify` given at the start accepted the
+   * result. Can be called once.
+   */
+  authorize(prepare: (identity: TinyCloudSignInIdentity) => Promise<TinyCloudAuthorizationRequestV1>): Promise<TinyCloudAuthorizationResultV1>;
+  /** Closes the window if the sign-in has not finished with it. Safe to call at any time, more than once. */
+  cancel(): void;
+}
+
+/** The options of {@link OpenKey.beginTinyCloudSignIn}. */
+export interface BeginTinyCloudSignInOptions {
+  /** The chain of the signing key, or a function that resolves it once the key is known. */
+  chainId: number | (() => Promise<number>);
+  /**
+   * Checks the signed result before `authorize` resolves. Return true to accept it; returning false or throwing
+   * rejects the sign-in.
+   */
+  verify(input: {
+    result: TinyCloudAuthorizationResultV1;
+    identity: TinyCloudSignInIdentity;
+    request: TinyCloudAuthorizationRequestV1;
+    origin: string;
+  }): Promise<boolean>;
+}
+
 export interface TinyCloudAuthorizationRequestV1 {
   protocolVersion: 1;
   /** Suggested SIWE (may be edited server-side before signing). */
@@ -546,6 +584,8 @@ interface ReservedPopup {
   window: Window;
   /** Set once `openPopup` took the window over. */
   used: boolean;
+  /** Leave the window open after a successful response, for the next step of the same sign-in to use. */
+  keepOpen?: boolean;
 }
 
 const POPUP_WIDTH = 400;
@@ -1440,6 +1480,102 @@ export class OpenKey {
         try { reserved.window.close(); } catch { /* the window is already gone */ }
       }
     }
+  }
+
+  /**
+   * Whether {@link beginTinyCloudSignIn} can run here. It needs a popup, so it is false in an embedded app webview,
+   * where popups do not open.
+   */
+  async supportsTinyCloudSignIn(): Promise<boolean> {
+    return typeof window !== 'undefined' && !isEmbeddedAppWebView();
+  }
+
+  /**
+   * An EIP-1193 provider for an app that signs in with {@link beginTinyCloudSignIn}. It opens nothing by itself to
+   * answer `eth_accounts` or `eth_chainId`: before a key is chosen `eth_accounts` is empty. Signing requests use the
+   * chosen key, as {@link OpenKeyProvider} does; `eth_requestAccounts` connects when no key is chosen yet.
+   */
+  getContinuationProvider(): EIP1193Provider {
+    return {
+      request: async ({ method, params }: { method: string; params?: any[] }) => {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_accounts') return this.lastAuth ? [this.lastAuth.address] : [];
+        const auth = this.lastAuth ?? await this.connect();
+        return new OpenKeyProvider(this, auth).request({ method, ...(params === undefined ? {} : { params }) });
+      },
+    };
+  }
+
+  /**
+   * Signs in to TinyCloud in one OpenKey window. Call it in the click handler: it opens the window at once. The
+   * person signs in to OpenKey and picks a key there; `authorize(prepare)` then builds the request for that key and
+   * shows its approval in the same window, so the app opens one window for the whole sign-in. A request with
+   * `biometrics` shows the voiceprint screen in that window too.
+   *
+   * When the window cannot open (a blocked popup or an embedded webview), `authorize` rejects with `POPUP_BLOCKED`.
+   */
+  beginTinyCloudSignIn(options: BeginTinyCloudSignInOptions): TinyCloudSignInContinuation {
+    if (typeof options?.verify !== 'function') throw new Error('beginTinyCloudSignIn requires verify');
+    const embedded = isEmbeddedAppWebView();
+    const reserved = embedded ? null : this.reservePopup('connect');
+    let started = false;
+    let cancelled = false;
+    const close = () => {
+      if (!reserved) return;
+      try { if (!reserved.window.closed) reserved.window.close(); } catch { /* the window is already gone */ }
+    };
+    const run = async (prepare: (identity: TinyCloudSignInIdentity) => Promise<TinyCloudAuthorizationRequestV1>) => {
+      if (!reserved || reserved.window.closed) {
+        if (!embedded && !reserved) showToast('Popup was blocked. Please allow popups for this site.', 'error');
+        throw popupUnavailableError(embedded);
+      }
+      // Step 1: the person signs in and picks a key in the window; it stays open for step 2.
+      reserved.keepOpen = true;
+      const auth = await this.openFlow<AuthResult>('connect', { type: 'openkey:auth:request', appName: this.appName }, 'popup', reserved);
+      this.lastAuth = auth;
+      if (cancelled) throw { code: 'USER_CANCELLED', message: 'Sign-in was cancelled' } satisfies OpenKeyError;
+      const chainId = typeof options.chainId === 'function' ? await options.chainId() : options.chainId;
+      const identity: TinyCloudSignInIdentity = Object.freeze({
+        address: auth.address,
+        chainId,
+        keyId: auth.keyId,
+        keyType: auth.keyType,
+        requestId: `ok-signin-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+      });
+      const request = await prepare(identity);
+      if (cancelled) throw { code: 'USER_CANCELLED', message: 'Sign-in was cancelled' } satisfies OpenKeyError;
+      if (request?.keyId !== undefined && request.keyId !== identity.keyId) {
+        throw new Error('beginTinyCloudSignIn: the prepared request names a different key');
+      }
+      // Step 2: the approval, in the same window (an external key signs in the person's wallet instead).
+      const next: ReservedPopup | null = reserved.window.closed ? null : { window: reserved.window, used: false };
+      let result: TinyCloudAuthorizationResultV1;
+      try {
+        result = await this.authorizeTinyCloudFlow({ ...request, keyId: identity.keyId }, { mode: 'popup' }, next);
+      } finally {
+        if (next && !next.used) close();
+      }
+      if (cancelled) throw { code: 'USER_CANCELLED', message: 'Sign-in was cancelled' } satisfies OpenKeyError;
+      const accepted = await options.verify({ result, identity, request, origin: window.location.origin });
+      if (accepted !== true) throw new Error('beginTinyCloudSignIn: the sign-in result was not accepted');
+      return result;
+    };
+    return {
+      authorize: async (prepare) => {
+        if (started) throw new Error('beginTinyCloudSignIn: authorize can be called once');
+        started = true;
+        try {
+          return await run(prepare);
+        } catch (error) {
+          close();
+          throw error;
+        }
+      },
+      cancel: () => {
+        cancelled = true;
+        close();
+      },
+    };
   }
 
   private async authorizeTinyCloudFlow(
@@ -2661,7 +2797,8 @@ export class OpenKey {
           if (respVersion !== outgoingProtocolVersion) return;
         }
         settle(() => {
-          popup.close();
+          // A sign-in that continues in this window keeps it after the connect step; it is closed otherwise.
+          if (!(data.success && reserved?.keepOpen === true && reserved.window === popup)) popup.close();
           if (data.success) {
           if (data.type === 'openkey:auth:response') {
             resolve({ address: data.address, keyId: data.keyId, keyType: data.keyType || 'MANAGED' } as T);
