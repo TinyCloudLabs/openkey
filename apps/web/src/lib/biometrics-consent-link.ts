@@ -151,6 +151,21 @@ async function call<T>(path: string, init: RequestInit = {}, fetcher: Fetcher = 
 
 const linkPath = (linkId: string) => `/api/biometrics/consent-links/${encodeURIComponent(linkId)}`;
 
+export type StorageOption = { host: string; hostname: string; tinycloud: boolean };
+/** `choose`: the owner has a node besides TinyCloud's. `fixed`: a template is stored; `hosts` holds its node alone. */
+export type StorageChoices = { defaultHost: string | null; hosts: StorageOption[]; choose: boolean; fixed: boolean };
+
+/** The host to preselect: TinyCloud's node when the owner chooses, nothing (the server's default) otherwise. */
+export function initialStorageHost(choices: StorageChoices | null | undefined): string | null {
+  if (!choices?.choose || choices.fixed) return null;
+  return choices.hosts.find((option) => option.tinycloud)?.host ?? choices.defaultHost;
+}
+
+/** Adds `storageHost` to an enrollment body only when one was chosen. */
+function withStorageHost(body: Record<string, unknown>, storageHost: string | null | undefined): string {
+  return JSON.stringify(storageHost ? { ...body, storageHost } : body);
+}
+
 export const consentLinkApi = {
   read: async (linkId: string, fetcher?: Fetcher) => normalizeView(await call<ConsentLinkView>(linkPath(linkId), {}, fetcher)),
   copy: (fetcher?: Fetcher) => call<BiometricCopy>('/api/biometrics/copy', {}, fetcher),
@@ -184,6 +199,8 @@ export const consentLinkApi = {
       method: 'POST',
       body: JSON.stringify({ consentConfirmed: true, ageAndExplicitConfirmed: true, ...input }),
     }, fetcher),
+  /** Where the template is (or would be) stored, and whether the owner picks it. */
+  storage: (linkId: string, fetcher?: Fetcher) => call<StorageChoices>(`${linkPath(linkId)}/storage`, {}, fetcher),
   decline: (linkId: string, fetcher?: Fetcher) =>
     call<{ declined: true; redirectUrl: string | null }>(`${linkPath(linkId)}/decline`, { method: 'POST', body: '{}' }, fetcher),
 };
@@ -285,15 +302,16 @@ export async function submitEnrollmentClip(
   samples: Float32Array,
   sampleRate: number,
   fetcher: Fetcher = fetch,
+  storageHost: string | null = null,
 ): Promise<EnrollResult> {
   let resampled: Float32Array | null = null;
   let wav: Uint8Array | null = null;
   try {
     resampled = resampleTo16k(samples, sampleRate);
     wav = encodeWav16k(resampled);
-    const body = JSON.stringify({
+    const body = withStorageHost({
       clip: { encoding: 'wav', sample_rate: ENROLLMENT_SAMPLE_RATE, channel_type: 'close_talk', audio_b64: bytesToBase64(wav) },
-    });
+    }, storageHost);
     return await call<EnrollResult>(`${linkPath(linkId)}/enroll`, { method: 'POST', body }, fetcher);
   } finally {
     zeroAudioBuffer(wav);
@@ -383,10 +401,15 @@ export function postHandoffEnrolled(opener: PostTarget, origin: string, linkId: 
 }
 
 /** Posts a client-computed template (only the template fields) to `/enroll`. */
-export function submitEnrollmentTemplate(linkId: string, template: ClientTemplate, fetcher: Fetcher = fetch): Promise<EnrollResult> {
+export function submitEnrollmentTemplate(
+  linkId: string,
+  template: ClientTemplate,
+  fetcher: Fetcher = fetch,
+  storageHost: string | null = null,
+): Promise<EnrollResult> {
   const clean = sanitizeTemplate(template);
   if (!clean) return Promise.reject(new ConsentLinkApiError(400, 'invalid_template', {}));
-  return call<EnrollResult>(`${linkPath(linkId)}/enroll`, { method: 'POST', body: JSON.stringify({ template: clean }) }, fetcher);
+  return call<EnrollResult>(`${linkPath(linkId)}/enroll`, { method: 'POST', body: withStorageHost({ template: clean }, storageHost) }, fetcher);
 }
 
 /** Host of an origin for display (`app.example`), or the origin itself when it does not parse. */
@@ -582,6 +605,8 @@ export function consentLinkErrorMessage(error: unknown): string {
     case 'voiceprint_extract_failed': return 'We could not read that sample. Nothing was kept. Please try again with a clearer recording.';
     case 'managed_key_required': return 'Your account needs an OpenKey key first. Finish setting up your account, then open this link again.';
     case 'biometric_expiry_exceeds_limit': return 'That duration is longer than this request allows.';
+    case 'storage_host_not_offered': return 'That storage choice is not available. Pick one of the options shown.';
+    case 'storage_host_fixed': return 'Your voiceprint is already stored on another node. Withdraw it first to move it.';
     case 'invalid_template': return 'That voice sample could not be used. Nothing was kept. Please try again.';
     case 'passkey_approval_required': return 'This approval needs your passkey. Tap Allow Biometric Access to try again.';
     case 'passkey_approval_invalid':

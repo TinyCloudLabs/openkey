@@ -4,6 +4,7 @@
 import type { PrismaClient } from '@openkey/db';
 import { biometricAuditLog } from './biometrics-consent';
 import { hasStoredTemplate } from './biometrics-template-erasure';
+import { storedTemplateHost } from './biometrics-storage-host';
 import {
   decodeEmbedding,
   VOICEPRINT_MAX_DIM,
@@ -151,7 +152,8 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
         if (!key) fail(409, 'template_not_enrolled');
         let template;
         try {
-          template = await templateStore().readTemplate(key);
+          // On the node the ledger says the template was stored on.
+          template = await templateStore().readTemplate(key, storedTemplateHost(records) ?? null);
         } catch (error) {
           if (error instanceof UnavailableError) fail(503, error.code);
           console.error('biometric match: template read failed', error instanceof Error ? error.name : 'unknown');

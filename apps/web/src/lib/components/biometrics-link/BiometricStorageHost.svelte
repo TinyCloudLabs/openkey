@@ -1,0 +1,44 @@
+<!--
+  Where the voiceprint template is stored. Asks only when the owner has a node besides TinyCloud's (TinyCloud
+  preselected, choices from their own space registry only); otherwise one line naming the node. The server checks
+  the chosen host again.
+-->
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { consentLinkApi, initialStorageHost, type StorageChoices } from '$lib/biometrics-consent-link';
+
+  let { linkId, value = $bindable(null), disabled = false }: { linkId: string; value?: string | null; disabled?: boolean } = $props();
+
+  let choices = $state<StorageChoices | null>(null);
+
+  onMount(() => {
+    let cancelled = false;
+    consentLinkApi.storage(linkId).then((answer) => {
+      if (cancelled) return;
+      if (!answer || !Array.isArray(answer.hosts)) return;
+      choices = answer;
+      value = initialStorageHost(answer);
+    }).catch(() => {
+      // Without an answer the server stores on TinyCloud's node, as when nothing is chosen.
+    });
+    return () => { cancelled = true; };
+  });
+
+  const stored = $derived(choices && !choices.choose ? choices.hosts[0] ?? null : null);
+</script>
+
+{#if choices?.choose}
+  <fieldset class="mt-4" data-testid="storage-host-chooser">
+    <legend class="text-sm font-medium">Where should your biometric data live?</legend>
+    <div class="mt-2 grid gap-2">
+      {#each choices.hosts as option (option.host)}
+        <label class="flex items-center gap-3 rounded-lg border border-surface-200 px-3 py-2 text-sm">
+          <input type="radio" name="storage-host" value={option.host} bind:group={value} {disabled} />
+          <span class="break-all">{option.tinycloud ? 'TinyCloud' : option.hostname}</span>
+        </label>
+      {/each}
+    </div>
+  </fieldset>
+{:else if stored}
+  <p class="mt-3 break-all text-sm text-surface-600" data-testid="storage-host">Stored on {stored.hostname}</p>
+{/if}

@@ -35,6 +35,7 @@ type MockState = {
   appOrigins?: string[];
   callbackHost?: string | null;
   enrollTemplate?: any;
+  storage?: { defaultHost: string; hosts: Array<{ host: string; hostname: string; tinycloud: boolean }>; choose: boolean; fixed: boolean };
 };
 
 const invite = (status: MockState['status'], state?: MockState) => ({
@@ -108,6 +109,7 @@ async function mockApi(page: Page | BrowserContext, state: MockState) {
       state.hasEnrolledVoiceprint = true;
       return route.fulfill({ json: { enrolled: true, metadata: { modelId: 'ecapa-test', processingSurface: 'attested_tee', channelType: 'close_talk', enrolledSpeechSecs: 11, consentRecordId: 'release-1' } } });
     }
+    if (path === `/api/biometrics/consent-links/${LINK_ID}/storage` && state.storage) return route.fulfill({ json: state.storage });
     if (path === `/api/biometrics/consent-links/${LINK_ID}/passkey`) return route.fulfill({ json: { required: false } });
     if (path === `/api/biometrics/consent-links/${LINK_ID}/approve`) {
       state.status = 'approved';
@@ -373,6 +375,51 @@ test('the app that opened the page hands over a voiceprint it computed, after th
     { origin: ORIGIN, data: { type: 'openkey:biometrics:ready', linkId: LINK_ID } },
     { origin: ORIGIN, data: { type: 'openkey:biometrics:enrolled', linkId: LINK_ID } },
   ]);
+});
+
+test('the guest picks where the voiceprint lives only when they have a node besides TinyCloud\'s', async ({ context, page }) => {
+  const tinycloud = { host: 'https://node.tinycloud.xyz', hostname: 'node.tinycloud.xyz', tinycloud: true };
+  const own = { host: 'https://node.example.org', hostname: 'node.example.org', tinycloud: false };
+  const state: MockState = {
+    ...fresh(), signedIn: true, hasActiveRelease: true, serverExtraction: false, appOrigins: [APP_ORIGIN],
+    storage: { defaultHost: tinycloud.host, hosts: [tinycloud, own], choose: true, fixed: false },
+  };
+  await mockApi(context, state);
+  await context.route(`${APP_ORIGIN}/**`, (route) => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><title>App</title><button id="open">Open</button><script>
+      window.addEventListener('message', (event) => {
+        if (event.data && event.data.type === 'openkey:biometrics:ready') {
+          event.source.postMessage({ type: 'openkey:biometrics:template', linkId: event.data.linkId, template: ${JSON.stringify(TEMPLATE)} }, event.origin);
+        }
+      });
+      document.getElementById('open').onclick = () => { window.open(${JSON.stringify(`${ORIGIN}/a/${LINK_ID}`)}); };
+    </script>`,
+  }));
+  await page.goto(`${APP_ORIGIN}/meeting`);
+  const [popup] = await Promise.all([page.waitForEvent('popup'), page.click('#open')]);
+  await popup.getByTestId('step-signin').getByRole('button', { name: 'Continue' }).click();
+  const chooser = popup.getByTestId('storage-host-chooser');
+  await expect(chooser).toContainText('Where should your biometric data live?');
+  await expect(chooser.getByLabel('TinyCloud')).toBeChecked();
+  await chooser.getByLabel('node.example.org').check();
+  await popup.getByTestId('step-enroll').getByRole('button', { name: 'Use this voice sample' }).click();
+  await expect(popup.getByTestId('step-permission')).toBeVisible();
+  const enrollBody = state.requests.find((r) => r.path.endsWith('/enroll'))!.body;
+  expect(enrollBody.storageHost).toBe(own.host);
+});
+
+test('with TinyCloud\'s node only, there is no question, just where it is stored', async ({ page }) => {
+  const tinycloud = { host: 'https://node.tinycloud.xyz', hostname: 'node.tinycloud.xyz', tinycloud: true };
+  const state: MockState = {
+    ...fresh(), signedIn: true, hasActiveRelease: true, serverExtraction: false, appOrigins: [APP_ORIGIN], callbackHost: null,
+    storage: { defaultHost: tinycloud.host, hosts: [tinycloud], choose: false, fixed: false },
+  };
+  await mockApi(page, state);
+  await page.goto(`/a/${LINK_ID}`);
+  await page.getByTestId('step-signin').getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByTestId('storage-host')).toHaveText('Stored on node.tinycloud.xyz');
+  await expect(page.getByTestId('storage-host-chooser')).toHaveCount(0);
 });
 
 test('with the feature off, the page says so cleanly', async ({ page }) => {

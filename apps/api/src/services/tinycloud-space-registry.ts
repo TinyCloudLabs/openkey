@@ -1,6 +1,35 @@
 export interface BootstrapSpaceRef {
   name: string;
   spaceId: string;
+  /** Base URL of the node serving the space, recorded as the record's `host` (TC-4649). */
+  host?: string;
+}
+
+/**
+ * The canonical form of a registry record's `host`: an `https` origin (or `http` on a loopback name, for local
+ * development nodes), with no credentials, path, query or fragment. Anything else is not a host.
+ */
+export function normalizeSpaceHost(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048 || value.trim() !== value) return null;
+  if (value.includes('?') || value.includes('#')) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password || url.search || url.hash || url.pathname !== '/' || !url.hostname) return null;
+  if (url.protocol === 'https:') return url.origin;
+  if (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return url.origin;
+  return null;
+}
+
+/**
+ * The node a registry record says serves its space. A record without a valid `host` was written before the field
+ * existed: it is on TinyCloud's configured node, `defaultHost`. Read-time only; the record is not rewritten.
+ */
+export function spaceRecordHost(body: string, defaultHost: string): string {
+  return normalizeSpaceHost(recordObject(body)?.host) ?? defaultHost;
 }
 
 export interface SpaceIndexRow {
@@ -122,10 +151,12 @@ export async function registerMissingSpaces(
       finalBodies[index] = existing.body;
       const record = options.reactivateDeleted && store.replace ? recordObject(existing.body) : null;
       if (record?.status === 'deleted') {
+        const host = normalizeSpaceHost(spaces[index]!.host);
         reactivate.push({
           index,
           key: keys[index]!,
-          body: JSON.stringify({ ...record, status: 'active', updated_at: now }),
+          // The space holds content again, on the node it was just written to.
+          body: JSON.stringify({ ...record, status: 'active', ...(host ? { host } : {}), updated_at: now }),
           ...(existing.etag === undefined ? {} : { etag: existing.etag }),
         });
       } else {
@@ -134,6 +165,7 @@ export async function registerMissingSpaces(
       continue;
     }
     const { name, spaceId } = spaces[index]!;
+    const host = normalizeSpaceHost(spaces[index]!.host);
     missing.push({
       index,
       key: keys[index]!,
@@ -146,6 +178,7 @@ export async function registerMissingSpaces(
         status: 'active',
         registered_at: now,
         updated_at: now,
+        ...(host ? { host } : {}),
       }),
     });
   }

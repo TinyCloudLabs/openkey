@@ -30,6 +30,7 @@ import {
 import { approvalPasskeyOffer, approvalRequestDigest, checkApprovalPasskey } from './approval-passkey';
 import { enforceBiometricGuards, type BiometricRefusal, type BiometricReleaseProvider } from './biometric-guards';
 import { biometricsSpaceWriterFromEnv } from './biometrics-space-writer';
+import { resolveStorageHost, storedTemplateHost, type BiometricStorageOptions } from './biometrics-storage-host';
 import { evaluateUserDelegations } from './biometrics-delegation-verify';
 import {
   consentLinkAnsweredEvent,
@@ -523,15 +524,31 @@ export function validateClientTemplate(value: unknown): ClientVoiceprintTemplate
   };
 }
 
-export type EnrollmentInput = { kind: 'clip'; clip: EnrollmentClip } | { kind: 'template'; template: ClientVoiceprintTemplate };
+export type EnrollmentInput = (
+  | { kind: 'clip'; clip: EnrollmentClip }
+  | { kind: 'template'; template: ClientVoiceprintTemplate }
+) & {
+  /** The node the guest chose for the template (one of the storage options); null: TinyCloud's node. */
+  storageHost: string | null;
+};
 
-/** `{template}` (computed in the guest's browser) or `{clip}` (for the extract service, when one is configured). */
+/**
+ * `{template}` (computed in the guest's browser) or `{clip}` (for the extract service, when one is configured), and
+ * optionally `storageHost`, the node chosen from the storage options.
+ */
 export function validateEnrollment(body: unknown): EnrollmentInput {
   if (!isPlainObject(body)) return fail(400, 'invalid_request', { field: 'body' });
-  const keys = Object.keys(body);
+  const keys = Object.keys(body).filter((key) => key !== 'storageHost');
   if (keys.length !== 1) return fail(400, 'invalid_request', { field: keys.find((key) => key !== 'clip' && key !== 'template') ?? 'body' });
-  if (keys[0] === 'template') return { kind: 'template', template: validateClientTemplate(body.template) };
-  if (keys[0] === 'clip') return { kind: 'clip', clip: validateClip(body.clip) };
+  let storageHost: string | null = null;
+  if (Object.hasOwn(body, 'storageHost') && body.storageHost !== null) {
+    if (typeof body.storageHost !== 'string' || body.storageHost.length === 0 || body.storageHost.length > 2048) {
+      return fail(400, 'invalid_request', { field: 'storageHost' });
+    }
+    storageHost = body.storageHost;
+  }
+  if (keys[0] === 'template') return { kind: 'template', template: validateClientTemplate(body.template), storageHost };
+  if (keys[0] === 'clip') return { kind: 'clip', clip: validateClip(body.clip), storageHost };
   return fail(400, 'invalid_request', { field: keys[0]! });
 }
 
@@ -572,12 +589,26 @@ export interface BiometricsSpaceWriter {
     path: typeof BIOMETRICS_VOICEPRINT_TEMPLATE_PATH;
     template: VoiceprintTemplateV1;
     keyRecord: OwnerKey;
+    /** The ledger host the template goes to: null (or absent) for TinyCloud's configured node. */
+    storageHost?: string | null;
   }): Promise<void>;
   /**
-   * Records the `:biometrics` space in the owner's space registry after a stored template. Create-only and safe to
-   * repeat; never throws. Called once the enroll lock is released, so it never holds the account row.
+   * Records the `:biometrics` space in the owner's space registry after a stored template, with the node it is on.
+   * Create-only and safe to repeat; never throws. Called once the enroll lock is released, so it never holds the
+   * account row.
    */
-  registerSpace?(input: { ownerDid: string; keyRecord: OwnerKey }): Promise<void>;
+  registerSpace?(input: { ownerDid: string; keyRecord: OwnerKey; storageHost?: string | null }): Promise<void>;
+  /**
+   * The nodes the owner may keep the template on: TinyCloud's configured node, then the other nodes of their active
+   * space records. Never throws: without a readable registry it offers TinyCloud's node alone. Absent: TinyCloud's
+   * node only, no choice.
+   */
+  storageOptions?(input: { ownerDid: string; keyRecord: OwnerKey }): Promise<BiometricStorageOptions>;
+  /**
+   * Creates the owner's `:biometrics` space (and its encryption network) on the node for ledger host `storageHost`
+   * (null: TinyCloud's node) without writing a template. Throws when the node cannot be reached or refuses.
+   */
+  ensureSpace?(input: { ownerDid: string; keyRecord: OwnerKey; storageHost: string | null }): Promise<void>;
 }
 
 export type OwnerKey = {
@@ -972,6 +1003,26 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
     }).catch(() => undefined);
   }
 
+  /** The owner's storage choices; TinyCloud's node alone when the writer offers none. */
+  async function storageOptionsFor(key: OwnerKey): Promise<BiometricStorageOptions | null> {
+    if (!spaceWriter.storageOptions) return null;
+    return await spaceWriter.storageOptions({ ownerDid: ownerDidOf(key.address), keyRecord: key });
+  }
+
+  /**
+   * The ledger host for this enrollment (null: TinyCloud's node). A stored template keeps its node; a new one goes to
+   * the requested node only when it is one of the owner's storage options, checked here.
+   */
+  async function chosenStorageHost(userId: string, key: OwnerKey, requested: string | null): Promise<string | null> {
+    const storedHost = storedTemplateHost(await biometricAuditLog(database, userId));
+    if (requested === null) return storedHost ?? null;
+    const options = await storageOptionsFor(key);
+    if (!options) return fail(400, 'storage_host_not_offered');
+    const resolved = resolveStorageHost({ requested, storedHost, options });
+    if (!resolved.ok) return fail(resolved.status, resolved.code);
+    return resolved.host;
+  }
+
   return {
     store,
 
@@ -1036,6 +1087,25 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
       return result;
     },
 
+    /**
+     * Where the guest's template would be kept: TinyCloud's node, preselected, and the other nodes of their space
+     * registry. With a template already stored, only its node (`fixed`). `choose` is false when there is nothing to
+     * choose between.
+     */
+    async storage(linkId: string, userId: string) {
+      await openInvite(linkId);
+      const key = await ownerKey(userId);
+      if (!key) return fail(409, 'managed_key_required');
+      const options = await storageOptionsFor(key);
+      if (!options) return { defaultHost: null, hosts: [], choose: false, fixed: false };
+      const storedHost = storedTemplateHost(await biometricAuditLog(database, userId));
+      if (storedHost === undefined) return { ...options, fixed: false };
+      const host = storedHost ?? options.defaultHost;
+      const stored = options.hosts.find((candidate) => candidate.host === host)
+        ?? { host, hostname: new URL(host).hostname, tinycloud: storedHost === null };
+      return { defaultHost: options.defaultHost, hosts: [stored], choose: false, fixed: true };
+    },
+
     async enroll(linkId: string, userId: string, body: unknown, context: RequestContext) {
       let input: EnrollmentInput | null = null;
       try {
@@ -1047,6 +1117,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         if (!writerConfigured(spaceWriter)) return fail(503, 'template_storage_unavailable');
         const key = await ownerKey(userId);
         if (!key) return fail(409, 'managed_key_required');
+        const storageHost = await chosenStorageHost(userId, key, input.storageHost);
 
         let template: VoiceprintTemplateV1;
         if (input.kind === 'template') {
@@ -1077,13 +1148,18 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         let writeFailure: { status: 502 | 503; code: string } | null = null;
         await database.$transaction(async (tx) => {
           await tx.$queryRawUnsafe('SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE', userId);
-          const current = deriveBiometricState(await biometricAuditLog(tx, userId), now()).activeRelease;
+          const records = await biometricAuditLog(tx, userId);
+          const current = deriveBiometricState(records, now()).activeRelease;
           if (!current || current.id !== release.id) return fail(403, 'biometric_release_required');
+          // A template stored meanwhile (another enrollment) fixes the node: this one goes nowhere else.
+          const stored = storedTemplateHost(records);
+          if (stored !== undefined && stored !== storageHost) return fail(409, 'storage_host_fixed');
           await appendBiometricEvent(tx, release, {
             eventType: 'template_stored',
             signatureMethod: WITHDRAWAL_SIGNATURE_METHOD,
             context,
             modelId: template.model_id,
+            storageHost,
           });
           try {
             await spaceWriter.provisionAndStoreTemplate({
@@ -1093,6 +1169,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
               path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
               template,
               keyRecord: key,
+              storageHost,
             });
           } catch (error) {
             writeFailure = error instanceof UnavailableError
@@ -1107,7 +1184,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         // Outside the account lock, so its node round trips never hold the row. The record is created only if
         // missing, and changed only at the version just read. A purge recorded since this write is left alone.
         if (spaceWriter.registerSpace && latestTemplateEvent(await biometricAuditLog(database, userId)) === 'template_stored') {
-          await spaceWriter.registerSpace({ ownerDid: ownerDidOf(key.address), keyRecord: key });
+          await spaceWriter.registerSpace({ ownerDid: ownerDidOf(key.address), keyRecord: key, storageHost });
         }
 
         const metadata: EnrolledTemplateMetadata = {
