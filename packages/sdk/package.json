@@ -1,6 +1,6 @@
 {
   "name": "@openkey/sdk",
-  "version": "0.13.0-beta.8",
+  "version": "0.13.0-beta.9",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
