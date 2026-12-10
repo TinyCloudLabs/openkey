@@ -35,6 +35,7 @@ function requestContext(c: Context, surface: string): RequestContext {
 }
 
 /**
+ * `GET /api/biometrics/session-grants/storage`: the owner's storage choices for the grant screen.
  * `POST /api/biometrics/session-grants`: OpenKey's own sign-in popup, after the owner signed a TinyCloud sign-in
  * and agreed on the biometric screen, asks for the voiceprint delegation to that sign-in's session key. Only the
  * owner's session on the account origin. 404 `biometrics_disabled` unless `BIOMETRICS_ENABLED=true`.
@@ -47,6 +48,11 @@ export function createBiometricsSessionGrantRouter(database: PrismaClient, deps:
     if (error instanceof ConsentLinkError) return c.json(error.failure.body, error.failure.status);
     console.error('biometric session grant: unexpected error', error instanceof Error ? error.name : 'unknown');
     return c.json({ error: 'internal_error' }, 500);
+  });
+
+  // Where the owner's template would be kept: the choices for the grant screen.
+  router.get('/storage', requireAccountOriginForBearer, requireSession, async (c) => {
+    return c.json(await service.storage(c.get('user').id));
   });
 
   router.post('/', smallBody, requireAccountOriginForBearer, requireSession, async (c) => {

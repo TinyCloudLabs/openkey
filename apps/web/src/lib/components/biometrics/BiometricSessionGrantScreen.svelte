@@ -5,9 +5,11 @@
   import { onMount } from 'svelte';
   import Button from '$lib/components/ui/button.svelte';
   import Card from '$lib/components/ui/card.svelte';
+  import BiometricStorageHost from '$lib/components/biometrics-link/BiometricStorageHost.svelte';
   import {
     describeDuration,
     loadBiometricsCopy,
+    loadBiometricsStorage,
     type BiometricsAsk,
     type BiometricsCopy,
   } from '$lib/biometrics-session-grant';
@@ -20,7 +22,8 @@
     error?: string;
     copy?: BiometricsCopy | null;
     fetchImpl?: typeof fetch;
-    onagree: (copy: BiometricsCopy) => void;
+    /** `storageHost`: the node chosen for the voiceprint (null: TinyCloud's node). */
+    onagree: (copy: BiometricsCopy, storageHost: string | null) => void;
     ondecline: () => void;
   }
 
@@ -30,6 +33,7 @@
   let copy = $state<BiometricsCopy | null>(initialCopy);
   let loadError = $state('');
   let checked = $state(false);
+  let storageHost = $state<string | null>(null);
 
   const canEnroll = $derived(ask.actions.includes('enroll'));
   const canAgree = $derived(copy?.enabled === true && checked && !busy);
@@ -66,6 +70,8 @@
     <div>You can revoke this or delete your voiceprint in Settings → Biometrics.</div>
   </Card>
 
+  <BiometricStorageHost load={() => loadBiometricsStorage(fetchImpl)} bind:value={storageHost} disabled={busy} />
+
   {#if copy?.text}
     <details class="text-xs text-surface-600">
       <summary class="cursor-pointer">Biometric consent terms</summary>
@@ -89,6 +95,6 @@
 
   <div class="flex gap-3 mt-auto">
     <Button variant="secondary" class="flex-1" onclick={ondecline} disabled={busy}>Decline</Button>
-    <Button class="flex-1" onclick={() => copy && onagree(copy)} disabled={!canAgree}>Agree</Button>
+    <Button class="flex-1" onclick={() => copy && onagree(copy, storageHost)} disabled={!canAgree}>Agree</Button>
   </div>
 </div>

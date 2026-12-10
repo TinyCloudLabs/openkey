@@ -31,11 +31,15 @@ import {
   BIOMETRICS_VOICEPRINT_SERVICE,
   ConsentLinkError,
   buildMatchOnlySiwe,
+  chooseStorageHost,
   managedKeyDelegationSigner,
+  ownerStorageChoices,
+  ownerStorageOptions,
   ownerDidOf,
   rawCidV1,
   UnavailableError,
   type BiometricDelegationSigner,
+  type BiometricsSpaceWriter,
   type ConsentLinkFailure,
   type OwnerKey,
   type SignedDelegation,
@@ -45,7 +49,8 @@ import { hasStoredTemplate } from './biometrics-template-erasure';
 import { enforceBiometricGuards, type BiometricReleaseProvider } from './biometric-guards';
 import { checkSiweOrigin } from './siwe-origin';
 import { readBuildInfo } from '../build-info';
-import { parseBiometricsNodeUrl } from './biometrics-space-writer';
+import { biometricsSpaceWriterFromEnv, ensureBiometricsSpace as ensureSpaceOnNode, parseBiometricsNodeUrl } from './biometrics-space-writer';
+import { storedTemplateHost } from './biometrics-storage-host';
 import { ensureEip55 } from '@tinycloud/node-sdk-wasm';
 
 export const BIOMETRIC_GRANT_ACTIONS = ['match', 'enroll'] as const;
@@ -135,9 +140,11 @@ export type SessionGrantInput = {
   requestOrigin: string;
   request: BiometricsGrantRequestV1;
   consent: { ageVerified18Plus: true; policyVersion: string; copySha256: string };
+  /** The node chosen on the grant screen, from the owner's storage options (null: TinyCloud's node). */
+  storageHost: string | null;
 };
 
-const BODY_FIELDS = new Set(['siwe', 'signature', 'requestOrigin', 'biometrics', 'consent']);
+const BODY_FIELDS = new Set(['siwe', 'signature', 'requestOrigin', 'biometrics', 'consent', 'storageHost']);
 const CONSENT_FIELDS = new Set(['accepted', 'ageVerified18Plus', 'policyVersion', 'copySha256']);
 
 export function validateSessionGrant(body: unknown): SessionGrantInput {
@@ -154,12 +161,17 @@ export function validateSessionGrant(body: unknown): SessionGrantInput {
   if (typeof consent.policyVersion !== 'string' || typeof consent.copySha256 !== 'string') {
     return fail(400, 'invalid_request', { field: 'consent.policyVersion' });
   }
+  const storageHost = body.storageHost ?? null;
+  if (storageHost !== null && (typeof storageHost !== 'string' || storageHost.length === 0 || storageHost.length > 2048)) {
+    return fail(400, 'invalid_request', { field: 'storageHost' });
+  }
   return {
     siwe: body.siwe,
     signature: body.signature,
     requestOrigin: body.requestOrigin,
     request: validateBiometricsGrantRequest(body.biometrics),
     consent: { ageVerified18Plus: true, policyVersion: consent.policyVersion, copySha256: consent.copySha256 },
+    storageHost,
   };
 }
 
@@ -176,7 +188,7 @@ export type BiometricsGrantResultV1 = {
   actions: BiometricGrantAction[];
   /** Base URL of the invocation routes (`<invokeUrl>/match`, `/enroll`, `/status`, `/revoke`). */
   invokeUrl: string;
-  /** Host of the TinyCloud node that keeps the owner's `biometrics` space; null when no node is configured. */
+  /** Host of the node that keeps the owner's `biometrics` space (the ledger host, else TinyCloud's configured node). */
   storageHost: string | null;
 };
 
@@ -184,8 +196,8 @@ export type BiometricsGrantResultV1 = {
 export type BiometricsStorageHostReader = (input: { userId: string; ownerDid: string }) => Promise<string | null>;
 
 /**
- * The default storage host: the configured biometrics node (`TINYCLOUD_BIOMETRICS_NODE_URL`). The host recorded on
- * the space's registry record replaces this once a storage host can be chosen; a record without one means this node.
+ * Host of TinyCloud's configured biometrics node (`TINYCLOUD_BIOMETRICS_NODE_URL`): where a template with no ledger
+ * host is kept.
  */
 export function configuredBiometricsStorageHost(env: Record<string, string | undefined> = process.env): BiometricsStorageHostReader {
   return async () => {
@@ -241,7 +253,7 @@ export function didWithoutFragment(value: string): string {
   return hash < 0 ? value : value.slice(0, hash);
 }
 
-type GrantDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'ethereumKey' | 'user' | '$transaction'>;
+type GrantDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'ethereumKey' | 'user' | 'accountSetupRequest' | '$transaction'>;
 type GrantTransaction = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
 
 export type BiometricsSessionGrantDeps = {
@@ -250,11 +262,13 @@ export type BiometricsSessionGrantDeps = {
   ownerKey?: (userId: string) => Promise<OwnerKey | null>;
   siweDomain?: string;
   invokeUrl?: () => string;
+  spaceWriter?: BiometricsSpaceWriter;
   /**
-   * Makes sure the owner's `biometrics` space exists before the grant is returned. The default leaves it to the
-   * first enrollment, which provisions it on the configured node; the storage-host choice plugs in here.
+   * Makes sure the owner's `biometrics` space exists on the chosen node (`host`, a ledger host: null for TinyCloud's
+   * node) before the grant is returned. A failure is logged, not returned: the first enrollment provisions it too.
    */
   ensureBiometricsSpace?: (input: { userId: string; ownerDid: string; host: string | null }) => Promise<void>;
+  /** Host of TinyCloud's configured node, shown when the template is kept there. */
   storageHost?: BiometricsStorageHostReader;
 };
 
@@ -268,7 +282,13 @@ export function createBiometricsSessionGrantService(database: GrantDatabase, dep
   const signer = deps.signer ?? managedKeyDelegationSigner;
   const siweDomain = deps.siweDomain ?? (process.env.BIOMETRICS_SIWE_DOMAIN?.trim() || 'openkey.so');
   const invokeUrl = deps.invokeUrl ?? (() => biometricsInvokeUrl());
-  const ensureBiometricsSpace = deps.ensureBiometricsSpace ?? (async () => {});
+  const spaceWriter = deps.spaceWriter ?? biometricsSpaceWriterFromEnv();
+  const ensureBiometricsSpace = deps.ensureBiometricsSpace ?? (async (input: { userId: string; ownerDid: string; host: string | null }) => {
+    const key = await ownerKey(input.userId);
+    const options = key ? await ownerStorageOptions(database, spaceWriter, key) : null;
+    if (!options || !spaceWriter.ensureSpace) return;
+    await ensureSpaceOnNode(database, { userDid: input.ownerDid, host: input.host ?? options.defaultHost }, spaceWriter);
+  });
   const storageHost = deps.storageHost ?? configuredBiometricsStorageHost();
   const ownerKey = deps.ownerKey ?? (async (userId: string) => await database.ethereumKey.findFirst({
     where: { userId, keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
@@ -289,6 +309,13 @@ export function createBiometricsSessionGrantService(database: GrantDatabase, dep
     copy() {
       const copy = currentBiometricConsentCopy();
       return { policyVersion: copy.policyVersion, copySha256: copy.copySha256 };
+    },
+
+    /** Where the owner's template would be kept, for the chooser on the grant screen. */
+    async storage(userId: string) {
+      const key = await ownerKey(userId);
+      if (!key) return fail(409, 'managed_key_required');
+      return await ownerStorageChoices(database, spaceWriter, userId, key);
     },
 
     async grant(userId: string, body: unknown, context: RequestContext): Promise<BiometricsGrantResultV1> {
@@ -329,6 +356,7 @@ export function createBiometricsSessionGrantService(database: GrantDatabase, dep
       const purpose = grantPurpose(request.actions);
       const abilities = request.actions.map((action) => BIOMETRIC_ABILITY_OF[action]);
       const expiresAt = new Date(issuedAt.getTime() + request.durationSeconds * 1000);
+      const ledgerHost = await chooseStorageHost(database, spaceWriter, userId, key, input.storageHost);
 
       const granted = await database.$transaction(async (tx) => {
         // Lock order as everywhere else: the account row first, so a concurrent withdrawal waits or is seen here.
@@ -343,6 +371,8 @@ export function createBiometricsSessionGrantService(database: GrantDatabase, dep
           return fail(409, 'biometric_grant_exists');
         }
         if (!request.actions.includes('enroll') && !hasStoredTemplate(records)) return fail(409, 'enrollment_required');
+        const storedHost = storedTemplateHost(records);
+        if (storedHost !== undefined && storedHost !== ledgerHost) return fail(409, 'storage_host_fixed');
 
         // The grant records the copy the owner agreed to on this screen, which must be the current one.
         const copy = currentBiometricConsentCopy();
@@ -425,6 +455,7 @@ export function createBiometricsSessionGrantService(database: GrantDatabase, dep
             },
             delegationCid,
             expiresAt,
+            storageHost: ledgerHost,
             ...context,
           },
         });
@@ -432,7 +463,11 @@ export function createBiometricsSessionGrantService(database: GrantDatabase, dep
       });
 
       const ownerDid = ownerDidOf(key.address);
-      await ensureBiometricsSpace({ userId, ownerDid, host: null });
+      try {
+        await ensureBiometricsSpace({ userId, ownerDid, host: ledgerHost });
+      } catch (error) {
+        console.warn('biometric session grant: space not ready', error instanceof Error ? error.name : 'unknown');
+      }
       return {
         status: 'granted',
         delegationCid: granted.delegationCid,
@@ -442,7 +477,7 @@ export function createBiometricsSessionGrantService(database: GrantDatabase, dep
         expiresAt: expiresAt.toISOString(),
         actions: [...request.actions],
         invokeUrl: invokeUrl(),
-        storageHost: await storageHost({ userId, ownerDid }),
+        storageHost: ledgerHost ? new URL(ledgerHost).host : await storageHost({ userId, ownerDid }),
       };
     },
   };

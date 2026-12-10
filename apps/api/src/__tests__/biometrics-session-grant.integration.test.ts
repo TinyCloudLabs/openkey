@@ -16,6 +16,7 @@ import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts';
 import { verifyMessage } from 'viem';
 import { invoke, parseRecapFromSiwe, siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
 import type { PrismaClient } from '@openkey/db';
+import type { BiometricsSpaceWriter } from '../services/biometrics-consent-link';
 import { mockModules } from './mock-module';
 
 const root = resolve(import.meta.dir, '../../../..');
@@ -63,9 +64,15 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
   let current: { policyVersion: string; copySha256: string };
 
   const keys = new Map<string, { address: `0x${string}`; privateKey: `0x${string}` }>();
-  const writes: Array<{ userId: string; ownerDid: string; space: string; path: string; embeddingAtWrite: string; modelId: string; dim: number }> = [];
-  /** The template each owner has in their space (what the template store reads back). */
-  const stored = new Map<string, { embedding_fp32_b64: string; dim: number; model_id: string }>();
+  const writes: Array<{ userId: string; ownerDid: string; space: string; path: string; embeddingAtWrite: string; modelId: string; dim: number; storageHost: string | null }> = [];
+  /** The template each owner has in their space, and the node it was written to (what the template store reads back). */
+  const stored = new Map<string, { embedding_fp32_b64: string; dim: number; model_id: string; storageHost: string | null }>();
+  /** The nodes templates were read from, spaces made on and registered with (ledger hosts: null is TinyCloud's node). */
+  const reads: Array<string | null> = [];
+  const ensured: Array<string | null> = [];
+  const registered: Array<string | null> = [];
+  const TINYCLOUD_NODE = 'https://node.tinycloud.test';
+  const OWN_NODE = 'https://node.example.org';
 
   const termsReleaseFile: Record<string, unknown> = {
     version: null, requiredVersion: null, textSha256: null, whatChanged: null, privacyChanged: false,
@@ -99,9 +106,27 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
 
     app = new Hono();
     const storageHost = async () => 'node.tinycloud.test';
+    const { storageOptionsFor } = await import('../services/biometrics-storage-host');
+    const spaceWriter: BiometricsSpaceWriter = {
+      async provisionAndStoreTemplate(input) {
+        writes.push({
+          userId: input.userId, ownerDid: input.ownerDid, space: input.space, path: input.path,
+          embeddingAtWrite: input.template.embedding_fp32_b64, modelId: input.template.model_id, dim: input.template.dim,
+          storageHost: input.storageHost,
+        });
+        stored.set(input.userId, {
+          embedding_fp32_b64: input.template.embedding_fp32_b64, dim: input.template.dim, model_id: input.template.model_id,
+          storageHost: input.storageHost,
+        });
+      },
+      async storageOptions({ ownNode }) { return storageOptionsFor(ownNode, TINYCLOUD_NODE); },
+      async ensureSpace({ storageHost: host }) { ensured.push(host); },
+      async registerSpace({ storageHost: host }) { registered.push(host); },
+    };
     app.route('/api/biometrics/session-grants', createBiometricsSessionGrantRouter(prisma, {
       ownerKey,
       storageHost,
+      spaceWriter,
       siweDomain: 'openkey.test',
       signer: {
         async sign({ key, siwe }) {
@@ -113,21 +138,18 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
     app.route('/api/biometrics/invoke', createBiometricsInvokeRouter(prisma, {
       ownerKey,
       storageHost,
-      spaceWriter: {
-        async provisionAndStoreTemplate(input) {
-          writes.push({
-            userId: input.userId, ownerDid: input.ownerDid, space: input.space, path: input.path,
-            embeddingAtWrite: input.template.embedding_fp32_b64, modelId: input.template.model_id, dim: input.template.dim,
-          });
-          stored.set(input.userId, { embedding_fp32_b64: input.template.embedding_fp32_b64, dim: input.template.dim, model_id: input.template.model_id });
-        },
-      },
+      spaceWriter,
+      eraseTemplate: async () => 'absent' as const,
       match: {
         threshold: () => 0.8,
         templateStore: () => ({
-          async readTemplate(key) {
-            const template = stored.get(key.userId ?? "");
-            return template ? { ...template, calibration_version: 'cosine-clip-v1', consent_record_id: 'r', created_at: '', last_used_at: null, expires_at: '' } as never : null;
+          async readTemplate(key, host) {
+            reads.push(host);
+            const held = stored.get(key.userId ?? '');
+            if (!held || held.storageHost !== host) return null;
+            const { storageHost: _host, ...template } = held;
+            void _host;
+            return { ...template, calibration_version: 'cosine-clip-v1', consent_record_id: 'r', created_at: '', last_used_at: null, expires_at: '' } as never;
           },
           async deleteTemplate() { return 'absent' as const; },
         }),
@@ -333,7 +355,7 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       expect(await json(await invokeOp(key, result, 'enroll', { template: enrollment }), 200)).toEqual({ enrolled: true });
       expect(writes.at(-1)).toMatchObject({
         userId: owner.userId, ownerDid: `did:pkh:eip155:1:${address}`, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json',
-        modelId: 'nemo-titanet-large', dim: 192, embeddingAtWrite: enrollment.embedding_fp32_b64,
+        modelId: 'nemo-titanet-large', dim: 192, embeddingAtWrite: enrollment.embedding_fp32_b64, storageHost: null,
       });
       const afterEnroll = await prisma.biometricConsentRecord.findMany({ where: { userId: owner.userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
       expect(afterEnroll.at(-1)).toMatchObject({ eventType: 'template_stored', delegationCid: result.delegationCid });
@@ -482,6 +504,84 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
   });
 
   describe('the storage host', () => {
+    /** The owner's approved account setup on their own node, as OpenKey's own-node flow records it. */
+    const ownNodeSetup = async (userId: string) => {
+      const keyId = `key-${userId}`;
+      await prisma.ethereumKey.create({
+        data: { id: keyId, userId, address: keys.get(userId)!.address.toLowerCase(), publicKey: 'p', isCanonicalTinyCloud: true },
+      });
+      const now = new Date();
+      await prisma.accountSetupRequest.create({
+        data: {
+          id: randomUUID(), userId, keyId, chainId: 1, placement: 'custom', nodeUrl: OWN_NODE, nodeDid: 'did:web:node.example.org',
+          payload: '{}', payloadDigest: 'd', expiresAt: new Date(now.getTime() + 60_000), consumedAt: now, createdAt: now,
+        },
+      });
+    };
+    const storage = async (cookie: string) => await json(await call(app, '/api/biometrics/session-grants/storage', {
+      headers: { cookie, origin: web },
+    }), 200);
+
+    test('the owner\'s own node, chosen on the grant screen: the app enrolls there and matches from there', async () => {
+      flag(true);
+      const owner = await signedIn();
+      await ownNodeSetup(owner.userId);
+      expect((await call(app, '/api/biometrics/session-grants/storage', { headers: { origin: web } })).status).toBe(401);
+      expect(await storage(owner.cookie)).toEqual({
+        defaultHost: TINYCLOUD_NODE,
+        hosts: [
+          { host: TINYCLOUD_NODE, hostname: 'node.tinycloud.test', tinycloud: true },
+          { host: OWN_NODE, hostname: 'node.example.org', tinycloud: false },
+        ],
+        choose: true,
+        fixed: false,
+      });
+
+      // A node that is not one of the owner's options is refused before anything is recorded.
+      const signed = await signIn(owner.userId, sessionKey());
+      const refused = await postGrant(owner.cookie, {
+        ...signed, requestOrigin: site, biometrics: request(), consent: consent(), storageHost: 'https://elsewhere.example',
+      });
+      expect(await json(refused, 400)).toEqual({ error: 'storage_host_not_offered' });
+      expect(await prisma.biometricConsentRecord.count({ where: { userId: owner.userId } })).toBe(0);
+
+      const { key, result } = await grant(owner, sessionKey(), { storageHost: OWN_NODE });
+      expect(result.storageHost).toBe('node.example.org');
+      expect(ensured.at(-1)).toBe(OWN_NODE);
+      expect(registered.at(-1)).toBe(OWN_NODE);
+      const granted = await prisma.biometricConsentRecord.findFirst({ where: { userId: owner.userId, eventType: 'delegation_granted' } });
+      expect(granted?.storageHost).toBe(OWN_NODE);
+      expect(await json(await invokeOp(key, result, 'status', {}), 200)).toEqual({ enrolled: false, live: true, storageHost: 'node.example.org' });
+
+      const enrollment = template(3);
+      expect(await json(await invokeOp(key, result, 'enroll', { template: enrollment }), 200)).toEqual({ enrolled: true });
+      expect(writes.at(-1)).toMatchObject({ userId: owner.userId, storageHost: OWN_NODE, embeddingAtWrite: enrollment.embedding_fp32_b64 });
+      expect(registered.at(-1)).toBe(OWN_NODE);
+      const storedRow = await prisma.biometricConsentRecord.findFirst({ where: { userId: owner.userId, eventType: 'template_stored' } });
+      expect(storedRow).toMatchObject({ storageHost: OWN_NODE, delegationCid: result.delegationCid });
+
+      expect(await json(await invokeOp(key, result, 'match', probe(3)), 200)).toEqual({ match: true });
+      expect(reads.at(-1)).toBe(OWN_NODE);
+      expect(await json(await invokeOp(key, result, 'status', {}), 200)).toEqual({ enrolled: true, live: true, storageHost: 'node.example.org' });
+
+      // Once stored, the node is fixed: shown, not offered, and a grant naming another node is refused.
+      expect(await storage(owner.cookie)).toEqual({
+        defaultHost: TINYCLOUD_NODE,
+        hosts: [{ host: OWN_NODE, hostname: 'node.example.org', tinycloud: false }],
+        choose: false,
+        fixed: true,
+      });
+      const moved = await postGrant(owner.cookie, {
+        ...(await signIn(owner.userId, sessionKey())), requestOrigin: site, biometrics: request(), consent: consent(), storageHost: TINYCLOUD_NODE,
+      });
+      expect(await json(moved, 409)).toEqual({ error: 'storage_host_fixed' });
+      // A later grant that names no node keeps the stored one.
+      const later = await grant(owner, sessionKey());
+      expect(later.result.storageHost).toBe('node.example.org');
+      expect(await json(await invokeOp(later.key, later.result, 'match', probe(3)), 200)).toEqual({ match: true });
+      expect(reads.at(-1)).toBe(OWN_NODE);
+    });
+
     test('defaults to the configured biometrics node, and to null when none is configured', async () => {
       const { configuredBiometricsStorageHost } = await import('../services/biometrics-session-grant');
       const input = { userId: 'u', ownerDid: 'did:pkh:eip155:1:0x0000000000000000000000000000000000000001' };
