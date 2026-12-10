@@ -1598,7 +1598,7 @@
         <button
           class="bg-transparent border-none text-surface-400 text-xl cursor-pointer p-1 leading-none hover:text-surface-600 transition-colors rounded-lg hover:bg-surface-100"
           onclick={cancel}
-          aria-label="Close"
+          title="Close"
         >
           &times;
         </button>
