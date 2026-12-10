@@ -132,14 +132,14 @@ export async function onStorageNode<T>(
 
 /**
  * The ledger host of the template the ledger says is stored now: the last `template_stored` row's, when no
- * `template_purged` follows it. `undefined` when no template is stored.
+ * `template_purged` or `template_store_failed` follows it. `undefined` when no template is stored.
  */
 export function storedTemplateHost(
   records: ReadonlyArray<{ eventType: string; storageHost?: string | null }>,
 ): string | null | undefined {
   for (let index = records.length - 1; index >= 0; index -= 1) {
     const record = records[index]!;
-    if (record.eventType === 'template_purged') return undefined;
+    if (record.eventType === 'template_purged' || record.eventType === 'template_store_failed') return undefined;
     if (record.eventType === 'template_stored') return record.storageHost ?? null;
   }
   return undefined;
