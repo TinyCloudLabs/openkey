@@ -70,6 +70,8 @@
   let timer: ReturnType<typeof setInterval> | undefined;
   let startedAt = 0;
   let enrolledNow = $state(false);
+  /** The voiceprint came from the app, made on this device, so no audio was sent. */
+  let enrolledOnDevice = $state(false);
 
   // Step 2b, client-computed voiceprint: a template handed over by the app that opened this page.
   // The template is held only until it is posted (or refused), then the reference is dropped.
@@ -341,6 +343,7 @@
       await submitEnrollmentTemplate(linkId, offer.template, fetch, storageHost);
       if (opener) postHandoffEnrolled(opener, offer.origin, linkId);
       enrolledNow = true;
+      enrolledOnDevice = true;
       step = 'permission';
     } catch (error) {
       errorText = consentLinkErrorMessage(error);
@@ -559,17 +562,17 @@
           {#if serverExtraction}
             <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds. The recording is used once to make your voiceprint, then deleted; it never leaves this page except for that.</p>
           {:else}
-            <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds.</p>
+            <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds. {appLabel ?? 'The requesting app'} makes your voiceprint on this device and sends only the voiceprint. The audio is never kept or sent.</p>
           {/if}
           <blockquote class="mt-3 break-words rounded-lg border border-surface-200 bg-surface-50 p-4 text-base leading-relaxed" data-testid="passphrase">{ENROLLMENT_PASSPHRASE}</blockquote>
           <BiometricStorageHost {linkId} bind:value={storageHost} disabled={busy || recording} />
           {#if offeredTemplate}
             <div class="mt-4 rounded-lg border border-primary-200 bg-primary-50 p-3" data-testid="enroll-handoff">
-              <p class="break-words text-sm font-medium">Use the voice sample from {appLabel ?? originHost(offeredTemplate.origin)}</p>
-              <button class="mt-3 w-full rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={busy} onclick={useOfferedTemplate}>{busy ? 'Saving…' : 'Use this voice sample'}</button>
+              <p class="break-words text-sm font-medium">Use the voiceprint {appLabel ?? originHost(offeredTemplate.origin)} made on this device</p>
+              <button class="mt-3 w-full rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={busy} onclick={useOfferedTemplate}>{busy ? 'Saving…' : 'Use this voiceprint'}</button>
             </div>
           {:else if !serverExtraction && canHandoff}
-            <p class="mt-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700" data-testid="enroll-handoff-waiting" aria-live="polite">Waiting for your voice sample from {appLabel ?? 'the requesting app'}...</p>
+            <p class="mt-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700" data-testid="enroll-handoff-waiting" aria-live="polite">Waiting for your voiceprint from {appLabel ?? 'the requesting app'}...</p>
           {:else if !serverExtraction}
             <p class="mt-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700" data-testid="enroll-handoff-unavailable">Voice enrollment for this request runs in {appLabel ?? 'the requesting app'}. Open this link from that app to continue.</p>
           {/if}
@@ -604,7 +607,7 @@
         {#if view?.hasEnrolledVoiceprint && !enrolledNow}
           <p class="mb-4 rounded-lg border border-green-line bg-green-wash p-3 text-sm font-medium" data-testid="enrolled-badge">Your voiceprint is already in your TinyCloud</p>
         {:else if enrolledNow}
-          <p class="mb-4 rounded-lg border border-green-line bg-green-wash p-3 text-sm font-medium">Voiceprint saved to your TinyCloud. The recording was deleted.</p>
+          <p class="mb-4 rounded-lg border border-green-line bg-green-wash p-3 text-sm font-medium">{enrolledOnDevice ? 'Voiceprint saved to your TinyCloud. No audio was sent.' : 'Voiceprint saved to your TinyCloud. The recording was deleted.'}</p>
         {/if}
         <section class="rounded-xl border-2 border-primary-200 bg-white p-5" data-testid="step-permission">
           <div class="flex items-center gap-2">
@@ -616,7 +619,7 @@
             {#if invite.appName}
               <div><dt class="text-surface-500">Through</dt><dd class="break-words">Requested through {invite.appName} <span class="text-xs text-surface-500">(app name not verified by OpenKey{appHosts.length > 0 ? `; web address ${appHosts.join(', ')}` : ''})</span></dd></div>
             {/if}
-            <div><dt class="text-surface-500">What</dt><dd class="break-words">{purposeLabel(invite.purpose)}. They learn yes or no, never your voiceprint.</dd></div>
+            <div><dt class="text-surface-500">What</dt><dd class="break-words">{purposeLabel(invite.purpose)}. They get a yes or no answer; OpenKey never gives them your voiceprint.</dd></div>
             <div><dt class="text-surface-500">Where</dt><dd><span class="inline-block rounded-full bg-primary-50 px-2.5 py-0.5 text-xs font-medium text-primary-800" data-testid="surface-badge">{surfaceLabel(invite.processingSurface)}</span></dd></div>
           </dl>
           <label class="mt-4 block text-sm font-medium" for="bcl-duration">For how long</label>
@@ -643,7 +646,7 @@
           <h1 class="text-lg font-semibold">Done</h1>
           <p class="mt-2 text-sm text-surface-600">
             {invite.requesterName} can match against your voiceprint until {new Date(callback.expiresAt).toLocaleDateString()}.
-            They received a match-only permission{callback.optionalDisplayName ? ` and your display name, ${callback.optionalDisplayName}` : ''}; never your voiceprint.
+            They received a match-only permission{callback.optionalDisplayName ? ` and your display name, ${callback.optionalDisplayName}` : ''}. OpenKey never gives them your voiceprint.
           </p>
           <p class="mt-2 break-all text-xs text-surface-500">Receipt: {callback.delegationCid}</p>
           <div class="mt-4 flex flex-col gap-2">

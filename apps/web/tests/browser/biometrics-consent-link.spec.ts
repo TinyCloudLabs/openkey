@@ -362,10 +362,11 @@ test('the app that opened the page hands over a voiceprint it computed, after th
   await popup.getByTestId('step-signin').getByRole('button', { name: 'Continue' }).click();
   const enroll = popup.getByTestId('step-enroll');
   await expect(popup.getByTestId('passphrase')).toContainText('My voice is my own');
-  await expect(popup.getByTestId('enroll-handoff')).toContainText('Use the voice sample from Example Notetaker');
+  await expect(popup.getByTestId('enroll-handoff')).toContainText('Use the voiceprint Example Notetaker made on this device');
   expect(state.requests.some((r) => r.path.endsWith('/enroll'))).toBe(false);
-  await enroll.getByRole('button', { name: 'Use this voice sample' }).click();
+  await enroll.getByRole('button', { name: 'Use this voiceprint' }).click();
   await expect(popup.getByTestId('step-permission')).toBeVisible();
+  await expect(popup.getByText('Voiceprint saved to your TinyCloud. No audio was sent.')).toBeVisible();
 
   expect(state.enrollTemplate).toEqual(TEMPLATE);
   const enrollBody = state.requests.find((r) => r.path.endsWith('/enroll'))!.body;
