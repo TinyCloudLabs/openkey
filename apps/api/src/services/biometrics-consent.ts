@@ -41,6 +41,9 @@ export function biometricLedgerId(now: number = Date.now()): string {
 
 export const BIOMETRIC_EVENT_TYPES = [
   'release_granted', 'template_stored', 'delegation_granted', 'delegation_revoked', 'consent_withdrawn', 'template_purged',
+  // A `template_stored` whose node write did not complete: the template was erased from that node and none is stored.
+  // The release stays active.
+  'template_store_failed',
 ] as const;
 export const BIOMETRIC_PURPOSES = ['voiceprint_self', 'voiceprint_peer_match', 'voiceprint_app_match', 'voiceprint_app_enroll'] as const;
 export const BIOMETRIC_TYPES = ['voiceprint'] as const;
@@ -208,11 +211,11 @@ export async function appendBiometricEvent(
     /** The model of a stored template, when it differs from the release's. */
     modelId?: string | null;
     /**
-     * `template_stored` / `template_purged`: the node the template is on, when it is not TinyCloud's configured node
+     * `template_stored` / `template_purged` / `template_store_failed`: the node the template is on, when it is not TinyCloud's configured node
      * (null means that node).
      */
     storageHost?: string | null;
-    /** `template_purged`: the node's answer to the delete. */
+    /** `template_purged` / `template_store_failed`: the node's answer to the delete. */
     storageOutcome?: BiometricStorageOutcome | null;
   },
 ): Promise<BiometricConsentRecordRow> {

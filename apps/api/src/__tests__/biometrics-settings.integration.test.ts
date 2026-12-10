@@ -12,6 +12,7 @@ import { serializeSignedCookie } from 'better-call';
 import type { PrismaClient } from '@openkey/db';
 import type * as Management from '../services/biometrics-management';
 import type * as Webhooks from '../services/biometric-webhooks';
+import type * as Sweeper from '../services/biometric-retention-sweeper';
 import { mockModules } from './mock-module';
 
 const root = resolve(import.meta.dir, '../../../..');
@@ -55,6 +56,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
   let counter = 0;
   let management: typeof Management;
   let webhooks: typeof Webhooks;
+  let sweeper: typeof Sweeper;
   let current: { policyVersion: string; copySha256: string };
   let receiver: ReturnType<typeof Bun.serve>;
   let receiverUrl: string;
@@ -93,6 +95,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
     app = (await import('../index')).default;
     management = await import('../services/biometrics-management');
     webhooks = await import('../services/biometric-webhooks');
+    sweeper = await import('../services/biometric-retention-sweeper');
     current = (await import('../services/biometrics-consent-copy')).currentBiometricConsentCopy();
     const context = await authModule.auth.$context;
     secret = context.secret;
@@ -437,7 +440,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
         const withdrawn = await post('/api/biometrics/withdraw', {}, plain.cookie);
         expect(withdrawn.status, await withdrawn.clone().text()).toBe(200);
         expect(((await withdrawn.json()) as Record<string, any>).revokedDelegationCids).toEqual([]);
-        expect((await rows(plain.userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn']);
+        expect((await rows(plain.userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn', 'template_purged']);
       } finally {
         management.setBiometricNodeRevoker(configured);
       }
@@ -449,12 +452,14 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
       expect(revoked).toEqual([{ userId, delegationCid: 'bafy-wd-1', requesterDid: 'did:key:z6MkMeetingApp' }]);
       expect(result.record).toMatchObject({ eventType: 'consent_withdrawn' });
       expect(result.revokedDelegationCids).toEqual(['bafy-wd-1']);
-      expect(result.status).toMatchObject({ hasActiveRelease: false, lastEventType: 'consent_withdrawn' });
+      expect(result.status).toMatchObject({ hasActiveRelease: false, lastEventType: 'template_purged' });
+      expect(result.purged).toBe(true);
       expect(result.webhooks).toEqual([expect.objectContaining({ webhookId: hook.webhookId, delegationCid: 'bafy-wd-1', delivered: true })]);
 
       const ledger = await rows(userId);
       expect(ledger.map((row) => [row.eventType, row.delegationCid])).toEqual([
         ['release_granted', null], ['delegation_granted', 'bafy-wd-1'], ['delegation_revoked', 'bafy-wd-1'], ['consent_withdrawn', null],
+        ['template_purged', null],
       ]);
       expect(received).toHaveLength(1);
       expect(received[0]!.path).toBe('/hook/bafy-wd-1');
@@ -470,6 +475,64 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
       expect(again.status).toBe(409);
       expect(await again.json()).toEqual({ error: 'no_active_release' });
       expect(revoked).toHaveLength(1);
+    });
+
+    test('a withdrawal erases the template at once and deletes the leftover metadata; if erasure fails, the sweep does it', async () => {
+      reset();
+      const metadataRows = (userId: string) => prisma.verification.findMany({
+        where: { userId, identifier: { startsWith: 'biometric' }, NOT: { identifier: { startsWith: 'biometric-webhook:' } } },
+        select: { identifier: true },
+      });
+      const seed = async (userId: string) => {
+        const releaseId = (await rows(userId)).find((row) => row.eventType === 'release_granted')!.id;
+        await management.recordBiometricUse(prisma, userId, { channelType: 'close_talk' });
+        await sweeper.recordBiometricTemplateUse(prisma, userId, releaseId);
+        await prisma.verification.create({ data: {
+          id: randomUUID(), userId, identifier: `biometric:enrolled:${userId}`, value: '{}', expiresAt: new Date(Date.now() + 60_000),
+        } });
+        await prisma.verification.create({ data: {
+          id: randomUUID(), userId, identifier: `biometric:annual-review:${userId}:${releaseId}`, value: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000),
+        } });
+        expect(await metadataRows(userId)).toHaveLength(4);
+      };
+
+      const { userId, cookie } = await signedIn();
+      await release(cookie);
+      await seed(userId);
+      flag(false);
+      const response = await post('/api/biometrics/withdraw', {}, cookie);
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(((await response.json()) as Record<string, any>).purged).toBe(true);
+      expect((await rows(userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn', 'template_purged']);
+      expect(purges).toEqual([{ userId, space: 'biometrics', paths: ['biometrics/voiceprint/v1/active.json'], templateStored: false, storageHost: null }]);
+      expect(await metadataRows(userId)).toEqual([]);
+
+      // Erasure not confirmed: the withdrawal still stands, nothing is purged or deleted yet, and the sweep's next
+      // pass erases it (a withdrawal is due at once).
+      const failing = await signedIn();
+      await release(failing.cookie);
+      await seed(failing.userId);
+      flag(false);
+      purgerFails = true;
+      let failed: Response;
+      try {
+        failed = await post('/api/biometrics/withdraw', {}, failing.cookie);
+      } finally {
+        purgerFails = false;
+      }
+      expect(failed.status, await failed.clone().text()).toBe(200);
+      expect(((await failed.json()) as Record<string, any>).purged).toBe(false);
+      expect((await rows(failing.userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn']);
+      expect(await metadataRows(failing.userId)).toHaveLength(4);
+      const pass = await sweeper.runBiometricRetentionSweepOnce(prisma, {
+        purgeNodeTemplate: async () => ({ deletedPaths: [], remainingTombstones: 0 }),
+        revokeActiveDelegations: async () => {},
+      });
+      expect(pass.actions.filter((action) => action.userId === failing.userId))
+        .toEqual([expect.objectContaining({ trigger: 'withdrawal_or_deletion' })]);
+      expect((await rows(failing.userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn', 'template_purged']);
+      expect(await metadataRows(failing.userId)).toEqual([]);
     });
   });
 

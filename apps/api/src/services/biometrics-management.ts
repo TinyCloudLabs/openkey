@@ -30,7 +30,8 @@ import {
   type BiometricWebhookDeliveryOptions,
   type BiometricWebhookDeliveryReport,
 } from './biometric-webhooks';
-import { hasStoredTemplate, nodeTemplateEraser } from './biometrics-template-erasure';
+import { purgeBiometricsNow } from './biometric-retention-sweeper';
+import { clearBiometricEnrollmentMetadata, hasStoredTemplate, nodeTemplateEraser } from './biometrics-template-erasure';
 import { lastTemplateHost } from './biometrics-storage-host';
 
 type Database = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | '$transaction'>;
@@ -290,10 +291,6 @@ export async function recordBiometricUse(
       expiresAt: new Date(Date.now() + STORE_LIFETIME_MS),
     },
   });
-}
-
-async function clearBiometricUseMetadata(database: Pick<PrismaClient, 'verification'>, userId: string) {
-  await database.verification.deleteMany({ where: { userId, identifier: `${META_PREFIX}${userId}` } });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -627,7 +624,7 @@ export async function deleteVoiceprint(
       }), delivery);
     }
     await webhooks.clearForUser(userId).catch(() => undefined);
-    await clearBiometricUseMetadata(database, userId).catch(() => undefined);
+    await clearBiometricEnrollmentMetadata(database, userId).catch(() => undefined);
   }
 
   return {
@@ -645,6 +642,9 @@ export async function deleteVoiceprint(
  * cannot confirm a revocation, nothing is appended (503 `node_revocation_failed`) and receivers stay registered,
  * so a retry can complete it. With no active delegation the node is not called. Receivers of each revoked
  * delegation get a signed `biometric.delegation.revoked` and are then cleared.
+ *
+ * The stored template is then erased at once and `template_purged` recorded. If erasure fails, the withdrawal
+ * still stands (`purgeFailed: true`) and the retention sweep erases it on its next pass.
  */
 export async function withdrawBiometricConsent(
   database: Database,
@@ -652,7 +652,7 @@ export async function withdrawBiometricConsent(
   context: RequestContext,
   deps: BiometricsManagementDeps = {},
 ) {
-  const { revoker, webhooks, delivery, now } = resolveBiometricsManagementDeps(deps, database);
+  const { revoker, purger, webhooks, delivery, now } = resolveBiometricsManagementDeps(deps, database);
   type Outcome =
     | { ok: true; record: BiometricConsentRecordRow; revocations: BiometricConsentRecordRow[]; revoked: RevokedDelegation[] }
     | ManagementFailure;
@@ -684,8 +684,21 @@ export async function withdrawBiometricConsent(
   const reports = outcome.revoked.length === 0
     ? []
     : await notifyRevoked(webhooks, userId, outcome.revoked, delivery, { clear: true });
+  // Erase the stored template now, after the withdrawal is committed and with no lock held over the node call.
+  // The purge appends `template_purged` and deletes the enrollment's metadata rows; if it fails, the withdrawal
+  // stands and the retention sweep erases the template on its next pass.
+  const purgeFailed = await purgeBiometricsNow(database, userId, {
+    now,
+    purgeNodeTemplate: async ({ userId: owner, templateStored, storageHost }) => {
+      const paths = [...BIOMETRIC_TEMPLATE_PATHS];
+      const result = await purger.purgeTemplates({ userId: owner, space: BIOMETRIC_TEMPLATE_SPACE, paths, templateStored, storageHost });
+      const outcome = result === 'deleted' || result === 'absent' ? result : undefined;
+      return { deletedPaths: templateStored === false || outcome === 'absent' ? [] : paths, remainingTombstones: 0, outcome };
+    },
+  }).then(() => false, () => true);
   return {
     ok: true as const,
+    purgeFailed,
     record: outcome.record,
     revocations: outcome.revocations,
     revokedDelegationCids: outcome.revoked.map((entry) => entry.delegationCid),

@@ -103,6 +103,7 @@ model BiometricConsentRecord {
   id                   String    @id
   userId               String
   // release_granted | template_stored | delegation_granted | delegation_revoked | consent_withdrawn | template_purged
+  // | template_store_failed
   eventType            String
   // voiceprint_self | voiceprint_peer_match | voiceprint_app_match
   purpose              String
@@ -136,10 +137,10 @@ model BiometricConsentRecord {
   requesterTerms       Json?
   delegationCid        String?
   expiresAt            DateTime? @db.Timestamptz(6)
-  // template_stored and template_purged: the base URL of the TinyCloud node holding the template. Null on rows
-  // written before it was recorded, which mean TinyCloud's configured node.
+  // template_stored, template_purged and template_store_failed: the base URL of the TinyCloud node holding the
+  // template. Null on rows written before it was recorded, which mean TinyCloud's configured node.
   storageHost          String?
-  // template_purged: the node's answer to the delete, deleted | absent | not_stored.
+  // template_purged and template_store_failed: the node's answer to the delete, deleted | absent | not_stored.
   storageOutcome       String?
   createdAt            DateTime  @default(now()) @db.Timestamptz(6)
 

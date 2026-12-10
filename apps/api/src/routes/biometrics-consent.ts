@@ -68,11 +68,13 @@ export function createBiometricsConsentRouter(database: PrismaClient, deps: Biom
 
   router.post('/withdraw', async (c) => {
     const userId = c.get('user').id;
-    // Every active delegation is revoked on the node (and recorded) before the withdrawal is (TC-4608).
+    // Every active delegation is revoked on the node (and recorded) before the withdrawal is (TC-4608); the stored
+    // template is then erased at once, or by the retention sweep if erasure fails now.
     const result = await withdrawBiometricConsent(database, userId, requestContext(c), deps);
     if (!result.ok) return c.json({ error: result.error }, result.status);
     return c.json({
       status: await biometricStatus(database, userId),
+      purged: !result.purgeFailed,
       record: serializeRecord(result.record),
       revokedDelegationCids: result.revokedDelegationCids,
       webhooks: result.webhooks,

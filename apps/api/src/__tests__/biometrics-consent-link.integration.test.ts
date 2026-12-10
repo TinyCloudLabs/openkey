@@ -75,6 +75,10 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
   let duringWrite: ((userId: string) => Promise<void>) | null = null;
   /** Compensating deletes of a template whose enrollment did not stand. */
   const erased: Array<{ userId: string; storageHost: string | null }> = [];
+  /** When set, the next template write throws it, once. */
+  let writeFailure: Error | null = null;
+  /** When set, the next compensating delete is not confirmed, once. */
+  let eraseFailure = false;
   const registeredHosts: Array<string | null | undefined> = [];
   const TINYCLOUD_NODE = 'https://node.tinycloud.xyz';
   const spaces = new Set<string>();
@@ -128,6 +132,9 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
           const hook = duringWrite;
           duringWrite = null;
           if (hook) await hook(input.userId);
+          const failure = writeFailure;
+          writeFailure = null;
+          if (failure) throw failure;
         },
         async registerSpace({ ownerDid, keyRecord, storageHost }) {
           registeredHosts.push(storageHost);
@@ -153,6 +160,10 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
         },
       },
       eraseTemplate: async ({ userId, storageHost }) => {
+        if (eraseFailure) {
+          eraseFailure = false;
+          throw new Error('node_unreachable');
+        }
         erased.push({ userId, storageHost });
         return 'deleted' as const;
       },
@@ -645,10 +656,24 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       const same = new Float32Array(64).map((_, i) => Math.sin(i + 1));
       const different = new Float32Array(64).map((_, i) => Math.cos(i * 7 + 3));
 
+      const useRows = () => prisma.verification.findMany({
+        where: { userId: guest.userId, OR: [{ identifier: `biometric-meta:${guest.userId}` }, { identifier: { startsWith: `biometric:activity:${guest.userId}:` } }] },
+        select: { identifier: true, value: true },
+      });
+      expect(await useRows()).toEqual([]);
       const yes = await json(await match(requester.bearer, probe(same)), 200);
       expect(yes).toEqual({ match: true });
+      // A match is a use: "last used" and the retention sweep's activity clock both move.
+      const used = await useRows();
+      expect(used.map((row) => row.identifier.split(':').slice(0, 2).join(':')).sort())
+        .toEqual(['biometric-meta:' + guest.userId, 'biometric:activity']);
+      expect(JSON.parse(used.find((row) => row.identifier.startsWith('biometric-meta:'))!.value)).toMatchObject({
+        lastUsedAt: expect.any(String), channelType: 'close_talk',
+      });
       const no = await json(await match(requester.bearer, probe(different)), 200);
       expect(no.match).toBe(false);
+      // A non-match is not a use.
+      expect(await useRows()).toEqual(used);
       expect(JSON.stringify(yes) + JSON.stringify(no)).not.toContain(template.embedding_fp32_b64);
       expect(reads).toEqual([guest.userId, guest.userId]);
 
@@ -921,6 +946,97 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       })).map((row) => row.eventType);
       expect(events.at(-1)).not.toBe('template_stored');
       expect(events).toContain('consent_withdrawn');
+    });
+
+    describe('a node write that does not complete', () => {
+      const ledger = async (userId: string) => await prisma.biometricConsentRecord.findMany({
+        where: { userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+
+      test('a failed first write erases the template, records template_store_failed and keeps the release', async () => {
+        flag(true);
+        const { linkId } = await createInvite();
+        const guest = await signedIn();
+        await approvedSetup(guest.userId, 'custom', 'https://node.example.org');
+        await release(guest.cookie);
+        writeFailure = new Error('node_write_failed');
+        const failed = await post(`/api/biometrics/consent-links/${linkId}/enroll`, {
+          template: clientTemplate(), storageHost: 'https://node.example.org',
+        }, guest.cookie);
+        expect(failed.status).toBe(502);
+        expect((await failed.json()).error).toBe('template_storage_failed');
+        expect(erased.filter((entry) => entry.userId === guest.userId))
+          .toEqual([{ userId: guest.userId, storageHost: 'https://node.example.org' }]);
+        const rows = await ledger(guest.userId);
+        expect(rows.map((row) => row.eventType)).toEqual(['release_granted', 'template_stored', 'template_store_failed']);
+        expect(rows.at(-1)).toMatchObject({ storageHost: 'https://node.example.org', storageOutcome: 'deleted' });
+
+        // Nothing is stored now: the node is not fixed, the release still stands and a retry enrolls.
+        expect(await storage(linkId, guest.cookie)).toMatchObject({ choose: true, fixed: false });
+        expect((await json(await get('/api/biometrics/status', guest.cookie), 200)).hasActiveRelease).toBe(true);
+        await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template: clientTemplate() }, guest.cookie), 200);
+        expect((await ledger(guest.userId)).map((row) => row.eventType).at(-1)).toBe('template_stored');
+      });
+
+      test('when the erase is not confirmed, the reservation stays so a later deletion still erases that node', async () => {
+        flag(true);
+        const { linkId } = await createInvite();
+        const guest = await signedIn();
+        await release(guest.cookie);
+        writeFailure = new Error('node_write_failed');
+        eraseFailure = true;
+        const failed = await enroll(linkId, guest.cookie);
+        expect(failed.status).toBe(502);
+        expect((await ledger(guest.userId)).map((row) => row.eventType)).toEqual(['release_granted', 'template_stored']);
+      });
+
+      test('a failed replacement keeps the stored template: nothing is erased or undone', async () => {
+        flag(true);
+        const { linkId } = await createInvite();
+        const guest = await signedIn();
+        await release(guest.cookie);
+        await json(await enroll(linkId, guest.cookie), 200);
+        const erasedBefore = erased.length;
+        writeFailure = new Error('node_write_failed');
+        expect((await enroll(linkId, guest.cookie)).status).toBe(502);
+        expect(erased).toHaveLength(erasedBefore);
+        expect((await ledger(guest.userId)).map((row) => row.eventType))
+          .toEqual(['release_granted', 'template_stored', 'template_stored']);
+      });
+
+      test('a timed-out write is undone once it has finished, not before', async () => {
+        flag(true);
+        const guest = await signedIn();
+        await release(guest.cookie);
+        const [granted] = await ledger(guest.userId);
+        let finishWrite!: () => void;
+        const writeDone = new Promise<void>((resolve) => { finishWrite = resolve; });
+        const erasedHere: Array<string | null> = [];
+        let undo: Promise<void> | null = null;
+        const held = keys.get(guest.userId)!;
+        const attempt = consentLink.storeTemplateUnderRelease(prisma, {
+          async provisionAndStoreTemplate() { await writeDone; },
+        } as never, () => new Date(), {
+          userId: guest.userId,
+          release: granted!,
+          key: { id: `key-${guest.userId}`, userId: guest.userId, address: held.address, sealedBlob: 'sealed', sealingContext: null },
+          template: { ...clientTemplate(), consent_record_id: granted!.id } as never,
+          context: { surface: 'web', requestOrigin: null },
+          storageHost: null,
+          eraseTemplate: async ({ storageHost }) => { erasedHere.push(storageHost); return 'deleted'; },
+          nodeWriteTimeoutMs: 50,
+          onReservationUndone: (pending) => { undo = pending; },
+        });
+        await expect(attempt).rejects.toMatchObject({ failure: { status: 502, body: { error: 'template_storage_failed' } } });
+        // The write may still land: the reservation stands and nothing is erased yet.
+        expect(erasedHere).toEqual([]);
+        expect((await ledger(guest.userId)).map((row) => row.eventType)).toEqual(['release_granted', 'template_stored']);
+        finishWrite();
+        await undo;
+        expect(erasedHere).toEqual([null]);
+        expect((await ledger(guest.userId)).map((row) => row.eventType))
+          .toEqual(['release_granted', 'template_stored', 'template_store_failed']);
+      });
     });
   });
 
