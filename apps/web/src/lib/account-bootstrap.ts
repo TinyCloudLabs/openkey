@@ -16,6 +16,12 @@ export interface AccountBootstrapSession {
   };
 }
 
+/** `?include=dashboard`: the admin console link and the renewal note, read with the first paint. */
+export interface DashboardBootstrap {
+  consoleAdmin: boolean;
+  renewing: boolean;
+}
+
 export type AccountBootstrapPayload =
   | {
       authenticated: false;
@@ -28,6 +34,7 @@ export type AccountBootstrapPayload =
       session: AccountBootstrapSession;
       terms: TermsStatus;
       keys: EthereumKey[] | null;
+      dashboard?: DashboardBootstrap;
     };
 
 type BootstrapGlobal = typeof globalThis & {
@@ -36,6 +43,7 @@ type BootstrapGlobal = typeof globalThis & {
 
 let initialConsumed = false;
 let cachedKeys: { userId: string; keys: EthereumKey[] } | null = null;
+let cachedDashboard: { userId: string; consoleAdmin: boolean | null; renewing: boolean | null } | null = null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -79,11 +87,16 @@ export function parseAccountBootstrapPayload(raw: unknown): AccountBootstrapPayl
   }
 
   if (!Array.isArray(raw.keys)) return null;
+  const dashboard = raw.dashboard;
   return {
     authenticated: true,
     session: raw.session as unknown as AccountBootstrapSession,
     terms: raw.terms as unknown as TermsStatus,
     keys: raw.keys as EthereumKey[],
+    // An unexpected shape is dropped: the dashboard then asks the API, as without the preload.
+    ...(isRecord(dashboard) && typeof dashboard.consoleAdmin === 'boolean' && typeof dashboard.renewing === 'boolean'
+      ? { dashboard: { consoleAdmin: dashboard.consoleAdmin, renewing: dashboard.renewing } }
+      : {}),
   };
 }
 
@@ -108,21 +121,25 @@ export async function consumeInitialBootstrapSession(
     const response = await inflight;
     if (!response || !response.ok) {
       cachedKeys = null;
+      cachedDashboard = null;
       return { hit: false };
     }
     const contentType = response.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
       cachedKeys = null;
+      cachedDashboard = null;
       return { hit: false };
     }
     const parsed = parseAccountBootstrapPayload(await response.json().catch(() => null));
     if (!parsed) {
       cachedKeys = null;
+      cachedDashboard = null;
       return { hit: false };
     }
 
     if (!parsed.authenticated) {
       cachedKeys = null;
+      cachedDashboard = null;
       seedTerms(null, null);
       return { hit: true, session: null };
     }
@@ -130,6 +147,7 @@ export async function consumeInitialBootstrapSession(
     const userId = parsed.session.user.id;
     seedTerms(userId, parsed.terms);
     cachedKeys = !parsed.terms.requiresAcceptance && parsed.keys !== null ? { userId, keys: parsed.keys } : null;
+    cachedDashboard = cachedKeys && parsed.dashboard ? { userId, ...parsed.dashboard } : null;
     return { hit: true, session: parsed.session };
   } catch {
     cachedKeys = null;
@@ -151,12 +169,28 @@ export function takeBootstrapKeys(userId: string): EthereumKey[] | null {
   return keys;
 }
 
+/**
+ * Takes one preloaded dashboard value once for `userId` (null: not preloaded, or already taken), so a later
+ * session change or reload reads the API again.
+ */
+export function takeBootstrapDashboard(userId: string, field: keyof DashboardBootstrap): boolean | null {
+  if (!cachedDashboard || cachedDashboard.userId !== userId) {
+    cachedDashboard = null;
+    return null;
+  }
+  const value = cachedDashboard[field];
+  cachedDashboard[field] = null;
+  return value;
+}
+
 export function clearBootstrapKeys(): void {
   cachedKeys = null;
+  cachedDashboard = null;
 }
 
 export function resetAccountBootstrapForTests(): void {
   initialConsumed = false;
   cachedKeys = null;
+  cachedDashboard = null;
   (globalThis as BootstrapGlobal).__openkeyBootstrap = undefined;
 }

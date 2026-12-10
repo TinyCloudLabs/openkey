@@ -2,7 +2,7 @@
   import { goto } from '$app/navigation';
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
-  import { clearBootstrapKeys, takeBootstrapKeys } from '$lib/account-bootstrap';
+  import { clearBootstrapKeys, takeBootstrapDashboard, takeBootstrapKeys } from '$lib/account-bootstrap';
   import { renewalLeaseCopy } from '$lib/renewal-leases';
   import { copyText } from '$lib/clipboard';
   import Button from '$lib/components/ui/button.svelte';
@@ -36,6 +36,12 @@
   });
 
   async function checkRenewing() {
+    const userId = $session.data?.user.id;
+    const preloaded = userId ? takeBootstrapDashboard(userId, 'renewing') : null;
+    if (preloaded !== null) {
+      renewing = preloaded;
+      return;
+    }
     try {
       // Only leases that outlive this sign-out count: the ones it stops are not what the note is about.
       renewing = (await api.listRenewalLeases()).leases.some((lease) => !lease.endsOnSignOut);
