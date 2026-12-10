@@ -1,5 +1,11 @@
 # @openkey/sdk
 
+## 0.13.0-beta.9
+
+### Patch Changes
+
+- 48c3649: Support biometric (voiceprint) session grants in embedded iframe mode (`beginTinyCloudSignIn` and `authorizeTinyCloud`) alongside popup mode, and allow post-approval biometrics resize in `IframeModal`.
+
 ## 0.13.0-beta.8
 
 ### Minor Changes
