@@ -17,7 +17,7 @@ export const DEFAULT_BIOMETRICS_POLICY_URL = 'https://tinycloud.xyz/biometrics';
 
 export type BiometricPurpose = 'voiceprint_self' | 'voiceprint_peer_match' | 'voiceprint_app_match';
 export type BiometricProcessingSurface = 'attested_tee' | 'on_device';
-export type BiometricSignatureMethod = 'openkey_esign_checkbox' | 'typed_name' | 'passkey';
+export type BiometricSignatureMethod = 'openkey_esign_checkbox';
 
 export interface BiometricConsentCopy {
   enabled: boolean;

@@ -351,6 +351,19 @@ export function storedTemplateRelease(records: readonly BiometricConsentRecordRo
   return stored;
 }
 
+/**
+ * The latest release with no later `consent_withdrawn` or `template_purged`, whatever its expiry: the release a
+ * user can still withdraw, since an expired release may leave a voiceprint stored.
+ */
+function withdrawableRelease(records: readonly BiometricConsentRecordRow[]): BiometricConsentRecordRow | null {
+  let release: BiometricConsentRecordRow | null = null;
+  for (const record of records) {
+    if (record.eventType === 'release_granted') release = record;
+    if (record.eventType === 'consent_withdrawn' || record.eventType === 'template_purged') release = null;
+  }
+  return release;
+}
+
 function lastOf(records: readonly BiometricConsentRecordRow[], eventType: string): BiometricConsentRecordRow | null {
   for (let i = records.length - 1; i >= 0; i--) if (records[i]!.eventType === eventType) return records[i]!;
   return null;
@@ -643,13 +656,13 @@ export async function withdrawBiometricConsent(
       await lockUser(tx, userId);
       const records = await biometricAuditLog(tx, userId);
       const at = now();
-      const { activeRelease } = deriveBiometricState(records, at);
-      if (!activeRelease) return { ok: false, status: 409, error: 'no_active_release' };
+      const release = withdrawableRelease(records);
+      if (!release) return { ok: false, status: 409, error: 'no_active_release' };
       const delegations = deriveActiveBiometricDelegations(records, at);
       const { appended, revoked } = delegations.length === 0
         ? { appended: [] as BiometricConsentRecordRow[], revoked: [] as RevokedDelegation[] }
         : await revokeOnNodeAndRecord(tx, revoker, userId, delegations, context);
-      const record = await appendBiometricEvent(tx, activeRelease, {
+      const record = await appendBiometricEvent(tx, release, {
         eventType: 'consent_withdrawn', signatureMethod: WITHDRAWAL_SIGNATURE_METHOD, context,
       });
       return { ok: true, record, revocations: appended, revoked };

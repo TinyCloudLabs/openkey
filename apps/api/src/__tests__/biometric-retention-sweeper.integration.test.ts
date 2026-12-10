@@ -299,7 +299,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
     expect((await sweeper.runBiometricRetentionSweepOnce(prisma, mock.deps(t0 + DAY))).purgesSucceeded).toBe(1);
     // A second release on the same account: a second enrollment in the same ledger.
     const second = await release2(prisma, userId, {
-      purpose: 'voiceprint_self', signatureMethod: 'passkey', processingSurface: 'on_device',
+      purpose: 'voiceprint_self', signatureMethod: 'openkey_esign_checkbox', processingSurface: 'on_device',
       modelId: null, requesterDid: null, requesterName: null, requesterLegalEntity: null, expiresAt: null,
     }, context);
     const t1 = second.createdAt.getTime();
@@ -561,7 +561,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
     await append(prisma, release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
     const racing = node(async (call) => {
       await release2(prisma, userId, {
-        purpose: 'voiceprint_self', signatureMethod: 'passkey', processingSurface: 'on_device',
+        purpose: 'voiceprint_self', signatureMethod: 'openkey_esign_checkbox', processingSurface: 'on_device',
         modelId: null, requesterDid: null, requesterName: null, requesterLegalEntity: null, expiresAt: null,
       }, context);
       return { deletedPaths: call.paths, remainingTombstones: 0 };
