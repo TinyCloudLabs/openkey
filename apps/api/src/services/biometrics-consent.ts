@@ -42,7 +42,7 @@ export function biometricLedgerId(now: number = Date.now()): string {
 export const BIOMETRIC_EVENT_TYPES = [
   'release_granted', 'template_stored', 'delegation_granted', 'delegation_revoked', 'consent_withdrawn', 'template_purged',
 ] as const;
-export const BIOMETRIC_PURPOSES = ['voiceprint_self', 'voiceprint_peer_match', 'voiceprint_app_match'] as const;
+export const BIOMETRIC_PURPOSES = ['voiceprint_self', 'voiceprint_peer_match', 'voiceprint_app_match', 'voiceprint_app_enroll'] as const;
 export const BIOMETRIC_TYPES = ['voiceprint'] as const;
 // Only methods the server itself can attest to: the release route verifies no passkey assertion or typed name,
 // so those are refused rather than recorded on the client's word.
@@ -311,6 +311,10 @@ export function serializeRecord(record: BiometricConsentRecordRow) {
     requesterName: record.requesterName,
     requesterLegalEntity: record.requesterLegalEntity,
     requesterClientId: record.requesterClientId,
+    // Only on grants made at sign-in, so the receipts of every other record keep their exact shape.
+    ...(record.requesterOrigin ? { requesterOrigin: record.requesterOrigin } : {}),
+    ...(record.grantedActions && record.grantedActions.length > 0 ? { grantedActions: [...record.grantedActions] } : {}),
+    ...(record.requesterTerms != null ? { requesterTerms: record.requesterTerms } : {}),
     delegationCid: record.delegationCid,
     expiresAt: record.expiresAt?.toISOString() ?? null,
     createdAt: record.createdAt.toISOString(),

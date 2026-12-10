@@ -29,6 +29,7 @@ import { createBiometricsSettingsRouter } from './routes/biometrics-settings';
 import { createBiometricsConsentLinkRouter } from './routes/biometrics-consent-link';
 import { createBiometricsDelegationVerifyRouter } from './routes/biometrics-delegation-verify';
 import { createBiometricsMatchRouter } from './routes/biometrics-match';
+import { createBiometricsInvokeRouter, createBiometricsSessionGrantRouter } from './routes/biometrics-session';
 import { biometricRequesterAwareCors } from './middleware/biometric-requester';
 import { biometricAuditLog, deriveBiometricState } from './services/biometrics-consent';
 import { setBiometricReleaseProvider } from './services/biometric-guards';
@@ -468,6 +469,9 @@ app.route('/api/biometrics/manage', createBiometricsSettingsRouter(authPrisma));
 app.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(authPrisma));
 app.route('/api/biometrics/delegations', createBiometricsDelegationVerifyRouter(authPrisma));
 app.route('/api/biometrics/match', createBiometricsMatchRouter(authPrisma));
+// Sign-in with a biometric screen: the delegation to the site's session key, and the invocations it signs.
+app.route('/api/biometrics/session-grants', createBiometricsSessionGrantRouter(authPrisma));
+app.route('/api/biometrics/invoke', createBiometricsInvokeRouter(authPrisma));
 app.route('/api/biometrics', createBiometricsConsentRouter(authPrisma));
 
 // Passkey proxy routes (for iframe embed mode)

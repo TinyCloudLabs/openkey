@@ -129,6 +129,11 @@ model BiometricConsentRecord {
   // For a delegation: the OpenKey account that created the consent link, and its OAuth client when one did.
   requesterUserId      String?
   requesterClientId    String?
+  // For a delegation granted at sign-in: the site origin, and the actions it carries (`match`, `enroll`).
+  requesterOrigin      String?
+  grantedActions       String[]
+  // The site's stated terms the person agreed to: {purpose, retention, exported, audioStored, durationSeconds}.
+  requesterTerms       Json?
   delegationCid        String?
   expiresAt            DateTime? @db.Timestamptz(6)
   // template_stored and template_purged: the base URL of the TinyCloud node holding the template. Null on rows
