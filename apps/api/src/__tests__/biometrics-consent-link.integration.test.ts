@@ -559,6 +559,27 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       expect(await json(clip, 503)).toEqual({ error: 'voiceprint_extract_unavailable' });
     });
 
+    test('with an extract service but no template storage, a clip is refused before extraction', async () => {
+      flag(true);
+      const { createBiometricsConsentLinkRouter } = await import('../routes/biometrics-consent-link');
+      const extracted: unknown[] = [];
+      const noWriter = new Hono();
+      noWriter.route('/api/biometrics/consent-links', createBiometricsConsentLinkRouter(prisma, {
+        extractClient: { async extract(request) { extracted.push(request); throw new Error('unreachable'); } },
+        ownerKey: async (userId) => ({ id: 'k', userId, address: '0x0000000000000000000000000000000000000001', sealedBlob: 's', sealingContext: null }),
+      }));
+      noWriter.route('/api/biometrics', (await import('../routes/biometrics-consent')).createBiometricsConsentRouter(prisma));
+      const { linkId } = await createInvite();
+      const guest = await signedIn();
+      await release(guest.cookie);
+      const response = await call(noWriter, `/api/biometrics/consent-links/${linkId}/enroll`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ clip: { encoding: 'wav', sample_rate: 16000, audio_b64: WAV } }),
+      }, guest.cookie);
+      expect(await json(response, 503)).toEqual({ error: 'template_storage_unavailable' });
+      expect(extracted).toHaveLength(0);
+    });
+
     test('a voiceprint template computed by the requesting app is refused and nothing is stored', async () => {
       flag(true);
       const { linkId } = await createInvite();
