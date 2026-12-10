@@ -193,10 +193,9 @@ Give `TinyCloudWeb` a `manifest` that lists what your app needs. A sign-in with 
 `decrypt` on the account's whole default encryption network, and OpenKey refuses that from any site that is not
 one of its own apps. List only what the app uses, and leave `tinycloud.encryption` out of the manifest.
 
-Pass the `OpenKey` client to `TinyCloudWeb` and call `signIn()` from the click handler. The sign-in uses one OpenKey
-window: the person signs in to OpenKey and picks a key, then approves the app's request in the same window. Don't call
-`openkey.connect()` first; that opens a second window, which the browser usually blocks. This needs
-`@openkey/sdk` 0.13.0-beta.8 or later and `@tinycloud/web-sdk` 3.23.0 or later.
+Pass the `OpenKey` client to `TinyCloudWeb` and call `signIn()` from the click handler. Sign-in uses embedded
+OpenKey modals by default (no popup blocker issues, including for voiceprint requests), or one popup window when
+configured with `mode: 'popup'`. Don't call `openkey.connect()` first. This needs `@openkey/sdk` 0.13.0-beta.9 or later.
 
 ```typescript
 import { OpenKey } from '@openkey/sdk';
@@ -276,11 +275,12 @@ signInButton.onclick = async () => {
 
 ### `openkey.beginTinyCloudSignIn(options)`
 
-The one-window sign-in that `TinyCloudWeb` uses. Call it in the click handler; it opens the window at once. Then
-`authorize(prepare)` shows OpenKey's key choice, calls `prepare(identity)` to build the request for the chosen key, shows
-the approval in the same window, and resolves after `options.verify` accepted the signed result. `cancel()` closes
-the window. `supportsTinyCloudSignIn()` is false in an embedded app webview, and `getContinuationProvider()` is an
-EIP-1193 provider that opens nothing for `eth_accounts` or `eth_chainId`.
+The unified sign-in flow that `TinyCloudWeb` uses. Uses embedded (`'iframe'`) mode by default, or opens one popup
+window in the click handler when configured with `mode: 'popup'`. `authorize(prepare)` shows OpenKey's key choice,
+calls `prepare(identity)` to build the request for the chosen key, shows the approval (and optional voiceprint
+consent), and resolves after `options.verify` accepted the signed result. `cancel()` ends the flow and closes any
+open modal or popup. `supportsTinyCloudSignIn()` returns `true` for embedded mode and checks popup availability for
+popup mode; `getContinuationProvider()` is an EIP-1193 provider that opens nothing for `eth_accounts` or `eth_chainId`.
 
 ## Development
 
