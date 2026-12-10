@@ -1180,6 +1180,9 @@ class ExternalWalletError extends Error {
   }
 }
 
+/** What the continuation provider signs or connects for; anything else is refused before a window opens. */
+const CONTINUATION_PROVIDER_METHODS = new Set(['eth_requestAccounts', 'personal_sign', 'eth_signTypedData_v4']);
+
 export class OpenKey {
   private host: string;
   private oauthHost: string;
@@ -1493,13 +1496,15 @@ export class OpenKey {
   /**
    * An EIP-1193 provider for an app that signs in with {@link beginTinyCloudSignIn}. It opens nothing by itself to
    * answer `eth_accounts` or `eth_chainId`: before a key is chosen `eth_accounts` is empty. Signing requests use the
-   * chosen key, as {@link OpenKeyProvider} does; `eth_requestAccounts` connects when no key is chosen yet.
+   * chosen key, as {@link OpenKeyProvider} does; `eth_requestAccounts` connects when no key is chosen yet. Other
+   * methods are refused without opening anything.
    */
   getContinuationProvider(): EIP1193Provider {
     return {
       request: async ({ method, params }: { method: string; params?: any[] }) => {
         if (method === 'eth_chainId') return '0x1';
         if (method === 'eth_accounts') return this.lastAuth ? [this.lastAuth.address] : [];
+        if (!CONTINUATION_PROVIDER_METHODS.has(method)) throw new Error(`Unsupported method: ${method}`);
         const auth = this.lastAuth ?? await this.connect();
         return new OpenKeyProvider(this, auth).request({ method, ...(params === undefined ? {} : { params }) });
       },
@@ -1520,10 +1525,13 @@ export class OpenKey {
     const reserved = embedded ? null : this.reservePopup('connect');
     let started = false;
     let cancelled = false;
+    const cancelledError = (): OpenKeyError => ({ code: 'USER_CANCELLED', message: 'Sign-in was cancelled' });
     const close = () => {
       if (!reserved) return;
       try { if (!reserved.window.closed) reserved.window.close(); } catch { /* the window is already gone */ }
     };
+    // disconnect() and sign-out close the window too, including while the app prepares its request.
+    const cancelFlow = () => { cancelled = true; close(); };
     const run = async (prepare: (identity: TinyCloudSignInIdentity) => Promise<TinyCloudAuthorizationRequestV1>) => {
       if (!reserved || reserved.window.closed) {
         if (!embedded && !reserved) showToast('Popup was blocked. Please allow popups for this site.', 'error');
@@ -1533,7 +1541,7 @@ export class OpenKey {
       reserved.keepOpen = true;
       const auth = await this.openFlow<AuthResult>('connect', { type: 'openkey:auth:request', appName: this.appName }, 'popup', reserved);
       this.lastAuth = auth;
-      if (cancelled) throw { code: 'USER_CANCELLED', message: 'Sign-in was cancelled' } satisfies OpenKeyError;
+      if (cancelled) throw cancelledError();
       const chainId = typeof options.chainId === 'function' ? await options.chainId() : options.chainId;
       const identity: TinyCloudSignInIdentity = Object.freeze({
         address: auth.address,
@@ -1543,38 +1551,42 @@ export class OpenKey {
         requestId: `ok-signin-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
       });
       const request = await prepare(identity);
-      if (cancelled) throw { code: 'USER_CANCELLED', message: 'Sign-in was cancelled' } satisfies OpenKeyError;
+      if (cancelled) throw cancelledError();
       if (request?.keyId !== undefined && request.keyId !== identity.keyId) {
         throw new Error('beginTinyCloudSignIn: the prepared request names a different key');
       }
+      // The person closed the window while the app prepared its request.
+      if (reserved.window.closed) throw cancelledError();
       // Step 2: the approval, in the same window (an external key signs in the person's wallet instead).
-      const next: ReservedPopup | null = reserved.window.closed ? null : { window: reserved.window, used: false };
+      this.lastAuth = auth;
+      const next: ReservedPopup = { window: reserved.window, used: false };
       let result: TinyCloudAuthorizationResultV1;
       try {
         result = await this.authorizeTinyCloudFlow({ ...request, keyId: identity.keyId }, { mode: 'popup' }, next);
       } finally {
-        if (next && !next.used) close();
+        if (!next.used) close();
       }
-      if (cancelled) throw { code: 'USER_CANCELLED', message: 'Sign-in was cancelled' } satisfies OpenKeyError;
+      if (cancelled) throw cancelledError();
       const accepted = await options.verify({ result, identity, request, origin: window.location.origin });
       if (accepted !== true) throw new Error('beginTinyCloudSignIn: the sign-in result was not accepted');
+      if (cancelled) throw cancelledError();
       return result;
     };
     return {
       authorize: async (prepare) => {
         if (started) throw new Error('beginTinyCloudSignIn: authorize can be called once');
         started = true;
+        this.activeFlowCancellations.add(cancelFlow);
         try {
           return await run(prepare);
         } catch (error) {
           close();
           throw error;
+        } finally {
+          this.activeFlowCancellations.delete(cancelFlow);
         }
       },
-      cancel: () => {
-        cancelled = true;
-        close();
-      },
+      cancel: cancelFlow,
     };
   }
 
