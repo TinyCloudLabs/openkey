@@ -193,25 +193,94 @@ Give `TinyCloudWeb` a `manifest` that lists what your app needs. A sign-in with 
 `decrypt` on the account's whole default encryption network, and OpenKey refuses that from any site that is not
 one of its own apps. List only what the app uses, and leave `tinycloud.encryption` out of the manifest.
 
+Pass the `OpenKey` client to `TinyCloudWeb` and call `signIn()` from the click handler. The sign-in uses one OpenKey
+window: the person signs in to OpenKey and picks a key, then approves the app's request in the same window. Don't call
+`openkey.connect()` first; that opens a second window, which the browser usually blocks. This needs
+`@openkey/sdk` 0.13.0-beta.8 or later and `@tinycloud/web-sdk` 3.23.0 or later.
+
 ```typescript
-import { OpenKey, OpenKeyEIP1193Provider } from '@openkey/sdk';
+import { OpenKey } from '@openkey/sdk';
 import { TinyCloudWeb } from '@tinycloud/web-sdk';
-import { providers } from 'ethers';
 
-const openkey = new OpenKey({ host: 'https://openkey.so' });
-const authResult = await openkey.connect();
-const eip1193Provider = new OpenKeyEIP1193Provider(openkey, authResult);
-const web3Provider = new providers.Web3Provider(eip1193Provider);
-
+const openkey = new OpenKey({ host: 'https://openkey.so', appName: 'Example Notes' });
 const tcw = new TinyCloudWeb({
-  providers: { web3: { driver: web3Provider } },
+  openkey: { client: openkey },
   // Required: without it the sign-in requests whole-network decrypt and OpenKey refuses it.
   manifest: { app_id: 'com.example.notes', name: 'Example Notes' },
 });
 
-await tcw.signIn();
-await tcw.kv.put('hello', 'world');
+signInButton.onclick = async () => {
+  try {
+    await tcw.signIn(); // opens the one OpenKey window
+  } catch (error) {
+    // A blocked window: show a button that calls signIn() again from its own click.
+    if ((error as { code?: string })?.code === 'POPUP_BLOCKED') return showRetryButton();
+    throw error;
+  }
+  await tcw.kv.put('hello', 'world');
+};
 ```
+
+### Voiceprints
+
+An app that asks for a voiceprint adds a `biometrics` block to its manifest. OpenKey then shows a voiceprint screen in
+the same window, after the sign-in approval, where the person also sees which storage node keeps their voiceprint. The
+app makes the voiceprint on the device; OpenKey receives only a voiceprint, never audio. The template schema is
+`tinycloud.biometrics.voiceprint/v1`, and `dim` is at least 64.
+
+```typescript
+const tcw = new TinyCloudWeb({
+  openkey: { client: openkey },
+  manifest: {
+    app_id: 'xyz.tinycloud.vp',
+    name: 'TinyCloud Voiceprints',
+    biometrics: {
+      modality: 'voiceprint',
+      actions: ['enroll', 'match'],
+      purpose: 'Sign in with your voice',
+      retention: 'Until you revoke access or delete it in OpenKey',
+      exported: false,
+      audioStored: false,
+      durationSeconds: 30 * 86400, // at most one year
+    },
+  },
+});
+
+signInButton.onclick = async () => {
+  await tcw.signIn();
+  const grant = tcw.biometricsGrant; // undefined when the person declined the voiceprint screen
+  if (!grant) return;
+  const voice = tcw.biometrics(grant);
+
+  const { enrolled, storageHost } = await voice.status();
+  // Use the same model_id for enroll and match.
+  const embedding: Float32Array = await embedOnDevice(audio); // then discard the audio
+  if (!enrolled) {
+    await voice.enroll({
+      schema: 'tinycloud.biometrics.voiceprint/v1',
+      embedding_fp32_b64: embedding, // a Float32Array; dim defaults to its length
+      model_id: 'sherpa-onnx-nemo-en-titanet-large',
+      model_version: 'sherpa-onnx-nemo-en-titanet-large',
+      enrolled_speech_secs: 8,
+    });
+  }
+  const matched: boolean = await voice.match({
+    embedding_fp32_b64: await embedOnDevice(probeAudio),
+    model_id: 'sherpa-onnx-nemo-en-titanet-large',
+  });
+  // voice.revoke() ends this app's access. Deleting the voiceprint is done in OpenKey: Settings → Biometrics.
+};
+```
+
+`enroll` creates a voiceprint and never replaces one: when one exists it is refused with `409 template_exists`.
+
+### `openkey.beginTinyCloudSignIn(options)`
+
+The one-window sign-in that `TinyCloudWeb` uses. Call it in the click handler; it opens the window at once. Then
+`authorize(prepare)` shows OpenKey's key choice, calls `prepare(identity)` to build the request for the chosen key, shows
+the approval in the same window, and resolves after `options.verify` accepted the signed result. `cancel()` closes
+the window. `supportsTinyCloudSignIn()` is false in an embedded app webview, and `getContinuationProvider()` is an
+EIP-1193 provider that opens nothing for `eth_accounts` or `eth_chainId`.
 
 ## Development
 
