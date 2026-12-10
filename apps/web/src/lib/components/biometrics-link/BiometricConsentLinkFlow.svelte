@@ -1,7 +1,8 @@
 <script lang="ts">
   // Hosted biometric consent link: sign in (display name only), a one-time release and voice sample when the
   // guest has none, a separate biometric permission step, then the match-only delegation goes back to the
-  // requester. Audio stays in memory and is zeroed after the sample is posted. Details: TC-4610
+  // requester. The app that sent the link makes the voiceprint on this device; OpenKey receives only the voiceprint,
+  // never audio. Details: TC-4610
   import { onDestroy, onMount, untrack } from 'svelte';
   import BiometricStorageHost from './BiometricStorageHost.svelte';
   import { answerApprovalPasskey, PasskeyPromptError, type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
@@ -11,14 +12,12 @@
     acceptTemplateMessage,
     consentLinkApi,
     consentLinkErrorMessage,
-    decodeEnrollmentFile,
     ConsentLinkApiError,
     durationChoices,
     durationLabel,
     ENROLLMENT_MAX_SECONDS,
     ENROLLMENT_MIN_SECONDS,
     ENROLLMENT_PASSPHRASE,
-    formatClock,
     handoffAvailable,
     MAX_DISPLAY_NAME,
     normalizeDisplayName,
@@ -29,17 +28,12 @@
     purposeLabel,
     safeRedirectUrl,
     sanitizeCallback,
-    serverExtractionEnabled,
-    startRecorder,
-    submitEnrollmentClip,
     submitEnrollmentTemplate,
     surfaceLabel,
-    zeroAudioBuffer,
     type BiometricConsentLinkCallback,
     type BiometricCopy,
     type ClientTemplate,
     type ConsentLinkView,
-    type Recorder,
   } from '$lib/biometrics-consent-link';
 
   let { linkId }: { linkId: string } = $props();
@@ -64,11 +58,6 @@
   let releaseChecked = $state(false);
 
   // Step 2b
-  let recorder: Recorder | null = null;
-  let recording = $state(false);
-  let elapsed = $state(0);
-  let timer: ReturnType<typeof setInterval> | undefined;
-  let startedAt = 0;
   let enrolledNow = $state(false);
 
   // Step 2b, client-computed voiceprint: a template handed over by the app that opened this page.
@@ -86,14 +75,13 @@
   let callback = $state<BiometricConsentLinkCallback | null>(null);
   let redirectUrl = $state<string | null>(null);
 
-  // Set once the component is gone: late async results (a microphone grant, a redirect) are then dropped.
+  // Set once the component is gone: late async results (a redirect) are then dropped.
   let destroyed = false;
   let redirectTimer: ReturnType<typeof setTimeout> | undefined;
 
   const allowLoopback = typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname);
   const invite = $derived(view?.invite ?? null);
   const choices = $derived(invite ? durationChoices(invite.durationSeconds) : []);
-  const serverExtraction = $derived(serverExtractionEnabled(view));
   // `window.opener` is not reactive; it is read once (an opener cannot appear later).
   const opener: Window | null = typeof window !== 'undefined' ? window.opener ?? null : null;
   const canHandoff = $derived(handoffAvailable(opener, invite?.appOrigins));
@@ -144,9 +132,6 @@
     offeredTemplate = null;
     clearTimeout(redirectTimer);
     redirectTimer = undefined;
-    clearInterval(timer);
-    recorder?.discard();
-    recorder = null;
   });
 
   // ------------------------------------------------------------------ Step 1: light sign-in, display name only
@@ -244,81 +229,6 @@
         errorText = consentLinkErrorMessage(error);
       }
     } finally { busy = false; }
-  }
-
-  // ------------------------------------------------------------------ Step 2b: read-aloud sample (or upload a file)
-  async function startRecording() {
-    errorText = '';
-    let acquired: Recorder;
-    try {
-      acquired = await startRecorder();
-    } catch {
-      if (!destroyed) errorText = 'We could not use your microphone. Allow microphone access and try again.';
-      return;
-    }
-    // The page may have been left while the browser asked for the microphone: release it at once.
-    if (destroyed) {
-      acquired.discard();
-      return;
-    }
-    recorder = acquired;
-    recording = true;
-    elapsed = 0;
-    startedAt = Date.now();
-    timer = setInterval(() => {
-      elapsed = Math.min(ENROLLMENT_MAX_SECONDS, (Date.now() - startedAt) / 1000);
-      if (elapsed >= ENROLLMENT_MAX_SECONDS) void stopRecording();
-    }, 200);
-  }
-
-  async function stopRecording() {
-    if (!recorder || !recording) return;
-    clearInterval(timer);
-    recording = false;
-    const active = recorder;
-    recorder = null;
-    if (elapsed < ENROLLMENT_MIN_SECONDS) {
-      active.discard();
-      errorText = `Please keep reading for at least ${ENROLLMENT_MIN_SECONDS} seconds.`;
-      return;
-    }
-    let samples: Float32Array | null = active.stop();
-    busy = true;
-    try {
-      await submitEnrollmentClip(linkId, samples, active.sampleRate, fetch, storageHost);
-      enrolledNow = true;
-      step = 'permission';
-    } catch (error) {
-      errorText = consentLinkErrorMessage(error);
-    } finally {
-      zeroAudioBuffer(samples);
-      samples = null;
-      busy = false;
-    }
-  }
-
-  async function uploadFile(event: Event) {
-    const input = event.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    // Drop the browser's reference to the file at once; only the decoded copy below is used.
-    input.value = '';
-    if (!file || recording) return;
-    busy = true; errorText = '';
-    let samples: Float32Array | null = null;
-    try {
-      const clip = await decodeEnrollmentFile(file);
-      samples = clip.samples;
-      if (destroyed) return;
-      await submitEnrollmentClip(linkId, samples, clip.sampleRate, fetch, storageHost);
-      enrolledNow = true;
-      step = 'permission';
-    } catch (error) {
-      errorText = error instanceof ConsentLinkApiError ? consentLinkErrorMessage(error) : (error as Error).message;
-    } finally {
-      zeroAudioBuffer(samples);
-      samples = null;
-      busy = false;
-    }
   }
 
   // ------------------------------------------------------------------ Step 2b: a template from the app that opened this page
@@ -419,10 +329,6 @@
 
   // ------------------------------------------------------------------ Decline (never blocks)
   async function decline() {
-    clearInterval(timer);
-    recorder?.discard();
-    recorder = null;
-    recording = false;
     busy = true; errorText = '';
     try {
       const answer = await consentLinkApi.decline(linkId);
@@ -556,55 +462,28 @@
       {:else if step === 'enroll'}
         <section class="rounded-xl border border-surface-200 bg-white p-5" data-testid="step-enroll">
           <h1 class="text-lg font-semibold">Read this aloud</h1>
-          {#if serverExtraction}
-            <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds. The recording is used once to make your voiceprint, then deleted; it never leaves this page except for that.</p>
-          {:else}
-            <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds.</p>
-          {/if}
+          <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds. {appLabel ?? 'The requesting app'} makes your voiceprint on this device. OpenKey receives only a voiceprint, never audio.</p>
           <blockquote class="mt-3 break-words rounded-lg border border-surface-200 bg-surface-50 p-4 text-base leading-relaxed" data-testid="passphrase">{ENROLLMENT_PASSPHRASE}</blockquote>
-          <BiometricStorageHost {linkId} bind:value={storageHost} disabled={busy || recording} />
+          <BiometricStorageHost {linkId} bind:value={storageHost} disabled={busy} />
           {#if offeredTemplate}
             <div class="mt-4 rounded-lg border border-primary-200 bg-primary-50 p-3" data-testid="enroll-handoff">
-              <p class="break-words text-sm font-medium">Use the voice sample from {appLabel ?? originHost(offeredTemplate.origin)}</p>
-              <button class="mt-3 w-full rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={busy} onclick={useOfferedTemplate}>{busy ? 'Saving…' : 'Use this voice sample'}</button>
+              <p class="break-words text-sm font-medium">Use the voiceprint {appLabel ?? originHost(offeredTemplate.origin)} made on this device</p>
+              <button class="mt-3 w-full rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={busy} onclick={useOfferedTemplate}>{busy ? 'Saving…' : 'Use this voiceprint'}</button>
             </div>
-          {:else if !serverExtraction && canHandoff}
-            <p class="mt-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700" data-testid="enroll-handoff-waiting" aria-live="polite">Waiting for your voice sample from {appLabel ?? 'the requesting app'}...</p>
-          {:else if !serverExtraction}
+          {:else if canHandoff}
+            <p class="mt-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700" data-testid="enroll-handoff-waiting" aria-live="polite">Waiting for your voiceprint from {appLabel ?? 'the requesting app'}...</p>
+          {:else}
             <p class="mt-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700" data-testid="enroll-handoff-unavailable">Voice enrollment for this request runs in {appLabel ?? 'the requesting app'}. Open this link from that app to continue.</p>
           {/if}
-          {#if serverExtraction}
-            <div class="mt-4 flex items-center justify-between gap-3">
-              <p class="font-mono text-lg tabular-nums" data-testid="record-clock" aria-live="off">{formatClock(elapsed)}</p>
-              {#if recording}
-                <span class="inline-flex items-center gap-2 text-sm text-red-700"><span class="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600"></span>Recording</span>
-              {/if}
-            </div>
-            <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <button class="rounded-lg border border-surface-300 bg-white px-4 py-2.5 text-sm font-medium" disabled={busy} onclick={decline}>Skip — Decline</button>
-              {#if !recording}
-                <button class="rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={busy} onclick={startRecording}>{busy ? 'Saving…' : 'Start Recording'}</button>
-              {:else}
-                <button class="rounded-lg bg-surface-950 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50" disabled={elapsed < ENROLLMENT_MIN_SECONDS} onclick={stopRecording}>Stop &amp; Use Sample</button>
-              {/if}
-            </div>
-            {#if !recording}
-              <label class="mt-3 block text-center text-sm text-surface-600">
-                <span class="underline">Or upload an audio file</span>
-                <input class="sr-only" type="file" accept="audio/*" disabled={busy} onchange={uploadFile} data-testid="enroll-upload" />
-              </label>
-            {/if}
-          {:else}
-            <div class="mt-4">
-              <button class="w-full rounded-lg border border-surface-300 bg-white px-4 py-2.5 text-sm font-medium" disabled={busy} onclick={decline}>Skip — Decline</button>
-            </div>
-          {/if}
+          <div class="mt-4">
+            <button class="w-full rounded-lg border border-surface-300 bg-white px-4 py-2.5 text-sm font-medium" disabled={busy} onclick={decline}>Skip — Decline</button>
+          </div>
         </section>
       {:else if step === 'permission'}
         {#if view?.hasEnrolledVoiceprint && !enrolledNow}
           <p class="mb-4 rounded-lg border border-green-line bg-green-wash p-3 text-sm font-medium" data-testid="enrolled-badge">Your voiceprint is already in your TinyCloud</p>
         {:else if enrolledNow}
-          <p class="mb-4 rounded-lg border border-green-line bg-green-wash p-3 text-sm font-medium">Voiceprint saved to your TinyCloud. The recording was deleted.</p>
+          <p class="mb-4 rounded-lg border border-green-line bg-green-wash p-3 text-sm font-medium">Voiceprint saved to your TinyCloud. OpenKey received only the voiceprint, never audio.</p>
         {/if}
         <section class="rounded-xl border-2 border-primary-200 bg-white p-5" data-testid="step-permission">
           <div class="flex items-center gap-2">
@@ -616,7 +495,7 @@
             {#if invite.appName}
               <div><dt class="text-surface-500">Through</dt><dd class="break-words">Requested through {invite.appName} <span class="text-xs text-surface-500">(app name not verified by OpenKey{appHosts.length > 0 ? `; web address ${appHosts.join(', ')}` : ''})</span></dd></div>
             {/if}
-            <div><dt class="text-surface-500">What</dt><dd class="break-words">{purposeLabel(invite.purpose)}. They learn yes or no, never your voiceprint.</dd></div>
+            <div><dt class="text-surface-500">What</dt><dd class="break-words">{purposeLabel(invite.purpose)}. They get a yes or no answer; OpenKey never gives them your voiceprint.</dd></div>
             <div><dt class="text-surface-500">Where</dt><dd><span class="inline-block rounded-full bg-primary-50 px-2.5 py-0.5 text-xs font-medium text-primary-800" data-testid="surface-badge">{surfaceLabel(invite.processingSurface)}</span></dd></div>
           </dl>
           <label class="mt-4 block text-sm font-medium" for="bcl-duration">For how long</label>
@@ -643,7 +522,7 @@
           <h1 class="text-lg font-semibold">Done</h1>
           <p class="mt-2 text-sm text-surface-600">
             {invite.requesterName} can match against your voiceprint until {new Date(callback.expiresAt).toLocaleDateString()}.
-            They received a match-only permission{callback.optionalDisplayName ? ` and your display name, ${callback.optionalDisplayName}` : ''}; never your voiceprint.
+            They received a match-only permission{callback.optionalDisplayName ? ` and your display name, ${callback.optionalDisplayName}` : ''}. OpenKey never gives them your voiceprint.
           </p>
           <p class="mt-2 break-all text-xs text-surface-500">Receipt: {callback.delegationCid}</p>
           <div class="mt-4 flex flex-col gap-2">

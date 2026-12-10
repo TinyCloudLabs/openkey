@@ -2,12 +2,11 @@
 // OpenKey link, for match-only use of the voiceprint kept in the holder's `biometrics` space. This module holds
 // the invite contract (aligned with `@tinycloud/sdk-core` `createBiometricConsentLinkRequest`), the invite and
 // enrolled-template metadata stores (short-lived rows in `verification`, no schema change), the enrollment step
-// (a template computed in the guest's browser, or optionally audio in and template out of the extract service;
-// either way written to the space writer) and the match-only delegation for the callback.
+// (a template computed in the guest's browser, written to the space writer) and the match-only delegation for the
+// callback.
 //
 // Invariants:
-//   - Raw enrollment audio is held only for the extract call and is cleared in `finally`; it is never written to
-//     the database, disk or logs.
+//   - Enrollment takes only a template: OpenKey never receives audio.
 //   - The callback carries only the match-only delegation (and an optional display name), never template data.
 //   - Every grant goes through `enforceBiometricGuards` against the exact bytes about to be signed, and is recorded
 //     in the ledger with the account and OAuth client that created the link.
@@ -50,7 +49,6 @@ export const BIOMETRIC_CONSENT_LINK_PURPOSES = ['voiceprint_peer_match', 'voicep
 export const BIOMETRIC_CONSENT_LINK_SURFACES = ['attested_tee', 'on_device'] as const;
 export const BIOMETRIC_CONSENT_LINK_PRESETS = ['this_meeting', 'recurring_calls', 'annual_max', 'custom'] as const;
 export const BIOMETRIC_CHANNEL_TYPES = ['close_talk', 'far_field', 'telephony'] as const;
-export const BIOMETRIC_AUDIO_ENCODINGS = ['pcm_s16le', 'wav'] as const;
 
 const DAY = 86_400;
 /** 365 days, the most any biometric grant may last. */
@@ -91,8 +89,8 @@ const CONTROL = /[\u0000-\u001f\u007f]/;
 const MAX_TEXT = 256;
 const MAX_DISPLAY_NAME = 100;
 const MAX_STATE = 512;
-/** About 30 s of 16 kHz 16-bit mono audio, base64: an enrollment clip is 10-15 s. */
-export const MAX_ENROLLMENT_AUDIO_B64 = 1_400_000;
+/** The largest enrollment body: a template of `VOICEPRINT_MAX_DIM` float32 values, base64, plus its fields. */
+export const MAX_ENROLLMENT_BODY_BYTES = 64 * 1024;
 const LOCALHOST = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 export type ConsentLinkPurpose = typeof BIOMETRIC_CONSENT_LINK_PURPOSES[number];
@@ -428,41 +426,10 @@ export function validateApproval(body: unknown, invite: ConsentLinkInvite): Appr
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Enrollment clip validation
+// Enrollment template validation
 // ---------------------------------------------------------------------------------------------------------------
 
-export type EnrollmentClip = {
-  encoding: typeof BIOMETRIC_AUDIO_ENCODINGS[number];
-  sample_rate: 16000;
-  channel_type: typeof BIOMETRIC_CHANNEL_TYPES[number];
-  audio_b64: string;
-};
-
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
-
-export function validateEnrollmentClip(body: unknown): EnrollmentClip {
-  if (!isPlainObject(body)) return fail(400, 'invalid_request', { field: 'body' });
-  for (const key of Object.keys(body)) if (key !== 'clip') return fail(400, 'invalid_request', { field: key });
-  return validateClip(body.clip);
-}
-
-function validateClip(clip: unknown): EnrollmentClip {
-  if (!isPlainObject(clip)) return fail(400, 'invalid_request', { field: 'clip' });
-  for (const key of Object.keys(clip)) {
-    if (!['encoding', 'sample_rate', 'audio_b64', 'channel_type'].includes(key)) return fail(400, 'invalid_request', { field: `clip.${key}` });
-  }
-  const encoding = oneOf(BIOMETRIC_AUDIO_ENCODINGS, clip.encoding, 'clip.encoding');
-  const channelType = oneOf(BIOMETRIC_CHANNEL_TYPES, clip.channel_type ?? 'close_talk', 'clip.channel_type');
-  if (clip.sample_rate !== 16000) return fail(400, 'invalid_request', { field: 'clip.sample_rate' });
-  const audio = clip.audio_b64;
-  if (
-    typeof audio !== 'string' || audio.length === 0 || audio.length > MAX_ENROLLMENT_AUDIO_B64
-    || audio.length % 4 !== 0 || !BASE64.test(audio)
-  ) {
-    return fail(400, 'invalid_request', { field: 'clip.audio_b64' });
-  }
-  return { encoding, sample_rate: 16000, channel_type: channelType, audio_b64: audio };
-}
 
 export const VOICEPRINT_TEMPLATE_SCHEMA = 'tinycloud.biometrics.voiceprint/v1';
 export const VOICEPRINT_MIN_DIM = 64;
@@ -528,22 +495,22 @@ export function validateClientTemplate(value: unknown): ClientVoiceprintTemplate
   };
 }
 
-export type EnrollmentInput = (
-  | { kind: 'clip'; clip: EnrollmentClip }
-  | { kind: 'template'; template: ClientVoiceprintTemplate }
-) & {
+export type EnrollmentInput = {
+  template: ClientVoiceprintTemplate;
   /** The node the guest chose for the template (one of the storage options); null: TinyCloud's node. */
   storageHost: string | null;
 };
 
 /**
- * `{template}` (computed in the guest's browser) or `{clip}` (for the extract service, when one is configured), and
- * optionally `storageHost`, the node chosen from the storage options.
+ * `{template}`, computed in the guest's browser, and optionally `storageHost`, the node chosen from the storage
+ * options. Nothing else is accepted.
  */
 export function validateEnrollment(body: unknown): EnrollmentInput {
   if (!isPlainObject(body)) return fail(400, 'invalid_request', { field: 'body' });
   const keys = Object.keys(body).filter((key) => key !== 'storageHost');
-  if (keys.length !== 1) return fail(400, 'invalid_request', { field: keys.find((key) => key !== 'clip' && key !== 'template') ?? 'body' });
+  if (keys.length !== 1 || keys[0] !== 'template') {
+    return fail(400, 'invalid_request', { field: keys.find((key) => key !== 'template') ?? 'body' });
+  }
   let storageHost: string | null = null;
   if (Object.hasOwn(body, 'storageHost') && body.storageHost !== null) {
     if (typeof body.storageHost !== 'string' || body.storageHost.length === 0 || body.storageHost.length > 2048) {
@@ -551,16 +518,14 @@ export function validateEnrollment(body: unknown): EnrollmentInput {
     }
     storageHost = body.storageHost;
   }
-  if (keys[0] === 'template') return { kind: 'template', template: validateClientTemplate(body.template), storageHost };
-  if (keys[0] === 'clip') return { kind: 'clip', clip: validateClip(body.clip), storageHost };
-  return fail(400, 'invalid_request', { field: keys[0]! });
+  return { template: validateClientTemplate(body.template), storageHost };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Injectable dependencies
 // ---------------------------------------------------------------------------------------------------------------
 
-/** The `v1` template the extract service returns (`ptx` `POST /v1/biometrics/voiceprint/extract`). */
+/** The `v1` template written to the owner's `biometrics` space. */
 export type VoiceprintTemplateV1 = {
   schema: string;
   embedding_fp32_b64: string;
@@ -573,16 +538,6 @@ export type VoiceprintTemplateV1 = {
   consent_record_id: string;
   sealed_voiceprint?: SealedVoiceprintV1;
 };
-
-export interface VoiceprintExtractClient {
-  extract(request: {
-    consent_record_id: string;
-    channel_type: EnrollmentClip['channel_type'];
-    encoding: EnrollmentClip['encoding'];
-    sample_rate: 16000;
-    audio_b64: string;
-  }): Promise<VoiceprintTemplateV1>;
-}
 
 export interface BiometricsSpaceWriter {
   /** Creates the owner's `biometrics` space when missing and writes the encrypted template at `path`. */
@@ -660,7 +615,6 @@ export const pinnedConsentLinkWebhookDeliverer: ConsentLinkWebhookDeliverer = as
 
 export type BiometricsConsentLinkDeps = {
   store?: ConsentLinkStore;
-  extractClient?: VoiceprintExtractClient;
   spaceWriter?: BiometricsSpaceWriter;
   signer?: BiometricDelegationSigner;
   /** The owner's primary managed key, or null when the account has none. */
@@ -670,8 +624,6 @@ export type BiometricsConsentLinkDeps = {
   siweDomain?: string;
   /** Webhook deliverer for `invite.webhookUrl` when the link is answered (best-effort, non-blocking). */
   webhookDeliverer?: ConsentLinkWebhookDeliverer;
-  /** Whether the audio path (`{clip}`) has an extract service; defaults to `PTX_BIOMETRICS_URL` being set. */
-  serverExtraction?: () => boolean;
   /** The approval passkey gate (the account's passkey approval mode); null lets the approval go ahead. */
   approvalPasskey?: (input: { userId: string; sessionId: string | null; linkId: string; assertion: unknown }) => Promise<{ code: string; error: string } | null>;
   /** The account's manage-key mode and holds; a refusal code, or null when OpenKey may sign for it. */
@@ -682,7 +634,7 @@ export type BiometricsConsentLinkDeps = {
   nodeWriteTimeoutMs?: number;
 };
 
-/** Fails closed: no extract service configured. */
+/** Fails closed: a dependency (storage, signing key) is not configured. */
 export class UnavailableError extends Error {
   constructor(readonly code: string) {
     super(code);
@@ -690,40 +642,14 @@ export class UnavailableError extends Error {
   }
 }
 
-/** `PTX_BIOMETRICS_URL` + `/v1/biometrics/voiceprint/extract`; refuses when the URL is unset or not https. */
-export function httpVoiceprintExtractClient(env: Record<string, string | undefined> = process.env, fetcher: typeof fetch = fetch): VoiceprintExtractClient {
-  return {
-    async extract(request) {
-      const base = env.PTX_BIOMETRICS_URL?.trim();
-      if (!base) throw new UnavailableError('voiceprint_extract_unavailable');
-      let url: URL;
-      try {
-        url = new URL('/v1/biometrics/voiceprint/extract', base);
-      } catch {
-        throw new UnavailableError('voiceprint_extract_unavailable');
-      }
-      if (url.protocol !== 'https:' && !(url.protocol === 'http:' && allowInsecureLocalhost(env) && LOCALHOST.has(url.hostname))) {
-        throw new UnavailableError('voiceprint_extract_unavailable');
-      }
-      const headers: Record<string, string> = { 'content-type': 'application/json' };
-      if (env.PTX_BIOMETRICS_TOKEN) headers.authorization = `Bearer ${env.PTX_BIOMETRICS_TOKEN}`;
-      const response = await fetcher(url, {
-        method: 'POST', headers, body: JSON.stringify(request), signal: AbortSignal.timeout(30_000),
-      });
-      if (!response.ok) throw new Error(`voiceprint extract answered ${response.status}`);
-      return parseTemplate(await response.json());
-    },
-  };
-}
-
-/** No template storage configured: refuses, so nothing is extracted that could not be stored. */
+/** No template storage configured: refuses. */
 export const unavailableSpaceWriter: BiometricsSpaceWriter = {
   async provisionAndStoreTemplate() {
     throw new UnavailableError('template_storage_unavailable');
   },
 };
 
-/** Whether the writer is the fail-closed default (checked before any audio is sent for extraction). */
+/** Whether the writer is the fail-closed default. */
 function writerConfigured(writer: BiometricsSpaceWriter): boolean {
   return writer !== unavailableSpaceWriter;
 }
@@ -767,28 +693,6 @@ export function parseSealedVoiceprint(value: unknown): SealedVoiceprintV1 | unde
     iv_b64: v.iv_b64 as string,
     ciphertext_b64: v.ciphertext_b64 as string,
     tag_b64: v.tag_b64 as string,
-  };
-}
-
-function parseTemplate(value: unknown): VoiceprintTemplateV1 {
-  if (!isPlainObject(value)) throw new Error('voiceprint extract answered an unreadable template');
-  const v = value;
-  const ok = typeof v.schema === 'string' && typeof v.embedding_fp32_b64 === 'string' && typeof v.dim === 'number'
-    && typeof v.model_id === 'string' && typeof v.model_version === 'string' && typeof v.channel_type === 'string'
-    && typeof v.enrolled_speech_secs === 'number' && typeof v.consent_record_id === 'string';
-  if (!ok) throw new Error('voiceprint extract answered an unreadable template');
-  const sealed = parseSealedVoiceprint(v.sealed_voiceprint);
-  return {
-    schema: v.schema as string,
-    embedding_fp32_b64: v.embedding_fp32_b64 as string,
-    dim: v.dim as number,
-    model_id: v.model_id as string,
-    model_version: v.model_version as string,
-    channel_type: v.channel_type as string,
-    enrolled_speech_secs: v.enrolled_speech_secs as number,
-    calibration_version: typeof v.calibration_version === 'string' ? v.calibration_version : null,
-    consent_record_id: v.consent_record_id as string,
-    ...(sealed ? { sealed_voiceprint: sealed } : {}),
   };
 }
 
@@ -884,12 +788,6 @@ function latestTemplateEvent(records: ReadonlyArray<{ eventType: string }>): 'te
     if (eventType === 'template_stored' || eventType === 'template_purged') return eventType;
   }
   return null;
-}
-
-/** Drops the audio from a parsed enrollment request body, whatever its shape. */
-function clearRawClip(body: unknown): void {
-  if (!isPlainObject(body) || !isPlainObject(body.clip)) return;
-  if (typeof body.clip.audio_b64 === 'string') body.clip.audio_b64 = '';
 }
 
 /** Drops the embedding from a parsed enrollment request body, whatever its shape. */
@@ -1123,9 +1021,6 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
   const store = deps.store ?? verificationConsentLinkStore(database, now);
   /** The store read and written inside a transaction (an injected store is used as is). */
   const storeIn = (tx: ServiceTransaction): ConsentLinkStore => deps.store ?? verificationConsentLinkStore(tx, now);
-  const extractClient = deps.extractClient ?? httpVoiceprintExtractClient();
-  const serverExtraction = deps.serverExtraction
-    ?? (() => deps.extractClient !== undefined || Boolean(process.env.PTX_BIOMETRICS_URL?.trim()));
   const spaceWriter = deps.spaceWriter ?? biometricsSpaceWriterFromEnv();
   const eraseTemplate = deps.eraseTemplate ?? nodeTemplateEraser(database);
   const signer = deps.signer ?? managedKeyDelegationSigner;
@@ -1255,7 +1150,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
       const result: Record<string, unknown> = {
         invite: publicInvite(invite),
         signedIn: false,
-        enrollment: { serverExtraction: serverExtraction(), clientTemplate: true },
+        enrollment: { clientTemplate: true },
       };
       if (userId) {
         const release = await activeRelease(userId);
@@ -1288,7 +1183,6 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
       try {
         const invite = await pendingInvite(linkId);
         input = validateEnrollment(body);
-        if (input.kind === 'clip' && !serverExtraction()) return fail(503, 'voiceprint_extract_unavailable');
         const release = await activeRelease(userId);
         if (!release) return fail(403, 'biometric_release_required');
         if (!writerConfigured(spaceWriter)) return fail(503, 'template_storage_unavailable');
@@ -1296,28 +1190,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         if (!key) return fail(409, 'managed_key_required');
         const storageHost = await chooseStorageHost(database, spaceWriter, userId, key, input.storageHost);
 
-        let template: VoiceprintTemplateV1;
-        if (input.kind === 'template') {
-          template = { ...input.template, consent_record_id: release.id };
-        } else {
-          const clip = input.clip;
-          try {
-            template = await extractClient.extract({
-              consent_record_id: release.id,
-              channel_type: clip.channel_type,
-              encoding: clip.encoding,
-              sample_rate: 16000,
-              audio_b64: clip.audio_b64,
-            });
-          } catch (error) {
-            if (error instanceof UnavailableError) return fail(503, error.code);
-            return fail(502, 'voiceprint_extract_failed');
-          } finally {
-            // The audio is no longer needed once the extract call has answered: drop it.
-            clip.audio_b64 = '';
-            clearRawClip(body);
-          }
-        }
+        const template: VoiceprintTemplateV1 = { ...input.template, consent_record_id: release.id };
 
         // No lock or transaction is held across the node write (`storeTemplateUnderRelease`).
         await storeTemplateUnderRelease(database, spaceWriter, now, {
@@ -1350,9 +1223,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
           },
         };
       } finally {
-        if (input?.kind === 'clip') input.clip.audio_b64 = '';
-        if (input?.kind === 'template') input.template.embedding_fp32_b64 = '';
-        clearRawClip(body);
+        if (input) input.template.embedding_fp32_b64 = '';
         clearRawTemplate(body);
       }
     },
