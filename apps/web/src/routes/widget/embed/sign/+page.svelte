@@ -1705,24 +1705,37 @@
     if (targetOrigin) window.parent.postMessage(closeMsg, targetOrigin);
   }
 
+  const showingBiometrics = $derived(Boolean(biometricsHeld && biometricsAsk));
+  const showingReview = $derived(
+    !showingBiometrics &&
+    !siweRefusal &&
+    replyFailureStatus === null &&
+    !(accountSetupNeeded && key) &&
+    signedIn &&
+    isAuthenticated &&
+    !loading &&
+    !!key &&
+    !!reviewModel
+  );
+
 </script>
 
-<div bind:this={contentEl} class={biometricsHeld && biometricsAsk ? 'flex flex-col gap-3 bg-[#fafafa] p-3.5 rounded-2xl' : 'flex flex-col gap-4 bg-[#fafafa] p-4 rounded-2xl'}>
+<div bind:this={contentEl} class={showingBiometrics || showingReview ? 'flex flex-col gap-3 bg-[#fafafa] px-3.5 pt-2 pb-3.5 rounded-2xl' : 'flex flex-col gap-4 bg-[#fafafa] p-4 rounded-2xl'}>
   <!-- Header -->
-  <div class={biometricsHeld && biometricsAsk ? 'flex flex-col items-center gap-2' : 'flex flex-col items-center gap-3'}>
-    <div class={biometricsHeld && biometricsAsk ? 'w-9 h-9 rounded-xl bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm' : 'w-12 h-12 rounded-xl bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm'}>
-      <svg class={biometricsHeld && biometricsAsk ? 'w-5 h-5 text-white' : 'w-6 h-6 text-white'} fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+  <div class={showingBiometrics || showingReview ? 'flex flex-col items-center gap-2' : 'flex flex-col items-center gap-3'}>
+    <div class={showingBiometrics || showingReview ? 'w-9 h-9 rounded-xl bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm' : 'w-12 h-12 rounded-xl bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm'}>
+      <svg class={showingBiometrics || showingReview ? 'w-5 h-5 text-white' : 'w-6 h-6 text-white'} fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" />
       </svg>
     </div>
     <h1 class="text-lg font-semibold text-surface-900">
-      {biometricsHeld && biometricsAsk ? 'Voiceprint access' : 'Sign Message'}
+      {showingBiometrics ? 'Voiceprint access' : 'Sign Message'}
     </h1>
   </div>
 
   <!-- Card body -->
-  <div class={biometricsHeld && biometricsAsk ? 'bg-white border border-surface-200 rounded-2xl shadow-sm p-4' : 'bg-white border border-surface-200 rounded-2xl shadow-sm p-5'}>
-    {#if biometricsHeld && biometricsAsk}
+  <div class={showingReview ? '' : showingBiometrics ? 'bg-white border border-surface-200 rounded-2xl shadow-sm p-4' : 'bg-white border border-surface-200 rounded-2xl shadow-sm p-5'}>
+    {#if showingBiometrics && biometricsAsk}
       <BiometricSessionGrantScreen
         ask={biometricsAsk}
         requesterHost={originAuthority(origin) ?? origin}
