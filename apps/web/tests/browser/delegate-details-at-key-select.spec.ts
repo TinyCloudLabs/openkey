@@ -50,7 +50,7 @@ test('a refusal at key selection shows the server message as plain text', async 
   await openDelegate(page, keyAddress);
 
   const stop = page.getByTestId('stop-page');
-  await expect(stop.getByRole('heading', { name: 'The app’s request has a mistake in it' })).toBeVisible();
+  await expect(stop.getByRole('heading', { name: 'This link looks garbled and caused this error.' })).toBeVisible();
   const details = stop.getByText('What OpenKey found', { exact: true }).locator('..');
   await expect(details).toContainText('Requested spaces must belong to the signing account');
   await expect(details.locator('#injected')).toHaveCount(0);

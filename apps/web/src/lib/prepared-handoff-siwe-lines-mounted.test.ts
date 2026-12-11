@@ -228,7 +228,7 @@ for (const [name, separator] of [['CR', '\r'], ['U+2028', '\u2028'], ['U+2029', 
     document.body.appendChild(target);
     const app = mount(Subject, { target, props: { encoded, onClear: () => {} } });
     try {
-      await until(() => target.textContent?.includes('The app’s request has a mistake in it') ?? false, 'the invalid-request stop');
+      await until(() => target.textContent?.includes('This link looks garbled and caused this error.') ?? false, 'the invalid-request stop');
       expect([...target.querySelectorAll('button')].some((b) => b.textContent === 'Preview signing message')).toBe(false);
       expect(calls.filter((url) => url.includes('/authorize-sign'))).toEqual([]);
     } finally {
