@@ -18,7 +18,7 @@ const SPACE = `tinycloud:pkh:eip155:1:${ADDRESS}:applications`;
 const SIWE = siweWithResources(
   [
     makeRecapResource({
-      [`${SPACE}/xyz.tinycloud.vp/profile`]: {
+      [`${SPACE}/xyz.tinycloud.voiceprints/profile`]: {
         'tinycloud.kv/get': [{}],
         'tinycloud.kv/put': [{}],
         'tinycloud.kv/del': [{}],
@@ -31,7 +31,7 @@ const SIWE = siweWithResources(
 const ASK = {
   modality: 'voiceprint',
   actions: ['enroll', 'match'],
-  purpose: 'Enroll and verify your voiceprint on vp.tinycloud.xyz.',
+  purpose: 'Enroll and verify your voiceprint on voiceprints.tinycloud.xyz.',
   retention: 'Until you delete it in OpenKey Settings.',
   exported: false,
   audioStored: false,

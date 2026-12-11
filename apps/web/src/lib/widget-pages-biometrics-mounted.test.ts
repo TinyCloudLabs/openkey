@@ -157,14 +157,14 @@ const SURFACES = [
     name: 'popup',
     embed: false,
     file: join(WEB_ROOT, 'src/routes/widget/sign/+page.svelte'),
-    url: 'https://openkey.test/widget/sign?origin=https%3A%2F%2Fvp.tinycloud.xyz',
+    url: 'https://openkey.test/widget/sign?origin=https%3A%2F%2Fvoiceprints.tinycloud.xyz',
     adapter: '$lib/components/signing/popup-signing-adapter.svelte',
   },
   {
     name: 'embed',
     embed: true,
     file: join(WEB_ROOT, 'src/routes/widget/embed/sign/+page.svelte'),
-    url: `https://openkey.test/widget/embed/sign?origin=https%3A%2F%2Fvp.tinycloud.xyz&protocolVersion=2&requestId=req-1&keyId=${KEY.id}`,
+    url: `https://openkey.test/widget/embed/sign?origin=https%3A%2F%2Fvoiceprints.tinycloud.xyz&protocolVersion=2&requestId=req-1&keyId=${KEY.id}`,
     adapter: '$lib/components/signing/iframe-signing-adapter.svelte',
   },
 ] as const;
@@ -188,12 +188,12 @@ const recap = (att: Record<string, Record<string, unknown[]>>) =>
 function siwe(): string {
   const now = new Date();
   return [
-    'vp.tinycloud.xyz wants you to sign in with your Ethereum account:',
+    'voiceprints.tinycloud.xyz wants you to sign in with your Ethereum account:',
     ADDR,
     '',
     'TinyCloud delegation',
     '',
-    'URI: https://vp.tinycloud.xyz',
+    'URI: https://voiceprints.tinycloud.xyz',
     'Version: 1',
     'Chain ID: 1',
     'Nonce: abcdef123456',
@@ -340,9 +340,9 @@ describe.each([
   test('holds the signed sign-in and shows what the site asks for', async () => {
     const result = await run({ surface, popup, ask: ASK });
     expect(result.sent).toHaveLength(0);
-    expect(result.screenText).toContain('vp.tinycloud.xyz');
+    expect(result.screenText).toContain('voiceprints.tinycloud.xyz');
     expect(result.screenText).toContain('Sign in with your voice');
-    expect(result.screenText).toContain('vp.tinycloud.xyz makes your voiceprint on your device. TinyCloud receives only a voiceprint, never audio.');
+    expect(result.screenText).toContain('voiceprints.tinycloud.xyz makes your voiceprint on your device. TinyCloud receives only a voiceprint, never audio.');
     expect(result.screenText).toContain('on the storage node shown on this screen');
     for (const phrase of ['No audio is stored', 'enclave', 'confidential', 'extracted']) expect(result.screenText).not.toContain(phrase);
     expect(result.screenText).toContain('only if you do not have one yet');
@@ -354,7 +354,7 @@ describe.each([
 
   test('a stated operator is shown as what the site says, below the verified host', async () => {
     const result = await run({ surface, popup, ask: { ...ASK, legalEntity: 'Example Ltd' } });
-    expect(result.screenText).toContain('vp.tinycloud.xyz asks to');
+    expect(result.screenText).toContain('voiceprints.tinycloud.xyz asks to');
     expect(result.screenText).toContain('The site says it is operated by Example Ltd. OpenKey has not checked this.');
   });
 
@@ -372,7 +372,7 @@ describe.each([
     });
     const grantCall = result.calls.find((call) => call.name === 'session-grants')!;
     expect(grantCall.body).toEqual({
-      siwe: 'signed', signature: SIGNATURE, requestOrigin: 'https://vp.tinycloud.xyz', biometrics: ASK,
+      siwe: 'signed', signature: SIGNATURE, requestOrigin: 'https://voiceprints.tinycloud.xyz', biometrics: ASK,
       consent: { accepted: true, ageVerified18Plus: true, policyVersion: COPY.policyVersion, copySha256: COPY.copySha256 },
     });
     if (surface === 'embed') {
