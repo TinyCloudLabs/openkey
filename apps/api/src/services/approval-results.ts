@@ -10,11 +10,49 @@ import { logApprovalCodeAllocationFailure, logApprovalCodeCleanupFailure } from 
 import type { ApprovalResultRenewal, RenewalStage } from './renewal-lease';
 import { approvalLifetimeCapSeconds } from '@openkey/capability-review';
 
+import {
+  inspectRegistryPublishPayload,
+  isRegistryPublishApprovalRequest,
+  type RegistryPublishApprovalRequest,
+} from './registry-publish-approval';
+
+async function encryptRelayEnvelope(
+  recipientJwk: JsonWebKey,
+  requestId: string,
+  payload: Record<string, unknown>,
+): Promise<DeviceRelayEnvelope> {
+  const recipient = await crypto.subtle.importKey('jwk', recipientJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const ephemeral = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: recipient }, ephemeral.privateKey, 256);
+  const material = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+  const context = new TextEncoder().encode(requestId);
+  const key = await crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: context, info: new TextEncoder().encode('openkey-device-relay-v1') },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt'],
+  );
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: nonce, additionalData: context },
+    key,
+    new TextEncoder().encode(JSON.stringify(payload)),
+  );
+  return {
+    version: 1,
+    algorithm: 'ECDH-P256-A256GCM',
+    ephemeralPublicJwk: await crypto.subtle.exportKey('jwk', ephemeral.publicKey) as DeviceRelayEnvelope['ephemeralPublicJwk'],
+    nonce: Buffer.from(nonce).toString('base64url'),
+    ciphertext: Buffer.from(ciphertext).toString('base64url'),
+  };
+}
+
 export interface ApprovalRequestRecord {
   id: string;
   bodyCid: string;
   issuer: string;
-  request: OpenKeyApprovalRequestV1;
+  request: OpenKeyApprovalRequestV1 | RegistryPublishApprovalRequest;
   expiresAt: Date;
   createdAt: Date;
   resultRef: string | null;
@@ -197,15 +235,7 @@ export class ApprovalResultService {
       delegation,
       ...(renewal?.choice === 'leased' ? { renewalChoice: 'leased', renewal: renewal.renewal } : renewal ? { renewalChoice: 'finite' } : {}),
     };
-    const recipient = await crypto.subtle.importKey('jwk', record.request.resultEncryptionPublicJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-    const ephemeral = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-    const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: recipient }, ephemeral.privateKey, 256);
-    const material = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
-    const context = new TextEncoder().encode(record.id);
-    const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: context, info: new TextEncoder().encode('openkey-device-relay-v1') }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: context }, key, new TextEncoder().encode(JSON.stringify(payload)));
-    const envelope: DeviceRelayEnvelope = { version: 1, algorithm: 'ECDH-P256-A256GCM', ephemeralPublicJwk: await crypto.subtle.exportKey('jwk', ephemeral.publicKey) as DeviceRelayEnvelope['ephemeralPublicJwk'], nonce: Buffer.from(nonce).toString('base64url'), ciphertext: Buffer.from(ciphertext).toString('base64url') };
+    const envelope = await encryptRelayEnvelope(record.request.resultEncryptionPublicJwk, record.id, payload);
     const resultRef = randomBytes(24).toString('base64url');
     const lease: RenewalLeaseRecord | undefined = renewal?.choice === 'leased' ? {
       leaseCid: renewal.renewal.receipt.leaseCid,
@@ -241,6 +271,66 @@ export class ApprovalResultService {
       logApprovalCodeAllocationFailure(record.id, error);
       return null;
     }
+  }
+
+  /**
+   * Stores an owner-signed v2 location-registry record signature for a `registry-publish`
+   * approval request, encrypted to the requester's ephemeral P-256 relay key (TC-4651).
+   */
+  async approveRegistryPublish(
+    id: string,
+    userId: string,
+    input: { ownerDid: string; canonicalMessage: string; signature: string },
+    marker: Date,
+  ): Promise<{ approved: true; ownerDid: string }> {
+    const record = await this.store.findById(id);
+    if (!record) throw new ApprovalResultError('not_found', 'Approval request not found', 404);
+    if (record.deniedAt) throw deniedError(record.deniedAt);
+    if (record.resultRef) throw new ApprovalResultError('expired_request', 'Approval request was already approved', 410);
+    if (!isRegistryPublishApprovalRequest(record.request)) {
+      throw new ApprovalResultError('invalid_request', 'Not a registry-publish approval request', 400);
+    }
+    const { payload, canonicalMessage, parsed } = inspectRegistryPublishPayload(record.request.context.payload);
+    if (canonicalMessage !== input.canonicalMessage) {
+      throw new ApprovalResultError('request_binding', 'Signed registry payload does not match this request', 400);
+    }
+    if (!parsed.subjectAddress || input.ownerDid.toLowerCase() !== payload.subject.toLowerCase()) {
+      throw new ApprovalResultError('request_binding', 'Owner DID does not match this registry request', 400);
+    }
+    let recovered: string;
+    try {
+      recovered = verifyMessage(canonicalMessage, input.signature);
+    } catch {
+      throw new ApprovalResultError('invalid_request', 'Registry signature is invalid', 400);
+    }
+    if (recovered.toLowerCase() !== parsed.subjectAddress.toLowerCase()) {
+      throw new ApprovalResultError('request_binding', 'Registry signature does not match the requested account', 400);
+    }
+    const now = this.options.now?.() ?? new Date();
+    const resultExpiresAt = new Date(now.getTime() + this.options.retentionSeconds * 1000);
+    const resultPayload = {
+      resultVersion: 1,
+      kind: 'registry-publish',
+      requestId: record.id,
+      requestDigest: record.bodyCid,
+      requesterDid: record.issuer,
+      targetDid: record.request.targetDid,
+      ownerDid: payload.subject,
+      signature: input.signature,
+    };
+    const envelope = await encryptRelayEnvelope(record.request.resultEncryptionPublicJwk, record.id, resultPayload);
+    const resultRef = randomBytes(24).toString('base64url');
+    if (!await this.store.approve(id, {
+      resultRef,
+      approvedByUserId: userId,
+      ownerDid: payload.subject,
+      encryptedResult: JSON.stringify(envelope),
+      delegationExpiresAt: resultExpiresAt,
+      resultExpiresAt,
+    }, now, marker)) {
+      throw new ApprovalResultError('expired_request', 'Approval request expired or was already approved', 410);
+    }
+    return { approved: true, ownerDid: payload.subject };
   }
 
   /**
