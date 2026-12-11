@@ -326,6 +326,82 @@ else
   bad "it used the PG* variables in the shell"
 fi
 
+echo "=== conn.py PlanetScale branch suffix and sslrootcert"
+conn_tmp=$(mktemp -d)
+(
+  export HOME="$conn_tmp/empty-home"
+  mkdir -p "$HOME"
+  unset PGSSLROOTCERT
+  export DATABASE_URL="postgresql://postgres.br123_abc:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full"
+  eval "$(python3 "$here/conn.py")"
+  [ "${PGUSER:-}" = "postgres.br123_abc" ] \
+    && [ "${OPENKEY_MONITOR_PGUSER:-}" = "openkey_monitor.br123_abc" ] \
+    && [ "${PGSSLMODE:-}" = "verify-full" ] \
+    && [ "${PGSSLROOTCERT:-}" = "system" ]
+) && ok "conn.py preserves PlanetScale branch suffix and sets PGSSLROOTCERT=system" \
+  || bad "conn.py PlanetScale direct env export mismatch"
+
+mon_url=$(HOME="$conn_tmp/empty-home" DATABASE_URL="postgresql://postgres.br123_abc:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" \
+  OPENKEY_MONITOR_PW="monpw" python3 "$here/conn.py" --monitor-url)
+if [ "$mon_url" = "postgresql://openkey_monitor.br123_abc:monpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" ]; then
+  ok "conn.py --monitor-url preserves PlanetScale branch suffix without injecting sslrootcert"
+else
+  bad "conn.py --monitor-url PlanetScale direct mismatch ($mon_url)"
+fi
+
+(
+  export HOME="$conn_tmp/empty-home"
+  unset PGSSLROOTCERT
+  export DATABASE_URL="postgresql://admin.ops.br456:ownerpw@us-west-2.pg.psdb.cloud:6432/postgres?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt"
+  eval "$(python3 "$here/conn.py")"
+  [ "${OPENKEY_MONITOR_PGUSER:-}" = "openkey_monitor.br456" ] \
+    && [ "${PGSSLROOTCERT:-}" = "/etc/ssl/certs/ca-certificates.crt" ]
+) && ok "conn.py handles pooled PlanetScale dotted roles and explicit sslrootcert" \
+  || bad "conn.py PlanetScale pooled env export mismatch"
+
+mon_url=$(HOME="$conn_tmp/empty-home" DATABASE_URL="postgresql://admin.ops.br456:ownerpw@us-west-2.pg.psdb.cloud:6432/postgres?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt" \
+  OPENKEY_MONITOR_PW="monpw" python3 "$here/conn.py" --monitor-url)
+if [ "$mon_url" = "postgresql://openkey_monitor.br456:monpw@us-west-2.pg.psdb.cloud:6432/postgres?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt" ]; then
+  ok "conn.py --monitor-url preserves pooled branch suffix and explicit sslrootcert"
+else
+  bad "conn.py --monitor-url PlanetScale pooled mismatch ($mon_url)"
+fi
+
+(
+  export HOME="$conn_tmp/with-root-crt"
+  mkdir -p "$HOME/.postgresql"
+  : > "$HOME/.postgresql/root.crt"
+  unset PGSSLROOTCERT
+  export DATABASE_URL="postgresql://postgres.br123:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full"
+  eval "$(python3 "$here/conn.py")"
+  [ -z "${PGSSLROOTCERT+x}" ]
+) && ok "conn.py leaves PGSSLROOTCERT unset when ~/.postgresql/root.crt exists" \
+  || bad "conn.py overrode existing ~/.postgresql/root.crt"
+
+(
+  export HOME="$conn_tmp/empty-home"
+  unset PGSSLROOTCERT
+  export DATABASE_URL="postgresql://alice.admin:pw@localhost:5432/postgres?sslmode=require"
+  eval "$(python3 "$here/conn.py")"
+  [ "${OPENKEY_MONITOR_PGUSER:-}" = "openkey_monitor" ] && [ -z "${PGSSLROOTCERT+x}" ]
+) && ok "conn.py keeps openkey_monitor for non-PlanetScale dotted usernames" \
+  || bad "conn.py non-PlanetScale dotted username mismatch"
+
+for bad_url in \
+  "postgresql://postgres:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" \
+  "postgresql://postgres.:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" \
+  "postgresql://.br123:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" \
+  "postgresql://postgres.br%2F123:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" \
+  "postgresql://us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full"
+do
+  set +e
+  DATABASE_URL="$bad_url" python3 "$here/conn.py" >/dev/null 2>&1
+  status=$?
+  set -e
+  expect_status "conn.py rejects malformed PlanetScale URL ($bad_url)" nonzero
+done
+rm -rf "$conn_tmp"
+
 reset_server
 
 echo

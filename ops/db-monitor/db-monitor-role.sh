@@ -46,15 +46,21 @@ fi
 # The database owner's connection, as libpq environment variables.
 # Captured first: a failure of conn.py inside eval's argument would not stop the script, which would then use
 # whatever PG* variables the shell already holds.
+unset OPENKEY_MONITOR_PGUSER
 if ! conn_env=$(python3 "$here/conn.py"); then
   echo "conn.py could not read DATABASE_URL; nothing was changed" >&2
   exit 2
 fi
 eval "$conn_env"
 unset conn_env
+: "${OPENKEY_MONITOR_PGUSER:?conn.py did not set OPENKEY_MONITOR_PGUSER}"
+if [ "${PGSSLROOTCERT:-}" = system ] && [ "${psql_major:-0}" -lt 16 ]; then
+  echo "sslrootcert=system requires psql 16 or later (found ${psql_major:-unknown}); pass sslrootcert=<ca-bundle-path> in DATABASE_URL" >&2
+  exit 2
+fi
 
 psql_admin() { psql -X -q -v ON_ERROR_STOP=1 "$@"; }
-psql_monitor() { PGUSER=openkey_monitor PGPASSWORD="$OPENKEY_MONITOR_PW" psql -X -q -v ON_ERROR_STOP=1 "$@"; }
+psql_monitor() { PGUSER="$OPENKEY_MONITOR_PGUSER" PGPASSWORD="$OPENKEY_MONITOR_PW" psql -X -q -v ON_ERROR_STOP=1 "$@"; }
 
 canary_up=
 cleanup() {
