@@ -88,6 +88,7 @@ import { startRenewalLeaseStopSweep } from './services/renewal-lease-sweep';
 import { startRevokePendingSweep } from './services/native-delegation/revoke-pending';
 import { createAccountExportRouter, createKeyExportRouter, createPublicExportCancelRouter } from './routes/key-export';
 import { startKeyExportSweep } from './services/key-export-sweep';
+import { tinyCloudService } from './services/tinycloud-service';
 import { startBiometricRetentionSweep } from './services/biometric-retention-sweeper';
 import { createResendWebhookHandler } from './services/key-export-webhook';
 import { createResendExportMailer } from './services/key-export-notifications';
@@ -428,6 +429,7 @@ const keyExportDeps = {
   mailer: createResendExportMailer(),
   rp: { rpID: process.env.WEBAUTHN_RP_ID!, origin: process.env.WEBAUTHN_ORIGIN! },
   stopLeases: (userId: string) => stopRenewalLeasesBestEffort(authPrisma, userId, { kind: 'all', includeNativeStops: true }),
+  endTinyCloudSessions: (userId: string) => tinyCloudService.endSessionForUser(userId),
   session: requireSession,
 };
 app.route('/api/keys', createKeyExportRouter(keyExportDeps));

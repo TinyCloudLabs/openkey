@@ -20,10 +20,37 @@ const DEFAULT_EXT = ['.html', '.js', '.mjs', '.css', '.json', '.svg', '.png', '.
 // Cloudflare Pages control files have no extension.
 const DEFAULT_NAMES = ['_headers', '_redirects'];
 
+// Published constants that bundled cryptography libraries carry, public by construction. Each entry matches only a
+// whole 0x-prefixed 32-byte literal, so any other 32-byte hex value in an artifact still fails. secp256k1 (SEC 2): the
+// field prime, group order, generator and GLV endomorphism; RFC 9380 Appendix E.1: the 3-isogeny map coefficients
+// and curve constant for secp256k1 hash-to-curve. @noble/curves/secp256k1.js holds all of them (the key export page
+// derives an address from a key with it, TC-1441).
+const PUBLIC_32_BYTE_CONSTANTS = new Set([
+  'fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f', // secp256k1 p
+  'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141', // secp256k1 n
+  '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798', // secp256k1 Gx
+  '483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8', // secp256k1 Gy
+  '7ae96a2b657c07106e64479eac3434e99cf0497512f58995c1396c28719501ee', // secp256k1 GLV beta
+  '3f8731abdd661adca08a5558f0f5d272e953d363cb6f0e5d405447c01a444533', // RFC 9380 E.1 A'
+  '0000000000000000000000000000000000000000000000000000000000000001', // the integer 1 (RFC 9380 E.1 x_den / y_den)
+  '29a6194691f91a73715209ef6512e576722830a201be2018a765e85a9ecee931', // RFC 9380 E.1 3-isogeny map coefficient
+  '2f684bda12f684bda12f684bda12f684bda12f684bda12f684bda12f38e38d84', // RFC 9380 E.1 3-isogeny map coefficient
+  '4bda12f684bda12f684bda12f684bda12f684bda12f684bda12f684b8e38e23c', // RFC 9380 E.1 3-isogeny map coefficient
+  '534c328d23f234e6e2a413deca25caece4506144037c40314ecbd0b53d9dd262', // RFC 9380 E.1 3-isogeny map coefficient
+  '6484aa716545ca2cf3a70c3fa8fe337e0a3d21162f0d6299a7bf8192bfd2a76f', // RFC 9380 E.1 3-isogeny map coefficient
+  '7a06534bb8bdb49fd5e9e6632722c2989467c1bfc8e8d978dfb425d2685c2573', // RFC 9380 E.1 3-isogeny map coefficient
+  '8e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38daaaaa88c', // RFC 9380 E.1 3-isogeny map coefficient
+  '8e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38e38daaaaa8c7', // RFC 9380 E.1 3-isogeny map coefficient
+  'c75e0c32d5cb7c0fa9d0a54b12a0a6d5647ab046d686da6fdffc90fc201d71a3', // RFC 9380 E.1 3-isogeny map coefficient
+  'd35771193d94918a9ca34ccbb7b640dd86cd409542f8487d9fe6b745781eb49b', // RFC 9380 E.1 3-isogeny map coefficient
+  'edadc6f64383dc1df7c4b2d51b54225406d36b641f5e41bbc52a56612a8c6d14', // RFC 9380 E.1 3-isogeny map coefficient
+  'fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffff93b', // RFC 9380 E.1 3-isogeny map coefficient
+]);
+
 const SECRETS = [
   { label: 'Stripe live key (sk_live_/rk_live_)', re: /\b[sr]k_live_[0-9A-Za-z]{8,}/g },
   { label: 'PEM block (-----BEGIN)', re: /-----BEGIN[A-Z0-9 ]*-----/g },
-  { label: '32-byte hex (0x + 64 hex, private-key sized)', re: /\b0x[0-9a-fA-F]{64}(?![0-9a-fA-F])/g },
+  { label: '32-byte hex (0x + 64 hex, private-key sized)', re: /\b0x[0-9a-fA-F]{64}(?![0-9a-fA-F])/g, allow: PUBLIC_32_BYTE_CONSTANTS },
   { label: 'Slack token (xoxb-/xoxp-)', re: /\bxox[bp]-[0-9A-Za-z-]{10,}/g },
   { label: 'JWT (eyJ….eyJ…)', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}/g },
   { label: 'AWS access key id (AKIA)', re: /\bAKIA[0-9A-Z]{16}\b/g },
@@ -94,8 +121,8 @@ function scanDirectory(dir, { ext = DEFAULT_EXT, names = DEFAULT_NAMES }, missin
     // latin1 keeps every byte, so binary files are scanned too.
     const text = contents.toString('latin1');
     if (/[#@]\s*sourceMappingURL=/.test(text)) problems.push(`${name}: sourceMappingURL`);
-    for (const { label, re } of [...SECRETS, ...MACHINE_LOCAL]) {
-      const count = text.match(re)?.length ?? 0;
+    for (const { label, re, allow } of [...SECRETS, ...MACHINE_LOCAL]) {
+      const count = (text.match(re) ?? []).filter((match) => !allow?.has(match.slice(2).toLowerCase())).length;
       if (count > 0) problems.push(`${name}: ${label} x${count}`);
     }
   }

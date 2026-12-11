@@ -90,3 +90,18 @@ test('repeated required text flags report only the missing string', (t) => {
   assert.match(result.stderr, /required text not found in any file: https:\/\/example\.com/);
   assert.ok(!result.stderr.includes(apiBase));
 });
+
+test('published secp256k1 constants pass; any other 32-byte hex beside them still fails', () => {
+  // The secp256k1 field prime and group order, built at run time like the other values in this file.
+  const prime = `0x${'f'.repeat(55)}efffffc2f`;
+  const order = `0x${'f'.repeat(31)}ebaaedce6af48a03bbfd25e8cd0364141`;
+  const clean = artifact({ '_app/curve.js': `const p = BigInt('${prime}'), n = BigInt('${order.toUpperCase().replace('0X', '0x')}');` });
+  const mixed = artifact({ '_app/curve.js': `const p = BigInt('${prime}'); const k = '0x${hex(64)}';` });
+  try {
+    assert.deepEqual(auditDirectory(clean).problems, []);
+    assert.deepEqual(auditDirectory(mixed).problems, ['_app/curve.js: 32-byte hex (0x + 64 hex, private-key sized) x1']);
+  } finally {
+    rmSync(clean, { recursive: true, force: true });
+    rmSync(mixed, { recursive: true, force: true });
+  }
+});

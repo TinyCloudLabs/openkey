@@ -24,6 +24,9 @@ export async function listKeysForUser(
       archivedAt: true,
       createdAt: true,
       isCanonicalTinyCloud: true,
+      // TC-1441: the Exported indicator. Public metadata: when the key last left OpenKey, and how often.
+      lastExportedAt: true,
+      exportCount: true,
     },
     orderBy: { keyIndex: 'asc' },
   });

@@ -5,7 +5,9 @@ import {
   clearBootstrapKeys,
   consumeInitialBootstrapSession,
   parseAccountBootstrapPayload,
+  parseBootstrapActiveExport,
   resetAccountBootstrapForTests,
+  takeBootstrapActiveExport,
   takeBootstrapDashboard,
   takeBootstrapKeys,
 } from './account-bootstrap';
@@ -205,5 +207,44 @@ describe('consumeInitialBootstrapSession and termsGate.seedFromBootstrap', () =>
       expect(takeBootstrapKeys('user_1')).toBeNull();
     }
     clearBootstrapKeys();
+  });
+});
+
+describe('activeExport in the bootstrap (TC-1441)', () => {
+  const EXPORT = {
+    id: 'exp_1', keyId: 'key_0', keyLabel: null, keyAddress: '0x0000000000000000000000000000000000000001', status: 'PENDING_TIMELOCK',
+    requestedAt: '2026-12-10T00:00:00.000Z', unlockAt: '2026-12-11T00:00:00.000Z', claimExpiresAt: '2026-12-12T00:00:00.000Z',
+    serverNow: '2026-12-10T01:00:00.000Z',
+  };
+
+  test('keeps a well-formed export or null, and drops anything else', () => {
+    expect(parseBootstrapActiveExport(EXPORT)).toEqual(EXPORT);
+    expect(parseBootstrapActiveExport(null)).toBeNull();
+    expect(parseBootstrapActiveExport(undefined)).toBeUndefined();
+    expect(parseBootstrapActiveExport({ ...EXPORT, unlockAt: 5 })).toBeUndefined();
+    expect(parseBootstrapActiveExport({ ...EXPORT, keyLabel: 7 })).toBeUndefined();
+  });
+
+  test('is read while the Terms are owed and handed to the banner once, for that account only', async () => {
+    resetAccountBootstrapForTests();
+    const payload = { authenticated: true, session: SESSION, terms: REQUIRED_TERMS, keys: null, activeExport: EXPORT };
+    expect(parseAccountBootstrapPayload(payload)).toMatchObject({ keys: null, activeExport: EXPORT });
+    (globalThis as { __openkeyBootstrap?: Promise<Response | null> }).__openkeyBootstrap = Promise.resolve(
+      new Response(JSON.stringify(payload), { headers: { 'content-type': 'application/json' } }),
+    );
+    expect((await consumeInitialBootstrapSession(() => undefined)).hit).toBe(true);
+    expect(takeBootstrapActiveExport('someone_else')).toBeUndefined();
+    resetAccountBootstrapForTests();
+    (globalThis as { __openkeyBootstrap?: Promise<Response | null> }).__openkeyBootstrap = Promise.resolve(
+      new Response(JSON.stringify(payload), { headers: { 'content-type': 'application/json' } }),
+    );
+    await consumeInitialBootstrapSession(() => undefined);
+    expect(takeBootstrapActiveExport('user_1')?.activeExport).toEqual(EXPORT);
+    expect(takeBootstrapActiveExport('user_1')).toBeUndefined();
+  });
+
+  test('a payload without the field parses as before', () => {
+    const parsed = parseAccountBootstrapPayload({ authenticated: true, session: SESSION, terms: ACCEPTED_TERMS, keys: [] });
+    expect(parsed && 'activeExport' in parsed).toBe(false);
   });
 });

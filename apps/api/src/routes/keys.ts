@@ -253,6 +253,9 @@ keysRouter.get('/:keyId', async (c) => {
       archivedAt: true,
       createdAt: true,
       isCanonicalTinyCloud: true,
+      // TC-1441: the Exported indicator on the key page.
+      lastExportedAt: true,
+      exportCount: true,
     },
   });
 
