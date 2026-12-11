@@ -138,8 +138,8 @@
   let renewalAsk: WidgetRenewalAsk | null = null;
   // The site's voiceprint ask, shown as a second screen once the sign-in is signed. `biometricsHeld` is the signed
   // sign-in reply, held until the person agrees or declines; it is then sent with the `biometrics` answer.
-  let biometricsAsk = $state<BiometricsAsk | null>(null);
-  let biometricsHeld = $state<Record<string, unknown> | null>(null);
+  let biometricsAsk = $state.raw<BiometricsAsk | null>(null);
+  let biometricsHeld = $state.raw<Record<string, unknown> | null>(null);
   let biometricsBusy = $state(false);
   let renewalOnlyResources: string[] | undefined;
   let renewalTurnedOff = $state(false);
@@ -1451,9 +1451,11 @@
   }
 
   function finishWithBiometrics(reply: Record<string, unknown>, biometrics: BiometricsAnswer) {
-    biometricsHeld = null;
-    sendResponse({ ...reply, biometrics });
+    const plainReply = $state.snapshot(reply) as Record<string, unknown>;
+    const plainBiometrics = $state.snapshot(biometrics) as BiometricsAnswer;
+    sendResponse({ ...plainReply, biometrics: plainBiometrics });
     sendClose();
+    biometricsHeld = null;
   }
 
   async function agreeBiometrics(copy: BiometricsCopy, storageHost: string | null) {
