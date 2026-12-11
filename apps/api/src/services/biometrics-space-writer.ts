@@ -351,6 +351,7 @@ export async function ensureBiometricsSpace(
       keyType: 'MANAGED',
       archivedAt: null,
       isCanonicalTinyCloud: true,
+      custody: 'PERSONAL',
       userId: { not: null },
     },
     select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
