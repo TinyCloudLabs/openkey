@@ -214,7 +214,7 @@ test('a first-time guest signs in, releases, uses the voiceprint made on the dev
   // Step 2b: the app made the voiceprint on this device; OpenKey offers no recording or upload.
   const enroll = page.getByTestId('step-enroll');
   await expect(page.getByTestId('passphrase')).toContainText('My voice is my own');
-  await expect(enroll).toContainText('Example Notetaker makes your voiceprint on this device. OpenKey receives only a voiceprint, never audio.');
+  await expect(enroll).toContainText('Example Notetaker makes your voiceprint on this device. TinyCloud receives only a voiceprint, never audio.');
   await expect(enroll.getByRole('button', { name: 'Start Recording' })).toHaveCount(0);
   await expect(enroll.getByTestId('enroll-upload')).toHaveCount(0);
   await expect(page.getByTestId('enroll-handoff')).toContainText('Use the voiceprint Example Notetaker made on this device');
@@ -348,7 +348,7 @@ test('the app that opened the page hands over a voiceprint it computed, after th
   expect(state.requests.some((r) => r.path.endsWith('/enroll'))).toBe(false);
   await enroll.getByRole('button', { name: 'Use this voiceprint' }).click();
   await expect(popup.getByTestId('step-permission')).toBeVisible();
-  await expect(popup.getByText('Voiceprint saved to your TinyCloud. OpenKey received only the voiceprint, never audio.')).toBeVisible();
+  await expect(popup.getByText('Voiceprint saved to your TinyCloud. TinyCloud received only the voiceprint, never audio.')).toBeVisible();
 
   expect(state.enrollTemplate).toEqual(TEMPLATE);
   const enrollBody = state.requests.find((r) => r.path.endsWith('/enroll'))!.body;

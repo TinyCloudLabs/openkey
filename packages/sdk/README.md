@@ -224,7 +224,7 @@ signInButton.onclick = async () => {
 
 An app that asks for a voiceprint adds a `biometrics` block to its manifest. OpenKey then shows a voiceprint screen in
 the same window, after the sign-in approval, where the person also sees which storage node keeps their voiceprint. The
-app makes the voiceprint on the device; OpenKey receives only a voiceprint, never audio. The template schema is
+app makes the voiceprint on the device; TinyCloud receives only a voiceprint, never audio. The template schema is
 `tinycloud.biometrics.voiceprint/v1`, and `dim` is at least 64.
 
 ```typescript

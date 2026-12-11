@@ -40,14 +40,14 @@ const ASK = {
 
 const HARD_WRAPPED_COPY = {
   enabled: true,
-  policyVersion: '2026-12-v2',
+  policyVersion: '2026-12-v3',
   copySha256: 'a'.repeat(64),
   policyUrl: 'https://tinycloud.xyz/biometrics',
   text: [
     'Voice recognition consent and written release',
     'Voice recognition is optional and off until you turn it on.',
     'What is made: a voiceprint, a list of numbers made from a short sample of your own speech. It is not a\nrecording. We use it only for the voice recognition and speaker labeling you authorize.',
-    'How it is made: the site you are using makes your voiceprint on your device, in your browser. OpenKey\nreceives only a voiceprint, never audio.',
+    'How it is made: the site you are using makes your voiceprint on your device, in your browser. TinyCloud\nreceives only a voiceprint, never audio.',
     'Where it is kept: encrypted in your :biometrics space, on the storage node shown on this screen.',
     'When it is deleted: right away when you withdraw consent or delete it in your OpenKey Settings.',
   ].join('\n\n'),
