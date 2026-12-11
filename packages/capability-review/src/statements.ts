@@ -45,6 +45,7 @@ import { ENCRYPTION_URN_PREFIX, parseEncryptionResource } from "./encryption-res
 import { isAppsKeyResource, parseKeyResource } from "./key-resource.js";
 import { isMetadataOnlyAccess } from "./action-semantics.js";
 import { feedGrantStatement } from "./feed-grant.js";
+import { sitePublishingStatement } from "./tinycloud-site.js";
 import { coversManySecrets, exactSecretKeyPath, secretKeyDisplayName, secretOfKvPath, secretScopeOfKeyPath } from "./secret-keys.js";
 import { KV_VERBS, SECRETS_KNOWN_VERBS, SQL_DATABASE_VERBS } from "./known-verbs.js";
 import {
@@ -1167,6 +1168,8 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
   if (biometric) return biometric;
   const courier = courierTexts(input);
   if (courier) return courier.map(primaryText => ({ primaryText, service: input.service, resource: resourceOf(input) }));
+  const site = sitePublishingStatement(input);
+  if (site !== null) return [{ primaryText: site, service: input.service, resource: resourceOf(input) }];
   const appKeyRows = appKeyStatements(input);
   if (appKeyRows) return appKeyRows;
   // key.delete is its own never-approvable row beside any other abilities.
@@ -1283,6 +1286,9 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
   }
   const courier = courierTexts(input);
   if (courier) return { primaryText: courier.join("; "), service: input.service, resource: resourceOf(input) };
+  // The tinycloud.site publishing delegation (tinycloud-site.ts) reads as one sentence.
+  const site = sitePublishingStatement(input);
+  if (site !== null) return { primaryText: site, service: input.service, resource: resourceOf(input) };
   const appKeyRows = appKeyStatements(input);
   if (appKeyRows) return appKeyRows[0]!;
   // key.delete fails closed: every delete row is never approvable and renders

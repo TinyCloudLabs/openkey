@@ -47,6 +47,7 @@ export type CapabilityFamily =
   | "duckdb-data"
   | "database-admin"
   | "file-data"
+  | "site-publishing"
   | "unknown";
 
 /**
