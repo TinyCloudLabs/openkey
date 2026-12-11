@@ -1734,155 +1734,153 @@
   </div>
 
   <!-- Card body -->
-  {#if showingReview && reviewModel}
-    <!--
-      Every parsed protocol renders via the shared approval content. Only
-      editable TinyCloud ReCap requests enter the server-preview flow.
-    -->
-    <!--
-      IframeSigningAdapter mirrors the popup adapter — same substantive
-      widget completion logic, same transport shape. The route only
-      builds the model and hands the adapter its widget transport.
-    -->
-    <IframeSigningAdapter
-      model={reviewModel}
-      initialSelection={reviewSelection}
-      layoutBlocked={v2 ? false : !frameSettled}
-      transport={{
-        approving: signing,
-        approveVisibility: coverOffered ? approveVisibility : undefined,
-        passkeyPending: exactByteGate.action === 'wait',
-        passkeyRequired: currentPreview()?.passkey?.required === true
-          || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
-        host: messageHost,
-        error: error || offerFailure,
-        approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
-          ? RENEWAL_ONLY_COPY.previewRequired(originAuthority(origin) ?? RENEWAL_ONLY_COPY.appFallback)
-          : null),
-        refused,
-        canUseAuthorizeSign: canUseAuthorizeSignFn(),
-        previewReady: currentPreview() !== null,
-        retryPreview: canUseAuthorizeSignFn() && error && !refused && !signing && !previewing && !heldPreview ? retryPreview : undefined,
-        approveAndSign,
-        cancel,
-        onSelectionEdited: (next) => {
-          reviewSelection = next;
-        },
-        expiry: canUseAuthorizeSignFn() && (expiryChangeable || onceTierRequest)
-          ? {
-              chosenMs: expiryChoiceMs,
-              onceDefault: true,
-              oncePickCapped: true,
-              onChange: (ms) => {
-                expiryChoiceMs = ms;
-                invalidatePreviewForSelectionEdit();
-              },
-            }
-          : undefined,
-        renewal: canUseAuthorizeSignFn() && renewalMaxLeaseMs !== null
-          ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
-          : undefined,
-        renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
-        // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
-        // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
-        // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.
-        elevated: {
-          splittable: canUseAuthorizeSignFn(),
-          onDecide: (allowed) => {
-            elevatedAllowed = allowed.map(serverActionId).sort();
-            invalidatePreviewForSelectionEdit();
-          },
-        },
-        invalidatePreview: invalidatePreviewForSelectionEdit,
-        claimedPresentation: claimedView,
-      }}
-    />
-  {:else}
-    <div class={showingBiometrics ? 'bg-white border border-surface-200 rounded-2xl shadow-sm p-4' : 'bg-white border border-surface-200 rounded-2xl shadow-sm p-5'}>
-      {#if showingBiometrics && biometricsAsk}
-        <BiometricSessionGrantScreen
-          ask={biometricsAsk}
-          requesterHost={originAuthority(origin) ?? origin}
-          busy={biometricsBusy}
-          showTitle={false}
-          onagree={agreeBiometrics}
-          ondecline={declineBiometrics}
-        />
-      {:else if siweRefusal}
-        {#if siweRefusal.registry}
-          <RegistryRecordRefusal variant="embed" onclose={closeRefused} />
-        {:else}
-          <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
-        {/if}
-      {:else if replyFailureStatus !== null}
-        <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
-      {:else if accountSetupNeeded && key}
-        <AccountSetupCard
-          {key}
-          requestOrigin={origin}
-          {passkeysSupported}
-          allowPopupFallback={false}
-          ondone={accountSetupFinished}
-          oncancel={cancel}
-          onskip={skipAccountSetup}
-        />
-      {:else if !signedIn}
-        <EmbeddedSignIn
-          prompt="Sign in to review and sign this message"
-          note={signInNote}
-          onauthenticated={() => { signInNote = null; embedAuthenticated = true; }}
-          {passkeysSupported}
-          flowId={webFlowId}
-        />
-      {:else if !isAuthenticated}
-        <TermsGate surface="embed" layoutReady={true} onsignedout={termsSignedOut} />
-      {:else if loading}
-        <div class="flex flex-col items-center justify-center text-center text-surface-400 py-6">
-          <svg class="w-6 h-6 animate-spin text-surface-400 mb-3" fill="none" viewBox="0 0 24 24">
-            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-          </svg>
-          <span class="text-sm text-surface-500">Loading...</span>
-        </div>
-      {:else if !key && keyChoices.length > 1}
-        <KeyPicker
-          keys={keyChoices}
-          {expectedAddress}
-          compact
-          onselect={chooseSigningKey}
-          listHeading="Select a key to sign:"
-          primaryHeading="Sign with your primary key:"
-        />
-        <Button variant="secondary" class="mt-4 w-full" onclick={cancel}>Cancel</Button>
-      {:else if !key && keyError}
-        <SigningKeyRefusal
-          message={keyError}
-          {requester}
-          onreconnect={reconnect}
-          onsignout={keyProblem === 'missing' ? signOutForKey : undefined}
-          onretry={keyProblem === 'transient' ? retryKey : undefined}
-        />
-      {:else if !key}
-        <div class="flex flex-col items-center justify-center text-center text-surface-400 py-6" data-testid="signing-key-loading">
-          <svg class="w-6 h-6 animate-spin text-surface-400 mb-3" fill="none" viewBox="0 0 24 24">
-            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-          </svg>
-          <span class="text-sm text-surface-500 mb-3">Loading...</span>
-          <Button variant="secondary" size="sm" class="rounded-xl" onclick={cancel}>Cancel</Button>
-        </div>
+  <div class={showingReview ? '' : showingBiometrics ? 'bg-white border border-surface-200 rounded-2xl shadow-sm p-4' : 'bg-white border border-surface-200 rounded-2xl shadow-sm p-5'}>
+    {#if showingBiometrics && biometricsAsk}
+      <BiometricSessionGrantScreen
+        ask={biometricsAsk}
+        requesterHost={originAuthority(origin) ?? origin}
+        busy={biometricsBusy}
+        showTitle={false}
+        onagree={agreeBiometrics}
+        ondecline={declineBiometrics}
+      />
+    {:else if siweRefusal}
+      {#if siweRefusal.registry}
+        <RegistryRecordRefusal variant="embed" onclose={closeRefused} />
       {:else}
-        <div class="flex flex-col gap-3">
-          <div class="bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl text-sm" role="alert">
-            OpenKey could not build a signing review for this message, so it will not be signed.
-          </div>
-          <div class="flex gap-2 mt-1">
-            <Button variant="secondary" size="sm" class="flex-1 rounded-xl" onclick={cancel}>Cancel</Button>
-          </div>
-        </div>
+        <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
       {/if}
-    </div>
-  {/if}
+    {:else if replyFailureStatus !== null}
+      <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
+    {:else if accountSetupNeeded && key}
+      <AccountSetupCard
+        {key}
+        requestOrigin={origin}
+        {passkeysSupported}
+        allowPopupFallback={false}
+        ondone={accountSetupFinished}
+        oncancel={cancel}
+        onskip={skipAccountSetup}
+      />
+    {:else if !signedIn}
+      <EmbeddedSignIn
+        prompt="Sign in to review and sign this message"
+        note={signInNote}
+        onauthenticated={() => { signInNote = null; embedAuthenticated = true; }}
+        {passkeysSupported}
+        flowId={webFlowId}
+      />
+    {:else if !isAuthenticated}
+      <TermsGate surface="embed" layoutReady={true} onsignedout={termsSignedOut} />
+    {:else if loading}
+      <div class="flex flex-col items-center justify-center text-center text-surface-400 py-6">
+        <svg class="w-6 h-6 animate-spin text-surface-400 mb-3" fill="none" viewBox="0 0 24 24">
+          <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+          <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+        </svg>
+        <span class="text-sm text-surface-500">Loading...</span>
+      </div>
+    {:else if !key && keyChoices.length > 1}
+      <KeyPicker
+        keys={keyChoices}
+        {expectedAddress}
+        compact
+        onselect={chooseSigningKey}
+        listHeading="Select a key to sign:"
+        primaryHeading="Sign with your primary key:"
+      />
+      <Button variant="secondary" class="mt-4 w-full" onclick={cancel}>Cancel</Button>
+    {:else if !key && keyError}
+      <SigningKeyRefusal
+        message={keyError}
+        {requester}
+        onreconnect={reconnect}
+        onsignout={keyProblem === 'missing' ? signOutForKey : undefined}
+        onretry={keyProblem === 'transient' ? retryKey : undefined}
+      />
+    {:else if !key}
+      <div class="flex flex-col items-center justify-center text-center text-surface-400 py-6" data-testid="signing-key-loading">
+        <svg class="w-6 h-6 animate-spin text-surface-400 mb-3" fill="none" viewBox="0 0 24 24">
+          <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+          <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+        </svg>
+        <span class="text-sm text-surface-500 mb-3">Loading...</span>
+        <Button variant="secondary" size="sm" class="rounded-xl" onclick={cancel}>Cancel</Button>
+      </div>
+    {:else if reviewModel}
+      <!--
+        Every parsed protocol renders via the shared approval content. Only
+        editable TinyCloud ReCap requests enter the server-preview flow.
+      -->
+      <!--
+        IframeSigningAdapter mirrors the popup adapter — same substantive
+        widget completion logic, same transport shape. The route only
+        builds the model and hands the adapter its widget transport.
+      -->
+      <IframeSigningAdapter
+        model={reviewModel}
+        initialSelection={reviewSelection}
+        layoutBlocked={v2 ? false : !frameSettled}
+        transport={{
+          approving: signing,
+          approveVisibility: coverOffered ? approveVisibility : undefined,
+          passkeyPending: exactByteGate.action === 'wait',
+          passkeyRequired: currentPreview()?.passkey?.required === true
+            || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
+          host: messageHost,
+          error: error || offerFailure,
+          approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
+            ? RENEWAL_ONLY_COPY.previewRequired(originAuthority(origin) ?? RENEWAL_ONLY_COPY.appFallback)
+            : null),
+          refused,
+          canUseAuthorizeSign: canUseAuthorizeSignFn(),
+          previewReady: currentPreview() !== null,
+          retryPreview: canUseAuthorizeSignFn() && error && !refused && !signing && !previewing && !heldPreview ? retryPreview : undefined,
+          approveAndSign,
+          cancel,
+          onSelectionEdited: (next) => {
+            reviewSelection = next;
+          },
+          expiry: canUseAuthorizeSignFn() && (expiryChangeable || onceTierRequest)
+            ? {
+                chosenMs: expiryChoiceMs,
+                onceDefault: true,
+                oncePickCapped: true,
+                onChange: (ms) => {
+                  expiryChoiceMs = ms;
+                  invalidatePreviewForSelectionEdit();
+                },
+              }
+            : undefined,
+          renewal: canUseAuthorizeSignFn() && renewalMaxLeaseMs !== null
+            ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
+            : undefined,
+          renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
+          // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
+          // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
+          // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.
+          elevated: {
+            splittable: canUseAuthorizeSignFn(),
+            onDecide: (allowed) => {
+              elevatedAllowed = allowed.map(serverActionId).sort();
+              invalidatePreviewForSelectionEdit();
+            },
+          },
+          invalidatePreview: invalidatePreviewForSelectionEdit,
+          claimedPresentation: claimedView,
+        }}
+      />
+    {:else}
+      <div class="flex flex-col gap-3">
+        <div class="bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl text-sm" role="alert">
+          OpenKey could not build a signing review for this message, so it will not be signed.
+        </div>
+        <div class="flex gap-2 mt-1">
+          <Button variant="secondary" size="sm" class="flex-1 rounded-xl" onclick={cancel}>Cancel</Button>
+        </div>
+      </div>
+    {/if}
+  </div>
 
   <!-- Trust badge -->
   <div class="flex items-center justify-center gap-1.5 text-surface-400">

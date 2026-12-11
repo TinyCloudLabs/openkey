@@ -1615,23 +1615,84 @@
       </button>
     </header>
 
-    {#if showingReview && reviewModel}
-      <!--
-        Every parsed protocol renders through the shared approval content.
-        Editable TinyCloud ReCap requests use the server-preview step; plain
-        SIWE and legacy exact-byte requests approve directly, while malformed
-        ReCaps remain disabled by the shared component.
-      -->
-      <!--
-        PopupSigningAdapter is a substantive adapter that owns the review
-        selection/editing state, the approve decision (preview vs
-        exact-byte), the cancel wiring, and the invalidate-preview-on-edit
-        glue. The route only builds the model and hands the adapter a
-        widget-specific transport. The exact adapter used in production is
-        the exact adapter the parity test mounts — including the preview
-        routing decision and the invalidation-on-selection-change.
-      -->
-      <div class="w-full">
+    <div class={showingReview ? 'w-full' : 'w-full rounded-2xl border border-surface-200 bg-white p-4 shadow-none flex flex-col'}>
+      {#if showingBiometrics && biometricsAsk}
+        <BiometricSessionGrantScreen
+          ask={biometricsAsk}
+          requesterHost={originAuthority(origin) ?? origin}
+          busy={biometricsBusy}
+          showTitle={false}
+          onagree={agreeBiometrics}
+          ondecline={declineBiometrics}
+        />
+      {:else if siweRefusal}
+        {#if siweRefusal.registry}
+          <RegistryRecordRefusal variant="popup" onclose={closeRefused} />
+        {:else}
+          <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
+        {/if}
+      {:else if replyFailureStatus !== null}
+        <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
+      {:else if accountSetupNeeded && key}
+        <AccountSetupCard
+          {key}
+          requestOrigin={origin}
+          {passkeysSupported}
+          allowPopupFallback={false}
+          ondone={accountSetupFinished}
+          oncancel={cancel}
+          onskip={skipAccountSetup}
+        />
+      {:else if !$session.data}
+        <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
+          <p class="mb-4">Sign in to sign messages</p>
+          <Button
+            href={withPasskeysFlag(`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`, passkeysSupported)}
+            onclick={() => carryPopupSignFlow(webFlowId)}
+          >Sign In</Button>
+        </div>
+      {:else if loading}
+        <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
+          Loading...
+        </div>
+      {:else if !key && keyChoices.length > 1}
+        <KeyPicker
+          keys={keyChoices}
+          {expectedAddress}
+          onselect={chooseSigningKey}
+          listHeading="Select a key to sign:"
+          primaryHeading="Sign with your primary key:"
+        />
+        <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
+      {:else if !key && error}
+        <SigningKeyRefusal
+          message={error}
+          {requester}
+          onreconnect={reconnect}
+          onsignout={keyProblem === 'missing' ? signOutForKey : undefined}
+          onretry={keyProblem === 'transient' ? retryKey : undefined}
+        />
+      {:else if !key}
+        <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400" data-testid="signing-key-loading">
+          <p>Loading...</p>
+          <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
+        </div>
+      {:else if reviewModel}
+        <!--
+          Every parsed protocol renders through the shared approval content.
+          Editable TinyCloud ReCap requests use the server-preview step; plain
+          SIWE and legacy exact-byte requests approve directly, while malformed
+          ReCaps remain disabled by the shared component.
+        -->
+        <!--
+          PopupSigningAdapter is a substantive adapter that owns the review
+          selection/editing state, the approve decision (preview vs
+          exact-byte), the cancel wiring, and the invalidate-preview-on-edit
+          glue. The route only builds the model and hands the adapter a
+          widget-specific transport. The exact adapter used in production is
+          the exact adapter the parity test mounts — including the preview
+          routing decision and the invalidation-on-selection-change.
+        -->
         <PopupSigningAdapter
           model={reviewModel}
           initialSelection={reviewSelection}
@@ -1686,88 +1747,23 @@
             claimedPresentation: claimedView,
           }}
         />
-      </div>
-    {:else}
-      <Card class="w-full p-4 flex flex-col">
-        {#if showingBiometrics && biometricsAsk}
-          <BiometricSessionGrantScreen
-            ask={biometricsAsk}
-            requesterHost={originAuthority(origin) ?? origin}
-            busy={biometricsBusy}
-            showTitle={false}
-            onagree={agreeBiometrics}
-            ondecline={declineBiometrics}
-          />
-        {:else if siweRefusal}
-          {#if siweRefusal.registry}
-            <RegistryRecordRefusal variant="popup" onclose={closeRefused} />
-          {:else}
-            <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
-          {/if}
-        {:else if replyFailureStatus !== null}
-          <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
-        {:else if accountSetupNeeded && key}
-          <AccountSetupCard
-            {key}
-            requestOrigin={origin}
-            {passkeysSupported}
-            allowPopupFallback={false}
-            ondone={accountSetupFinished}
-            oncancel={cancel}
-            onskip={skipAccountSetup}
-          />
-        {:else if !$session.data}
-          <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
-            <p class="mb-4">Sign in to sign messages</p>
-            <Button
-              href={withPasskeysFlag(`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`, passkeysSupported)}
-              onclick={() => carryPopupSignFlow(webFlowId)}
-            >Sign In</Button>
-          </div>
-        {:else if loading}
-          <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
-            Loading...
-          </div>
-        {:else if !key && keyChoices.length > 1}
-          <KeyPicker
-            keys={keyChoices}
-            {expectedAddress}
-            onselect={chooseSigningKey}
-            listHeading="Select a key to sign:"
-            primaryHeading="Sign with your primary key:"
-          />
-          <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
-        {:else if !key && error}
-          <SigningKeyRefusal
-            message={error}
-            {requester}
-            onreconnect={reconnect}
-            onsignout={keyProblem === 'missing' ? signOutForKey : undefined}
-            onretry={keyProblem === 'transient' ? retryKey : undefined}
-          />
-        {:else if !key}
-          <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400" data-testid="signing-key-loading">
-            <p>Loading...</p>
-            <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
-          </div>
-        {:else}
-          <!--
-            Parser failure is fail-closed. `parseCapabilityReview` normally returns
-            a model even for arbitrary legacy text, so reaching this branch means
-            OpenKey cannot safely construct the shared approval content.
-          -->
-          <div class="flex flex-col gap-4 flex-1">
-            <Card class="bg-red-500/10 border-red-500 text-red-500 p-4" role="alert">
-              OpenKey could not build a signing review for this message, so it will not be signed.
-            </Card>
+      {:else}
+        <!--
+          Parser failure is fail-closed. `parseCapabilityReview` normally returns
+          a model even for arbitrary legacy text, so reaching this branch means
+          OpenKey cannot safely construct the shared approval content.
+        -->
+        <div class="flex flex-col gap-4 flex-1">
+          <Card class="bg-red-500/10 border-red-500 text-red-500 p-4" role="alert">
+            OpenKey could not build a signing review for this message, so it will not be signed.
+          </Card>
 
-            <div class="flex gap-3 mt-auto">
-              <Button variant="secondary" class="flex-1" onclick={cancel}>Cancel</Button>
-            </div>
+          <div class="flex gap-3 mt-auto">
+            <Button variant="secondary" class="flex-1" onclick={cancel}>Cancel</Button>
           </div>
-        {/if}
-      </Card>
-    {/if}
+        </div>
+      {/if}
+    </div>
 
     <div class="flex items-center gap-1.5 text-surface-400">
       <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
