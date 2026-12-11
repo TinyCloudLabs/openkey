@@ -17,6 +17,7 @@ import { isKeyDeleteAbility } from "./key-resource.js";
 import { parseEncryptionResource } from "./encryption-resource.js";
 import { parseSiweFields, siweExpirationTime } from "./siwe-fields.js";
 import { PROTOCOL_HINT } from "./copy.js";
+import { SITE_RESOURCE_PREFIX, siteSpaceOwner } from "./tinycloud-site.js";
 import type {
   CapabilityAction,
   CapabilityGrant,
@@ -307,6 +308,14 @@ function splitResourceUri(resourceUri: string): {
 } {
   if (!resourceUri.startsWith("tinycloud:")) {
     return { space: resourceUri, path: "", resourceService: null };
+  }
+  // A tinycloud.site publisher prefix, `tinycloud:site:<did>/<path>`, has no
+  // service segment: everything after the DID is the path.
+  if (resourceUri.startsWith(SITE_RESOURCE_PREFIX)) {
+    const slash = resourceUri.indexOf("/");
+    return slash < 0
+      ? { space: resourceUri, path: "", resourceService: null }
+      : { space: resourceUri.slice(0, slash), path: resourceUri.slice(slash + 1), resourceService: null };
   }
   const firstSlash = resourceUri.indexOf("/");
   if (firstSlash < 0) {
@@ -637,7 +646,12 @@ function ownerFromSpace(space: string): {
   const match = space.match(
     /^tinycloud:pkh:eip155:(\d+):(0x[a-fA-F0-9]{40})(?::|$)/,
   );
-  if (!match) return { owner: null, chainId: null, ownedBySelf: null };
+  if (!match) {
+    const site = siteSpaceOwner(space);
+    return site
+      ? { owner: site.address, chainId: site.chainId, ownedBySelf: null }
+      : { owner: null, chainId: null, ownedBySelf: null };
+  }
   return { owner: match[2]!.toLowerCase(), chainId: match[1]!, ownedBySelf: null };
 }
 
