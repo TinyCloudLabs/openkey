@@ -244,7 +244,7 @@ export const CODE = {
     lineApprovalEnded: 'Code expired, and so has this approval. Start again in the CLI.',
     box: 'Expired',
     newCode: 'Get a new code',
-    newCodeFailed: 'Couldn’t get a new code. Try again, or start again in the CLI.',
+    newCodeFailed: 'Couldn’t get a new code. Try once more, or start over in the CLI.',
   },
   /** Read out once, when a minute is left. */
   oneMinuteLeft: '1 minute left to use this code.',

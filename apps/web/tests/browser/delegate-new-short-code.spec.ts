@@ -155,10 +155,10 @@ test('a failed re-mint keeps the expired code and allows retry', async ({ page }
   await showAgain.click();
   await expect(page.getByRole('button', { name: 'Get a new code', exact: true })).toBeVisible();
   await expect(page.getByText('AAAA-BBBB')).toHaveClass(/line-through/);
-  await expect(page.getByText('Couldn’t get a new code. Try again, or start again in the CLI.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Couldn’t get a new code. Try once more, or start over in the CLI.', { exact: true })).toBeVisible();
   await expect(showAgain).toBeEnabled();
   await showAgain.click();
-  await expect(page.getByText('Couldn’t get a new code. Try again, or start again in the CLI.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Couldn’t get a new code. Try once more, or start over in the CLI.', { exact: true })).toBeVisible();
   await expect(showAgain).toBeEnabled();
   expect(minted).toBe(3);
 });
