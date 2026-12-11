@@ -387,6 +387,37 @@ fi
 ) && ok "conn.py keeps openkey_monitor for non-PlanetScale dotted usernames" \
   || bad "conn.py non-PlanetScale dotted username mismatch"
 
+(
+  export HOME="$conn_tmp/empty-home"
+  unset PGSSLROOTCERT
+  export DATABASE_URL="postgresql://postgres.br123:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-ca"
+  eval "$(python3 "$here/conn.py")"
+  [ "${OPENKEY_MONITOR_PGUSER:-}" = "openkey_monitor.br123" ] \
+    && [ "${PGSSLMODE:-}" = "verify-ca" ] \
+    && [ -z "${PGSSLROOTCERT+x}" ]
+) && ok "conn.py leaves PGSSLROOTCERT unset for sslmode=verify-ca" \
+  || bad "conn.py set PGSSLROOTCERT for sslmode=verify-ca"
+
+(
+  export HOME="$conn_tmp/empty-home"
+  unset PGSSLROOTCERT
+  export DATABASE_URL="postgresql://postgres.br123:ownerpw@US-WEST-2.PG.PSDB.CLOUD.:5432/postgres?sslmode=verify-full"
+  eval "$(python3 "$here/conn.py")"
+  [ "${OPENKEY_MONITOR_PGUSER:-}" = "openkey_monitor.br123" ] \
+    && [ "${PGSSLROOTCERT:-}" = "system" ]
+) && ok "conn.py handles uppercase trailing-dot PlanetScale hosts" \
+  || bad "conn.py uppercase trailing-dot PlanetScale host mismatch"
+
+(
+  export HOME="$conn_tmp/empty-home"
+  unset PGSSLROOTCERT
+  export DATABASE_URL="postgresql://postgres%2Ebr123:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full"
+  eval "$(python3 "$here/conn.py")"
+  [ "${OPENKEY_MONITOR_PGUSER:-}" = "openkey_monitor.br123" ]
+) && [ "$(HOME="$conn_tmp/empty-home" DATABASE_URL="postgresql://postgres%2Ebr123:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" OPENKEY_MONITOR_PW="monpw" python3 "$here/conn.py" --monitor-url)" = "postgresql://openkey_monitor.br123:monpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" ] \
+  && ok "conn.py handles encoded dots (%2E) in PlanetScale usernames" \
+  || bad "conn.py encoded-dot PlanetScale username mismatch"
+
 for bad_url in \
   "postgresql://postgres:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" \
   "postgresql://postgres.:ownerpw@us-west-2.pg.psdb.cloud:5432/postgres?sslmode=verify-full" \

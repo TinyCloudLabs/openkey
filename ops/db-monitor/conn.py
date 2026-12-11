@@ -8,7 +8,7 @@ passed to psql or any other command on its command line.
 The monitor URL keeps the database host, port, name and query string of DATABASE_URL and swaps in the
 openkey_monitor role (preserving any PlanetScale `.<branch_id>` routing suffix on `*.psdb.cloud` hosts) and
 the password from OPENKEY_MONITOR_PW. For env exports, `sslrootcert` maps to `PGSSLROOTCERT`, defaulting to
-`system` when `sslmode` is `verify-ca` or `verify-full` and no explicit `sslrootcert` or `~/.postgresql/root.crt`
+`system` when `sslmode` is `verify-full` and no explicit `sslrootcert` or `~/.postgresql/root.crt`
 is present. A query parameter this script does not know stops it, so a connection option is never dropped
 without notice.
 """
@@ -94,7 +94,7 @@ def main() -> None:
     for key, value in query:
         env[QUERY_ENV[key]] = value
     if (
-        env.get("PGSSLMODE") in ("verify-ca", "verify-full")
+        env.get("PGSSLMODE") == "verify-full"
         and "PGSSLROOTCERT" not in env
         and not os.environ.get("PGSSLROOTCERT")
         and not os.path.exists(os.path.expanduser("~/.postgresql/root.crt"))

@@ -37,9 +37,9 @@ Locally: `DATABASE_URL=… ops/db-monitor/db-monitor-role.sh provision|verify|dr
 When `DATABASE_URL` points to a PlanetScale host (`*.psdb.cloud`), `conn.py` keeps the owner username's
 `.<branch_id>` routing suffix so `psql` and `--monitor-url` connect as `openkey_monitor.<branch_id>` while the
 PostgreSQL role inside the database remains `openkey_monitor`. Any `sslrootcert` query parameter is passed through
-to libpq (`PGSSLROOTCERT`); for `psql` runs with `sslmode=verify-ca` or `verify-full` and no explicit `sslrootcert`
-or `~/.postgresql/root.crt`, `conn.py` defaults `PGSSLROOTCERT=system` (requires `psql` 16 or later; on `psql` 15,
-pass `sslrootcert=<ca-bundle-path>` in `DATABASE_URL`).
+to libpq (`PGSSLROOTCERT`); for `psql` runs with `sslmode=verify-full` and no explicit `sslrootcert`
+or `~/.postgresql/root.crt`, `conn.py` defaults `PGSSLROOTCERT=system` (requires `psql` 16 or later; for `sslmode=verify-ca`
+or on `psql` 15, pass `sslrootcert=<ca-bundle-path>` in `DATABASE_URL` or use `~/.postgresql/root.crt`).
 
 ## What the post-checks assert
 
