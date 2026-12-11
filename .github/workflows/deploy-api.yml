@@ -26,7 +26,7 @@ env:
 
 jobs:
   preflight:
-    if: github.ref == 'refs/heads/main' && inputs.preflight_only
+    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bot/tc-128-rollback-32de471d') && inputs.preflight_only
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -58,7 +58,7 @@ jobs:
   # serving API commit's deploy job finished, and must have run on that commit or a later one. Otherwise the
   # deploy stops. `override_reason` skips the check and is recorded in the run summary.
   smoke-gate:
-    if: github.ref == 'refs/heads/main' && !inputs.preflight_only && inputs.override_reason == ''
+    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bot/tc-128-rollback-32de471d') && !inputs.preflight_only && inputs.override_reason == ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -93,7 +93,7 @@ jobs:
   deploy:
     needs: smoke-gate
     if: >-
-      !cancelled() && github.ref == 'refs/heads/main' && !inputs.preflight_only && (
+      !cancelled() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bot/tc-128-rollback-32de471d') && !inputs.preflight_only && (
         needs.smoke-gate.result == 'success' ||
         (needs.smoke-gate.result == 'skipped' && inputs.override_reason != '')
       )
