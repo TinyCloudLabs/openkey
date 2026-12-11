@@ -1,4 +1,5 @@
 import type { EthereumKey } from './api';
+import type { ActiveExport } from './key-export';
 import type { TermsStatus } from './terms';
 
 export interface AccountBootstrapSession {
@@ -35,6 +36,11 @@ export type AccountBootstrapPayload =
       terms: TermsStatus;
       keys: EthereumKey[] | null;
       dashboard?: DashboardBootstrap;
+      /**
+       * TC-1441: the account's active key export (null: none), sent before and after the Terms are accepted so the
+       * pending-export banner can show at once. Absent when the API did not send a readable one.
+       */
+      activeExport?: ActiveExport | null;
     };
 
 type BootstrapGlobal = typeof globalThis & {
@@ -44,9 +50,21 @@ type BootstrapGlobal = typeof globalThis & {
 let initialConsumed = false;
 let cachedKeys: { userId: string; keys: EthereumKey[] } | null = null;
 let cachedDashboard: { userId: string; consoleAdmin: boolean | null; renewing: boolean | null } | null = null;
+let cachedActiveExport: { userId: string; activeExport: ActiveExport | null; readAt: number } | null = null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const ACTIVE_EXPORT_STRINGS = ['id', 'keyId', 'keyAddress', 'status', 'requestedAt', 'unlockAt', 'claimExpiresAt', 'serverNow'] as const;
+
+/** The bootstrap's `activeExport`: the export, null for none, or undefined when absent or not the expected shape. */
+export function parseBootstrapActiveExport(raw: unknown): ActiveExport | null | undefined {
+  if (raw === null) return null;
+  if (!isRecord(raw)) return undefined;
+  if (!ACTIVE_EXPORT_STRINGS.every((field) => typeof raw[field] === 'string')) return undefined;
+  if (raw.keyLabel !== null && typeof raw.keyLabel !== 'string') return undefined;
+  return raw as unknown as ActiveExport;
 }
 
 /** Validates the GET /api/account/bootstrap JSON shape; returns null on fallback or unexpected payloads. */
@@ -76,6 +94,7 @@ export function parseAccountBootstrapPayload(raw: unknown): AccountBootstrapPayl
     return null;
   }
 
+  const activeExport = parseBootstrapActiveExport(raw.activeExport);
   if (raw.terms.requiresAcceptance) {
     if (raw.keys !== null) return null;
     return {
@@ -83,6 +102,7 @@ export function parseAccountBootstrapPayload(raw: unknown): AccountBootstrapPayl
       session: raw.session as unknown as AccountBootstrapSession,
       terms: raw.terms as unknown as TermsStatus,
       keys: null,
+      ...(activeExport !== undefined ? { activeExport } : {}),
     };
   }
 
@@ -93,6 +113,7 @@ export function parseAccountBootstrapPayload(raw: unknown): AccountBootstrapPayl
     session: raw.session as unknown as AccountBootstrapSession,
     terms: raw.terms as unknown as TermsStatus,
     keys: raw.keys as EthereumKey[],
+    ...(activeExport !== undefined ? { activeExport } : {}),
     // An unexpected shape is dropped: the dashboard then asks the API, as without the preload.
     ...(isRecord(dashboard) && typeof dashboard.consoleAdmin === 'boolean' && typeof dashboard.renewing === 'boolean'
       ? { dashboard: { consoleAdmin: dashboard.consoleAdmin, renewing: dashboard.renewing } }
@@ -140,6 +161,7 @@ export async function consumeInitialBootstrapSession(
     if (!parsed.authenticated) {
       cachedKeys = null;
       cachedDashboard = null;
+      cachedActiveExport = null;
       seedTerms(null, null);
       return { hit: true, session: null };
     }
@@ -148,6 +170,7 @@ export async function consumeInitialBootstrapSession(
     seedTerms(userId, parsed.terms);
     cachedKeys = !parsed.terms.requiresAcceptance && parsed.keys !== null ? { userId, keys: parsed.keys } : null;
     cachedDashboard = cachedKeys && parsed.dashboard ? { userId, ...parsed.dashboard } : null;
+    cachedActiveExport = parsed.activeExport !== undefined ? { userId, activeExport: parsed.activeExport, readAt: Date.now() } : null;
     return { hit: true, session: parsed.session };
   } catch {
     cachedKeys = null;
@@ -183,6 +206,17 @@ export function takeBootstrapDashboard(userId: string, field: keyof DashboardBoo
   return value;
 }
 
+/**
+ * TC-1441: takes the preloaded active export once for `userId`: the export (or null for none) with the local time it
+ * was read, or undefined when it was not preloaded (or already taken), so the banner asks the API.
+ */
+export function takeBootstrapActiveExport(userId: string): { activeExport: ActiveExport | null; readAt: number } | undefined {
+  const cached = cachedActiveExport;
+  cachedActiveExport = null;
+  if (!cached || cached.userId !== userId) return undefined;
+  return { activeExport: cached.activeExport, readAt: cached.readAt };
+}
+
 export function clearBootstrapKeys(): void {
   cachedKeys = null;
   cachedDashboard = null;
@@ -192,5 +226,6 @@ export function resetAccountBootstrapForTests(): void {
   initialConsumed = false;
   cachedKeys = null;
   cachedDashboard = null;
+  cachedActiveExport = null;
   (globalThis as BootstrapGlobal).__openkeyBootstrap = undefined;
 }

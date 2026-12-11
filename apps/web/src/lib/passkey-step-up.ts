@@ -8,6 +8,8 @@ import { startAuthentication, type PublicKeyCredentialRequestOptionsJSON } from 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
 export type PasskeyStepUpPurpose = 'passkey_register' | 'passkey_remove';
+/** Every email-code purpose these helpers send: a passkey change, or adding or removing the authenticator app. */
+export type AccountStepUpPurpose = PasskeyStepUpPurpose | 'totp_register' | 'totp_remove';
 export type PasskeyStepUpMethod = 'passkey' | 'email';
 
 /** The step-up methods a refused passkey change accepts, or null when the error is not a step-up refusal. */
@@ -27,12 +29,12 @@ function stepUpRequest(path: string, body: unknown): Promise<Response> {
   });
 }
 
-export async function sendPasskeyStepUpCode(purpose: PasskeyStepUpPurpose): Promise<void> {
+export async function sendPasskeyStepUpCode(purpose: AccountStepUpPurpose): Promise<void> {
   const response = await stepUpRequest('email-otp/send', { purpose });
   if (!response.ok) throw new Error("Couldn't send a verification code. Try again.");
 }
 
-export async function verifyPasskeyStepUpCode(purpose: PasskeyStepUpPurpose, code: string): Promise<void> {
+export async function verifyPasskeyStepUpCode(purpose: AccountStepUpPurpose, code: string): Promise<void> {
   const response = await stepUpRequest('email-otp/verify', { purpose, code });
   if (!response.ok) throw new Error('Incorrect or expired code. Check the email and try again.');
 }

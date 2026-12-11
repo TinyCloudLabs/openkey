@@ -113,6 +113,15 @@ export class TinyCloudService {
     return sessions.has(userId);
   }
 
+  /**
+   * Drops the user's cached TinyCloud sessions and the signer they hold (TC-1441: a panic freeze leaves nothing
+   * that can act for the account). Ends nothing on the node; the next use after an unlock signs in again.
+   * True when a session was cached.
+   */
+  endSessionForUser(userId: string): boolean {
+    return sessions.delete(userId);
+  }
+
   // =========================================================================
   // Secrets (vault - encrypted)
   // =========================================================================
@@ -242,3 +251,9 @@ export class TinyCloudService {
 }
 
 export const tinyCloudService = new TinyCloudService();
+
+/** Test hook: caches a stand-in session for `userId` without signing in to a node. */
+export function cacheTinyCloudSessionForTest(userId: string, session: unknown = {}): void {
+  sessions.set(userId, session as TinyCloudSession);
+}
+

@@ -3,6 +3,7 @@ import type { PrismaClient } from '@openkey/db';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
 import { attachSetCookies, extractCookieSessionSetCookies } from '../services/session-cookies';
 import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tinycloud-account';
+import { findActiveExport } from '../services/key-export';
 import { listKeysForUser } from '../services/key-listing';
 import { liveLeaseWhere } from '../services/renewal-lease-revocation';
 import { termsRelease, termsStatus } from '../services/terms';
@@ -87,13 +88,20 @@ export function createAccountBootstrapRouter(
     };
 
     const userId = resolved.response.user.id;
-    const terms = await termsStatus(database, userId, termsRelease());
+    // TC-1441: the account's active key export, read with the session so the pending-export banner needs no second
+    // round trip. Like `GET /api/account/exports/active` (a way out of the Terms gate), it is sent before and after
+    // the Terms are accepted, and only to the browser session: a request carrying an Authorization header gets null.
+    const activeExportRead = c.req.header('authorization')
+      ? Promise.resolve(null)
+      : findActiveExport(database, userId);
+    const [terms, activeExport] = await Promise.all([termsStatus(database, userId, termsRelease()), activeExportRead]);
     if (terms.requiresAcceptance) {
       return c.json({
         authenticated: true,
         session,
         terms,
         keys: null,
+        activeExport,
       });
     }
 
@@ -109,6 +117,7 @@ export function createAccountBootstrapRouter(
       session,
       terms,
       keys,
+      activeExport,
       ...(dashboard && { dashboard }),
     });
   });

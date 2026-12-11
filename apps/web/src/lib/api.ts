@@ -111,6 +111,9 @@ export interface EthereumKey {
    * TinyCloud uses by default. Included by key list, detail, and primary endpoints.
    */
   isPrimary?: boolean;
+  /** TC-1441: when the private key last left OpenKey through a key export (null: never), and how many times. */
+  lastExportedAt?: string | null;
+  exportCount?: number;
 }
 
 export interface AutoSignPreference {

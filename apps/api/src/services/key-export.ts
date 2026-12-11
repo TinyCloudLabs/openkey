@@ -71,6 +71,11 @@ export type KeyExportDeps = {
   rp: RelyingParty;
   /** Stops renewal leases after a panic lock commits (best effort). */
   stopLeases?: (userId: string) => Promise<unknown>;
+  /**
+   * Drops the account's in-process TinyCloud sessions after a panic lock commits, so no cached session (and the
+   * signer it holds) outlives the lock. `tinyCloudService.endSessionForUser` in the API.
+   */
+  endTinyCloudSessions?: (userId: string) => unknown;
   now?: () => Date;
   /** Monotonic nanoseconds; injectable for tests. */
   monotonicNs?: () => bigint;
@@ -196,12 +201,34 @@ export function expectedConfirmation(address: string) {
 // Status & eligibility
 // ---------------------------------------------------------------------------------------------------------------
 
-export async function activeExportStatus(deps: KeyExportDeps, userId: string) {
-  const now = nowOf(deps);
-  const row = await deps.db.keyExportRequest.findFirst({
+export type ActiveExportSummary = {
+  id: string; keyId: string; keyLabel: string | null; keyAddress: string; status: string;
+  requestedAt: string; unlockAt: string; claimExpiresAt: string; serverNow: string;
+};
+
+/**
+ * The account's one active export, in the shape `GET /api/account/exports/active` and the account bootstrap share.
+ * Public metadata only. The key's label is read only when an export is active.
+ */
+export async function findActiveExport(
+  db: Pick<PrismaClient, 'keyExportRequest' | 'ethereumKey'>, userId: string, now = new Date(),
+): Promise<ActiveExportSummary | null> {
+  const row = await db.keyExportRequest.findFirst({
     where: { userId, status: { in: [...ACTIVE_EXPORT_STATUSES] } },
     select: { id: true, keyId: true, keyAddress: true, status: true, requestedAt: true, unlockAt: true, claimExpiresAt: true, initialAlertSentAt: true },
   });
+  if (!row) return null;
+  const key = await db.ethereumKey.findFirst({ where: { id: row.keyId, userId }, select: { label: true } });
+  return {
+    id: row.id, keyId: row.keyId, keyLabel: key?.label ?? null, keyAddress: row.keyAddress, status: row.status,
+    requestedAt: row.requestedAt.toISOString(), unlockAt: (exportUnlocksAt(row) ?? row.unlockAt).toISOString(),
+    claimExpiresAt: row.claimExpiresAt.toISOString(), serverNow: now.toISOString(),
+  };
+}
+
+export async function activeExportStatus(deps: KeyExportDeps, userId: string) {
+  const now = nowOf(deps);
+  const activeExport = await findActiveExport(deps.db, userId, now);
   const user = await loadUser(deps.db, userId);
   let eligibility = null;
   if (user) {
@@ -212,7 +239,7 @@ export async function activeExportStatus(deps: KeyExportDeps, userId: string) {
     const hasStepUp = inventory.stepUpPasskeys.length > 0;
     if (hasStepUp && inventory.maturePasskeys.length === 0) blockers.push('factor_maturing');
     if (!hasStepUp && !inventory.totpMature) blockers.push(inventory.totpVerifiedAt ? 'factor_maturing' : 'second_factor_required');
-    if (row) blockers.push('export_already_active');
+    if (activeExport) blockers.push('export_already_active');
     eligibility = {
       eligible: blockers.length === 0,
       requiredFactors: hasStepUp ? ['passkey', 'email_otp|totp'] : ['email_otp', 'totp'],
@@ -221,15 +248,6 @@ export async function activeExportStatus(deps: KeyExportDeps, userId: string) {
       hasMatureTotp: inventory.totpMature,
       nextEligibleAt: inventory.nextEligibleAt?.toISOString() ?? null,
       blockers,
-    };
-  }
-  let activeExport = null;
-  if (row) {
-    const key = await deps.db.ethereumKey.findFirst({ where: { id: row.keyId }, select: { label: true } });
-    activeExport = {
-      id: row.id, keyId: row.keyId, keyLabel: key?.label ?? null, keyAddress: row.keyAddress, status: row.status,
-      requestedAt: row.requestedAt.toISOString(), unlockAt: (exportUnlocksAt(row) ?? row.unlockAt).toISOString(),
-      claimExpiresAt: row.claimExpiresAt.toISOString(), serverNow: now.toISOString(),
     };
   }
   return { activeExport, eligibility };
@@ -241,6 +259,11 @@ export async function keyExportStatus(deps: KeyExportDeps, userId: string, keyId
   });
   if (!key) return err(404, 'key_not_found', 'Key not found.');
   const status = await activeExportStatus(deps, userId);
+  const own = status.activeExport?.keyId === keyId ? status.activeExport : null;
+  // The claim confirms with the same kind of factors the request used: a passkey request needs a passkey again.
+  const requestFactor = own
+    ? (await deps.db.keyExportRequest.findFirst({ where: { id: own.id, userId }, select: { requestFactor1: true } }))?.requestFactor1 ?? null
+    : null;
   const history = await deps.db.keyExportRequest.findMany({
     where: { userId, keyId }, orderBy: { requestedAt: 'desc' }, take: 10,
     select: { id: true, status: true, requestedAt: true, unlockAt: true, claimExpiresAt: true, claimedAt: true, cancelledAt: true, cancelledReason: true, expiredAt: true },
@@ -249,7 +272,8 @@ export async function keyExportStatus(deps: KeyExportDeps, userId: string, keyId
     exportable: key.keyType === 'MANAGED' && key.archivedAt === null && key.sealedBlob !== null,
     lastExportedAt: key.lastExportedAt?.toISOString() ?? null,
     exportCount: key.exportCount,
-    activeExport: status.activeExport?.keyId === keyId ? status.activeExport : null,
+    activeExport: own,
+    claimRequiresPasskey: requestFactor === null ? null : requestFactor.startsWith('passkey:'),
     otherActiveExport: status.activeExport !== null && status.activeExport.keyId !== keyId,
     eligibility: status.eligibility,
     history: history.map((h) => ({
@@ -754,6 +778,13 @@ export async function cancelExport(deps: KeyExportDeps, input: CancelInput): Pro
   }
   if (input.action === 'cancel_and_lock_account') {
     log('warn', 'key_export_panic_locked');
+    // After the commit: the sessions, OAuth tokens and grants are already gone in the database; this drops what
+    // this process still holds for the account, then stops renewal leases on the node.
+    try {
+      deps.endTinyCloudSessions?.(input.userId);
+    } catch {
+      // Nothing cached to drop is the only expected failure; the lock itself has committed.
+    }
     await deps.stopLeases?.(input.userId).catch(() => undefined);
   }
   if (target) {
