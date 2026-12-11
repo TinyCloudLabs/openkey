@@ -137,10 +137,12 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
   describe('the published copy', () => {
     test('is recorded against the TC-4604 policy version and URL', async () => {
       const copy = await import('../services/biometrics-consent-copy');
-      expect(current.policyVersion).toBe('2026-12-v2');
-      // An earlier version keeps its exact text, so its receipts still verify.
+      expect(current.policyVersion).toBe('2026-12-v3');
+      // Earlier versions keep their exact text, so their receipts still verify.
       expect(copy.biometricConsentCopy('2026-12-v1')?.copySha256)
         .toBe('de713db0f51097e13da0caed72ef90488193779c2e823060e2f87338a8e1834b');
+      expect(copy.biometricConsentCopy('2026-12-v2')?.copySha256)
+        .toBe('7a8a6baa0cfdb556e5cf01275840d2987aa6150ec53c42fd4bcf69008b5cc686');
       expect(copy.currentBiometricConsentCopy().policyUrl).toBe('https://tinycloud.xyz/biometrics');
       expect(copy.biometricPolicyUrl(copy.currentBiometricConsentCopy(), {})).toBe('https://tinycloud.xyz/biometrics');
       expect(copy.biometricPolicyUrl(copy.currentBiometricConsentCopy(), { BIOMETRICS_POLICY_URL: 'https://example.test/bio' }))
@@ -158,7 +160,7 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
       for (const phrase of [
         'a list of numbers made from a short sample of your own speech',
         'makes your voiceprint on your device, in your browser',
-        'OpenKey receives only a voiceprint, never audio',
+        'TinyCloud receives only a voiceprint, never audio',
         ':biometrics space, on the storage node shown on this screen',
         'never sold, leased, traded or otherwise profited from',
         'never used to train shared AI models',
@@ -382,7 +384,7 @@ if (process.env.OPENKEY_BIOMETRICS_TEST_CHILD !== '1') {
         copyDigestVerified: true,
       });
       expect(createHash('sha256').update(receipt.policy.text, 'utf8').digest('hex')).toBe(current.copySha256);
-      expect(receipt.policy).toMatchObject({ policyVersion: '2026-12-v2', policyUrl: 'https://tinycloud.xyz/biometrics' });
+      expect(receipt.policy).toMatchObject({ policyVersion: '2026-12-v3', policyUrl: 'https://tinycloud.xyz/biometrics' });
     });
 
     test('another account gets the same 404 as a record that does not exist', async () => {

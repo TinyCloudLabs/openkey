@@ -81,7 +81,7 @@
     </dl>
     <div class="flex flex-col gap-1 px-3 py-2 text-[11.5px] leading-snug text-surface-600">
       {#if canEnroll}
-        <p>{requesterHost} makes your voiceprint on your device. OpenKey receives only a voiceprint, never audio.</p>
+        <p>{requesterHost} makes your voiceprint on your device. TinyCloud receives only a voiceprint, never audio.</p>
       {/if}
       <p>Kept in your Biometrics space, on the storage node shown on this screen. The site gets yes or no answers, never the voiceprint.</p>
       {#if canEnroll}

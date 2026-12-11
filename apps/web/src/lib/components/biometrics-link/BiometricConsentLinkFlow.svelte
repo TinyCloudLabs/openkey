@@ -1,7 +1,7 @@
 <script lang="ts">
   // Hosted biometric consent link: sign in (display name only), a one-time release and voice sample when the
   // guest has none, a separate biometric permission step, then the match-only delegation goes back to the
-  // requester. The app that sent the link makes the voiceprint on this device; OpenKey receives only the voiceprint,
+  // requester. The app that sent the link makes the voiceprint on this device; TinyCloud receives only the voiceprint,
   // never audio. Details: TC-4610
   import { onDestroy, onMount, untrack } from 'svelte';
   import BiometricStorageHost from './BiometricStorageHost.svelte';
@@ -462,7 +462,7 @@
       {:else if step === 'enroll'}
         <section class="rounded-xl border border-surface-200 bg-white p-5" data-testid="step-enroll">
           <h1 class="text-lg font-semibold">Read this aloud</h1>
-          <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds. {appLabel ?? 'The requesting app'} makes your voiceprint on this device. OpenKey receives only a voiceprint, never audio.</p>
+          <p class="mt-1 text-sm text-surface-600">Read for {ENROLLMENT_MIN_SECONDS}–{ENROLLMENT_MAX_SECONDS} seconds. {appLabel ?? 'The requesting app'} makes your voiceprint on this device. TinyCloud receives only a voiceprint, never audio.</p>
           <blockquote class="mt-3 break-words rounded-lg border border-surface-200 bg-surface-50 p-4 text-base leading-relaxed" data-testid="passphrase">{ENROLLMENT_PASSPHRASE}</blockquote>
           <BiometricStorageHost {linkId} bind:value={storageHost} disabled={busy} />
           {#if offeredTemplate}
@@ -483,7 +483,7 @@
         {#if view?.hasEnrolledVoiceprint && !enrolledNow}
           <p class="mb-4 rounded-lg border border-green-line bg-green-wash p-3 text-sm font-medium" data-testid="enrolled-badge">Your voiceprint is already in your TinyCloud</p>
         {:else if enrolledNow}
-          <p class="mb-4 rounded-lg border border-green-line bg-green-wash p-3 text-sm font-medium">Voiceprint saved to your TinyCloud. OpenKey received only the voiceprint, never audio.</p>
+          <p class="mb-4 rounded-lg border border-green-line bg-green-wash p-3 text-sm font-medium">Voiceprint saved to your TinyCloud. TinyCloud received only the voiceprint, never audio.</p>
         {/if}
         <section class="rounded-xl border-2 border-primary-200 bg-white p-5" data-testid="step-permission">
           <div class="flex items-center gap-2">
