@@ -177,7 +177,9 @@ if (process.env.OPENKEY_SESSION_CAP_TEST_CHILD !== '1') {
       setSystemTime(NOW);
       const response = await app.fetch(new Request('https://api.openkey.test/api/account', { headers: { cookie } }));
       expect(response.status).toBe(200);
-      expect(response.headers.get('set-cookie')).toBeNull();
+      const setCookie = response.headers.get('set-cookie');
+      expect(setCookie).not.toBeNull();
+      expect(setCookie).toContain('Max-Age=86400');
       expect(await expiry(id)).toBe(createdAt.getTime() + 30 * DAY);
       expect(await expiry(id)).toBe(NOW.getTime() + 1 * DAY);
     });
@@ -187,6 +189,9 @@ if (process.env.OPENKEY_SESSION_CAP_TEST_CHILD !== '1') {
       setSystemTime(NOW);
       const response = await app.fetch(new Request('https://api.openkey.test/api/account', { headers: { cookie } }));
       expect(response.status).toBe(200);
+      const setCookie = response.headers.get('set-cookie');
+      expect(setCookie).not.toBeNull();
+      expect(setCookie).toContain('Max-Age=604800');
       expect(await expiry(id)).toBe(NOW.getTime() + 7 * DAY);
     });
   });

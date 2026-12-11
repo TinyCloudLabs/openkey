@@ -2,6 +2,11 @@
 import { createMiddleware } from 'hono/factory';
 import { createPrismaClient, type PrismaClient } from '@openkey/db';
 import { auth } from '../auth';
+import {
+  attachSetCookies,
+  ensureSetCookiesOnResponse,
+  extractCookieSessionSetCookies,
+} from '../services/session-cookies';
 import { hasAcceptedTerms, termsRequired } from '../services/terms';
 
 export type SessionContext = {
@@ -25,9 +30,19 @@ let prisma: PrismaClient | undefined;
 
 function sessionMiddleware(termsGate: boolean) {
   return createMiddleware<SessionContext>(async (c, next) => {
-    const session = await auth.api.getSession({
+    const resolved = await auth.api.getSession({
       headers: c.req.raw.headers,
-    });
+      returnHeaders: true,
+    }) as {
+      headers?: Headers;
+      response: {
+        user: SessionContext['Variables']['user'];
+        session: SessionContext['Variables']['session'];
+      } | null;
+    };
+    const setCookies = extractCookieSessionSetCookies(c.req.raw.headers, resolved.headers);
+    attachSetCookies(c, setCookies);
+    const session = resolved.response;
 
     if (!session) {
       return c.json({ error: 'Unauthorized' }, 401);
@@ -40,6 +55,7 @@ function sessionMiddleware(termsGate: boolean) {
     c.set('session', session.session);
 
     await next();
+    ensureSetCookiesOnResponse(c, setCookies);
   });
 }
 

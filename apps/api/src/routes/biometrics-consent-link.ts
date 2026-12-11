@@ -108,7 +108,7 @@ export function createBiometricsConsentLinkRouter(
 /** The signed-in account, or null for a guest who has not signed in yet. */
 async function optionalUserId(c: Context): Promise<string | null> {
   try {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    const session = await auth.api.getSession({ headers: c.req.raw.headers, query: { disableRefresh: true } });
     return session?.user.id ?? null;
   } catch {
     return null;

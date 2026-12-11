@@ -1,6 +1,6 @@
 import { SIGN_IN, fill } from '@openkey/sdk/approval-copy';
 import { API_BASE, authClient, socialRedirectClient } from './auth-client';
-import { setSessionToken } from './embed-passkey';
+import { isEmbedContext, setSessionToken } from './embed-passkey';
 import { socialProviderName, type SocialPopupAction } from './social-continuation';
 
 export type SocialProviderId = 'google' | 'apple';
@@ -50,7 +50,7 @@ function browserPopupDependencies(): SocialPopupDependencies {
     removeMessageListener: (listener) => window.removeEventListener('message', listener as unknown as EventListener),
     setPoll: (listener) => window.setInterval(listener, 500),
     clearPoll: (id) => window.clearInterval(id),
-    persistToken: setSessionToken,
+    persistToken: (token) => { if (isEmbedContext()) setSessionToken(token); },
     // The popup signs in inside its own window, so this tab's Better Auth session store still holds the
     // signed-out answer it read before; the email-code path signals it the same way (auth-client.ts).
     refreshSession: () => authClient.$store.notify('$sessionSignal'),

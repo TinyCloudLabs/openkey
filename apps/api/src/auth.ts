@@ -228,7 +228,7 @@ const accountLinkingStepUpPlugin = {
     before: [{
       matcher: (ctx) => ctx.path === '/link-social' || ctx.path === '/unlink-account',
       handler: (async (ctx: { path: string; headers?: Headers; body?: unknown }) => {
-        const session = ctx.headers ? await auth.api.getSession({ headers: ctx.headers }) : null;
+        const session = ctx.headers ? await auth.api.getSession({ headers: ctx.headers, query: { disableRefresh: true } }) : null;
         if (!session || !await hasFreshEmailStepUp(prisma, session.session.id)) {
           throw new APIError('FORBIDDEN', {
             code: 'EMAIL_STEP_UP_REQUIRED',
@@ -473,7 +473,7 @@ export const auth = betterAuth({
     sessionCookieCapPlugin(),
     passkeyFreshnessPlugin,
     // TC-1198: passkey enrolment and removal need a fresh step-up.
-    passkeyEnrolmentPlugin(prisma, (headers): Promise<ResolvedSession | null> => auth.api.getSession({ headers })),
+    passkeyEnrolmentPlugin(prisma, (headers): Promise<ResolvedSession | null> => auth.api.getSession({ headers, query: { disableRefresh: true } })),
     accountLinkingStepUpPlugin,
     socialLinkStatePlugin(prisma),
     socialConfirmation(prisma),

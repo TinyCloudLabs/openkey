@@ -13,6 +13,7 @@ import { MAX_ISSUED_AT_SKEW_MS } from '../services/tinycloud-manage-key-policy';
 import { ApprovalResultError, ApprovalResultService, linkRequiredError, type ApprovalRequestRecord } from '../services/approval-results';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
 import { requireSession } from '../middleware/session';
+import { attachSetCookies, extractCookieSessionSetCookies } from '../services/session-cookies';
 import { FixedWindowCounter } from '../middleware/fixed-window-counter';
 import { createPrismaApprovalRequestStore } from '../services/approval-request-store';
 import { SESSION_PROOF_MAX_SKEW_SECONDS, verifySessionProofClaims } from '../services/native-delegation/session-proof';
@@ -133,9 +134,10 @@ function expectedSignerForRequest(permissions: readonly unknown[]): ExpectedSign
 }
 
 type BootstrapAuthState =
-  | { kind: 'signed-out' }
+  | { kind: 'signed-out'; setCookies?: string[] }
   | {
       kind: 'signed-in';
+      setCookies?: string[];
       session: { session: { id: string; userId: string; expiresAt: string }; user: { id: string; email: string; name?: string } };
       terms: Awaited<ReturnType<typeof termsStatus>>;
       isReviewer: boolean;
@@ -155,8 +157,16 @@ async function readAuthenticatedLoadState(headers: Headers): Promise<BootstrapAu
     if (originError) return null;
 
     const { auth } = await import('../auth');
-    const resolved = await auth.api.getSession({ headers });
-    if (!resolved) return { kind: 'signed-out' };
+    const sessionRead = await auth.api.getSession({ headers, returnHeaders: true }) as {
+      headers?: Headers;
+      response: {
+        session: { id: string; userId: string; expiresAt: Date | string };
+        user: { id: string; email: string; name?: string | null };
+      } | null;
+    };
+    const setCookies = extractCookieSessionSetCookies(headers, sessionRead.headers);
+    const resolved = sessionRead.response;
+    if (!resolved) return { kind: 'signed-out', setCookies };
 
     const [terms, reviewer] = await Promise.all([
       termsStatus(prisma, resolved.user.id, termsRelease()),
@@ -178,11 +188,11 @@ async function readAuthenticatedLoadState(headers: Headers): Promise<BootstrapAu
       },
     };
     if (terms.requiresAcceptance || isReviewer) {
-      return { kind: 'signed-in', session, terms, isReviewer, keys: null };
+      return { kind: 'signed-in', setCookies, session, terms, isReviewer, keys: null };
     }
     scheduleDefaultTinyCloudAccountForUser(prisma, resolved.user.id);
     const keys = await listKeysForUser(prisma, resolved.user.id, false);
-    return { kind: 'signed-in', session, terms, isReviewer: false, keys };
+    return { kind: 'signed-in', setCookies, session, terms, isReviewer: false, keys };
   } catch {
     return null;
   }
@@ -212,7 +222,7 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
   const hasSessionCredential = Boolean(c.req.header('cookie') || c.req.header('authorization'));
   const [record, authState] = await Promise.all([
     resolveAndStoreApprovalRequest(id, body.reference),
-    hasSessionCredential ? readAuthenticatedLoadState(c.req.raw.headers) : Promise.resolve({ kind: 'signed-out' } as const),
+    hasSessionCredential ? readAuthenticatedLoadState(c.req.raw.headers) : Promise.resolve<BootstrapAuthState>({ kind: 'signed-out' }),
   ]);
 
   let bootstrap: Record<string, unknown> | undefined;
@@ -278,6 +288,10 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
         preparedRenewal,
       };
     }
+  }
+
+  if (authState?.setCookies?.length) {
+    attachSetCookies(c, authState.setCookies);
   }
 
   // `denied` is additive (TC-2459): a reopened declined link can say so. `approved` keeps its meaning.
