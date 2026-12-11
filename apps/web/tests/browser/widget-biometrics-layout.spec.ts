@@ -108,8 +108,24 @@ async function setupApiMocks(page: Page, storage: typeof STORAGE_ONE | typeof ST
           signature: `0x${'11'.repeat(65)}`,
           address: ADDRESS,
           signedMessage: SIWE,
-          selectedActionKeys: ['k1'],
-          permissions: [],
+          selectedActionKeys: ['tinycloud.kv\0applications\0profile\0get'],
+          permissions: [{ service: 'tinycloud.kv', space: 'applications', path: 'profile', actions: ['get', 'put', 'del'] }],
+        },
+      });
+    }
+    if (path === '/api/biometrics/session-grants' && route.request().method() === 'POST') {
+      return route.fulfill({
+        status: 201,
+        json: {
+          status: 'granted',
+          delegationCid: 'bafkreitestgrant',
+          delegation: 'eyJ0ZXN0IjoxfQ',
+          ownerDid: `did:pkh:eip155:1:${ADDRESS}`,
+          spaceId: `tinycloud:pkh:eip155:1:${ADDRESS}:biometrics`,
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          actions: ['enroll', 'match'],
+          invokeUrl: 'https://api.openkey.so/v1/biometrics/voiceprint',
+          storageHost: storage.defaultHost,
         },
       });
     }
@@ -137,6 +153,8 @@ async function hasNestedWhiteCard(target: Page | import('@playwright/test').Fram
 
 for (const [label, storage] of [['1-node', STORAGE_ONE], ['2-nodes', STORAGE_TWO]] as const) {
   test(`popup /widget/sign (${label}) avoids double card and fits 400x600 cleanly`, async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(String(err)));
     await setupApiMocks(page, storage);
     await page.goto('/__parity_harness');
     await page.evaluate(() => {
@@ -155,6 +173,8 @@ for (const [label, storage] of [['1-node', STORAGE_ONE], ['2-nodes', STORAGE_TWO
       );
     });
     const popup = await popupPromise;
+    const popupErrors: string[] = [];
+    popup.on('pageerror', (err) => popupErrors.push(String(err)));
     await popup.setViewportSize({ width: 400, height: 600 });
 
     await expect.poll(() => page.evaluate(() => (window as any).popupEvents.some((m: any) => m.type === 'openkey:ready'))).toBe(true);
@@ -209,9 +229,28 @@ for (const [label, storage] of [['1-node', STORAGE_ONE], ['2-nodes', STORAGE_TWO
     const paraText = await termsBody.locator('p').nth(2).textContent();
     expect(paraText).not.toContain('\n');
     expect(paraText).toContain('It is not a recording.');
+
+    await popup.locator('summary', { hasText: 'Biometric consent terms' }).click();
+    if (label === '1-node') {
+      await check.check();
+      await expect(agree).toBeEnabled();
+      await agree.click();
+    } else {
+      await decline.click();
+    }
+    await expect.poll(() => page.evaluate(() => (window as any).popupEvents.some((m: any) => m.type === 'openkey:sign:response'))).toBe(true);
+    await expect.poll(() => page.evaluate(() => (window as any).popupEvents.some((m: any) => m.type === 'openkey:close'))).toBe(true);
+    const signReply = await page.evaluate(() => (window as any).popupEvents.find((m: any) => m.type === 'openkey:sign:response'));
+    expect(signReply.success).toBe(true);
+    expect(signReply.permissions[0]?.service).toBe('tinycloud.kv');
+    expect(signReply.biometrics?.status).toBe(label === '1-node' ? 'granted' : 'declined');
+    expect(pageErrors).toEqual([]);
+    expect(popupErrors).toEqual([]);
   });
 
   test(`embed /widget/embed/sign (${label}) avoids double card, resizes for biometrics, and keeps controls visible`, async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(String(err)));
     await page.setViewportSize({ width: 1280, height: 900 });
     await setupApiMocks(page, storage);
     await page.goto('/__parity_harness');
@@ -219,6 +258,7 @@ for (const [label, storage] of [['1-node', STORAGE_ONE], ['2-nodes', STORAGE_TWO
     await page.evaluate(({ siwe, keyId, ask }) => {
       const reqId = 'embed-bio-1';
       (window as any).embedResizes = [];
+      (window as any).embedEvents = [];
       const card = document.createElement('div');
       card.style.cssText = 'position:fixed;top:40px;left:50%;transform:translateX(-50%);width:400px;background:#fafafa;border-radius:16px;overflow:hidden;max-height:90vh';
       const strip = document.createElement('div');
@@ -236,6 +276,7 @@ for (const [label, storage] of [['1-node', STORAGE_ONE], ['2-nodes', STORAGE_TWO
       window.addEventListener('message', (event) => {
         if (event.source !== frame.contentWindow || event.origin !== location.origin) return;
         const d = event.data ?? {};
+        (window as any).embedEvents.push(d);
         if (d.type === 'openkey:ready') {
           frame.contentWindow!.postMessage({
             type: 'openkey:sign:request',
@@ -313,5 +354,21 @@ for (const [label, storage] of [['1-node', STORAGE_ONE], ['2-nodes', STORAGE_TWO
       const box = await agree.boundingBox();
       return box ? box.y + box.height : Infinity;
     }).toBeLessThanOrEqual(900);
+
+    await termsSummary.click();
+    if (label === '1-node') {
+      await frame.getByTestId('biometric-session-grant-check').check();
+      await expect(agree).toBeEnabled();
+      await agree.click();
+    } else {
+      await decline.click();
+    }
+    await expect.poll(() => page.evaluate(() => (window as any).embedEvents.some((m: any) => m.type === 'openkey:sign:response'))).toBe(true);
+    await expect.poll(() => page.evaluate(() => (window as any).embedEvents.some((m: any) => m.type === 'openkey:close'))).toBe(true);
+    const signReply = await page.evaluate(() => (window as any).embedEvents.find((m: any) => m.type === 'openkey:sign:response'));
+    expect(signReply.success).toBe(true);
+    expect(signReply.permissions[0]?.service).toBe('tinycloud.kv');
+    expect(signReply.biometrics?.status).toBe(label === '1-node' ? 'granted' : 'declined');
+    expect(pageErrors).toEqual([]);
   });
 }
