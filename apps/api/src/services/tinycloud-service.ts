@@ -19,8 +19,8 @@ export const SESSION_EXPIRATION_MS = 30 * 24 * 60 * 60 * 1000;
  * - `secrets`: node-sdk 2.11's vault is network-encrypted. `put` writes `vault/secrets/<name>` (sealed to the
  *   owner's default network, which needs no permission); `list` and `delete` list and remove it. The session
  *   holds no `decrypt` grant, so it cannot open a value, and OpenKey's API never reads one. It holds
- *   `network.create` on the owner's default network, which `getSession` uses to make that network. `unlock`
- *   touches no storage, and nothing is written under `keys/` or to the public space.
+ *   `network.create` on the owner's default network, which `getSession` uses to make that network.
+ *   Nothing is written under `keys/` or to the public space.
  * The SDK adds capabilities read on each space.
  */
 export function sessionManifest(prefix: string, address: string): Manifest {
@@ -76,7 +76,6 @@ export function createSessionNode(privateKey: string, prefix: string): TinyCloud
 interface TinyCloudSession {
   tc: TinyCloudNode;       // legacy OpenKey-internal space for KV/variables
   secretsTc: TinyCloudNode; // canonical bootstrap secrets space for vault/secrets
-  wallet: Wallet;
 }
 
 // In-memory cache of TinyCloud sessions per userId
@@ -88,8 +87,6 @@ async function getSession(userId: string, privateKey: string): Promise<TinyCloud
     return existing;
   }
 
-  const wallet = new Wallet(`0x${privateKey}`);
-
   // Main space for variables/KV
   const tc = createSessionNode(privateKey, OPENKEY_LEGACY_SPACE);
   await tc.signIn();
@@ -100,9 +97,8 @@ async function getSession(userId: string, privateKey: string): Promise<TinyCloud
   // Signing in creates the default encryption network only for a session that asks to decrypt on it, and this one
   // does not, so the network is made here (a no-op when it exists) before the first `put` seals to it.
   await secretsTc.ensureEncryptionNetwork();
-  await secretsTc.vault.unlock(wallet);
 
-  const session: TinyCloudSession = { tc, secretsTc, wallet };
+  const session: TinyCloudSession = { tc, secretsTc };
   sessions.set(userId, session);
   return session;
 }

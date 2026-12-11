@@ -63,7 +63,6 @@ export interface BiometricsNodeSession {
   };
   ensureEncryptionNetwork(): Promise<unknown>;
   vault: {
-    unlock(signer: Wallet): Promise<unknown>;
     put(key: string, value: unknown): Promise<{ ok: boolean; error?: { message?: string } }>;
     get?(key: string): Promise<{ ok: boolean; data?: { value?: unknown }; error?: { code?: string; message?: string } }>;
     delete?(key: string): Promise<{ ok: boolean; error?: { code?: string; message?: string } }>;
@@ -244,7 +243,6 @@ export function createTinyCloudBiometricsSpaceWriter(
           const node = createNode({ host, privateKey: rawPrivateKey, manifest, ...(userNode ? { userNode } : {}) });
           await node.signIn();
           await node.ensureEncryptionNetwork();
-          await node.vault.unlock(wallet);
           const result = await node.vault.put(path, record);
           if (!result.ok) {
             throw new Error(`biometrics vault put failed: ${result.error?.message ?? 'unknown error'}`);
@@ -399,7 +397,7 @@ export function createTinyCloudBiometricsTemplateStore(
   const createNode = deps.createNode ?? defaultCreateNode;
   const runUserNode = deps.runUserNode ?? egressUserNodeRunner();
 
-  /** Runs `fn` in a signed-in, unlocked session on the template's node. */
+  /** Runs `fn` in a signed-in session on the template's node. */
   async function withSession<T>(
     keyRecord: OwnerKey,
     storageHost: string | null,
@@ -418,7 +416,6 @@ export function createTinyCloudBiometricsTemplateStore(
         ...(userNode ? { userNode } : {}),
       });
       await node.signIn();
-      await node.vault.unlock(wallet);
       return await fn(node);
     });
     return { value, rawPrivateKey, ownerDid: ownerDidOf(wallet.address) };
