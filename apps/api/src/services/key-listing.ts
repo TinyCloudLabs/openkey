@@ -1,5 +1,5 @@
 import type { PrismaClient } from '@openkey/db';
-import { isPrimaryKey } from './primary-key';
+import { isPrimaryKey, personalKeyWhere } from './primary-key';
 
 type KeyListingPrisma = Pick<PrismaClient, 'ethereumKey'>;
 
@@ -11,7 +11,7 @@ export async function listKeysForUser(
 ) {
   const keys = await database.ethereumKey.findMany({
     where: {
-      userId,
+      ...personalKeyWhere(userId),
       ...(includeArchived ? {} : { archivedAt: null }),
     },
     select: {

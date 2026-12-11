@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -48,10 +48,16 @@ const preparedHandoffMigration = '20261016_0001_prepared_siwe_handoff';
 const preparedHandoffChecksum = '645d931e10dbd068da7f7243dcbe995f1af6f0e339b98d082264c8153bfec9ec';
 const appSignInDayMigration = '20261019_0001_app_sign_in_day';
 const appSignInDayChecksum = 'a2f56caea9cd46aebccfb4d369e0223cf8338d07ac685a0dce145b4c3c90bb29';
+const orgKeyCustodyMigration = '20261021_0001_org_key_custody';
+const custodyMigrationSha256 = '902d5c9c93913bfa55ed6eed1aae59ea386161b3ab53035c1b33844c97fb6e80';
+const orgKeySignChallengesMigration = '20261021_0002_org_key_sign_challenges';
+const signChallengesMigrationSha256 = 'b9fc9c7cd31f2a948a2c213c66a53ab5b15b5375cab005380d9d81d9dce3a8f1';
 const tinycloudBootstrapSweepMigration = '20261021_0001_tinycloud_bootstrap_sweep_attempts';
 const tinycloudBootstrapSweepChecksum = '905d0105d5b97e75d8855f30cd7e35e80d8034e7ee3051402f81d1efc1bf5edd';
 const revokedAccessTokenMigration = '20261026_0001_revoked_access_token';
 const revokedAccessTokenChecksum = 'a57958f43b7d1c28c25b38ef358a5392e4b7f9ecf78a979b2c86c8027bd53a30';
+const orgRegistrationMigration = '20261029_0001_org_registration_proofs';
+const registrationProofsMigrationSha256 = '993884374d0c7b95f50edcff1b683aa9f5ba9fde236e4bdef862b34a25fc9081';
 const reviewerAccountsMigration = '20261111_0001_reviewer_accounts';
 // Reviewed expand-only migrations that may run while TC-488 stays parked.
 const preTc488AdditiveMigrations: ReadonlyMap<string, string> = new Map([
@@ -67,9 +73,12 @@ const preTc488AdditiveMigrations: ReadonlyMap<string, string> = new Map([
   [appleSocialContinuationMigration, appleSocialContinuationChecksum],
   [preparedHandoffMigration, preparedHandoffChecksum],
   [appSignInDayMigration, appSignInDayChecksum],
+  [orgKeyCustodyMigration, custodyMigrationSha256],
   [tinycloudBootstrapSweepMigration, tinycloudBootstrapSweepChecksum],
+  [orgKeySignChallengesMigration, signChallengesMigrationSha256],
   [revokedAccessTokenMigration, revokedAccessTokenChecksum],
   ['20261028_0001_approval_request_results', 'c1d45c495e46e7eaf8a3bb92c06802437c34ca2f63c47d63e2550190b1d8ed8f'],
+  [orgRegistrationMigration, registrationProofsMigrationSha256],
   ['20261103_0001_delegation_code_claim', 'de705f548d9ffd6bc6a0d669f1156874258f31cc2d3e3584dbf0b49e5b40d992'],
   ['20261103_0002_approval_request_denied', '87d5205193ef11fc87a52325ff703cc9fc14dcec3c2a81ac71408ea5709bfce8'],
   ['20261109_0001_approval_request_approving', '59d59bc76994122d54d3d4564002cab2b01fecf194a12ee688f277b41c90fa6b'],
@@ -243,10 +252,97 @@ function requirePostgresUrl() {
   }
 }
 
+// Every migration child process connects with these session settings, set through the connection URL
+// in code (no role or database setting is involved):
+//  - lock_timeout: a statement that has to wait for a lock held by a live session fails with SQLSTATE
+//    55P03 after this long instead of queuing behind it (and blocking every query that queues behind the
+//    migration). It bounds only the WAIT for a lock.
+//  - statement_timeout: a statement that runs longer than this once it holds its locks fails with 57014
+//    (for example the CHECK scan of ethereum_keys at 20261021_0001, which runs under ACCESS EXCLUSIVE).
+//  - idle_in_transaction_session_timeout: the server ends a connection that sits idle inside a
+//    transaction for this long. A migration file with an explicit BEGIN that fails leaves its connection
+//    idle in an aborted transaction, which keeps every lock it took until the connection ends; this
+//    bounds that hold if the engine lingers on its error path.
+// The `migrate deploy` child is also killed (whole process group) after MIGRATION_DEPLOY_KILL_TIMEOUT_MS,
+// so its connections always drop. A killed child is never auto-resolved.
+//
+// REQUIREMENTS AND RISKS for whoever runs this:
+//  - DATABASE_URL must be a DIRECT (not pooled) endpoint. The settings reach the server as a startup
+//    parameter, which a pooler such as PgBouncer usually refuses; the connection then fails before any
+//    statement runs and nothing is applied.
+//  - A migration that holds ACCESS EXCLUSIVE on ethereum_keys while it waits for another table (the
+//    reviewed org-custody migrations take all their locks up front to avoid this) can deadlock with
+//    application transactions that touch "user" and then ethereum_keys. Run the deploy in a low-traffic
+//    window; a deadlock victim is reported (40P01) and, like any failure faster than the lock timeout, is
+//    never auto-resolved.
+export const MIGRATION_LOCK_TIMEOUT_MS = 5000;
+export const MIGRATION_STATEMENT_TIMEOUT_MS = 60_000;
+export const MIGRATION_IDLE_IN_TRANSACTION_TIMEOUT_MS = 10_000;
+// Three statement timeouts plus the lock waits: far more than the reviewed migrations need, finite.
+export const MIGRATION_DEPLOY_KILL_TIMEOUT_MS = 180_000;
+// A failure faster than the lock timeout cannot be a lock timeout (nor a statement timeout, which is longer).
+export const MIGRATION_AUTO_RESOLVE_MIN_ELAPSED_MS = MIGRATION_LOCK_TIMEOUT_MS;
+
+// Return the URL with each `-c <name>=<value>` setting in its `options` parameter, merged with any
+// options the URL already carries (an existing setting of the same name, in any spelling, is replaced,
+// everything else is kept) and URL-encoded. Idempotent. Never logs.
+// A `#` starts a URL fragment and would be mangled by the merge, so it fails fast with a fixed message.
+function withSessionSettings(databaseUrl: string, settings: ReadonlyArray<readonly [string, number]>): string {
+  if (databaseUrl.includes('#')) {
+    throw new Error('DATABASE_URL contains "#"; percent-encode it as %23 so the migration lock timeout can be added');
+  }
+  const queryStart = databaseUrl.indexOf('?');
+  const base = queryStart === -1 ? databaseUrl : databaseUrl.slice(0, queryStart);
+  const segments = queryStart === -1 ? [] : databaseUrl.slice(queryStart + 1).split('&').filter(Boolean);
+  const kept: string[] = [];
+  const options: string[] = [];
+  for (const segment of segments) {
+    const separator = segment.indexOf('=');
+    const key = separator === -1 ? segment : segment.slice(0, separator);
+    if (key !== 'options') {
+      kept.push(segment);
+      continue;
+    }
+    let value = separator === -1 ? '' : decodeURIComponent(segment.slice(separator + 1));
+    for (const [name] of settings) {
+      // Drop `-c name=…`, `-cname=…` and `--name=…`; keep every other setting.
+      value = value
+        .replace(new RegExp(`(?:^|\\s)-c\\s*${name}=\\S*`, 'g'), ' ')
+        .replace(new RegExp(`(?:^|\\s)--${name}=\\S*`, 'g'), ' ');
+    }
+    value = value.trim();
+    if (value !== '') options.push(value);
+  }
+  for (const [name, value] of settings) options.push(`-c ${name}=${value}`);
+  kept.push(`options=${encodeURIComponent(options.join(' '))}`);
+  return `${base}?${kept.join('&')}`;
+}
+
+export function withMigrationLockTimeout(databaseUrl: string, timeoutMs: number = MIGRATION_LOCK_TIMEOUT_MS): string {
+  return withSessionSettings(databaseUrl, [['lock_timeout', timeoutMs]]);
+}
+
+// lock_timeout, statement_timeout and idle_in_transaction_session_timeout for the migration connection.
+export function withMigrationSessionLimits(databaseUrl: string): string {
+  return withSessionSettings(databaseUrl, [
+    ['lock_timeout', MIGRATION_LOCK_TIMEOUT_MS],
+    ['statement_timeout', MIGRATION_STATEMENT_TIMEOUT_MS],
+    ['idle_in_transaction_session_timeout', MIGRATION_IDLE_IN_TRANSACTION_TIMEOUT_MS],
+  ]);
+}
+
+// The environment of every migration child process: the caller's environment
+// with DATABASE_URL carrying the session limits.
+export function migrationChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const databaseUrl = env.DATABASE_URL;
+  if (!databaseUrl) return env;
+  return { ...env, DATABASE_URL: withMigrationSessionLimits(databaseUrl) };
+}
+
 function run(command: string, args: string[]) {
   const result = spawnSync(command, args, {
     cwd: repoRoot,
-    env: process.env,
+    env: migrationChildEnv(process.env),
     encoding: 'utf8',
     stdio: 'inherit',
   });
@@ -257,6 +353,286 @@ function run(command: string, args: string[]) {
 
 function runBunScript(script: string) {
   run(process.execPath, ['run', script]);
+}
+
+// What a reviewed pending migration creates, from its SQL. Used only to prove, before a failed
+// migration is marked rolled back, that none of it exists. A pending migration without an entry here
+// (and a reviewed checksum in preTc488AdditiveMigrations) is NEVER auto-resolved.
+export interface MigrationObjects {
+  types: readonly string[];
+  columns: readonly string[]; // 'table.column'
+  constraints: readonly string[];
+  tables: readonly string[];
+  indexes: readonly string[];
+}
+
+export const reviewedMigrationObjects: ReadonlyMap<string, MigrationObjects> = new Map([
+  ['20261021_0001_org_key_custody', {
+    types: ['KeyCustody', 'KeyGrantRole'],
+    columns: ['ethereum_keys.custody'],
+    constraints: [
+      'ethereum_keys_custody_org_shape_check',
+      'org_keys_pkey', 'org_keys_keyId_fkey',
+      'key_grants_pkey', 'key_grants_keyId_fkey', 'key_grants_granteeUserId_fkey',
+      'org_key_signature_audits_pkey', 'org_key_signature_audits_keyId_fkey', 'org_key_signature_audits_grantId_fkey',
+    ],
+    tables: ['org_keys', 'key_grants', 'org_key_signature_audits'],
+    indexes: [
+      'org_keys_pkey', 'org_keys_orgId_idx',
+      'key_grants_pkey', 'key_grants_keyId_idx', 'key_grants_granteeUserId_idx', 'key_grants_one_active_owner_per_key',
+      'org_key_signature_audits_pkey', 'org_key_signature_audits_keyId_idx', 'org_key_signature_audits_grantId_idx',
+      'org_key_signature_audits_passkeyAssertionHash_key',
+    ],
+  }],
+  ['20261021_0002_org_key_sign_challenges', {
+    types: [],
+    columns: ['org_key_signature_audits.role', 'org_key_signature_audits.messageKind'],
+    constraints: [
+      'org_key_sign_challenges_pkey', 'org_key_sign_challenges_userId_fkey',
+      'org_key_sign_challenges_keyId_fkey', 'org_key_sign_challenges_grantId_fkey',
+    ],
+    tables: ['org_key_sign_challenges'],
+    indexes: [
+      'org_key_sign_challenges_pkey', 'org_key_sign_challenges_nonce_key', 'org_key_sign_challenges_userId_idx',
+      'org_key_sign_challenges_keyId_idx', 'org_key_sign_challenges_grantId_idx',
+    ],
+  }],
+  ['20261029_0001_org_registration_proofs', {
+    types: [],
+    columns: [],
+    constraints: [
+      'org_key_registration_challenges_pkey', 'org_registration_challenge_consumption_check',
+      'org_key_registration_challenges_sessionId_fkey',
+      'org_key_registrations_pkey', 'org_key_registrations_keyId_fkey', 'org_key_registrations_grantId_fkey',
+    ],
+    tables: ['org_key_registration_challenges', 'org_key_registrations'],
+    indexes: [
+      'org_key_registration_challenges_pkey', 'org_key_registration_challenges_assertionHash_key',
+      'org_key_registration_challenges_registrationId_idx', 'org_key_registration_challenges_expiresAt_idx',
+      'org_key_registrations_pkey', 'org_key_registrations_keyId_key', 'org_key_registrations_grantId_key',
+      'org_key_registrations_jti_key',
+    ],
+  }],
+]);
+
+export interface ReviewedMigration {
+  checksum: string;
+  objects: MigrationObjects;
+}
+
+// The pending migrations that may be auto-resolved: those with an object list AND a reviewed checksum.
+export function reviewedAutoResolvableMigrations(): Map<string, ReviewedMigration> {
+  const reviewed = new Map<string, ReviewedMigration>();
+  for (const [name, objects] of reviewedMigrationObjects) {
+    const checksum = preTc488AdditiveMigrations.get(name);
+    if (checksum) reviewed.set(name, { checksum, objects });
+  }
+  return reviewed;
+}
+
+export interface QueryClient {
+  $queryRawUnsafe<T = unknown>(query: string, ...values: unknown[]): Promise<T>;
+}
+
+// Every listed object that exists in the public schema, as 'kind name'.
+export async function listPresentMigrationObjects(database: QueryClient, objects: MigrationObjects): Promise<string[]> {
+  const rows = await database.$queryRawUnsafe<Array<{ object: string }>>(
+    `SELECT 'type ' || typname AS object FROM pg_type
+       WHERE typnamespace = 'public'::regnamespace AND typname = ANY($1::text[])
+     UNION ALL
+     SELECT 'column ' || table_name || '.' || column_name FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name || '.' || column_name = ANY($2::text[])
+     UNION ALL
+     SELECT 'constraint ' || conname FROM pg_constraint WHERE conname = ANY($3::text[])
+     UNION ALL
+     SELECT 'table ' || table_name FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_name = ANY($4::text[])
+     UNION ALL
+     SELECT 'index ' || indexname FROM pg_indexes
+       WHERE schemaname = 'public' AND indexname = ANY($5::text[])`,
+    [...objects.types], [...objects.columns], [...objects.constraints], [...objects.tables], [...objects.indexes],
+  );
+  return rows.map((row) => row.object);
+}
+
+export interface CapturedChild {
+  status: number | null;
+  output: string;
+  elapsedMs: number;
+  timedOut: boolean;
+}
+
+const CAPTURED_OUTPUT_LIMIT = 1_000_000;
+
+// Run a child process in its own process group, teeing its stdout and stderr to ours while keeping them
+// for the auto-resolve decision, and SIGKILL the whole group after timeoutMs so that no grandchild (the
+// schema engine) keeps a database connection, and its locks, alive. The timer is real wall time on
+// purpose: it bounds a real process.
+export function runCapturedChild(
+  command: string,
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number },
+): Promise<CapturedChild> {
+  const { promise, resolve, reject } = Promise.withResolvers<CapturedChild>();
+  const started = Date.now();
+  const child = spawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+  });
+  let output = '';
+  let timedOut = false;
+  const collect = (sink: NodeJS.WriteStream) => (chunk: Buffer) => {
+    sink.write(chunk);
+    output = (output + chunk.toString('utf8')).slice(-CAPTURED_OUTPUT_LIMIT);
+  };
+  child.stdout.on('data', collect(process.stdout));
+  child.stderr.on('data', collect(process.stderr));
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
+    } catch {
+      // The group is already gone.
+    }
+  }, options.timeoutMs);
+  child.once('error', (error) => {
+    clearTimeout(timer);
+    reject(error);
+  });
+  child.once('close', (status) => {
+    clearTimeout(timer);
+    resolve({ status, output, elapsedMs: Date.now() - started, timedOut });
+  });
+  return promise;
+}
+
+// The one error the schema engine prints when a statement inside a migration's own BEGIN ... COMMIT
+// fails: it then sends its next command on the aborted transaction, and that error replaces the real
+// one (a lock timeout 55P03, a statement timeout 57014, but also any other failure). The class of the
+// real error is therefore unknown; the physical object check is the guard.
+export const ABORTED_TRANSACTION_ERROR_LINE =
+  'Error: ERROR: current transaction is aborted, commands ignored until end of transaction block';
+
+// True only if exactly one line of the output mentions an error at all, and it is the line above.
+export function isOnlyAbortedTransactionError(output: string): boolean {
+  const errorLines = output.split(/\r?\n/).filter((line) => /error/i.test(line));
+  return errorLines.length === 1 && errorLines[0]!.trimEnd() === ABORTED_TRANSACTION_ERROR_LINE;
+}
+
+export type AutoResolveDecision = { resolve: true; name: string } | { resolve: false; message: string };
+
+function seconds(ms: number): number {
+  return Math.round(ms / 1000);
+}
+
+// Decide whether a failed `migrate deploy` may be followed by `prisma migrate resolve --rolled-back`.
+// ALL of these must hold, in this order; the first one that does not hold stops with a fixed message
+// (never the URL, never the child's output):
+//   1. the child was not killed by the timeout;
+//   2. its output is exactly the aborted-transaction error, nothing else mentioning an error;
+//   3. it ran at least MIGRATION_AUTO_RESOLVE_MIN_ELAPSED_MS (a faster failure is not a lock wait);
+//   4. exactly one unfinished ledger row (no finished_at, no rolled_back_at), so no other failed row;
+//   5. its name has a reviewed object list and checksum;
+//   6. the row's checksum is that reviewed checksum;
+//   7. the ledger has no rolled-back row for that name (at most one auto-resolve per name, ever);
+//   8. none of the migration's objects exist (the transaction guarantee really held).
+export async function decideAutoResolve(input: {
+  child: CapturedChild;
+  rows: MigrationRow[];
+  reviewed: ReadonlyMap<string, ReviewedMigration>;
+  presentObjects: (name: string) => Promise<string[]>;
+}): Promise<AutoResolveDecision> {
+  const { child, rows, reviewed } = input;
+  const stop = (message: string): AutoResolveDecision => ({ resolve: false, message });
+  const elapsed = seconds(child.elapsedMs);
+  if (child.timedOut) {
+    return stop(`migrate deploy was killed after ${elapsed}s; not marking any migration rolled back; read the database state by hand`);
+  }
+  if (!isOnlyAbortedTransactionError(child.output)) {
+    return stop(`migrate deploy failed after ${elapsed}s with an error other than the aborted-transaction error; not marking any migration rolled back`);
+  }
+  if (child.elapsedMs < MIGRATION_AUTO_RESOLVE_MIN_ELAPSED_MS) {
+    return stop(`migrate deploy failed after ${elapsed}s, faster than the ${seconds(MIGRATION_LOCK_TIMEOUT_MS)}s lock timeout, so it is probably not a lock or statement timeout; not marking any migration rolled back; read the failure by hand`);
+  }
+  const unfinished = rows.filter((row) => !row.finished_at && !row.rolled_back_at);
+  if (unfinished.length !== 1) {
+    return stop(`${unfinished.length} unfinished migration rows after the failure (expected exactly 1); not marking any migration rolled back`);
+  }
+  const row = unfinished[0]!;
+  const known = reviewed.get(row.migration_name);
+  if (!known) {
+    return stop(`unfinished migration ${row.migration_name} has no reviewed object list; not marking it rolled back`);
+  }
+  if (row.checksum !== known.checksum) {
+    return stop(`unfinished migration ${row.migration_name} has a checksum that differs from the reviewed one; not marking it rolled back`);
+  }
+  if (rows.some((other) => other.migration_name === row.migration_name && other.rolled_back_at)) {
+    return stop(`migration ${row.migration_name} was already marked rolled back once; not doing it a second time; a human must read the failure`);
+  }
+  const present = await input.presentObjects(row.migration_name);
+  if (present.length > 0) {
+    return stop(`${present.length} object(s) of migration ${row.migration_name} exist after the failure; not marking it rolled back`);
+  }
+  return { resolve: true, name: row.migration_name };
+}
+
+// `prisma migrate deploy`, and after a failure the narrow auto-resolve above. Always throws on failure:
+// either the fixed stop message, or (after the one allowed `migrate resolve --rolled-back`) the fixed
+// "marked rolled back; retry the deploy" message. It never retries the deploy itself.
+export async function migrateDeployWithAutoResolve(options: {
+  database: QueryClient;
+  command: string;
+  deployArgs: string[];
+  resolveArgs: (name: string) => string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  reviewed: ReadonlyMap<string, ReviewedMigration>;
+  timeoutMs?: number;
+}): Promise<void> {
+  const child = await runCapturedChild(options.command, options.deployArgs, {
+    cwd: options.cwd,
+    env: options.env,
+    timeoutMs: options.timeoutMs ?? MIGRATION_DEPLOY_KILL_TIMEOUT_MS,
+  });
+  if (child.status === 0 && !child.timedOut) return;
+
+  const rows = await options.database.$queryRawUnsafe<MigrationRow[]>(
+    'SELECT migration_name, checksum, finished_at, rolled_back_at FROM "_prisma_migrations"',
+  );
+  const decision = await decideAutoResolve({
+    child,
+    rows,
+    reviewed: options.reviewed,
+    presentObjects: (name) => listPresentMigrationObjects(options.database, options.reviewed.get(name)!.objects),
+  });
+  if (!decision.resolve) throw new Error(decision.message);
+
+  const resolved = spawnSync(options.command, options.resolveArgs(decision.name), {
+    cwd: options.cwd,
+    env: options.env,
+    encoding: 'utf8',
+    stdio: 'inherit',
+  });
+  if (resolved.status !== 0) {
+    throw new Error(`migrate resolve for ${decision.name} exited with status ${resolved.status ?? 1}; the migration is still marked failed`);
+  }
+  throw new Error(
+    `error class unknown (aborted transaction); migration ${decision.name} marked rolled back; elapsed ${seconds(child.elapsedMs)}s since the migrate started; retry the deploy`,
+  );
+}
+
+function migrateDeploy(database: QueryClient): Promise<void> {
+  return migrateDeployWithAutoResolve({
+    database,
+    command: process.execPath,
+    deployArgs: [prismaBin, 'migrate', 'deploy', '--schema', prismaSchema],
+    resolveArgs: (name) => [prismaBin, 'migrate', 'resolve', '--rolled-back', name, '--schema', prismaSchema],
+    cwd: repoRoot,
+    env: migrationChildEnv(process.env),
+    reviewed: reviewedAutoResolvableMigrations(),
+  });
 }
 
 async function sha256(path: string): Promise<string> {
@@ -321,7 +697,7 @@ async function deployAdditiveMigrationsBeforeTc488(
       // Prisma has no single-migration flag. The destructive custody cutover
       // is the only parked entry; the reviewed expand migrations remain visible
       // to the normal engine and are applied in their migration order.
-      run(process.execPath, [prismaBin, 'migrate', 'deploy', '--schema', prismaSchema]);
+      await migrateDeploy(database);
     } finally {
       for (const name of movedMigrations.reverse()) {
         await rename(join(temporaryRoot, name), join(migrationsDir, name));
@@ -449,6 +825,38 @@ async function deployAdditiveMigrationsBeforeTc488(
   ) {
     throw new Error('Pre-TC-488 additive physical schema verification failed');
   }
+  const orgCustody = await database.$queryRawUnsafe<Array<{
+    custody_column: boolean;
+    custody_check: boolean;
+    org_keys_table: boolean;
+    key_grants_table: boolean;
+    one_active_owner_index: boolean;
+    signature_audit_table: boolean;
+    signature_audit_hash_index: boolean;
+  }>>(`
+    SELECT
+      EXISTS (SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'ethereum_keys' AND column_name = 'custody') AS custody_column,
+      EXISTS (SELECT 1 FROM pg_constraint
+        WHERE conname = 'ethereum_keys_custody_org_shape_check' AND contype = 'c') AS custody_check,
+      to_regclass('public."org_keys"') IS NOT NULL AS org_keys_table,
+      to_regclass('public."key_grants"') IS NOT NULL AS key_grants_table,
+      to_regclass('public."key_grants_one_active_owner_per_key"') IS NOT NULL AS one_active_owner_index,
+      to_regclass('public."org_key_signature_audits"') IS NOT NULL AS signature_audit_table,
+      to_regclass('public."org_key_signature_audits_passkeyAssertionHash_key"') IS NOT NULL AS signature_audit_hash_index
+  `);
+  const org = orgCustody[0];
+  if (
+    !org?.custody_column ||
+    !org.custody_check ||
+    !org.org_keys_table ||
+    !org.key_grants_table ||
+    !org.one_active_owner_index ||
+    !org.signature_audit_table ||
+    !org.signature_audit_hash_index
+  ) {
+    throw new Error('Pre-TC-488 org custody physical schema verification failed');
+  }
   await assertNativeDelegationSchema(database);
 
   const destructiveRows = await database.$queryRawUnsafe<MigrationRow[]>(
@@ -466,6 +874,7 @@ async function deployAdditiveMigrationsBeforeTc488(
 
 async function main() {
   requirePostgresUrl();
+  migrationChildEnv(process.env); // fails fast, before any database access, if the URL cannot carry the lock timeout
   await assertReviewedMigrationFiles();
   const database = createPrismaClient({ connectionString: process.env.DATABASE_URL });
   try {
@@ -486,7 +895,7 @@ async function main() {
 
     if (mode === 'full') {
       runBunScript('scripts/assert-production-migration-ready.ts');
-      runBunScript('db:migrate:apply');
+      await migrateDeploy(database); // the command of db:migrate:apply, run so a hung child is killed and a failure can be read
       runBunScript('db:migrate:verify');
       return;
     }

@@ -163,7 +163,7 @@ import {
 } from '../services/provision-authority';
 import { classifyDelegateLinkDelivery, type DelegateLinkDelivery } from '../services/delegate-link-delivery';
 import { checkDeviceDelegationWindow, deviceDelegationWindowError, deviceTransactionUnsupportedError } from './device-delegation-window';
-import { isPrimaryKey, primaryKeyWhere } from '../services/primary-key';
+import { isPrimaryKey, personalKeyWhere, primaryKeyWhere } from '../services/primary-key';
 import { PreparedHandoffError } from '../services/prepared-handoff';
 import { preparedHandoffService } from './prepared-handoffs';
 import { normalizeAppOrigin, recordAppSignIn } from '../services/app-sign-in';
@@ -705,7 +705,7 @@ delegateRouter.use('*', async (c, next) => {
   const binding = await currentReviewerDelegate(prisma, user.id);
   if (!binding) throw new HTTPException(403);
   const key = await prisma.ethereumKey.findFirst({
-    where: { id: binding.keyId!, userId: user.id, archivedAt: null, isCanonicalTinyCloud: true },
+    where: { custody: 'PERSONAL', id: binding.keyId!, userId: user.id, archivedAt: null, isCanonicalTinyCloud: true },
   });
   if (!key) throw new HTTPException(403);
   if (c.req.method === 'GET' && c.req.path.endsWith('/prepare')) {
@@ -1396,7 +1396,7 @@ delegateRouter.post('/sign', async (c) => {
 
     const key = typeof candidate.keyId === 'string'
       ? await prisma.ethereumKey.findUnique({
-          where: { id: candidate.keyId },
+          where: { id: candidate.keyId, custody: 'PERSONAL' },
           select: {
             id: true,
             userId: true,
@@ -1582,7 +1582,7 @@ delegateRouter.post('/sign', async (c) => {
 
   const key = await prisma.ethereumKey.findFirst({
     where: {
-      userId: user.id,
+      ...personalKeyWhere(user.id),
       archivedAt: null,
       ...(body.keyId
         ? { id: body.keyId }
@@ -1700,7 +1700,7 @@ delegateRouter.post('/host', async (c) => {
   }
 
   const key = await prisma.ethereumKey.findFirst({
-    where: { id: body.keyId, userId: user.id, archivedAt: null },
+    where: { id: body.keyId, ...personalKeyWhere(user.id), archivedAt: null },
   });
 
   if (!key) {
@@ -1816,7 +1816,7 @@ delegateRouter.post('/', async (c) => {
   }
 
   const key = await prisma.ethereumKey.findFirst({
-    where: { id: body.keyId, userId: user.id, archivedAt: null },
+    where: { id: body.keyId, ...personalKeyWhere(user.id), archivedAt: null },
   });
 
   if (!key) {
@@ -2543,7 +2543,7 @@ export async function prepareDelegationPreview(input: {
     preloaded?.key
       ? Promise.resolve(preloaded.key)
       : prisma.ethereumKey.findFirst({
-          where: { id: body.keyId, userId: user.id, archivedAt: null },
+          where: { id: body.keyId, ...personalKeyWhere(user.id), archivedAt: null },
         }),
     checkDeviceDelegationWindow(body, {
       expirationTime: new Date(Date.now() + expiryMs).toISOString(),
@@ -2973,7 +2973,7 @@ delegateRouter.post('/complete', async (c) => {
   // record for the signing address. External wallets, and addresses this
   // user does not hold, are never primary.
   const signerKey = await prisma.ethereumKey.findFirst({
-    where: { userId: user.id, address: { equals: preparedAddress, mode: 'insensitive' }, archivedAt: null },
+    where: { ...personalKeyWhere(user.id), address: { equals: preparedAddress, mode: 'insensitive' }, archivedAt: null },
     select: { keyType: true, isCanonicalTinyCloud: true, archivedAt: true },
   });
   const primary = signerKey ? isPrimaryKey(signerKey) : false;
@@ -3366,7 +3366,7 @@ delegateRouter.post('/authorize-sign-prepare', async (c) => {
   const key = await prisma.ethereumKey.findFirst({
     where: {
       id: body.keyId,
-      userId: user.id,
+      ...personalKeyWhere(user.id),
       archivedAt: null,
     },
     select: {
@@ -3925,7 +3925,7 @@ delegateRouter.post('/authorize-sign', async (c) => {
   // require a caller-supplied signature.
   const candidateKeys = await prisma.ethereumKey.findMany({
     where: {
-      userId: user.id,
+      ...personalKeyWhere(user.id),
       archivedAt: null,
     },
     select: {
@@ -4803,7 +4803,7 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
   // TC-3442: whether Approve needs the passkey, with the challenge for exactly these bytes. Re-issued with every
   // preview, so a changed selection or expiry gets its own. None when this web sign flow's own passkey sign-in covers it.
   const boundKey = await prisma.ethereumKey.findFirst({
-    where: { id: bound.keyId, userId: user.id, archivedAt: null },
+    where: { id: bound.keyId, custody: 'PERSONAL', userId: user.id, archivedAt: null },
     select: { keyType: true },
   });
   const passkey = !boundKey || boundKey.keyType === 'EXTERNAL'
