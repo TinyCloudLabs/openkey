@@ -2494,7 +2494,7 @@
               onEditingStateChange={(editing) => { reviewEditing = editing; }}
               showSigner={keys.length > 1}
               oneSecret={oneSecretWords}
-              unverifiedRequester={approvalRequestMode && !requester ? { name: UNVERIFIED_REQUESTER.name, line: UNVERIFIED_REQUESTER.line, reason: requesterRefusalText } : null}
+              unverifiedRequester={!requester ? { name: UNVERIFIED_REQUESTER.name, line: UNVERIFIED_REQUESTER.line, reason: requesterRefusalText } : null}
               recipientKey={approvalRequestMode && did ? did : null}
               requesterKey={approvalRequestMode && approvalIssuer ? approvalIssuer : null}
               signInApp={requester?.displayName ?? null}

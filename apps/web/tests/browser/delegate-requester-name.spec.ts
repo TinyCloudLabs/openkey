@@ -1,6 +1,6 @@
-// The /delegate approval names the assistant that asked, taken from the
-// registered return address in the link, and its closing line says where to go
-// back to. Every API call is answered by `page.route`; no API server runs.
+// An unsigned /delegate link carries only free-form parameters, so its registered
+// return address says where the delegation goes, not who asked: the approval reads
+// "Not verified". Every API call is answered by `page.route`; no API server runs.
 
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { encodeBase64UrlJson } from '../../src/lib/device-authorization';
@@ -56,25 +56,26 @@ async function mockCallback(page: Page, endpoint: string) {
 const jwk = encodeBase64UrlJson({ kty: 'OKP', crv: 'Ed25519', x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' });
 const link = (callback: string) => `/delegate?did=did:key:z6Mk&jwk=${jwk}&callback=${encodeURIComponent(callback)}`;
 
-const registered: Array<[string, string, string, string]> = [
-  ['Claude', 'https://mcp.tinycloud.xyz/claude/connect/callback', 'Claude via TinyCloud', 'Claude'],
-  ['Grok', 'https://mcp.tinycloud.xyz/grok/connect/callback', 'Grok via TinyCloud', 'Grok'],
-  ['Muse', 'https://mcp.tinycloud.xyz/muse/connect/callback', 'Muse via TinyCloud', 'Muse'],
-  ['ChatGPT', 'https://mcp.tinycloud.xyz/chatgpt/connect/callback', 'ChatGPT via TinyCloud', 'ChatGPT'],
-  ['the bare TinyCloud MCP', 'https://mcp.tinycloud.xyz/connect/callback', 'TinyCloud MCP', 'your MCP client'],
+const registered: Array<[string, string]> = [
+  ['Claude', 'https://mcp.tinycloud.xyz/claude/connect/callback'],
+  ['Grok', 'https://mcp.tinycloud.xyz/grok/connect/callback'],
+  ['Muse', 'https://mcp.tinycloud.xyz/muse/connect/callback'],
+  ['ChatGPT', 'https://mcp.tinycloud.xyz/chatgpt/connect/callback'],
+  ['the bare TinyCloud MCP', 'https://mcp.tinycloud.xyz/connect/callback'],
 ];
 
-test.describe('approval names the requesting assistant', () => {
-  for (const [label, endpoint, displayName, returnTo] of registered) {
-    test(`${label}: "Requested by" and the closing line use its name`, async ({ page }) => {
+test.describe('an unsigned link names no remote requester', () => {
+  for (const [label, endpoint] of registered) {
+    test(`${label}: the registered callback still delivers, but the link is not verified`, async ({ page }) => {
       await mock(page);
       await mockCallback(page, endpoint);
       await page.goto(link(`${endpoint}?state=t.n.sig`));
       const dialog = page.getByRole('dialog');
-      await expect(dialog).toContainText(`Requested by ${displayName}`);
+      await expect(dialog).toContainText('Requested by Not verified');
       await expect(dialog).not.toContainText('TinyCloud CLI');
+      await expect(dialog).not.toContainText(/Requested by (Claude|Grok|Muse|ChatGPT|TinyCloud MCP)/);
       await page.getByRole('button', { name: 'Approve', exact: true }).click();
-      await expect(page.getByText(`You can close this window and return to ${returnTo}.`)).toBeVisible();
+      await expect(page.getByText('You can close this window.', { exact: true })).toBeVisible();
       await expect(page.getByText('return to the CLI')).toHaveCount(0);
     });
   }

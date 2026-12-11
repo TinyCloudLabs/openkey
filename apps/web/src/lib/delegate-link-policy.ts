@@ -134,35 +134,19 @@ export function checkDelegateHost(raw: string, knownOrigins: readonly string[]):
 
 export type DelegateRequester = { displayName: string; returnTo: string };
 
-/** The CLI wording: loopback callbacks, no callback, and anything unmapped. */
+/** The CLI wording: loopback callbacks and no callback. */
 export const CLI_REQUESTER: DelegateRequester = { displayName: 'TinyCloud CLI', returnTo: 'the CLI' };
 
 /**
- * Who is asking, as the approval screen words it. Only the built-in
- * `REGISTERED_CALLBACK_ENDPOINTS` are named here, so a name appears only for an
- * exact, already-approved return address. It never comes from the link's
- * free-form parameters, and a callback added through
- * `VITE_DELEGATE_CALLBACK_URLS` gets no name.
+ * Who is asking, from the link's callback alone. Only this device can be named: no callback, or a loopback one,
+ * is the CLI. A registered remote callback decides where the delegation is sent, not who made the link (every
+ * parameter of an unsigned link is free-form), so it gets no name and the link is shown as not verified. A named
+ * remote requester must sign its approval request with a key listed in `VERIFIED_REQUESTERS`.
  */
-const REQUESTER_BY_CALLBACK_ENDPOINT: Record<string, DelegateRequester> = {
-  'https://mcp.tinycloud.xyz/claude/connect/callback': { displayName: 'Claude via TinyCloud', returnTo: 'Claude' },
-  'https://mcp.tinycloud.xyz/grok/connect/callback': { displayName: 'Grok via TinyCloud', returnTo: 'Grok' },
-  'https://mcp.tinycloud.xyz/muse/connect/callback': { displayName: 'Muse via TinyCloud', returnTo: 'Muse' },
-  'https://mcp.tinycloud.xyz/chatgpt/connect/callback': { displayName: 'ChatGPT via TinyCloud', returnTo: 'ChatGPT' },
-  'https://mcp.tinycloud.xyz/connect/callback': { displayName: 'TinyCloud MCP', returnTo: 'your MCP client' },
-};
-
-/**
- * The requester name and return target for an approved callback (the
- * `callback` of a passing `checkDelegateCallback`). Loopback, absent and
- * unmapped callbacks keep the CLI wording.
- */
-export function delegateRequester(approvedCallback: string | null): DelegateRequester {
-  const url = approvedCallback ? parseUrl(approvedCallback) : null;
-  // The caller passes an approved callback, but a name is not handed out on that assumption alone.
-  if (!url || url.protocol !== 'https:' || !isSafeTransport(url)) return CLI_REQUESTER;
-  const endpoint = `${url.origin}${url.pathname}`;
-  return Object.hasOwn(REQUESTER_BY_CALLBACK_ENDPOINT, endpoint) ? REQUESTER_BY_CALLBACK_ENDPOINT[endpoint]! : CLI_REQUESTER;
+export function delegateRequester(approvedCallback: string | null): DelegateRequester | null {
+  if (!approvedCallback) return CLI_REQUESTER;
+  const url = parseUrl(approvedCallback);
+  return url && isLoopbackHostname(url.hostname) && isSafeTransport(url) ? CLI_REQUESTER : null;
 }
 
 /** The name and return line for a one-tap request signed by TinyCloud One's own key. */
