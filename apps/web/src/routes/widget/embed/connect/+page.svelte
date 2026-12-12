@@ -116,6 +116,10 @@
         return;
       }
     } catch (e: any) {
+      if (inIframe && e?.status === 401) {
+        signedOut(false);
+        return;
+      }
       error = e.message;
     } finally {
       loading = false;
@@ -129,6 +133,10 @@
       const { key } = await api.generateKey();
       selectKey(key);
     } catch (e: any) {
+      if (inIframe && e?.status === 401) {
+        signedOut(false);
+        return;
+      }
       error = e.message;
       loading = false;
     }

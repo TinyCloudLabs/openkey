@@ -82,9 +82,13 @@ describe('requestBiometricsGrant', () => {
   test('in an embedded iframe with a session token it sends Authorization Bearer and omits cookies', async () => {
     const win = new Window({ url: 'https://openkey.so/widget/embed/sign' });
     Object.defineProperty(win, 'top', { value: {} });
-    const prev = { window: (globalThis as any).window, sessionStorage: (globalThis as any).sessionStorage };
-    Object.assign(globalThis, { window: win, sessionStorage: win.sessionStorage });
-    win.sessionStorage.setItem('openkey_session_token', 'embed-tok-123');
+    const prev = {
+      window: (globalThis as any).window,
+      sessionStorage: (globalThis as any).sessionStorage,
+      localStorage: (globalThis as any).localStorage,
+    };
+    Object.assign(globalThis, { window: win, sessionStorage: win.sessionStorage, localStorage: win.localStorage });
+    win.localStorage.setItem('openkey_session_token', 'embed-tok-123');
     try {
       const calls: Array<{ url: string; init: RequestInit }> = [];
       const fetcher = (async (url: string, init: RequestInit) => {

@@ -71,7 +71,7 @@ export function requireBiometricRequester(deps: BiometricRequesterDeps): Middlew
     if (!isAccountOriginAllowed(origin, ACCOUNT_ORIGINS_DEFAULT)) {
       return c.json({ error: bearer ? 'Unauthorized' : 'Requests are accepted only from the OpenKey account origin' }, bearer ? 401 : 403);
     }
-    const session = await (deps.session ?? ((headers) => auth.api.getSession({ headers }) as never))(c.req.raw.headers).catch(() => null);
+    const session = await (deps.session ?? ((headers) => auth.api.getSession({ headers, query: { disableRefresh: true } }) as never))(c.req.raw.headers).catch(() => null);
     if (!session) return c.json({ error: 'Unauthorized' }, 401);
     if (!await hasAcceptedTerms(deps.database as never, session.user.id)) return c.json(termsRequired(), 403);
     c.set('biometricRequester', { kind: 'session', userId: session.user.id });

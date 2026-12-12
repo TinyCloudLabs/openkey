@@ -11,6 +11,7 @@ type Call = { url: string; method: string; authorization: string | undefined; cr
 
 const realFetch = globalThis.fetch;
 const realSession = (globalThis as { sessionStorage?: unknown }).sessionStorage;
+const realLocal = (globalThis as { localStorage?: unknown }).localStorage;
 let calls: Call[] = [];
 let stored: string | null = null;
 const realWindow = (globalThis as { window?: unknown }).window;
@@ -23,6 +24,11 @@ beforeEach(() => {
   stored = 'tok-from-the-widget';
   (globalThis as { window?: unknown }).window = inIframe;
   (globalThis as { sessionStorage?: unknown }).sessionStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+  (globalThis as { localStorage?: unknown }).localStorage = {
     getItem: (key: string) => (key === 'openkey_session_token' ? stored : null),
     setItem: () => {},
     removeItem: () => {},
@@ -42,6 +48,7 @@ beforeEach(() => {
 afterEach(() => {
   globalThis.fetch = realFetch;
   (globalThis as { sessionStorage?: unknown }).sessionStorage = realSession;
+  (globalThis as { localStorage?: unknown }).localStorage = realLocal;
   (globalThis as { window?: unknown }).window = realWindow;
 });
 

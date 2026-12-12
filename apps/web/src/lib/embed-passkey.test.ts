@@ -1,6 +1,7 @@
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
+  clearSessionToken,
   getSessionToken,
   readSignedSessionToken,
   revokeEmbeddedSession,
@@ -8,18 +9,34 @@ import {
 } from './embed-passkey';
 
 const originalSessionStorage = globalThis.sessionStorage;
+const originalLocalStorage = globalThis.localStorage;
+const originalWindow = (globalThis as { window?: unknown }).window;
+
+function makeMemoryStorage() {
+  const values = new Map<string, string>();
+  return {
+    values,
+    storage: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    },
+  };
+}
 
 function installSessionStorage() {
-  const values = new Map<string, string>();
-  (globalThis as any).sessionStorage = {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => values.set(key, value),
-    removeItem: (key: string) => values.delete(key),
-  };
+  const local = makeMemoryStorage();
+  const session = makeMemoryStorage();
+  (globalThis as any).window = { self: {}, top: {} };
+  (globalThis as any).localStorage = local.storage;
+  (globalThis as any).sessionStorage = session.storage;
+  return { local: local.values, session: session.values };
 }
 
 afterEach(() => {
   (globalThis as any).sessionStorage = originalSessionStorage;
+  (globalThis as any).localStorage = originalLocalStorage;
+  (globalThis as any).window = originalWindow;
 });
 
 describe('revokeEmbeddedSession', () => {
@@ -142,6 +159,43 @@ describe('revokeEmbeddedSession', () => {
     expect(revoked).toBe(false);
     expect(getSessionToken()).toBeNull();
   });
+
+  test('in a top-level window ignores stored tokens, uses cookie session revocation, and clears both storages', async () => {
+    const { local, session } = installSessionStorage();
+    local.set('openkey_session_token', 'leftover-embed-token');
+    session.set('openkey_session_token', 'leftover-tab-token');
+    const top = {};
+    (globalThis as any).window = { self: top, top };
+
+    let signedOut = false;
+    const { impl, requests } = routedFetch({
+      '/api/auth/session-token': () => Response.json({ token: 'cookie-session.sig' }),
+      '/api/auth/get-session': () => Response.json(signedOut ? null : { session: {}, user: { id: 'user-1' } }),
+      '/api/auth/sign-out': () => { signedOut = true; return Response.json({ success: true }); },
+    });
+
+    const revoked = await revokeEmbeddedSession(undefined, impl);
+
+    expect(revoked).toBe(true);
+    expect(JSON.stringify(requests)).not.toContain('leftover-embed-token');
+    expect(JSON.stringify(requests)).not.toContain('leftover-tab-token');
+    expect(requests[0]?.url).toEndWith('/api/auth/session-token');
+    expect(requests[0]?.init?.credentials).toBe('include');
+    const signOut = requests.find((r) => r.url.endsWith('/api/auth/sign-out'));
+    expect(signOut?.init?.credentials).toBe('include');
+    expect(getSessionToken()).toBeNull();
+
+    // When there is no cookie token, top-level sign-out sends no Authorization header and still clears stored tokens.
+    local.set('openkey_session_token', 'leftover-embed-token');
+    const { impl: noTokenImpl, requests: noTokenReqs } = routedFetch({
+      '/api/auth/session-token': () => Response.json(null),
+      '/api/auth/sign-out': () => Response.json({ success: true }),
+    });
+    expect(await revokeEmbeddedSession(undefined, noTokenImpl)).toBe(false);
+    expect(noTokenReqs[1]?.init?.credentials).toBe('include');
+    expect(noTokenReqs[1]?.init?.headers).toBeUndefined();
+    expect(getSessionToken()).toBeNull();
+  });
 });
 
 type Route = (init?: RequestInit) => Response;
@@ -201,6 +255,51 @@ describe('revokeEmbeddedSession with a token the API does not accept', () => {
     expect(revoked).toBe(false);
     const signOut = requests.find((r) => r.url.endsWith('/api/auth/sign-out'));
     expect(signOut?.init?.headers).toBeUndefined();
+    expect(getSessionToken()).toBeNull();
+  });
+});
+
+describe('embedded session token persistence', () => {
+  test('setSessionToken persists in localStorage across fresh sessionStorage and clears stale sessionStorage copies', () => {
+    const { local, session } = installSessionStorage();
+    session.set('openkey_session_token', 'stale-session');
+
+    setSessionToken('persistent-token');
+
+    expect(local.get('openkey_session_token')).toBe('persistent-token');
+    expect(session.has('openkey_session_token')).toBe(false);
+    expect(getSessionToken()).toBe('persistent-token');
+
+    // Simulate opening a new tab with an empty sessionStorage.
+    const freshSession = makeMemoryStorage();
+    (globalThis as any).sessionStorage = freshSession.storage;
+    expect(getSessionToken()).toBe('persistent-token');
+  });
+
+  test('falls back to sessionStorage when localStorage is unavailable or throws', () => {
+    const { session } = installSessionStorage();
+    (globalThis as any).localStorage = {
+      getItem: () => { throw new Error('blocked'); },
+      setItem: () => { throw new Error('blocked'); },
+      removeItem: () => { throw new Error('blocked'); },
+    };
+
+    setSessionToken('fallback-token');
+
+    expect(session.get('openkey_session_token')).toBe('fallback-token');
+    expect(getSessionToken()).toBe('fallback-token');
+  });
+
+  test('reads legacy sessionStorage when localStorage is empty and clearSessionToken clears both', () => {
+    const { local, session } = installSessionStorage();
+    session.set('openkey_session_token', 'legacy-tab-token');
+    expect(getSessionToken()).toBe('legacy-tab-token');
+
+    local.set('openkey_session_token', 'persisted-token');
+    clearSessionToken();
+
+    expect(local.has('openkey_session_token')).toBe(false);
+    expect(session.has('openkey_session_token')).toBe(false);
     expect(getSessionToken()).toBeNull();
   });
 });
