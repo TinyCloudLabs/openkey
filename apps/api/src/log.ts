@@ -99,6 +99,7 @@ const EVENTS = {
   key_export_alert_failed: true, key_export_sweep_tick: true, key_export_sweep_failed: true, key_export_unlocked: true,
   key_export_webhook_rejected: true, key_export_bounce_cancelled: true, key_export_claim_failed: true,
   totp_enrolled: true, totp_removed: true,
+  org_key_invite_mail_failed: true, org_key_sign_notification_failed: true,
   unlisted_event: true,
 } as const satisfies Record<string, true>;
 type EventName = keyof typeof EVENTS;

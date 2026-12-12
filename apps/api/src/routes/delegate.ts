@@ -63,6 +63,12 @@ import {
   type SessionAbilities,
 } from './delegate-session';
 import { countPrivateSessionJwk, log, logError, logManifestOriginBindFailed, logMetric, logSessionJwk, recordAccountOriginRefused } from '../log';
+import {
+  containsOrgIssuerAuthorizationPrefix,
+  objectContainsOrgIssuerAuthorizationPrefix,
+  ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE,
+  ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE,
+} from '../services/org-key-signing';
 
 // Re-export the pure delegation helpers so existing external test files
 // (e.g. delegate-oauth-route.test.ts) that import them from this module
@@ -1220,6 +1226,9 @@ function openKeyApprovalRequired(reason: string, code: string) {
 }
 
 async function signWithManagedPrivateKey(privateKey: Hex, message: string) {
+  if (containsOrgIssuerAuthorizationPrefix(message)) {
+    throw new Error(ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE);
+  }
   const { createWalletFromPrivateKey } = await import('@openkey/tee');
   const account = createWalletFromPrivateKey(privateKey);
   return account.signMessage({ message });
@@ -1445,7 +1454,8 @@ delegateRouter.post('/sign', async (c) => {
     // A message that names an app key or key.delete, or asks for more than 7 days on secret keys, is outside
     // the approved storage records: it is denied and recorded like every other denial.
     if (typeof candidate.message === 'string' &&
-      (appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now()) ||
+      (containsOrgIssuerAuthorizationPrefix(candidate.message) ||
+        appKeyRefusalForSiwe(candidate.message) || exceedsSecretLifetime(candidate.message, Date.now()) ||
         requestTouchesBiometrics({ siwe: candidate.message }))) {
       return auditDenial('wrong_capability', policy.evidence);
     }
@@ -1549,6 +1559,13 @@ delegateRouter.post('/sign', async (c) => {
   const deviceUnsupported = deviceTransactionUnsupportedError(body);
   if (deviceUnsupported) {
     return c.json({ approved: false, code: deviceUnsupported.code, reason: deviceUnsupported.error }, 400);
+  }
+  if (containsOrgIssuerAuthorizationPrefix((body as Record<string, unknown> | null)?.message)) {
+    return c.json({
+      approved: false,
+      code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE,
+      reason: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE,
+    }, 403);
   }
 
   if (!isOpenKeySigningRequestBody(body)) {
@@ -1826,8 +1843,14 @@ delegateRouter.post('/', async (c) => {
     return c.json({ error: 'keyId, jwk, and host are required' }, 400);
   }
   if (typeof body.prepared?.siwe === 'string') {
+    if (containsOrgIssuerAuthorizationPrefix(body.prepared.siwe)) {
+      return c.json({ error: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE }, 403);
+    }
     const invalidEchoedSiwe = invalidSiweMessage(body.prepared.siwe, 'characters');
     if (invalidEchoedSiwe) return c.json(invalidEchoedSiwe, 400);
+  }
+  if (objectContainsOrgIssuerAuthorizationPrefix({ permissions: body.permissions, prefix: body.prefix, reason: body.reason })) {
+    return c.json({ error: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE }, 403);
   }
   if (body.approvalRequestId !== undefined && (body.protocolVersion !== 1 || !body.authorizationContextToken)) {
     return c.json({ error: 'Approval requests require the consent preview context' }, 400);
@@ -2529,6 +2552,13 @@ export async function prepareDelegationPreview(input: {
   if (!body.keyId || !body.jwk || !body.host) {
     return { ok: false, status: 400, body: { error: 'keyId, jwk, and host are required' } };
   }
+  if (objectContainsOrgIssuerAuthorizationPrefix({ permissions: body.permissions, prefix: body.prefix, reason: body.reason })) {
+    return {
+      ok: false,
+      status: 403,
+      body: { error: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE },
+    };
+  }
 
   let requesterDomain: string | undefined;
   if (body.requesterOrigin !== undefined) {
@@ -2924,6 +2954,9 @@ delegateRouter.post('/complete', async (c) => {
 
   if (typeof body.prepared.siwe !== 'string') {
     return c.json({ error: 'prepared.siwe must be a string' }, 400);
+  }
+  if (containsOrgIssuerAuthorizationPrefix(body.prepared.siwe) || objectContainsOrgIssuerAuthorizationPrefix(body.permissions)) {
+    return c.json({ error: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE }, 403);
   }
   const invalidCompleteSiwe = invalidSiweMessage(body.prepared.siwe, 'characters');
   if (invalidCompleteSiwe) return c.json(invalidCompleteSiwe, 400);
@@ -3374,6 +3407,9 @@ delegateRouter.post('/authorize-sign-prepare', async (c) => {
   }
   if (typeof body.siwe !== 'string') {
     return c.json({ error: 'siwe must be a string', code: 'invalid_siwe' }, 400);
+  }
+  if (containsOrgIssuerAuthorizationPrefix(body.siwe)) {
+    return c.json({ error: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE }, 403);
   }
   const invalidRequestSiwe = invalidSiweMessage(body.siwe, 'characters');
   if (invalidRequestSiwe) return c.json(invalidRequestSiwe, 400);

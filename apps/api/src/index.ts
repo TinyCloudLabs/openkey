@@ -531,6 +531,10 @@ app.route('/api/organizations', organizationsRouter);
 app.route('/api/console/organizations', tenantConsoleRouter);
 
 // Organization keys are separate from personal keys under /api/keys (TC-1518).
+app.use('/api/org-keys/*', bodyLimit({
+  maxSize: 64 * 1024,
+  onError: (c) => c.json({ error: 'Payload too large' }, 413),
+}));
 app.route('/api/org-keys', createOrgKeysRouter({
   prisma: authPrisma,
   tee: createTeeClient(),

@@ -180,9 +180,9 @@ Users authenticate once with OpenKey, then your app receives:
 | `POST /api/keys/:id/sign-typed-data` | Sign EIP-712 typed data |
 | `GET /api/keys/:id/quote` | Get TEE attestation |
 
-### Organization registration
+### Organization registration and signing
 
-Organization key custody is off by default (`ORG_KEY_CUSTODY_ENABLED`); its routes return `404` while off. Organization message signing remains unavailable.
+Organization key custody is off by default (`ORG_KEY_CUSTODY_ENABLED`); its routes return `404` while off.
 Credentials hands its signed intent to `/org-registration/consent` in a URL fragment, which OpenKey removes before hydration and keeps only in that tab.
 A verified OpenKey session and a fresh passkey approval bind the exact organization name and handle.
 Names containing controls, invisible formatting, or line/paragraph separators are refused; visible Unicode is preserved.
@@ -193,6 +193,9 @@ OpenKey sends that proof server-side to the fixed OpenCredentials completion end
 Identical owner/tuple retries reuse the key and immutable proof; OC returns its stored result after completion.
 Temporary completion failures and future-dated intents can be retried in OpenKey. A `409` or `410` requires a new intent from Credentials.
 An already-created OpenKey key is retained if OC completion fails; the two systems do not perform distributed rollback.
+
+Once registered, organization owners can invite admins by email (`POST /api/org-keys/:keyId/invites`), invited admins accept with a matching verified email account and fresh passkey tap (`POST /api/org-keys/invites/accept`), and owners can revoke admin access immediately (`DELETE /api/org-keys/:keyId/grants/:grantId` or `POST /api/org-keys/:keyId/grants/:grantId/revoke`).
+Active owners and admins can sign issuer authorization statements (`tinycloud.org-issuer-authorization/v1`) and org-space SIWE + ReCap authorizations (`POST /api/org-keys/:keyId/sign-challenge` and `POST /api/org-keys/:keyId/sign`) from `https://credentials.org` or the organization's paid vanity subdomain with a fresh passkey tap bound to the payload, writing an audit entry and notifying active owners and admins by email.
 
 ## Environment Variables
 

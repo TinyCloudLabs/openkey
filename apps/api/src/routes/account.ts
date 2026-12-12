@@ -718,6 +718,12 @@ accountRouter.post('/delete', async (c) => {
     }, 400);
   }
 
+  // Ownership blocks deletion; refuse before destructive lease or biometric cleanup
+  // (the transaction below still re-checks under FOR UPDATE).
+  if (await prisma.keyGrant.count({ where: { granteeUserId: user.id, role: 'OWNER', revokedAt: null } }) > 0) {
+    return c.json({ error: 'Account owns an organization key', message: 'Accounts holding an active organization key grant cannot be deleted' }, 409);
+  }
+
   // Stop every renewal lease before the keys go (TC-2946): once they are deleted nobody can revoke a lease
   // OpenKey signed, and the node would keep renewing its grant. A lease counts as stopped only when its node
   // confirmed; any other outcome deletes nothing, and a retry sends the ones still open again.

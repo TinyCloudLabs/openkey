@@ -316,7 +316,16 @@ export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClien
           id: keyId, custody: 'ORG', userId: null, keyType: 'MANAGED', address, publicKey: address, sealedBlob, sealingContext,
           isCanonicalTinyCloud: false, label: intent.displayName,
         }, select: { id: true, address: true, label: true } });
-        await tx.orgKey.create({ data: { keyId: key.id, orgId: intent.orgId, orgName: intent.displayName, controllerDid } });
+        await tx.orgKey.create({
+          data: {
+            keyId: key.id,
+            orgId: intent.orgId,
+            orgName: intent.displayName,
+            controllerDid,
+            handle: intent.handle,
+            tier: 'free',
+          },
+        });
         const grant = await tx.keyGrant.create({ data: {
           keyId: key.id, role: 'OWNER', granteeUserId: actor.userId, invitedByUserId: actor.userId, acceptedAt: new Date(),
         } });

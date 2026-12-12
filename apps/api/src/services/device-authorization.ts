@@ -4,6 +4,7 @@ import { bindSignInRenewalRequest } from './signin-renewal';
 import { RenewalLeaseError, renewalLeasesEnabled, type SignedRenewalRequest } from './renewal-lease';
 import { appKeyRefusalMessage } from './app-key-refusal';
 import { DEVICE_FLOW_ABILITIES, DEVICE_SECRETS_REFUSAL } from './device-flow-abilities';
+import { objectContainsOrgIssuerAuthorizationPrefix, ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE } from './org-key-signing';
 import {
   TINYCLOUD_DELEGATED_PATH,
   TINYCLOUD_DELEGATED_PATH_MAX_LENGTH,
@@ -692,6 +693,9 @@ export class DeviceAuthorizationService {
     if (input.sessionDid !== sessionDidForPublicJwk(publicJwk)) {
       throw new DeviceAuthorizationError('invalid_request', 'sessionDid does not match publicJwk', 400);
     }
+    if (objectContainsOrgIssuerAuthorizationPrefix({ permissions: input.permissions, reason: input.reason })) {
+      throw new DeviceAuthorizationError('invalid_request', ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, 403);
+    }
     const permissions = deviceRequestPermissions(input.permissions);
     const reason = requestReason(input.reason);
     const delegationTtlSeconds = requestedTtlSeconds(input.delegationTtlSeconds, now);
@@ -823,6 +827,9 @@ export class DeviceAuthorizationService {
     const record = await this.store.findById(transactionId);
     if (!record || record.status !== 'pending' || record.transactionExpiresAt <= this.now()) {
       throw new DeviceAuthorizationError('expired_token', 'device authorization is no longer pending', 410);
+    }
+    if (objectContainsOrgIssuerAuthorizationPrefix(value)) {
+      throw new DeviceAuthorizationError('invalid_request', ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, 403);
     }
     const approval = validateRelayApproval(record, value, this.now());
     const now = this.now();
