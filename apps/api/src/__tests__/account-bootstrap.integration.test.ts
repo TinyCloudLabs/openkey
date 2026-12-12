@@ -284,6 +284,65 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
     expect(executedSql.some((sql) => sql.includes('organization_membership') || sql.includes('renewal_lease'))).toBe(false);
   });
 
+  /** An export requested two hours ago, as only the export service (or a superuser) can write one. */
+  async function seedActiveExport(userId: string, address: string) {
+    const key = await prisma.ethereumKey.findFirstOrThrow({ where: { userId, address }, select: { id: true } });
+    const requestedAt = new Date(Date.now() - 2 * 3_600_000);
+    const unlockAt = new Date(requestedAt.getTime() + 86_400_000);
+    const id = `exp_${randomUUID().replace(/-/g, '')}`;
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe('SET LOCAL session_replication_role = replica');
+      await tx.keyExportRequest.create({ data: {
+        id, userId, keyId: key.id, keyAddress: address, status: 'PENDING_TIMELOCK', requestedAt, unlockAt,
+        claimExpiresAt: new Date(unlockAt.getTime() + 86_400_000), initialAlertSentAt: requestedAt, initialAlertMessageId: 'msg_seed',
+        timelockReceiptPayload: '{}', timelockReceiptMac: '0'.repeat(64),
+        requestSessionId: `session-${userId}`, requestFactor1: 'passkey:seed', requestFactor2: 'email_otp',
+      } });
+    });
+    return { id, keyId: key.id, requestedAt, unlockAt };
+  }
+
+  type ActiveExportBody = { activeExport: Record<string, unknown> | null; keys: unknown };
+
+  test('activeExport is null with no export, and matches GET /api/account/exports/active when one is pending (TC-1441)', async () => {
+    const { userId, cookie, addr0 } = await createAccount('export-accepted', true);
+    const before = (await (await call('/api/account/bootstrap', { cookie })).json()) as ActiveExportBody;
+    expect(before.activeExport).toBeNull();
+
+    const seeded = await seedActiveExport(userId, addr0);
+    const body = (await (await call('/api/account/bootstrap?include=dashboard', { cookie })).json()) as ActiveExportBody;
+    expect(body.activeExport).toMatchObject({
+      id: seeded.id, keyId: seeded.keyId, keyLabel: 'Key 0', keyAddress: addr0, status: 'PENDING_TIMELOCK',
+      requestedAt: seeded.requestedAt.toISOString(), unlockAt: seeded.unlockAt.toISOString(),
+    });
+    expect(typeof body.activeExport?.serverNow).toBe('string');
+
+    const direct = await call('/api/account/exports/active', { cookie });
+    expect(direct.status).toBe(200);
+    const directBody = (await direct.json()) as ActiveExportBody;
+    const { serverNow: _a, ...fromBootstrap } = body.activeExport!;
+    const { serverNow: _b, ...fromRoute } = directBody.activeExport!;
+    expect(fromBootstrap).toEqual(fromRoute);
+  });
+
+  test.skipIf(!shipped.version)('activeExport is sent while the Terms are owed, so the banner can offer Cancel (TC-1441)', async () => {
+    const { userId, cookie, addr0 } = await createAccount('export-unaccepted', false);
+    const seeded = await seedActiveExport(userId, addr0);
+    const body = (await (await call('/api/account/bootstrap', { cookie })).json()) as ActiveExportBody & { terms: { requiresAcceptance: boolean } };
+    expect(body.terms.requiresAcceptance).toBe(true);
+    expect(body.keys).toBeNull();
+    expect(body.activeExport).toMatchObject({ id: seeded.id, keyAddress: addr0, status: 'PENDING_TIMELOCK' });
+  });
+
+  test('a request with an Authorization header gets activeExport null (browser session only, like the status route)', async () => {
+    const { userId, cookie, addr0 } = await createAccount('export-bearer', true);
+    await seedActiveExport(userId, addr0);
+    const res = await call('/api/account/bootstrap', { cookie, authorization: 'Bearer not-a-session-token' });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Partial<ActiveExportBody>;
+    expect(body.activeExport ?? null).toBeNull();
+  });
+
   test('refuses foreign origins', async () => {
     const res = await app.fetch(
       new Request(`${api}/api/account/bootstrap`, { headers: { origin: 'https://evil.example' } }),

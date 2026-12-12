@@ -39,6 +39,8 @@ import {
 } from './services/passkey-freshness';
 import { FLOW_PASSKEY_HEADER, recordFlowPasskeyAfterHook } from './services/approval-passkey';
 import { passkeyEnrolmentPlugin, type ResolvedSession } from './services/passkey-enrolment';
+import { PENDING_KEY_EXPORT_CLAIM, pendingKeyExportClaim } from './services/pending-export-claim';
+import { createResendExportMailer } from './services/key-export-notifications';
 import {
   appleTokenClientId,
   appleTokenSignIn,
@@ -473,7 +475,12 @@ export const auth = betterAuth({
     sessionCookieCapPlugin(),
     passkeyFreshnessPlugin,
     // TC-1198: passkey enrolment and removal need a fresh step-up.
-    passkeyEnrolmentPlugin(prisma, (headers): Promise<ResolvedSession | null> => auth.api.getSession({ headers })),
+    passkeyEnrolmentPlugin(
+      prisma,
+      (headers): Promise<ResolvedSession | null> => auth.api.getSession({ headers }),
+      // TC-1441: the same alert mail an authenticator app's enrolment sends.
+      createResendExportMailer(),
+    ),
     accountLinkingStepUpPlugin,
     socialLinkStatePlugin(prisma),
     socialConfirmation(prisma),
@@ -684,6 +691,10 @@ export const auth = betterAuth({
         if (keys) claims.keys = keys;
         const canonicalIdentity = await buildCanonicalTinyCloudIdentityClaim(user, scopes, client ?? undefined);
         if (canonicalIdentity) claims[TINYCLOUD_CANONICAL_IDENTITY_CLAIM] = canonicalIdentity;
+        // TC-1441: a pending key export, for TinyCloud One's own registered clients only (allowlisted by client id,
+        // never by scope). Its cancel_url is the signed-in export page, with no cancel token.
+        const pendingExport = await pendingKeyExportClaim(prisma, user.id, client ? clientId : undefined);
+        if (pendingExport !== undefined) claims[PENDING_KEY_EXPORT_CLAIM] = pendingExport;
         return claims;
       },
     })) as any,

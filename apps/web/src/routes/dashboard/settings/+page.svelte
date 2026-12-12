@@ -7,6 +7,7 @@
   import AppsAndAccess from './AppsAndAccess.svelte';
   import DeleteAccountEntry from './DeleteAccountEntry.svelte';
   import BiometricsSettingsEntry from './BiometricsSettingsEntry.svelte';
+  import TotpCard from '$lib/components/settings/TotpCard.svelte';
   import { tinyCloudDisconnectCopy } from '$lib/connected-tinycloud-apps';
   import { renewalLeaseCopy, type RenewalLease } from '$lib/renewal-leases';
   import Card from '$lib/components/ui/card.svelte';
@@ -624,6 +625,9 @@
       {/if}
     {/if}
   </Card>
+
+  <!-- Adding or removing the app is confirmed with a passkey that counts for step-up, else an email code. -->
+  <TotpCard stepUpPasskeys={passkeyApproval?.stepUpPasskeys ?? null} />
 
   <!-- The live count, so adding or removing a passkey here updates whether an unlink is allowed. -->
   <LinkedAccounts passkeyCount={passkeysLoaded ? passkeys.length : null} />

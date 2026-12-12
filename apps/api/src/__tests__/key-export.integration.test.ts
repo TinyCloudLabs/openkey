@@ -35,6 +35,7 @@ import { writeStepUpMarker } from '../services/email-otp-step-up';
 import { processAppleNotification } from '../services/apple-notifications';
 import { createSealingContext } from '../services/key-sealing';
 import { monotonicEntryForTest } from '../services/key-export';
+import { cacheTinyCloudSessionForTest, tinyCloudService } from '../services/tinycloud-service';
 
 const root = resolve(import.meta.dir, '../../../..');
 const RP = { rpID: 'openkey.test', origin: 'https://openkey.test' };
@@ -57,6 +58,7 @@ let app: Hono;
 const mails: ExportMail[] = [];
 let mailerFails = false;
 const stoppedLeases: string[] = [];
+const endedTinyCloud: string[] = [];
 
 const deps = () => ({
   db: prisma,
@@ -68,6 +70,8 @@ const deps = () => ({
     return { id: `msg_${randomUUID()}` };
   },
   stopLeases: async (userId: string) => { stoppedLeases.push(userId); },
+  // The API's own wiring (index.ts), recorded: a panic lock drops the in-process TinyCloud sessions.
+  endTinyCloudSessions: (userId: string) => { endedTinyCloud.push(userId); return tinyCloudService.endSessionForUser(userId); },
 });
 
 // Stand-in for requireSession: the session row named by the header, if it exists (deleted sessions are refused).
@@ -325,6 +329,9 @@ describe('request (T=0)', () => {
     expect(row.requestedAt.getTime()).toBe(row.initialAlertSentAt!.getTime());
     expect(row.requestFactor1).toStartWith('passkey:');
     expect(row.requestFactor2).toBe('email_otp');
+    // The key page learns the claim needs a passkey again, as the request did.
+    const keyStatus = await (await call('GET', `/api/keys/${acct.keyId}/export/status`, acct)).json() as Record<string, unknown>;
+    expect(keyStatus).toMatchObject({ claimRequiresPasskey: true, activeExport: { id: body.export.id } });
     const mac = macTimelockReceipt(await tee.deriveKey(TIMELOCK_RECEIPT_KEY_PATH), row.timelockReceiptPayload!);
     expect(mac).toBe(row.timelockReceiptMac!);
     expect(JSON.parse(row.timelockReceiptPayload!)).toMatchObject({ initialAlertMessageId: row.initialAlertMessageId, exportId: row.id });
@@ -542,6 +549,8 @@ describe('TOTP factor', () => {
     await prisma.keyExportRequest.update({ where: { id: row.id }, data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledReason: 'user_session' } });
 
     const aged = await seedAgedExport(acct, { factor1: 'email_otp' });
+    const keyStatus = await (await call('GET', `/api/keys/${acct.keyId}/export/status`, acct)).json() as Record<string, unknown>;
+    expect(keyStatus).toMatchObject({ claimRequiresPasskey: false, activeExport: { id: aged } });
     const eph = ephemeral();
     const claimBase = `/api/keys/${acct.keyId}/export/${aged}/claim`;
     await call('POST', `${claimBase}/email-otp`, acct, {});
@@ -583,9 +592,41 @@ describe('cancellation', () => {
     expect((await prisma.user.findUniqueOrThrow({ where: { id: acct.userId } })).lockedAt).not.toBeNull();
     expect(await prisma.session.count({ where: { userId: acct.userId } })).toBe(0);
     expect(stoppedLeases).toContain(acct.userId);
+    expect(endedTinyCloud).toContain(acct.userId);
     expect(await prisma.keyExportAuditEvent.count({ where: { userId: acct.userId, eventType: 'PANIC_LOCK' } })).toBe(1);
     // Used once.
     expect(await (await call('POST', '/api/key-exports/cancel-by-token', null, { token, action: 'cancel' })).json()).toEqual({ valid: false });
+  });
+
+  test('panic freeze tears down every way to act: DB sessions, OAuth tokens, grants and the cached TinyCloud session', async () => {
+    const acct = await account();
+    const other = `kx-session-${randomUUID()}`;
+    await prisma.session.create({ data: { id: other, userId: acct.userId, token: randomUUID(), expiresAt: new Date(Date.now() + DAY) } });
+    const id = await seedAgedExport(acct);
+    cacheTinyCloudSessionForTest(acct.userId);
+    expect(await tinyCloudService.isEnabledForUser(acct.userId)).toBe(true);
+
+    const response = await call('POST', `/api/keys/exports/${id}/cancel`, acct, { action: 'cancel_and_lock_account' });
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toMatchObject({ cancelled: true, locked: true });
+    // The session that froze the account ends too: nothing that was signed in can act until an unlock.
+    expect(await prisma.session.count({ where: { userId: acct.userId } })).toBe(0);
+    expect((await call('GET', '/api/account/exports/active', acct)).status).toBe(401);
+    expect(endedTinyCloud).toContain(acct.userId);
+    expect(await tinyCloudService.isEnabledForUser(acct.userId)).toBe(false);
+    expect(stoppedLeases).toContain(acct.userId);
+  });
+
+  test('a plain cancel keeps the account, its sessions and its cached TinyCloud session', async () => {
+    const acct = await account();
+    const id = await seedAgedExport(acct);
+    cacheTinyCloudSessionForTest(acct.userId);
+    const response = await call('POST', `/api/keys/exports/${id}/cancel`, acct, { action: 'cancel' });
+    expect(response.status).toBe(200);
+    expect(await prisma.session.count({ where: { userId: acct.userId } })).toBe(1);
+    expect(endedTinyCloud).not.toContain(acct.userId);
+    expect(await tinyCloudService.isEnabledForUser(acct.userId)).toBe(true);
+    tinyCloudService.endSessionForUser(acct.userId);
   });
 
   test('invalid tokens get a uniform answer, and only failures are throttled', async () => {
@@ -714,5 +755,7 @@ describe('hygiene', () => {
     // Export routes are mounted before the key router, cancel links outside /api/keys.
     expect(index.indexOf('createKeyExportRouter(keyExportDeps)')).toBeLessThan(index.indexOf(`app.route('/api/keys', keysRouter)`));
     expect(index).toContain(`app.route('/api/key-exports', createPublicExportCancelRouter(keyExportDeps))`);
+    // A panic lock drops this process's cached TinyCloud sessions for the account.
+    expect(index).toContain('endTinyCloudSessions: (userId: string) => tinyCloudService.endSessionForUser(userId)');
   });
 });

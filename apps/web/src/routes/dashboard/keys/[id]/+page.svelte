@@ -61,6 +61,10 @@
   });
   const offerFailure = $derived(passkeyOfferFetch === 'failed' ? passkeyApprovalCopy.offerFailed : '');
 
+  // TC-1441: export is offered only for an active key OpenKey holds; an external or archived key has nothing to export.
+  const exportable = $derived(!!key && !key.archivedAt && key.keyType === 'MANAGED');
+  const exported = $derived(!!key && ((key.exportCount ?? 0) > 0 || !!key.lastExportedAt));
+
   // Label editing
   let editingLabel = $state(false);
   let newLabel = $state('');
@@ -194,7 +198,8 @@
     error = '';
     try {
       const result = await api.setPrimaryKey(key.id);
-      key = result.key;
+      // The primary route answers the public key fields; the export record stays as it was.
+      key = { ...key, ...result.key };
       newLabel = key.label || '';
     } catch (e: unknown) {
       error = e instanceof Error ? e.message : 'Failed to change primary key. Try again.';
@@ -265,6 +270,11 @@
                   Archived
                 </span>
               {/if}
+              {#if exported}
+                <span class="rounded-full bg-amber-100 px-2 py-1 text-xs font-medium text-amber-800" data-testid="key-exported-badge">
+                  Exported
+                </span>
+              {/if}
               {#if key.archivedAt}
                 <Button variant="secondary" onclick={restoreKey} disabled={restoring}>
                   {restoring ? 'Restoring...' : 'Restore Key'}
@@ -278,6 +288,11 @@
                 <Button variant="secondary" onclick={() => editingLabel = true} disabled={settingPrimary}>
                   Edit Label
                 </Button>
+                {#if exportable}
+                  <Button variant="secondary" href={`/dashboard/keys/${encodeURIComponent(key.id)}/export`}>
+                    Export Private Key
+                  </Button>
+                {/if}
                 <Button
                   variant="secondary"
                   onclick={archiveKey}
@@ -329,6 +344,29 @@
             })}
           </p>
         </div>
+
+        {#if exported}
+          <div data-testid="key-exported-on">
+            <p class="mb-1 block text-sm text-surface-500">Exported</p>
+            <p class="text-surface-900">
+              {#if key.lastExportedAt}
+                Exported on {new Date(key.lastExportedAt).toLocaleDateString(undefined, {
+                  year: 'numeric',
+                  month: 'long',
+                  day: 'numeric',
+                  hour: '2-digit',
+                  minute: '2-digit'
+                })}{(key.exportCount ?? 0) > 1 ? ` (${key.exportCount} times)` : ''}
+              {:else}
+                Exported
+              {/if}
+            </p>
+            <p class="mt-1 text-sm text-surface-500">
+              A copy of this private key now exists outside OpenKey. To keep using an OpenKey-only key, create a new key and
+              make it your primary key.
+            </p>
+          </div>
+        {/if}
 
         {#if key.archivedAt}
           <div>

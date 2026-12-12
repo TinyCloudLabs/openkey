@@ -4,6 +4,7 @@
   import { page } from '$app/stores';
   import AdminConsoleLink from '$lib/components/admin-console-link.svelte';
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
+  import PendingExportBanner from '$lib/components/export/PendingExportBanner.svelte';
   import { authClient } from '$lib/auth-client';
   import { isEmbedContext } from '$lib/embed-passkey';
   import { nativeSignIn } from '$lib/native-mode';
@@ -59,10 +60,24 @@
   const effectiveSessionPending = $derived(!preloadSessionKnown && $session.isPending);
   $effect(() => {
     if (!gated || $session.isPending) return;
-    termsGate.follow($session.data?.user.id ?? null);
+    termsGate.follow($session.data?.user?.id ?? null);
   });
 
   let isWidget = $derived($page.url.pathname === '/widget' || $page.url.pathname.startsWith('/widget/'));
+  // TC-1441: a pending key export is shown on every OpenKey page of a signed-in tab, above the Terms gate, so it can
+  // always be cancelled (or the account frozen). Not in an embedded frame or an app's widget, nor on the email cancel
+  // link's own page.
+  const exportBannerUserId = $derived(
+    browser && !framed && !isWidget && $page.url.pathname !== '/export/cancel'
+      ? (effectiveSessionData?.user?.id ?? null)
+      : null
+  );
+  // Its first read waits for the Terms read on a gated page (no account call goes out before that resolves).
+  const exportBannerReady = $derived(!gated || $termsGate.phase === 'open' || $termsGate.phase === 'required' || $termsGate.phase === 'failed');
+  function exportFrozen() {
+    // Every session of the account has ended: read the (now absent) session again.
+    void $session.refetch();
+  }
   let isFullScreen = $derived(
     $page.url.pathname === '/' ||
     $page.url.pathname.startsWith('/auth/') ||
@@ -124,10 +139,12 @@
   {/if}
 {/snippet}
 
+<PendingExportBanner userId={exportBannerUserId} pathname={$page.url.pathname} ready={exportBannerReady} onfrozen={exportFrozen} />
+
 {#if gated}
   <TermsGate
     surface={native ? 'native' : 'web'}
-    email={effectiveSessionData?.user.email ?? null}
+    email={effectiveSessionData?.user?.email ?? null}
     clientId={native?.clientId ?? null}
     returnTo={$page.url.pathname + $page.url.search}
     sessionPending={effectiveSessionPending}

@@ -17,6 +17,7 @@ import {
 } from './email-otp-step-up';
 import { PASSKEY_STEP_UP_MAX_AGE_MS, freshStepUpPasskey } from './passkey-freshness';
 import { appleRelayEmailUndeliverable } from './apple-notifications';
+import { factorEnrolledMail, type ExportMailer } from './key-export-notifications';
 import { logError } from '../log';
 
 // TC-1198 (plan TC-1188 §2, §3). Better Auth's passkey routes need only a
@@ -135,7 +136,22 @@ export async function authorizePasskeyRemoval(
   throw stepUpRequired(await availableMethods(db, user, !target.countsForStepUp), "Confirm it's you before removing this passkey.");
 }
 
-export function passkeyEnrolmentPlugin(db: Database, resolveSession: SessionResolver) {
+/**
+ * Sends the "a new passkey was added" alert, as adding an authenticator app does (TC-1441): best effort, after the
+ * enrolment committed, so a mail outage never undoes or blocks the passkey. The passkey id keys the provider's
+ * idempotency, so a retried hook sends one mail.
+ */
+export async function sendPasskeyEnrolledAlert(mailer: ExportMailer | undefined, email: string, passkeyId: string): Promise<boolean> {
+  if (!mailer) return false;
+  try {
+    await mailer(factorEnrolledMail(email, 'passkey', `passkey-${passkeyId}`));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function passkeyEnrolmentPlugin(db: Database, resolveSession: SessionResolver, mailer?: ExportMailer) {
   return {
     id: 'openkey-passkey-enrolment',
     hooks: {
@@ -181,7 +197,11 @@ export function passkeyEnrolmentPlugin(db: Database, resolveSession: SessionReso
               throw new APIError('INTERNAL_SERVER_ERROR', { message: "Couldn't add the passkey. Try again." });
             }
           }
-          if (via) return;
+          if (via) {
+            // TC-1441: the owner hears of every new passkey (it can confirm a key export once 24 hours have passed).
+            await sendPasskeyEnrolledAlert(mailer, current!.user.email, passkeyId);
+            return;
+          }
           // The proof was spent or never existed (a concurrent enrolment won,
           // or it expired mid-ceremony): the credential must not survive.
           await remove();
