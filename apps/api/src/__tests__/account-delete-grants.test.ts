@@ -13,7 +13,13 @@ type Grant = {
   revokedAt: Date | null;
   revokedByUserId: string | null;
 };
-type State = { users: Set<string>; grants: Grant[]; sessionLastPasskeyAt: Date };
+type State = {
+  users: Set<string>;
+  grants: Grant[];
+  sessionLastPasskeyAt: Date;
+  leaseLookups: number;
+  biometricLookups: number;
+};
 let state: State;
 
 function matchesGrant(grant: Grant, where: Record<string, unknown>): boolean {
@@ -28,7 +34,10 @@ function matchesGrant(grant: Grant, where: Record<string, unknown>): boolean {
 
 const db: any = {
   $queryRaw: async () => [],
-  renewalLease: { findMany: async () => [], count: async () => 0 },
+  renewalLease: {
+    findMany: async () => { state.leaseLookups += 1; return []; },
+    count: async () => 0,
+  },
   $transaction: async (callback: (tx: any) => Promise<unknown>) => {
     const snapshot = structuredClone({ users: [...state.users], grants: state.grants });
     try {
@@ -59,7 +68,9 @@ const db: any = {
   passkey: { count: async () => 1, findFirst: async ({ where }: { where: { id: string; userId: string; countsForStepUp: boolean } }) => where.id === 'passkey_1' && where.userId === 'user_1' && where.countsForStepUp === true ? { id: 'passkey_1' } : null, deleteMany: async () => ({ count: 0 }) },
   account: { findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
   verification: { deleteMany: async () => ({ count: 0 }) },
-  biometricConsentRecord: { findMany: async () => [] },
+  biometricConsentRecord: {
+    findMany: async () => { state.biometricLookups += 1; return []; },
+  },
   user: {
     delete: async ({ where }: { where: { id: string } }) => {
       if (state.grants.some((grant) => grant.granteeUserId === where.id)) {
@@ -105,6 +116,8 @@ beforeEach(() => {
     users: new Set(['user_1', 'user_2']),
     grants: [],
     sessionLastPasskeyAt: new Date(),
+    leaseLookups: 0,
+    biometricLookups: 0,
   };
 });
 
@@ -160,6 +173,8 @@ describe('POST /api/account/delete and key_grants', () => {
 
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ error: 'Account owns an organization key' });
+    expect(state.leaseLookups).toBe(0);
+    expect(state.biometricLookups).toBe(0);
     expect(state.users.has('user_1')).toBe(true);
     expect(state.grants[0]).toEqual({
       id: 'grant_owner', role: 'OWNER', granteeUserId: 'user_1',

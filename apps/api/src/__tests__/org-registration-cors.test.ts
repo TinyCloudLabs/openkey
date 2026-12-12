@@ -61,4 +61,13 @@ if (process.env.OPENKEY_REGISTRATION_CORS_CHILD !== '1') {
       expect(response.headers.get('access-control-allow-credentials')).toBe('true');
     }
   });
+  test('enforces bodyLimit on /api/org-keys/* routes', async () => {
+    const oversized = JSON.stringify({ message: 'x'.repeat(70 * 1024) });
+    const response = await app.fetch(new Request('https://api.openkey.test/api/org-keys/fixture/sign', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'http://localhost:5173' },
+      body: oversized,
+    }));
+    expect(response.status).toBe(413);
+  });
 }

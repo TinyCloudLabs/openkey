@@ -8,6 +8,37 @@ import {
   type TeeClient,
 } from '@openkey/tee';
 import { deriveKeyForRecord } from './key-sealing';
+import { logError } from '../log';
+import { createOrgKeyMailer, orgKeySignedMail, type OrgKeyMailer } from './org-key-notifications';
+import {
+  allowedOrgSigningOrigins,
+  classifyOrgKeyMessage,
+  containsOrgIssuerAuthorizationPrefix,
+  objectContainsOrgIssuerAuthorizationPrefix,
+  ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE,
+  ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE,
+  ORG_KEY_ORIGIN,
+  ORG_KEY_ORIGINS,
+  resolveOrgSigningOrigin,
+  type OrgKeyConsent,
+  type OrgKeyMessageClassification,
+  type OrgKeySigningContext,
+} from './org-key-signing';
+
+export {
+  allowedOrgSigningOrigins,
+  classifyOrgKeyMessage,
+  containsOrgIssuerAuthorizationPrefix,
+  objectContainsOrgIssuerAuthorizationPrefix,
+  ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE,
+  ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE,
+  ORG_KEY_ORIGIN,
+  ORG_KEY_ORIGINS,
+  resolveOrgSigningOrigin,
+  type OrgKeyConsent,
+  type OrgKeyMessageClassification,
+  type OrgKeySigningContext,
+};
 
 // Capability flag for organization key custody (TC-1518). Default off: the
 // org-key routes answer 404 until the flag is set to "true".
@@ -16,10 +47,6 @@ export const ORG_KEY_CUSTODY_FLAG = 'ORG_KEY_CUSTODY_ENABLED';
 export function isOrgKeyCustodyEnabled(env: Record<string, string | undefined> = process.env): boolean {
   return env[ORG_KEY_CUSTODY_FLAG] === 'true';
 }
-
-// K1 D4.1: origins from which an org-key signing request may originate.
-export const ORG_KEY_ORIGIN = 'https://credentials.org';
-export const ORG_KEY_ORIGINS: readonly string[] = [ORG_KEY_ORIGIN];
 
 // Domain separator for the fresh-passkey challenge (K1 D4.5).
 export const ORG_KEY_SIGN_DOMAIN = 'openkey.org-key-sign/v1';
@@ -34,6 +61,7 @@ function activeOrgGrantWhere(userId: string) {
   return {
     granteeUserId: userId,
     revokedAt: null,
+    acceptedAt: { not: null },
     key: {
       custody: 'ORG' as const,
       archivedAt: null,
@@ -44,9 +72,12 @@ function activeOrgGrantWhere(userId: string) {
 
 export type OrgKeyPickerItem = {
   keyId: string;
+  orgId: string;
   address: string;
   label: string | null;
   orgName: string;
+  handle: string | null;
+  tier: string;
   role: 'OWNER' | 'ADMIN';
   usage: 'org-controller';
   badge: { kind: 'org'; text: string };
@@ -54,14 +85,26 @@ export type OrgKeyPickerItem = {
 
 function toPickerItem(grant: {
   role: 'OWNER' | 'ADMIN';
-  key: { id: string; address: string; label: string | null; orgKey: { orgName: string } | null };
+  key: {
+    id: string;
+    address: string;
+    label: string | null;
+    orgKey: { orgId?: string; orgName: string; handle?: string | null; tier?: string | null } | null;
+    orgRegistration?: { handle: string } | null;
+  };
 }): OrgKeyPickerItem {
   const orgName = grant.key.orgKey?.orgName ?? '';
+  const orgId = grant.key.orgKey?.orgId ?? '';
+  const handle = grant.key.orgKey?.handle ?? grant.key.orgRegistration?.handle ?? null;
+  const tier = grant.key.orgKey?.tier ?? 'free';
   return {
     keyId: grant.key.id,
+    orgId,
     address: grant.key.address,
     label: grant.key.label,
     orgName,
+    handle,
+    tier,
     role: grant.role,
     usage: 'org-controller',
     badge: { kind: 'org', text: `Org key · ${orgName}` },
@@ -70,7 +113,15 @@ function toPickerItem(grant: {
 
 const grantSelect = {
   role: true,
-  key: { select: { id: true, address: true, label: true, orgKey: { select: { orgName: true } } } },
+  key: {
+    select: {
+      id: true,
+      address: true,
+      label: true,
+      orgKey: { select: { orgId: true, orgName: true, handle: true, tier: true } },
+      orgRegistration: { select: { handle: true } },
+    },
+  },
 } as const;
 
 export async function listOrgKeysForUser(prisma: PrismaClient, userId: string): Promise<OrgKeyPickerItem[]> {
@@ -106,6 +157,65 @@ export async function findActiveOrgGrant(
     select: { id: true, role: true },
   });
   return grant ? { grantId: grant.id, role: grant.role } : null;
+}
+
+export async function findActiveOrgGrantContext(
+  prisma: PrismaClient,
+  userId: string,
+  keyId: string,
+): Promise<{ grantId: string; role: 'OWNER' | 'ADMIN'; orgKey: OrgKeySigningContext } | null> {
+  const grant = await prisma.keyGrant.findFirst({
+    where: { keyId, ...activeOrgGrantWhere(userId) },
+    select: {
+      id: true,
+      role: true,
+      key: {
+        select: {
+          id: true,
+          address: true,
+          orgKey: {
+            select: {
+              keyId: true,
+              orgId: true,
+              orgName: true,
+              controllerDid: true,
+              handle: true,
+              tier: true,
+            },
+          },
+          orgRegistration: { select: { handle: true } },
+        },
+      },
+    },
+  });
+  if (!grant?.key?.orgKey) return null;
+  const ok = grant.key.orgKey;
+  return {
+    grantId: grant.id,
+    role: grant.role,
+    orgKey: {
+      keyId: ok.keyId,
+      address: grant.key.address,
+      orgId: ok.orgId,
+      orgName: ok.orgName,
+      controllerDid: ok.controllerDid,
+      handle: ok.handle ?? grant.key.orgRegistration?.handle ?? null,
+      tier: ok.tier ?? 'free',
+    },
+  };
+}
+
+export async function setOrgKeyTier(
+  prisma: PrismaClient,
+  input: { keyId: string; tier: 'free' | 'paid'; handle?: string },
+): Promise<void> {
+  await prisma.orgKey.update({
+    where: { keyId: input.keyId },
+    data: {
+      tier: input.tier,
+      ...(input.handle !== undefined ? { handle: input.handle } : {}),
+    },
+  });
 }
 
 // TC-128 O1: is `account` (0x + 40 lowercase hex) a MANAGED, non-archived personal key of the user who holds
@@ -154,21 +264,6 @@ export function controllerDidForAddress(address: string): string {
   return `did:pkh:eip155:1:${getAddress(address)}`;
 }
 
-export type OrgKeyMessageClassification = { ok: true; kind: string } | { ok: false; refusal: string };
-
-// K1 D7 refusals, then the D3 allowlist. The allowlist of signable kinds is
-// empty until K4 defines the issuer-statement and org-space SIWE+ReCap kinds, so
-// every message is refused here. The ok branch is the K4 extension point.
-export function classifyOrgKeyMessage(message: string): OrgKeyMessageClassification {
-  if (message.includes('account-binding/v1') || message.includes('org-binding/v1')) {
-    return { ok: false, refusal: 'binding_bytes_refused' };
-  }
-  if (message.includes('tinycloud.credentials/')) {
-    return { ok: false, refusal: 'credentials_capability_refused' };
-  }
-  return { ok: false, refusal: 'unsupported_message_kind' };
-}
-
 export function messageDigestHex(message: string): string {
   return createHash('sha256').update(message, 'utf8').digest('hex');
 }
@@ -196,13 +291,21 @@ export function orgKeySignChallenge(parts: {
 // source of keyId, grantId, and message digest at signing time.
 export async function issueOrgKeySignChallenge(
   prisma: PrismaClient,
-  input: { userId: string; keyId: string; grantId: string; message: string },
+  input: { userId: string; keyId: string; grantId: string; message: string; origin?: string },
 ): Promise<{ nonce: string; challenge: string; expiresAt: Date }> {
   const nonce = randomBytes(32).toString('base64url');
   const messageDigest = messageDigestHex(input.message);
   const expiresAt = new Date(Date.now() + ORG_KEY_CHALLENGE_TTL_MS);
   await prisma.orgKeySignChallenge.create({
-    data: { userId: input.userId, keyId: input.keyId, grantId: input.grantId, nonce, messageDigest, expiresAt },
+    data: {
+      userId: input.userId,
+      keyId: input.keyId,
+      grantId: input.grantId,
+      origin: input.origin ?? null,
+      nonce,
+      messageDigest,
+      expiresAt,
+    },
   });
   const challenge = orgKeySignChallenge({ keyId: input.keyId, grantId: input.grantId, nonce, messageDigest });
   return { nonce, challenge: challenge.toString('base64url'), expiresAt };
@@ -215,9 +318,11 @@ export type OrgKeySignInput = {
   origin: string;
   message: string;
   messageKind: string;
+  actionSummary?: string;
   assertion: AuthenticationResponseJSON;
   rpID: string;
   expectedOrigin: string;
+  mailer?: OrgKeyMailer;
 };
 
 // P-256 group order. Passkey (WebAuthn ES256) signatures are over P-256, not secp256k1.
@@ -290,6 +395,9 @@ export async function signOrgKeyMessage(
   if (!challenge || challenge.messageDigest !== messageDigestHex(input.message)) {
     throw new OrgKeyRefusal(403, 'challenge_invalid', 'Signing challenge does not match this request');
   }
+  if (challenge.origin !== null && challenge.origin !== undefined && challenge.origin !== input.origin) {
+    throw new OrgKeyRefusal(403, 'origin_mismatch', 'Signing challenge origin does not match request');
+  }
   if (challenge.consumedAt) throw new OrgKeyRefusal(403, 'challenge_consumed', 'Signing challenge was already used');
   if (challenge.expiresAt.getTime() <= Date.now()) {
     throw new OrgKeyRefusal(403, 'challenge_expired', 'Signing challenge has expired');
@@ -329,8 +437,16 @@ export async function signOrgKeyMessage(
   const assertionHash = canonicalSignatureHash(input.assertion.response.signature);
   const messageDigest = messageDigestHex(input.message);
 
+  let signedResult: {
+    signature: Hex;
+    address: string;
+    auditId: string;
+    createdAt: Date;
+    orgId: string;
+    orgName: string;
+  };
   try {
-    return await prisma.$transaction(async (tx) => {
+    signedResult = await prisma.$transaction(async (tx) => {
       // F3: lock the grant row FOR SHARE. A concurrent revoke takes a conflicting
       // row lock, so it waits for this transaction to commit, or this read sees
       // the revoke and refuses. Revocation must not interleave with a signature.
@@ -338,6 +454,7 @@ export async function signOrgKeyMessage(
         SELECT id, role FROM "key_grants"
         WHERE id = ${challenge.grantId} AND "keyId" = ${input.keyId}
           AND "granteeUserId" = ${input.userId} AND "revokedAt" IS NULL
+          AND "acceptedAt" IS NOT NULL
         FOR SHARE`;
       if (!grant) throw new OrgKeyRefusal(403, 'grant_revoked', 'No active grant on this key');
 
@@ -354,14 +471,18 @@ export async function signOrgKeyMessage(
 
       const key = await tx.ethereumKey.findFirst({
         where: { id: input.keyId, custody: 'ORG', userId: null, archivedAt: null },
+        include: { orgKey: { select: { orgId: true, orgName: true } } },
       });
       if (!key || !key.sealedBlob) throw new OrgKeyRefusal(404, 'key_not_found', 'Key not found');
 
-      await tx.passkey.update({
-        where: { id: passkey.id },
+      const passkeyUpdated = await tx.passkey.updateMany({
+        where: { id: passkey.id, userId: input.userId, counter: passkey.counter },
         data: { counter: verification.authenticationInfo.newCounter },
       });
-      await tx.orgKeySignatureAudit.create({
+      if (passkeyUpdated.count !== 1) {
+        throw new OrgKeyRefusal(403, 'passkey_invalid', 'Passkey state changed during signing');
+      }
+      const audit = await tx.orgKeySignatureAudit.create({
         data: {
           keyId: input.keyId,
           grantId: challenge.grantId,
@@ -372,6 +493,7 @@ export async function signOrgKeyMessage(
           messageKind: input.messageKind,
           passkeyAssertionHash: assertionHash,
         },
+        select: { id: true, createdAt: true },
       });
 
       const sealingKey = await deriveKeyForRecord(tee, key);
@@ -383,7 +505,14 @@ export async function signOrgKeyMessage(
       }
       const account = createWalletFromPrivateKey(privateKey);
       const signature = await account.signMessage({ message: input.message });
-      return { signature, address: key.address };
+      return {
+        signature,
+        address: key.address,
+        auditId: audit?.id ?? randomBytes(12).toString('hex'),
+        createdAt: audit?.createdAt ?? new Date(),
+        orgId: key.orgKey?.orgId ?? '',
+        orgName: key.orgKey?.orgName ?? key.label ?? '',
+      };
     });
   } catch (error) {
     if (error instanceof OrgKeyRefusal) throw error;
@@ -391,5 +520,100 @@ export async function signOrgKeyMessage(
       throw new OrgKeyRefusal(403, 'assertion_consumed', 'Passkey assertion was already used');
     }
     throw error;
+  }
+
+  await notifyOrgSignHolders(prisma, {
+    keyId: input.keyId,
+    actorUserId: input.userId,
+    origin: input.origin,
+    messageKind: input.messageKind,
+    actionSummary: input.actionSummary ?? input.messageKind,
+    messageDigest,
+    auditId: signedResult.auditId,
+    signedAt: signedResult.createdAt,
+    orgId: signedResult.orgId,
+    orgName: signedResult.orgName,
+    mailer: input.mailer,
+  });
+
+  return { signature: signedResult.signature, address: signedResult.address };
+}
+
+async function notifyOrgSignHolders(
+  prisma: PrismaClient,
+  input: {
+    keyId: string;
+    actorUserId: string;
+    origin: string;
+    messageKind: string;
+    actionSummary: string;
+    messageDigest: string;
+    auditId: string;
+    signedAt: Date;
+    orgId: string;
+    orgName: string;
+    mailer?: OrgKeyMailer;
+  },
+): Promise<void> {
+  const mailer = input.mailer ?? createOrgKeyMailer();
+  try {
+    const userClient = (prisma as unknown as { user?: PrismaClient['user'] }).user;
+    if (!userClient || typeof userClient.findUnique !== 'function') return;
+
+    const actor = await userClient.findUnique({
+      where: { id: input.actorUserId },
+      select: { email: true, name: true },
+    });
+    const actorDisplay = actor?.name?.trim() || actor?.email || input.actorUserId;
+
+    const activeGrants = await prisma.keyGrant.findMany({
+      where: {
+        keyId: input.keyId,
+        revokedAt: null,
+        acceptedAt: { not: null },
+        granteeUserId: { not: null },
+      },
+      select: {
+        granteeUserId: true,
+        grantee: { select: { id: true, email: true } },
+      },
+    });
+
+    const seenEmails = new Set<string>();
+    const deliveries: Promise<unknown>[] = [];
+    for (const grant of activeGrants) {
+      const recipientId = grant.grantee?.id ?? grant.granteeUserId;
+      const email = grant.grantee?.email;
+      if (!recipientId || !email) continue;
+      const normalized = email.trim().toLowerCase();
+      if (!normalized || seenEmails.has(normalized)) continue;
+      seenEmails.add(normalized);
+      deliveries.push(
+        mailer(
+          orgKeySignedMail({
+            to: email,
+            recipientUserId: recipientId,
+            actorDisplay,
+            actionSummary: input.actionSummary,
+            orgName: input.orgName,
+            orgId: input.orgId,
+            origin: input.origin,
+            messageKind: input.messageKind,
+            messageDigest: input.messageDigest,
+            auditId: input.auditId,
+            signedAt: input.signedAt,
+          }),
+        ),
+      );
+    }
+
+    const settled = await Promise.allSettled(deliveries);
+    for (const outcome of settled) {
+      if (outcome.status === 'rejected') {
+        logError('error', 'org_key_sign_notification_failed', outcome.reason);
+      }
+    }
+  } catch (error) {
+    logError('error', 'org_key_sign_notification_failed', error);
   }
 }

@@ -38,6 +38,7 @@ export function fakeDb() {
     audits: [] as Row[],
     challenges: [] as Row[],
     sessions: [] as Row[],
+    users: [] as Row[],
   };
   const fail = { auditInsert: false };
   let sequence = 0;
@@ -68,12 +69,21 @@ export function fakeDb() {
       if (isNotCondition(condition)) {
         return condition.isNot === null ? row[field] != null : row[field] !== condition.isNot;
       }
+      if (typeof condition === 'object' && condition !== null && 'not' in condition) {
+        const expected = (condition as { not: unknown }).not;
+        return expected === null ? row[field] != null : row[field] !== expected;
+      }
       return condition === null ? row[field] == null : row[field] === condition;
     });
 
   const withRelations = (grant: Row): Row => {
     const key = relation(grant, 'key');
-    return { ...grant, key: key ? { ...key, orgKey: relation(key, 'orgKey') } : null };
+    const grantee = state.users.find((user) => user.id === grant.granteeUserId) ?? null;
+    return {
+      ...grant,
+      grantee,
+      key: key ? { ...key, orgKey: relation(key, 'orgKey'), orgRegistration: null } : null,
+    };
   };
 
   const api: Row = {
@@ -83,7 +93,10 @@ export function fakeDb() {
         state.keys.push(row);
         return row;
       },
-      findFirst: async ({ where }: { where: Where }) => state.keys.find((row) => matches(row, where)) ?? null,
+      findFirst: async ({ where }: { where: Where }) => {
+        const row = state.keys.find((candidate) => matches(candidate, where));
+        return row ? { ...row, orgKey: relation(row, 'orgKey') } : null;
+      },
     },
     orgKey: {
       create: async ({ data }: { data: Row }) => {
@@ -110,7 +123,7 @@ export function fakeDb() {
     $queryRaw: async (_strings: TemplateStringsArray, ...values: unknown[]) => {
       const [grantId, keyId, userId] = values;
       return state.grants
-        .filter((row) => row.id === grantId && row.keyId === keyId && row.granteeUserId === userId && row.revokedAt == null)
+        .filter((row) => row.id === grantId && row.keyId === keyId && row.granteeUserId === userId && row.revokedAt == null && row.acceptedAt != null)
         .map((row) => ({ id: row.id, role: row.role }));
     },
     orgKeySignChallenge: {
@@ -134,6 +147,11 @@ export function fakeDb() {
         if (!row) throw new Error('fake db: passkey not found');
         Object.assign(row, data);
         return row;
+      },
+      updateMany: async ({ where, data }: { where: Where; data: Row }) => {
+        const rows = state.passkeys.filter((row) => matches(row, where));
+        for (const row of rows) Object.assign(row, data);
+        return { count: rows.length };
       },
     },
     session: {
