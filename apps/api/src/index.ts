@@ -65,7 +65,7 @@ import { trackAuthorization, trackTokenExchange, trackUniqueUser } from './analy
 import { configuredSocialProviderIds } from './social-providers';
 import { API_EXPOSED_HEADERS, corsOriginPolicy } from './origin-policy';
 import { readBuildInfo } from './build-info';
-import { readinessHandler } from './readiness';
+import { createCachedReadinessCheck, readinessHandler } from './readiness';
 import { createProviderInterceptors } from './services/native-delegation/interceptors';
 import { createRevokeDenylist } from './services/revoked-access-token';
 import { createAccessTokenVerifier } from './services/access-token-verifier';
@@ -169,9 +169,10 @@ app.use('*', biometricRequesterAwareCors(protocolAwareCors(cors({
   maxAge: 86400,
 }))));
 
-// Health check: traffic is accepted only when the database migration contract
-// required by this Prisma client is present and checksum-verified.
-app.get('/health', readinessHandler(undefined, readBuildInfo));
+// Health check: verify the required database migration contract once and cache
+// the verified result so steady-state probes do not query Postgres across regions.
+const apiReadiness = createCachedReadinessCheck();
+app.get('/health', readinessHandler(apiReadiness.check, readBuildInfo));
 
 app.use('/api/auth/*', requireAccountOriginForSensitiveAuth);
 app.use('/api/auth/oauth2/get-clients', async (c, next) => {
@@ -592,6 +593,8 @@ if (process.env.NODE_ENV !== 'test') startKeyExportSweep(keyExportDeps);
 // Biometric template retention and necessity review (TC-4609). Not behind BIOMETRICS_ENABLED: records already
 // written still expire on schedule. Kill switch OPENKEY_BIOMETRIC_RETENTION_SWEEP=off.
 if (process.env.NODE_ENV !== 'test') startBiometricRetentionSweep(authPrisma);
+// Prime the cached database migration-contract check in the background at boot.
+if (process.env.NODE_ENV !== 'test') void apiReadiness.warmup();
 
 export default {
   port,
