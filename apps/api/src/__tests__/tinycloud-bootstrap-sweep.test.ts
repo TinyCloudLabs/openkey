@@ -828,11 +828,14 @@ describe('TinyCloud bootstrap background sweep', () => {
 
   test('20b. the timer starts once, is unref\'d, and never overlaps ticks', async () => {
     let findManyCalls = 0;
+    const release = deferred();
     const hanging = {
+      $queryRaw: async () => [{ name: 'tinycloud_bootstrap', ownerId: 'test', leaseUntil: new Date(Date.now() + 90_000) }],
       tinyCloudBootstrapState: {
-        findMany: () => {
+        findMany: async () => {
           findManyCalls += 1;
-          return new Promise(() => {});
+          await release.promise;
+          return [];
         },
       },
     } as unknown as PrismaClient;
@@ -854,6 +857,8 @@ describe('TinyCloud bootstrap background sweep', () => {
       stop();
       expect(clears).toHaveBeenCalledWith(handle);
     } finally {
+      release.resolve();
+      await Bun.sleep(0);
       stop();
       timers.mockRestore();
       clears.mockRestore();

@@ -109,12 +109,18 @@ function applyData(row: Record<string, unknown>, data: Where): void {
   }
 }
 
+export type FakeSweepLease = {
+  ownerId: string;
+  leaseUntilMonoMs: number | null;
+};
+
 export type FakeBootstrapStore = {
   /** Pass as `prisma`: the bootstrap and the sweep only call the methods implemented here. */
   prisma: PrismaClient;
   rows: FakeBootstrapRow[];
   users: Map<string, FakeUser>;
   keys: Map<string, FakeKey>;
+  leases: Map<string, FakeSweepLease>;
   addRow: (row: NewBootstrapRow) => FakeBootstrapRow;
   /**
    * Runs after `findMany` has produced its copies and before any claim. Setting a row here models a
@@ -129,6 +135,7 @@ export function createFakeBootstrapStore(seed: { users?: FakeUser[]; keys?: Fake
     keys: new Map((seed.keys ?? []).map((key) => [key.id, key])),
   };
   const rows: FakeBootstrapRow[] = [];
+  const leases = new Map<string, FakeSweepLease>();
   const hooks: FakeBootstrapStore['hooks'] = {};
   let sequence = 0;
 
@@ -148,6 +155,39 @@ export function createFakeBootstrapStore(seed: { users?: FakeUser[]; keys?: Fake
   };
 
   const prisma = {
+    $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = strings.join(' ');
+      if (sql.includes('INSERT INTO "sweep_lease"')) {
+        const [name, ownerId, leaseTtlMs] = values as [string, string, number];
+        const nowMono = performance.now();
+        const existing = leases.get(name);
+        if (!existing || existing.leaseUntilMonoMs === null || existing.leaseUntilMonoMs <= nowMono) {
+          leases.set(name, { ownerId, leaseUntilMonoMs: nowMono + leaseTtlMs });
+          return [{ name, ownerId, leaseUntil: new Date(Date.now() + leaseTtlMs) }];
+        }
+        return [];
+      }
+      if (sql.includes('UPDATE "sweep_lease"') && sql.includes('"leaseUntil" > clock_timestamp()')) {
+        const [leaseTtlMs, name, ownerId] = values as [number, string, string];
+        const nowMono = performance.now();
+        const existing = leases.get(name);
+        if (existing && existing.ownerId === ownerId && existing.leaseUntilMonoMs !== null && existing.leaseUntilMonoMs > nowMono) {
+          existing.leaseUntilMonoMs = nowMono + leaseTtlMs;
+          return [{ name }];
+        }
+        return [];
+      }
+      if (sql.includes('UPDATE "sweep_lease"') && sql.includes('"leaseUntil" = NULL')) {
+        const [name, ownerId] = values as [string, string];
+        const existing = leases.get(name);
+        if (existing && existing.ownerId === ownerId) {
+          existing.leaseUntilMonoMs = null;
+          return [{ name }];
+        }
+        return [];
+      }
+      throw new Error(`fake bootstrap store: unsupported $queryRaw SQL: ${sql}`);
+    },
     user: {
       findUnique: async ({ where }: { where: { id: string } }) => {
         const user = tables.users.get(where.id);
@@ -193,5 +233,5 @@ export function createFakeBootstrapStore(seed: { users?: FakeUser[]; keys?: Fake
     },
   };
 
-  return { prisma: prisma as unknown as PrismaClient, rows, users: tables.users, keys: tables.keys, addRow, hooks };
+  return { prisma: prisma as unknown as PrismaClient, rows, users: tables.users, keys: tables.keys, leases, addRow, hooks };
 }
