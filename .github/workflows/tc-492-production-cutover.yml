@@ -66,9 +66,10 @@ permissions:
 
 env:
   PHALA_CLI_VERSION: 1.1.19
-  # Production dstack OS the openkey-api CVM must run (the Phala KMS only releases app keys to this image).
-  PHALA_OS_IMAGE: dstack-0.5.15
-  PHALA_OS_IMAGE_HASH: 4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca
+  # Production dstack OS the openkey-api CVM must run. Phala moves a CVM forward only: once on dstack 0.6.x it
+  # can't return to 0.5.x. This workflow never changes the OS; deploy-api.yml moves the CVM (TC-962).
+  PHALA_OS_IMAGE: dstack-0.6.6
+  PHALA_OS_IMAGE_HASH: 5aa762ee7cddc62174c13e1081d56f7ab2a9aebc513973a1d63b3775fda250ec
 
 jobs:
   preflight:
@@ -466,7 +467,7 @@ jobs:
           bun run db:generate
 
       # Fail closed before the freeze if the CVM is not on the pinned production OS.
-      # To fix it, set the OS by hand: `phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.5.15`.
+      # To fix it, set the OS by hand: `phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.6.6`.
       - name: Require production OS image on the CVM
         env:
           PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
@@ -712,7 +713,8 @@ jobs:
             --argjson candidates "$ACCEPTED_CANDIDATE_COUNT" \
             '.phase == "expanded" and .candidateDigestSha256 == $digest and .deterministicCandidateCount == $candidates and .existingCanonicalCount == $candidates and .unassignedCandidateCount == 0 and .selectionConflictCount == 0 and .predictedAddressChangeCount == 0 and .canonicalWithoutEligibleKeyCount == 0 and .tenantCustodyKeyCount == 0' \
             tc492-post.json >/dev/null
-          phala deploy --api-token "$PHALA_CLOUD_API_KEY" --cvm-id openkey-api --compose docker-compose.prod.yml --no-public-logs --no-public-sysinfo --no-dev-os --image "$PHALA_OS_IMAGE" --wait
+          (cd ops/phala-prelaunch && sha256sum -c prelaunch.sh.sha256)
+          phala deploy --api-token "$PHALA_CLOUD_API_KEY" --cvm-id openkey-api --compose docker-compose.prod.yml --pre-launch-script ops/phala-prelaunch/prelaunch.sh --no-public-logs --no-public-sysinfo --no-dev-os --image "$PHALA_OS_IMAGE" --wait
           echo "deployed=true" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/api-deploy-record"
           jq -n --arg commit "$CANDIDATE_SHA" --arg image "skgbafa/openkey-api@${IMAGE_DIGEST}" '{commit: $commit, image: $image}' \
