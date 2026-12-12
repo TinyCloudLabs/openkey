@@ -633,10 +633,12 @@ The `production-api` concurrency group serializes runs; non-`main` refs are refu
 Run `gh workflow run deploy-api.yml --ref main -f preflight_only=true` first.
 This uses the same production environment and concurrency guard but performs
 only provider reads and a read-only database transaction. Its output records
-the complete app CVM inventory, immutable rollback image, changed environment
+the complete app CVM inventory (`vm_uuid`, `instance_id`, OS state, pre-launch
+script version/sha256 match), immutable rollback image(s), changed environment
 key names, public audience expressions, and reviewed pending migrations. No
-encrypted environment values or user records are printed. The existing
-single-CVM deployment requires exactly one stable running app instance.
+encrypted environment values or user records are printed. All active CVMs under
+the pinned `PHALA_APP_ID` must be running and stable before inspection or
+deployment proceeds.
 Resolve unexpected live configuration differences before the deploy; do not
 overwrite operator changes. Re-run this inspection after rollout to confirm
 the image and migration state and check `unclassified_passkeys`. A zero count
@@ -678,17 +680,23 @@ Share sender smoke and the next deploy's smoke gate are unaffected.
 
 #### OS image and pre-launch script (TC-962)
 
-The workflow pins the dstack OS in `PHALA_OS_IMAGE` / `PHALA_OS_IMAGE_HASH`
-(`dstack-0.6.6`) and stops before any change unless the CVM runs it. Phala moves
-a CVM forward only: once on 0.6.x it can't return to 0.5.x.
+The workflow uses `phala@1.3.1`, pins `PHALA_APP_ID` (`b7d6e87778f73904a8f5fd26e4d0f1d1310234be`),
+discovers every active CVM via `/apps/${PHALA_APP_ID}/cvms`, and targets each CVM
+sequentially by its `vm_uuid`. It pins the dstack OS in `PHALA_OS_IMAGE` /
+`PHALA_OS_IMAGE_HASH` (`dstack-0.6.6`) and stops before any change unless every
+active CVM runs it. Phala moves a CVM forward only: once on 0.6.x it can't
+return to 0.5.x.
 
 While `PHALA_OS_SWITCH_FROM` is set, a CVM on exactly that image (`dstack-0.5.15`)
-is accepted too. The deploy then runs as usual, and right after `phala deploy`
-it moves the CVM to the pinned OS (`PATCH /cvms/openkey-api/os-image`) and waits
-up to 20 minutes until the CVM runs it. The OS check, the health check and the
-gateway port check that follow run on the new OS. The order matters: the deploy
-puts the 0.6-safe pre-launch script on the CVM first, and only then does the OS
-change. Remove `PHALA_OS_SWITCH_FROM` once the CVM runs the pin.
+is accepted too. In the rolling deploy loop, `phala deploy --cvm-id <vm_uuid>`
+updates that CVM first with `--image` omitted (so `phala@1.3.1` applies the new
+compose and 0.6-safe pre-launch script on 0.5.15 without starting an OS swap
+before the script lands), and then `PATCH /cvms/<vm_uuid>/os-image` moves that
+CVM to `dstack-0.6.6` and waits up to 20 minutes until it is running on the
+pinned OS before moving to the next CVM (after checking `https://api.openkey.so/health`).
+The post-deploy OS check, ingress health check, and TC-1012 gateway port probes
+verify every active CVM and gateway on the new OS. Remove `PHALA_OS_SWITCH_FROM`
+once every CVM runs the pin.
 
 Every deploy sends `ops/phala-prelaunch/prelaunch.sh`, Phala's official
 pre-launch script, with `--pre-launch-script`. dstack 0.6 runs it under
