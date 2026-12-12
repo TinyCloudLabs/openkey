@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@openkey/db';
-import { logReviewerCleanup } from '../log';
+import { log, logReviewerCleanup, withScheduledLogContext } from '../log';
 import { REVIEWER_MAX_SECONDS, type ReviewerBinding } from './reviewer-accounts';
+import { withSweepLease, type SweepLeaseOptions } from './sweep-lease';
 
 // Call under the binding lock, before releasing any writer artifact. Ordinary
 // holds retain this high-water mark across epochs; only a fresh owner resets it.
@@ -40,53 +41,88 @@ export interface ReviewerCleanupAdapter {
   empty(row: CleanupRow): Promise<boolean>;
 }
 
-export async function runReviewerCleanup(database: PrismaClient, adapter: ReviewerCleanupAdapter) {
-  const now = new Date();
-  const due = await database.reviewerCleanup.findMany({
-    where: { completedAt: null, retryAt: { lte: now }, OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }] },
-    take: 10, orderBy: { retryAt: 'asc' },
-  });
-  for (const candidate of due) {
-    const leaseUntil = new Date(Date.now() + 60_000);
-    const claim = await database.reviewerCleanup.updateMany({ where: {
-      id: candidate.id, completedAt: null, OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }],
-    }, data: { leaseUntil, attempts: { increment: 1 } } });
-    if (claim.count !== 1) continue;
-    try {
-      const row = await database.reviewerCleanup.findUniqueOrThrow({ where: { id: candidate.id } });
-      if (row.boundExceeded) {
-        await database.reviewerCleanup.updateMany({ where: { id: row.id, leaseUntil }, data: { retryAt: new Date('9999-12-31T00:00:00Z'), leaseUntil: null } });
-        logReviewerCleanup('bound_exceeded', row.spaceId);
-        continue;
-      }
-      if (!row.sealedBlob) throw new Error('Reviewer cleanup retained');
-      await adapter.wipe(row);
-      const final = row.tombstoneUntil.getTime() <= Date.now();
-      if (adapter.completeEnumeration !== true && final) {
-        // TC-2817/TC-2779 must explicitly unpark these after complete SQL
-        // enumeration exists. Retain the key; do not re-sign every minute.
-        await database.reviewerCleanup.updateMany({ where: { id: row.id, leaseUntil }, data: {
-          initialWipedAt: new Date(), retryAt: new Date('9999-12-31T00:00:00Z'), leaseUntil: null,
+export async function runReviewerCleanup(
+  database: PrismaClient,
+  adapter: ReviewerCleanupAdapter,
+  leaseOptions?: SweepLeaseOptions,
+): Promise<void> {
+  await withSweepLease(database, 'reviewer_cleanup', async (lease) => {
+    const now = new Date();
+    const due = await database.reviewerCleanup.findMany({
+      where: { completedAt: null, retryAt: { lte: now }, OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }] },
+      take: 10, orderBy: { retryAt: 'asc' },
+    });
+    for (const candidate of due) {
+      if (lease.lost) break;
+      const claimNow = new Date();
+      const leaseUntil = new Date(claimNow.getTime() + 60_000);
+      const claim = await database.reviewerCleanup.updateMany({ where: {
+        id: candidate.id, completedAt: null, OR: [{ leaseUntil: null }, { leaseUntil: { lte: claimNow } }],
+      }, data: { leaseUntil, attempts: { increment: 1 } } });
+      if (claim.count !== 1) continue;
+      try {
+        const row = await database.reviewerCleanup.findUniqueOrThrow({ where: { id: candidate.id } });
+        if (row.boundExceeded) {
+          await database.reviewerCleanup.updateMany({ where: { id: row.id, leaseUntil }, data: { retryAt: new Date('9999-12-31T00:00:00Z'), leaseUntil: null } });
+          logReviewerCleanup('bound_exceeded', row.spaceId);
+          continue;
+        }
+        if (!row.sealedBlob) throw new Error('Reviewer cleanup retained');
+        await adapter.wipe(row);
+        const final = row.tombstoneUntil.getTime() <= Date.now();
+        if (adapter.completeEnumeration !== true && final) {
+          // TC-2817/TC-2779 must explicitly unpark these after complete SQL
+          // enumeration exists. Retain the key; do not re-sign every minute.
+          await database.reviewerCleanup.updateMany({ where: { id: row.id, leaseUntil }, data: {
+            initialWipedAt: new Date(), retryAt: new Date('9999-12-31T00:00:00Z'), leaseUntil: null,
+          } });
+          logReviewerCleanup('parked', row.spaceId);
+          continue;
+        }
+        if (final && !await adapter.empty(row)) throw new Error('Reviewer cleanup is not empty');
+        // A timed-out worker cannot destroy the key after another worker claims
+        // the row. Failure/retry always retains the only cleanup authority.
+        if (leaseUntil.getTime() <= Date.now()) throw new Error('Reviewer cleanup lease elapsed');
+        await database.reviewerCleanup.updateMany({ where: { id: row.id, leaseUntil }, data: final ? {
+          sealedBlob: null, completedAt: new Date(), leaseUntil: null,
+        } : {
+          initialWipedAt: new Date(), retryAt: row.tombstoneUntil, leaseUntil: null,
         } });
-        logReviewerCleanup('parked', row.spaceId);
-        continue;
+        logReviewerCleanup(final ? 'complete' : 'initial_wipe', row.spaceId);
+      } catch {
+        await database.reviewerCleanup.updateMany({ where: { id: candidate.id, leaseUntil }, data: {
+          retryAt: new Date(Date.now() + Math.min(3600_000, 60_000 * 2 ** Math.min(candidate.attempts, 10))), leaseUntil: null,
+        } });
+        const attempt = candidate.attempts + 1;
+        if ((attempt & (attempt - 1)) === 0) logReviewerCleanup('retry', candidate.spaceId);
       }
-      if (final && !await adapter.empty(row)) throw new Error('Reviewer cleanup is not empty');
-      // A timed-out worker cannot destroy the key after another worker claims
-      // the row. Failure/retry always retains the only cleanup authority.
-      if (leaseUntil.getTime() <= Date.now()) throw new Error('Reviewer cleanup lease elapsed');
-      await database.reviewerCleanup.updateMany({ where: { id: row.id, leaseUntil }, data: final ? {
-        sealedBlob: null, completedAt: new Date(), leaseUntil: null,
-      } : {
-        initialWipedAt: new Date(), retryAt: row.tombstoneUntil, leaseUntil: null,
-      } });
-      logReviewerCleanup(final ? 'complete' : 'initial_wipe', row.spaceId);
-    } catch {
-      await database.reviewerCleanup.updateMany({ where: { id: candidate.id, leaseUntil }, data: {
-        retryAt: new Date(Date.now() + Math.min(3600_000, 60_000 * 2 ** Math.min(candidate.attempts, 10))), leaseUntil: null,
-      } });
-      const attempt = candidate.attempts + 1;
-      if ((attempt & (attempt - 1)) === 0) logReviewerCleanup('retry', candidate.spaceId);
     }
+  }, leaseOptions);
+}
+
+let timer: ReturnType<typeof setInterval> | undefined;
+
+/** Starts the in-process reviewer cleanup sweep. Idempotent: a second call returns the same stop function. */
+export function startReviewerCleanup(
+  database: PrismaClient,
+  adapter: ReviewerCleanupAdapter,
+  intervalMs = 60_000,
+): () => void {
+  if (!timer) {
+    let running = false;
+    const tick = async () => {
+      if (running) return;
+      running = true;
+      try { await runReviewerCleanup(database, adapter); }
+      catch { withScheduledLogContext(() => log('error', 'reviewer_cleanup')); }
+      finally { running = false; }
+    };
+    timer = setInterval(() => { void tick(); }, intervalMs);
+    timer.unref();
+    void tick();
   }
+  return () => {
+    if (timer) clearInterval(timer);
+    timer = undefined;
+  };
 }

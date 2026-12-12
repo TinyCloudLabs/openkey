@@ -6,6 +6,7 @@ import { log, logError, logMetric, withScheduledLogContext } from '../../log';
 import { isKnownTinyCloudActivationHost } from '../tinycloud-hosts';
 import { signManagedKey } from '../managed-key-signing';
 import { primaryKeyWhere } from '../primary-key';
+import { withSweepLease, type SweepLeaseOptions } from '../sweep-lease';
 import { enabledNativeDelegation } from './policy';
 
 /**
@@ -79,7 +80,7 @@ export async function revokeOwnerDelegation(
   } catch { log('warn', failureEvent); return false; }
 }
 
-export type RevokePendingDatabase = Pick<PrismaClient, 'tinyCloudNativeRequest' | 'tinyCloudNativeStepUpDelegation' | 'ethereumKey' | 'user'>;
+export type RevokePendingDatabase = Pick<PrismaClient, 'tinyCloudNativeRequest' | 'tinyCloudNativeStepUpDelegation' | 'ethereumKey' | 'user' | '$queryRaw'>;
 
 export interface RevokePendingDeps {
   host: OwnerRevocationHost;
@@ -108,7 +109,7 @@ export interface RevokePendingReport {
  * also drops the signature and the delegation header the row would otherwise keep. A request that gets redeemed
  * first no longer matches and is left alone. Covers every path in one place, so no revoke path has to remember it.
  */
-async function recordUnredeemableApprovals(db: RevokePendingDatabase): Promise<void> {
+async function recordUnredeemableApprovals(db: RevokePendingDatabase, isLost?: () => boolean): Promise<void> {
   const rows = await db.tinyCloudNativeRequest.findMany({
     where: { kind: 'STEPUP', hosting: 'existing', signature: { not: null }, OR: [{ status: 'WITHDRAWN' }, { status: 'APPROVED', grant: { is: { status: 'REVOKED' } } }] },
     include: { client: true },
@@ -116,6 +117,7 @@ async function recordUnredeemableApprovals(db: RevokePendingDatabase): Promise<v
     take: PASS_LIMIT,
   });
   for (const row of rows) {
+    if (isLost?.()) break;
     const siweDomain = enabledNativeDelegation(row.client)?.siweDomain ?? 'openkey.so';
     const record = revokePendingRecordFor(row.delegation, siweDomain);
     await db.tinyCloudNativeRequest.updateMany({
@@ -135,68 +137,87 @@ async function recordUnredeemableApprovals(db: RevokePendingDatabase): Promise<v
  * never be revoked (no owner, or not a record). One that is gated or that the node refuses stays, and moves to the
  * back of the queue (`updatedAt` / `lastAttemptAt`), so entries that keep failing cannot starve the rest.
  */
-export async function sweepRevokePendingOnce(db: RevokePendingDatabase, deps: RevokePendingDeps = defaultDeps): Promise<RevokePendingReport> {
-  const report: RevokePendingReport = { pending: 0, revoked: 0, expired: 0 };
-  // Delegations nobody asked to revoke that have run out: nothing is left on the node, so nothing is left to keep.
-  await db.tinyCloudNativeStepUpDelegation.deleteMany({ where: { expiresAt: { lte: deps.now() }, revokeRequestedAt: null } });
-  await recordUnredeemableApprovals(db);
+export async function sweepRevokePendingOnce(
+  db: RevokePendingDatabase,
+  deps: RevokePendingDeps = defaultDeps,
+  leaseOptions?: SweepLeaseOptions,
+): Promise<RevokePendingReport> {
+  const leased = await withSweepLease(db, 'native_stepup_revoke_pending', async (lease) => {
+    const report: RevokePendingReport = { pending: 0, revoked: 0, expired: 0 };
+    // Delegations nobody asked to revoke that have run out: nothing is left on the node, so nothing is left to keep.
+    await db.tinyCloudNativeStepUpDelegation.deleteMany({ where: { expiresAt: { lte: deps.now() }, revokeRequestedAt: null } });
+    if (lease.lost) return report;
+    await recordUnredeemableApprovals(db, () => lease.lost);
+    if (lease.lost) return report;
 
-  const attempt = async (
-    userId: string | null,
-    record: { address: string; delegationCid: string; tinycloudHost: string; siweDomain: string; expiresAt: string },
-    clear: () => Promise<unknown>,
-    later: () => Promise<unknown>,
-  ) => {
-    if (!userId) { await clear(); report.expired += 1; return; }
-    if (Date.parse(record.expiresAt) <= deps.now().getTime()) { await clear(); report.expired += 1; return; }
-    const wait = async () => { report.pending += 1; await later(); };
-    // The server signs unattended here, so it is as strict as every other signing path: a node OpenKey may talk to,
-    // and never for an account that took its key back (USER_CONTROLLED_EXCLUSIVE). Both leave the entry to expire.
-    if (!isKnownTinyCloudActivationHost(record.tinycloudHost)) { await wait(); return; }
-    try {
-      const account = await db.user.findUnique({ where: { id: userId }, select: { tinyCloudManageKeyMode: true } });
-      if (!account || account.tinyCloudManageKeyMode === 'USER_CONTROLLED_EXCLUSIVE') { await wait(); return; }
-      const key = await db.ethereumKey.findFirst({ where: primaryKeyWhere(userId) });
-      // The delegation was signed by the owner address it names; only that key can revoke it.
-      if (!key?.sealedBlob || ensureEip55(key.address) !== ensureEip55(record.address)) { await wait(); return; }
-      const revoked = await revokeOwnerDelegation(record, record.siweDomain,
-        (message) => deps.signManaged({ userId: key.userId, sealingContext: key.sealingContext }, key.sealedBlob!, message), deps.host,
-        'native_stepup_revoke_pending_refused');
-      if (revoked) { await clear(); report.revoked += 1; } else await wait();
-    } catch (error) {
-      logError('warn', 'native_stepup_revoke_pending_failed', error);
-      await wait();
+    const attempt = async (
+      userId: string | null,
+      record: { address: string; delegationCid: string; tinycloudHost: string; siweDomain: string; expiresAt: string },
+      clear: () => Promise<{ count: number }>,
+      later: () => Promise<unknown>,
+    ) => {
+      if (!userId) { report.expired += (await clear()).count; return; }
+      if (Date.parse(record.expiresAt) <= deps.now().getTime()) { report.expired += (await clear()).count; return; }
+      const wait = async () => { report.pending += 1; await later(); };
+      // The server signs unattended here, so it is as strict as every other signing path: a node OpenKey may talk to,
+      // and never for an account that took its key back (USER_CONTROLLED_EXCLUSIVE). Both leave the entry to expire.
+      if (!isKnownTinyCloudActivationHost(record.tinycloudHost)) { await wait(); return; }
+      try {
+        const account = await db.user.findUnique({ where: { id: userId }, select: { tinyCloudManageKeyMode: true } });
+        if (!account || account.tinyCloudManageKeyMode === 'USER_CONTROLLED_EXCLUSIVE') { await wait(); return; }
+        const key = await db.ethereumKey.findFirst({ where: primaryKeyWhere(userId) });
+        // The delegation was signed by the owner address it names; only that key can revoke it.
+        if (!key?.sealedBlob || ensureEip55(key.address) !== ensureEip55(record.address)) { await wait(); return; }
+        const revoked = await revokeOwnerDelegation(record, record.siweDomain,
+          (message) => deps.signManaged({ userId: key.userId, sealingContext: key.sealingContext }, key.sealedBlob!, message), deps.host,
+          'native_stepup_revoke_pending_refused');
+        if (revoked) { report.revoked += (await clear()).count; } else await wait();
+      } catch (error) {
+        logError('warn', 'native_stepup_revoke_pending_failed', error);
+        await wait();
+      }
+    };
+
+    const requests = await db.tinyCloudNativeRequest.findMany({
+      where: { kind: 'STEPUP', delegation: { path: ['revokePending'], equals: true } },
+      select: { id: true, userId: true, delegation: true },
+      orderBy: { updatedAt: 'asc' },
+      take: PASS_LIMIT,
+    });
+    for (const row of requests) {
+      if (lease.lost) return report;
+      const record = row.delegation;
+      const clear = () => db.tinyCloudNativeRequest.updateMany({
+        where: { id: row.id, kind: 'STEPUP', delegation: { path: ['revokePending'], equals: true } },
+        data: { delegation: Prisma.DbNull },
+      });
+      // Not a usable record: nothing can ever be revoked from it, and keeping it would hold a place in every pass.
+      if (!isRevokePendingRecord(record)) { report.expired += (await clear()).count; continue; }
+      // Rewriting the record bumps `updatedAt`, which is the queue order.
+      await attempt(row.userId, record, clear,
+        () => db.tinyCloudNativeRequest.updateMany({
+          where: { id: row.id, kind: 'STEPUP', delegation: { path: ['revokePending'], equals: true } },
+          data: { delegation: record },
+        }));
     }
-  };
 
-  const requests = await db.tinyCloudNativeRequest.findMany({
-    where: { kind: 'STEPUP', delegation: { path: ['revokePending'], equals: true } },
-    select: { id: true, userId: true, delegation: true },
-    orderBy: { updatedAt: 'asc' },
-    take: PASS_LIMIT,
-  });
-  for (const row of requests) {
-    const record = row.delegation;
-    const clear = () => db.tinyCloudNativeRequest.updateMany({ where: { id: row.id }, data: { delegation: Prisma.DbNull } });
-    // Not a usable record: nothing can ever be revoked from it, and keeping it would hold a place in every pass.
-    if (!isRevokePendingRecord(record)) { await clear(); report.expired += 1; continue; }
-    // Rewriting the record bumps `updatedAt`, which is the queue order.
-    await attempt(row.userId, record, clear,
-      () => db.tinyCloudNativeRequest.updateMany({ where: { id: row.id }, data: { delegation: record } }));
-  }
+    if (lease.lost) return report;
+    const delegations = await db.tinyCloudNativeStepUpDelegation.findMany({
+      where: { revokeRequestedAt: { not: null } },
+      select: { id: true, address: true, delegationCid: true, tinycloudHost: true, siweDomain: true, expiresAt: true, stepUp: { select: { grant: { select: { userId: true } } } } },
+      orderBy: [{ lastAttemptAt: { sort: 'asc', nulls: 'first' } }, { revokeRequestedAt: 'asc' }],
+      take: PASS_LIMIT,
+    });
+    for (const row of delegations) {
+      if (lease.lost) return report;
+      await attempt(row.stepUp.grant.userId, { ...row, expiresAt: row.expiresAt.toISOString() },
+        () => db.tinyCloudNativeStepUpDelegation.deleteMany({ where: { id: row.id } }),
+        () => db.tinyCloudNativeStepUpDelegation.updateMany({ where: { id: row.id }, data: { lastAttemptAt: deps.now() } }));
+    }
+    return report;
+  }, leaseOptions);
 
-  const delegations = await db.tinyCloudNativeStepUpDelegation.findMany({
-    where: { revokeRequestedAt: { not: null } },
-    select: { id: true, address: true, delegationCid: true, tinycloudHost: true, siweDomain: true, expiresAt: true, stepUp: { select: { grant: { select: { userId: true } } } } },
-    orderBy: [{ lastAttemptAt: { sort: 'asc', nulls: 'first' } }, { revokeRequestedAt: 'asc' }],
-    take: PASS_LIMIT,
-  });
-  for (const row of delegations) {
-    await attempt(row.stepUp.grant.userId, { ...row, expiresAt: row.expiresAt.toISOString() },
-      () => db.tinyCloudNativeStepUpDelegation.deleteMany({ where: { id: row.id } }),
-      () => db.tinyCloudNativeStepUpDelegation.updateMany({ where: { id: row.id }, data: { lastAttemptAt: deps.now() } }));
-  }
-  return report;
+  return leased.acquired ? leased.value : { pending: 0, revoked: 0, expired: 0 };
 }
 
 let timer: ReturnType<typeof setInterval> | undefined;

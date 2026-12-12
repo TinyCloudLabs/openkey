@@ -80,6 +80,7 @@ const EVENTS = {
   renewal_lease_sweep_not_stopped: true, renewal_lease_sweep_failed: true,
   biometric_retention_sweep_purged: true, biometric_retention_sweep_review_notices: true,
   biometric_retention_sweep_purge_failed: true, biometric_retention_sweep_failed: true,
+  sweep_lease_lost: true, sweep_lease_release_failed: true,
   biometrics_space_registry_updated: true, biometrics_space_registry_failed: true,
   biometrics_storage_hosts_unavailable: true, biometrics_enrollment_cleanup_failed: true,
   tinycloud_bootstrap_space_registry_completed: true, tinycloud_bootstrap_skipped_own_node: true,

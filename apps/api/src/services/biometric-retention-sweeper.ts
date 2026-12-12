@@ -37,6 +37,7 @@ import {
 } from './biometrics-consent';
 import { BIOMETRICS_VOICEPRINT_TEMPLATE_PATH } from './biometrics-consent-link';
 import { clearBiometricEnrollmentMetadata, nodeTemplateEraser } from './biometrics-template-erasure';
+import { withSweepLease, type SweepLeaseOptions } from './sweep-lease';
 
 export const DAY_MS = 86_400_000;
 /** Purge 30 days after the stated purpose (the release's expiry) ends. */
@@ -148,7 +149,7 @@ export interface BiometricRetentionSweepReport {
   actions: BiometricRetentionAction[];
 }
 
-export type BiometricRetentionDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | '$transaction'>;
+export type BiometricRetentionDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | '$transaction' | '$queryRaw'>;
 type Transaction = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -741,42 +742,50 @@ async function sweepUserPhases(db: BiometricRetentionDatabase, userId: string, d
 export async function runBiometricRetentionSweepOnce(
   db: BiometricRetentionDatabase,
   deps: BiometricRetentionDeps = {},
+  leaseOptions?: SweepLeaseOptions,
 ): Promise<BiometricRetentionSweepReport> {
-  const env = deps.env ?? process.env;
-  const report: BiometricRetentionSweepReport = {
+  const emptyReport: BiometricRetentionSweepReport = {
     usersScanned: 0, reviewNoticesSent: 0, purgesSucceeded: 0, purgesFailed: 0, skippedAlreadyPurged: 0, actions: [],
   };
-  const users = await db.biometricConsentRecord.findMany({ select: { userId: true }, distinct: ['userId'], orderBy: { userId: 'asc' } });
-  report.usersScanned = users.length;
-  const outcomes: Array<UserOutcome | undefined> = new Array(users.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < users.length) {
-      if (!biometricRetentionSweepEnabled(env)) return;
-      const index = next++;
-      const userId = users[index]!.userId;
-      try {
-        outcomes[index] = await sweepUser(db, userId, deps);
-      } catch (error) {
-        const action: BiometricRetentionAction = error instanceof FailedPurge
-          ? error.action
-          : { userId, trigger: 'inactivity_cap', delegationCidsRevoked: [], errorCode: errorCodeOf(error, 'biometric_retention_failed') };
-        outcomes[index] = { kind: 'failed', action };
+  const leased = await withSweepLease(db, 'biometric_retention', async (lease) => {
+    const env = deps.env ?? process.env;
+    const report: BiometricRetentionSweepReport = {
+      usersScanned: 0, reviewNoticesSent: 0, purgesSucceeded: 0, purgesFailed: 0, skippedAlreadyPurged: 0, actions: [],
+    };
+    const users = await db.biometricConsentRecord.findMany({ select: { userId: true }, distinct: ['userId'], orderBy: { userId: 'asc' } });
+    report.usersScanned = users.length;
+    const outcomes: Array<UserOutcome | undefined> = new Array(users.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < users.length) {
+        if (!biometricRetentionSweepEnabled(env) || lease.lost) return;
+        const index = next++;
+        const userId = users[index]!.userId;
+        try {
+          outcomes[index] = await sweepUser(db, userId, deps);
+        } catch (error) {
+          const action: BiometricRetentionAction = error instanceof FailedPurge
+            ? error.action
+            : { userId, trigger: 'inactivity_cap', delegationCidsRevoked: [], errorCode: errorCodeOf(error, 'biometric_retention_failed') };
+          outcomes[index] = { kind: 'failed', action };
+        }
+      }
+    };
+    const concurrency = Math.max(1, Math.floor(deps.concurrency ?? DEFAULT_SWEEP_CONCURRENCY));
+    await Promise.all(Array.from({ length: Math.min(concurrency, users.length) }, worker));
+    // Reported in account order, whatever order the workers finished in.
+    for (const outcome of outcomes) {
+      switch (outcome?.kind) {
+        case 'already_purged': report.skippedAlreadyPurged += 1; break;
+        case 'notice': report.reviewNoticesSent += 1; break;
+        case 'purged': report.purgesSucceeded += 1; report.actions.push(outcome.action); break;
+        case 'failed': report.purgesFailed += 1; report.actions.push(outcome.action); break;
       }
     }
-  };
-  const concurrency = Math.max(1, Math.floor(deps.concurrency ?? DEFAULT_SWEEP_CONCURRENCY));
-  await Promise.all(Array.from({ length: Math.min(concurrency, users.length) }, worker));
-  // Reported in account order, whatever order the workers finished in.
-  for (const outcome of outcomes) {
-    switch (outcome?.kind) {
-      case 'already_purged': report.skippedAlreadyPurged += 1; break;
-      case 'notice': report.reviewNoticesSent += 1; break;
-      case 'purged': report.purgesSucceeded += 1; report.actions.push(outcome.action); break;
-      case 'failed': report.purgesFailed += 1; report.actions.push(outcome.action); break;
-    }
-  }
-  return report;
+    return report;
+  }, leaseOptions);
+
+  return leased.acquired ? leased.value : emptyReport;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
