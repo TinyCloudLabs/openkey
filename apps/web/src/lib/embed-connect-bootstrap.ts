@@ -31,9 +31,11 @@ export async function readEmbedBootstrap(
   let response: Response;
   let body: unknown;
   try {
+    // No `cache` option: the API answers `Cache-Control: no-store` itself, and a `no-store` request would skip the
+    // browser's CORS preflight cache, so every frame load would pay an extra OPTIONS round trip (as `/api/keys` and
+    // `/api/account/terms` do not).
     response = await fetchImpl(`${API_BASE}/api/account/bootstrap`, {
       credentials: 'omit',
-      cache: 'no-store',
       headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
       signal,
     });

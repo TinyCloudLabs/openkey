@@ -31,6 +31,8 @@ describe('the embedded connect bootstrap', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toEndWith('/api/account/bootstrap');
     expect(calls[0]!.init.credentials).toBe('omit');
+    // Default cache mode, so a repeat load reuses the browser's CORS preflight answer.
+    expect(calls[0]!.init.cache).toBeUndefined();
     expect((calls[0]!.init.headers as Record<string, string>).Authorization).toBe('Bearer token-1');
     expect(takeEmbedBootstrapKeys('token-2')).toBeNull();
     // Another token cleared them: nothing is left for the first one either.
