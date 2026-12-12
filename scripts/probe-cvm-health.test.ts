@@ -2,10 +2,10 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import tls from 'node:tls';
+import type tls from 'node:tls';
 import {
   buildPerInstanceTargetHost,
   evaluateHealthResponse,
@@ -243,16 +243,71 @@ describe('probe-cvm-health unit validation', () => {
   });
 });
 
+function extractClientHelloSni(buf: Buffer): string | null {
+  if (buf.length < 9 || buf[0] !== 0x16 || buf[5] !== 0x01) return null;
+  let offset = 9;
+  if (offset + 34 > buf.length) return null;
+  offset += 2 + 32; // client_version + random
+
+  const sessionIdLen = buf[offset];
+  if (sessionIdLen === undefined) return null;
+  offset += 1 + sessionIdLen;
+  if (offset + 2 > buf.length) return null;
+
+  const cipherSuitesLen = buf.readUInt16BE(offset);
+  offset += 2 + cipherSuitesLen;
+  if (offset + 1 > buf.length) return null;
+
+  const compressionLen = buf[offset];
+  if (compressionLen === undefined) return null;
+  offset += 1 + compressionLen;
+  if (offset + 2 > buf.length) return null;
+
+  const extTotalLen = buf.readUInt16BE(offset);
+  offset += 2;
+  const extEnd = Math.min(buf.length, offset + extTotalLen);
+
+  while (offset + 4 <= extEnd) {
+    const extType = buf.readUInt16BE(offset);
+    const extLen = buf.readUInt16BE(offset + 2);
+    offset += 4;
+    if (offset + extLen > extEnd) break;
+
+    if (extType === 0x0000 && extLen >= 2) {
+      const listLen = buf.readUInt16BE(offset);
+      let pos = offset + 2;
+      const listEnd = Math.min(offset + extLen, pos + listLen);
+      while (pos + 3 <= listEnd) {
+        const nameType = buf[pos];
+        const nameLen = buf.readUInt16BE(pos + 1);
+        pos += 3;
+        if (pos + nameLen > listEnd) break;
+        if (nameType === 0x00) {
+          return buf.subarray(pos, pos + nameLen).toString('ascii');
+        }
+        pos += nameLen;
+      }
+    }
+    offset += extLen;
+  }
+
+  return null;
+}
+
 describe('probe-cvm-health real TLS SNI + cert verification', () => {
   let tmpDir: string;
   let validCert: { key: string; cert: string };
   let wrongCert: { key: string; cert: string };
   let server: https.Server;
   let wrongCertServer: https.Server;
+  let sniProxyServer: net.Server;
+  const proxySockets = new Set<net.Socket>();
   let port: number;
   let wrongCertPort: number;
+  let sniProxyPort: number;
   let nextMode: 'ok' | '503' | 'wrong-commit' | 'oversized' = 'ok';
-  let observedRequests: Array<{ sni: string | undefined; hostHeader: string | undefined; url: string | undefined }> = [];
+  let observedSnis: Array<string | null> = [];
+  let observedRequests: Array<{ hostHeader: string | undefined; url: string | undefined }> = [];
 
   beforeAll(async () => {
     tmpDir = mkdtempSync(resolve(tmpdir(), 'openkey-probe-cvm-tls-'));
@@ -265,9 +320,7 @@ describe('probe-cvm-health real TLS SNI + cert verification', () => {
         cert: validCert.cert,
       },
       (req, res) => {
-        const tlsSocket = req.socket as tls.TLSSocket & { servername?: string };
         observedRequests.push({
-          sni: tlsSocket.servername || undefined,
           hostHeader: req.headers.host,
           url: req.url,
         });
@@ -336,9 +389,61 @@ describe('probe-cvm-health real TLS SNI + cert verification', () => {
         resolveListen();
       });
     });
+
+    sniProxyServer = net.createServer((client) => {
+      proxySockets.add(client);
+      client.on('close', () => proxySockets.delete(client));
+
+      const chunks: Buffer[] = [];
+      let totalLen = 0;
+      let forwarded = false;
+
+      const onData = (chunk: Buffer) => {
+        chunks.push(chunk);
+        totalLen += chunk.length;
+        const buf = Buffer.concat(chunks, totalLen);
+        if (buf.length < 5) return;
+        const recordLen = buf.readUInt16BE(3);
+        if (buf.length < 5 + recordLen) return;
+
+        forwarded = true;
+        client.off('data', onData);
+        client.pause();
+        observedSnis.push(extractClientHelloSni(buf));
+
+        const upstream = net.connect(port, '127.0.0.1', () => {
+          upstream.write(buf);
+          client.pipe(upstream);
+          upstream.pipe(client);
+          client.resume();
+        });
+        proxySockets.add(upstream);
+        upstream.on('close', () => proxySockets.delete(upstream));
+        upstream.on('error', () => client.destroy());
+        client.on('error', () => upstream.destroy());
+      };
+
+      client.on('data', onData);
+      client.on('error', () => {
+        if (!forwarded) client.destroy();
+      });
+    });
+
+    await new Promise<void>((resolveListen) => {
+      sniProxyServer.listen(0, '127.0.0.1', () => {
+        sniProxyPort = (sniProxyServer.address() as AddressInfo).port;
+        resolveListen();
+      });
+    });
   });
 
   afterAll(async () => {
+    for (const sock of proxySockets) {
+      sock.destroy();
+    }
+    server.closeAllConnections?.();
+    wrongCertServer.closeAllConnections?.();
+    await new Promise<void>((resolveClose) => sniProxyServer.close(() => resolveClose()));
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     await new Promise<void>((resolveClose) => wrongCertServer.close(() => resolveClose()));
     rmSync(tmpDir, { recursive: true, force: true });
@@ -346,6 +451,7 @@ describe('probe-cvm-health real TLS SNI + cert verification', () => {
 
   test('verifies valid api.openkey.so cert while sending per-instance SNI and Host header', async () => {
     nextMode = 'ok';
+    observedSnis = [];
     observedRequests = [];
 
     const result = await probeCvmHealth({
@@ -355,7 +461,7 @@ describe('probe-cvm-health real TLS SNI + cert verification', () => {
       expectedCommit: EXPECTED_COMMIT,
       timeoutMs: 5000,
       connectHost: '127.0.0.1',
-      port,
+      port: sniProxyPort,
       ca: validCert.cert,
     });
 
@@ -366,9 +472,9 @@ describe('probe-cvm-health real TLS SNI + cert verification', () => {
       commit: EXPECTED_COMMIT,
       version: '0.0.4',
     });
+    expect(observedSnis).toEqual([`${INSTANCE_ID}-443s.${GATEWAY_DOMAIN}`]);
     expect(observedRequests).toEqual([
       {
-        sni: `${INSTANCE_ID}-443s.${GATEWAY_DOMAIN}`,
         hostHeader: 'api.openkey.so',
         url: '/health',
       },
