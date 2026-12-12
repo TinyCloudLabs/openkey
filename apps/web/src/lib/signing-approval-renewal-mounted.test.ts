@@ -200,7 +200,7 @@ describe('the renewal box', () => {
   test('ticked, it says how long renewal can go on', () => {
     const { target, cleanup } = render();
     expect(box(target)!.checked).toBe(true);
-    expect(line(target)).toBe('This permission renews automatically for up to 90 days');
+    expect(line(target)).toBe('Access lasts 30 days at a time and renews automatically for up to 90 days from approval.');
     cleanup();
   });
 
@@ -236,7 +236,7 @@ describe('the renewal box', () => {
 
   test('ticked, the renewing sentence labels the box and there is no separate plain line', () => {
     const { target, cleanup } = render();
-    expect(text(target.querySelector('label.renewal-line'))).toBe('This permission renews automatically for up to 90 days');
+    expect(text(target.querySelector('label.renewal-line'))).toBe('Access lasts 30 days at a time and renews automatically for up to 90 days from approval.');
     expect(target.querySelector('p[data-testid="approval-expiry-line"]')).toBeNull();
     cleanup();
   });

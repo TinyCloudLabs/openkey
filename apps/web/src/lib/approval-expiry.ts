@@ -324,6 +324,11 @@ export function accessLastsLine(holder: 'app' | 'device', ms: number, now: numbe
   return `This ${holder}'s access to your data lasts ${formatDurationWithEnd(ms, now)}.`;
 }
 
+/** The renewal label names each granted window and the full lease from approval. */
+export function renewalLine(windowMs: number, leaseMs: number): string {
+  return `Access lasts ${formatDuration(windowMs)} at a time and renews automatically for up to ${formatDuration(leaseMs)} from approval.`;
+}
+
 /** The ISO time `ms` from `now`: what the signed message's Expiration Time becomes. */
 export function expiryAt(ms: number, now: number = Date.now()): string {
   return new Date(now + ms).toISOString();
