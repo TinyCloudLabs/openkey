@@ -144,7 +144,9 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
       data: { id: `session-${userId}`, userId, token, expiresAt: new Date(Date.now() + 86_400_000) },
     });
     const cookie = (await serializeSignedCookie(cookieName, token, secret)).split(';')[0]!;
-    return { userId, cookie, addr0 };
+    // The embedded frame's credential: the same signed session token, sent as a bearer with no cookie.
+    const bearer = `Bearer ${decodeURIComponent(cookie.slice(cookie.indexOf('=') + 1))}`;
+    return { userId, cookie, bearer, addr0 };
   }
 
   const call = (path: string, headers: Record<string, string> = {}) =>
@@ -282,6 +284,68 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
     expect(body.keys).toBeNull();
     expect(body.dashboard).toBeUndefined();
     expect(executedSql.some((sql) => sql.includes('organization_membership') || sql.includes('renewal_lease'))).toBe(false);
+  });
+
+  /** The queries one request runs, and its response. */
+  async function counted(path: string, headers: Record<string, string>) {
+    executedSql.length = 0;
+    recordSql = true;
+    const res = await call(path, headers);
+    const body = await res.json();
+    recordSql = false;
+    return { res, body, sql: [...executedSql] };
+  }
+
+  test('the embedded frame\'s bearer session reads the same keys as GET /api/keys, in fewer queries than Terms + keys', async () => {
+    for (const label of ['bearer-a', 'bearer-b', 'bearer-c']) {
+      const { userId, bearer } = await createAccount(label, true);
+      // Cold: the account's first reads. The frame used to read the Terms, then the keys.
+      const terms = await counted('/api/account/terms', { authorization: bearer });
+      const keys = await counted('/api/keys', { authorization: bearer });
+      expect(terms.res.status).toBe(200);
+      expect(keys.res.status).toBe(200);
+      const other = await createAccount(`${label}-boot`, true);
+      const boot = await counted('/api/account/bootstrap', { authorization: other.bearer });
+      expect(boot.res.status).toBe(200);
+      expect(boot.body).toMatchObject({ authenticated: true, session: { user: { id: other.userId } }, terms: { requiresAcceptance: false } });
+      expect(boot.sql.length).toBeLessThan(terms.sql.length + keys.sql.length);
+
+      // Warm, same account: one bootstrap against its own Terms and keys reads, with identical keys.
+      const warmTerms = await counted('/api/account/terms', { authorization: bearer });
+      const warmKeys = await counted('/api/keys', { authorization: bearer });
+      const warmBoot = await counted('/api/account/bootstrap', { authorization: bearer });
+      expect(warmBoot.body.session.user.id).toBe(userId);
+      expect(warmBoot.body.keys).toEqual(warmKeys.body.keys);
+      expect(warmBoot.sql.length).toBeLessThan(warmTerms.sql.length + warmKeys.sql.length);
+      // The response never carries the session token.
+      expect('token' in warmBoot.body.session.session).toBe(false);
+    }
+  });
+
+  test.skipIf(!shipped.version)('a bearer session owing the Terms gets no keys and runs no key-table query', async () => {
+    const { userId, bearer } = await createAccount('bearer-unaccepted', false);
+    const boot = await counted('/api/account/bootstrap', { authorization: bearer });
+    expect(boot.res.status).toBe(200);
+    expect(boot.body).toMatchObject({ authenticated: true, session: { user: { id: userId } }, terms: { requiresAcceptance: true }, keys: null });
+    expect(boot.sql.some((sql) => sql.includes('ethereum_keys'))).toBe(false);
+  });
+
+  test('an expired or unknown bearer session is signed out', async () => {
+    const { userId, bearer } = await createAccount('bearer-expired', true);
+    await prisma.session.update({ where: { id: `session-${userId}` }, data: { expiresAt: new Date(Date.now() - 1000) } });
+    for (const authorization of [bearer, `Bearer ${randomUUID()}`]) {
+      const res = await call('/api/account/bootstrap', { authorization });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ authenticated: false, session: null, terms: null, keys: null });
+    }
+  });
+
+  test('a bearer session from a foreign origin is refused before it is read', async () => {
+    const { bearer } = await createAccount('bearer-foreign', true);
+    const res = await app.fetch(new Request(`${api}/api/account/bootstrap`, {
+      headers: { origin: 'https://evil.example', authorization: bearer },
+    }));
+    expect(res.status).toBe(403);
   });
 
   test('refuses foreign origins', async () => {
