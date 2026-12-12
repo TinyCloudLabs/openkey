@@ -88,11 +88,11 @@
   let revealTimer: ReturnType<typeof setInterval> | undefined;
   const REVEAL_MS = 30_000;
 
-  const userId = $derived($session.data?.user.id ?? null);
+  const userId = $derived($session.data?.user?.id ?? null);
 
   $effect(() => {
     if ($session.isPending) return;
-    if (!$session.data) {
+    if (!$session.data?.user) {
       goto('/auth/login');
       return;
     }

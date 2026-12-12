@@ -60,7 +60,7 @@
   const effectiveSessionPending = $derived(!preloadSessionKnown && $session.isPending);
   $effect(() => {
     if (!gated || $session.isPending) return;
-    termsGate.follow($session.data?.user.id ?? null);
+    termsGate.follow($session.data?.user?.id ?? null);
   });
 
   let isWidget = $derived($page.url.pathname === '/widget' || $page.url.pathname.startsWith('/widget/'));
@@ -69,7 +69,7 @@
   // link's own page.
   const exportBannerUserId = $derived(
     browser && !framed && !isWidget && $page.url.pathname !== '/export/cancel'
-      ? (effectiveSessionData?.user.id ?? null)
+      ? (effectiveSessionData?.user?.id ?? null)
       : null
   );
   // Its first read waits for the Terms read on a gated page (no account call goes out before that resolves).
@@ -144,7 +144,7 @@
 {#if gated}
   <TermsGate
     surface={native ? 'native' : 'web'}
-    email={effectiveSessionData?.user.email ?? null}
+    email={effectiveSessionData?.user?.email ?? null}
     clientId={native?.clientId ?? null}
     returnTo={$page.url.pathname + $page.url.search}
     sessionPending={effectiveSessionPending}
