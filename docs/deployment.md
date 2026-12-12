@@ -693,10 +693,18 @@ updates that CVM first with `--image` omitted (so `phala@1.3.1` applies the new
 compose and 0.6-safe pre-launch script on 0.5.15 without starting an OS swap
 before the script lands), and then `PATCH /cvms/<vm_uuid>/os-image` moves that
 CVM to `dstack-0.6.6` and waits up to 20 minutes until it is running on the
-pinned OS before moving to the next CVM (after checking `https://api.openkey.so/health`).
-The post-deploy OS check, ingress health check, and TC-1012 gateway port probes
-verify every active CVM and gateway on the new OS. Remove `PHALA_OS_SWITCH_FROM`
-once every CVM runs the pin.
+pinned OS. On steady-state CVMs already running `PHALA_OS_IMAGE`, a bounded
+post-deploy retry loop on `phala cvms get` confirms the CVM is running with
+`in_progress == false` and valid gateway/instance metadata. After each CVM
+updates, `scripts/probe-cvm-health.ts` verifies that specific CVM directly over
+TLS passthrough (`https://<instance_id>-443s.<gateway_domain>/health`, validating
+the `api.openkey.so` certificate and requiring HTTP `200`, `status: "ok"`,
+`tee_mode: "production"`, and `commit == $GITHUB_SHA`), and shared
+`https://api.openkey.so/health` is checked before advancing to the next CVM, so
+an unhealthy updated CVM stops the rollout even when peer CVMs keep answering on
+shared ingress. The post-deploy OS check, ingress health check, and TC-1012
+gateway port probes verify every active CVM and gateway on the new OS. Remove
+`PHALA_OS_SWITCH_FROM` once every CVM runs the pin.
 
 Every deploy sends `ops/phala-prelaunch/prelaunch.sh`, Phala's official
 pre-launch script, with `--pre-launch-script`. dstack 0.6 runs it under
