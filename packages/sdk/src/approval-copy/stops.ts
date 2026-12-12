@@ -141,8 +141,8 @@ export const STOPS = {
   },
   S11: {
     placement: 'page',
-    title: 'OpenKey can’t read what this request asks for',
-    body: 'The permission list in this link is damaged, or written in a way this version of OpenKey doesn’t know. OpenKey won’t sign something it can’t show you. Updating the app or CLI and starting again usually fixes it.',
+    title: 'This link looks garbled and caused this error.',
+    body: 'OpenKey couldn’t read the permissions in this link, so it won’t sign anything it can’t show you. Get a fresh link from the app or agent that sent it, then open it directly.',
     buttons: ['close', 'copy-details'],
     support: { status: true, code: 'invalid_siwe_recap' },
   },
@@ -201,8 +201,8 @@ export const STOPS = {
   },
   S19: {
     placement: 'page',
-    title: 'The app’s request has a mistake in it',
-    body: 'The app asked for something OpenKey can’t approve as written. You didn’t do anything wrong. The app’s developer needs to fix the request.',
+    title: 'This link looks garbled and caused this error.',
+    body: 'You didn’t do anything wrong. Get a fresh link from the app or agent that sent it, then open it directly. If a fresh link hits the same error, copy the details below.',
     buttons: ['copy-details', 'close'],
     support: statusAndReply,
   },

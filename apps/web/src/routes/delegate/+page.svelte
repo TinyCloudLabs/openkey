@@ -699,7 +699,7 @@
         }
       }
     } catch {
-      permissionsParamError = 'Could not decode the requested permissions. Restart the CLI command to get a new link.';
+      permissionsParamError = 'This link looks garbled and caused this error. Get a fresh link from the app or agent that sent it.';
       error = permissionsParamError;
     }
   }
