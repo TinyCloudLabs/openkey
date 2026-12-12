@@ -73,6 +73,12 @@ function installStubCurl(binDir: string, scriptBody: string) {
   chmodSync(path, 0o755);
 }
 
+function installStubBun(binDir: string, scriptBody: string) {
+  const path = resolve(binDir, 'bun');
+  writeFileSync(path, `#!/usr/bin/env bash\nset -euo pipefail\n${scriptBody}\n`);
+  chmodSync(path, 0o755);
+}
+
 function runStepScript(
   cwd: string,
   script: string,
@@ -95,6 +101,8 @@ function runStepScript(
       INGRESS_URL: 'https://api.openkey.so',
       POLL_SLEEP_SECONDS: '0',
       OS_POLL_ATTEMPTS: '3',
+      POST_DEPLOY_POLL_ATTEMPTS: '3',
+      POST_DEPLOY_POLL_SLEEP_SECONDS: '0',
       HEALTH_POLL_ATTEMPTS: '3',
       HEALTH_POLL_SLEEP_SECONDS: '0',
       TC1012_PROBE_ATTEMPTS: '5',
@@ -216,7 +224,17 @@ case "$1" in
     ;;
   cvms)
     if [[ "$2" == "get" && "$3" == "${UUID_1}" ]]; then
-      printf '%s\\n' ${JSON.stringify(JSON.stringify({ vm_uuid: UUID_1, app_id: APP_ID, status: 'running', in_progress: false, os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH } }))}
+      printf '%s\\n' ${JSON.stringify(
+        JSON.stringify({
+          vm_uuid: UUID_1,
+          app_id: APP_ID,
+          instance_id: INSTANCE_1,
+          status: 'running',
+          in_progress: false,
+          os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+          gateway: { base_domain: 'gw1.phala.network' },
+        }),
+      )}
       exit 0
     fi
     if [[ "$2" == "get" && "$3" == "${UUID_2}" ]]; then
@@ -224,9 +242,29 @@ case "$1" in
         n=$(( $(cat ${JSON.stringify(pollFile)}) + 1 ))
         echo "$n" > ${JSON.stringify(pollFile)}
         if [[ "$n" -lt 2 ]]; then
-          printf '%s\\n' ${JSON.stringify(JSON.stringify({ vm_uuid: UUID_2, app_id: APP_ID, status: 'stopping', in_progress: true, os: { name: SWITCH_FROM, is_dev: false, os_image_hash: SWITCH_HASH } }))}
+          printf '%s\\n' ${JSON.stringify(
+            JSON.stringify({
+              vm_uuid: UUID_2,
+              app_id: APP_ID,
+              instance_id: INSTANCE_2,
+              status: 'stopping',
+              in_progress: true,
+              os: { name: SWITCH_FROM, is_dev: false, os_image_hash: SWITCH_HASH },
+              gateway: { base_domain: 'gw2.phala.network' },
+            }),
+          )}
         else
-          printf '%s\\n' ${JSON.stringify(JSON.stringify({ vm_uuid: UUID_2, app_id: APP_ID, status: 'running', in_progress: false, os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH } }))}
+          printf '%s\\n' ${JSON.stringify(
+            JSON.stringify({
+              vm_uuid: UUID_2,
+              app_id: APP_ID,
+              instance_id: INSTANCE_2,
+              status: 'running',
+              in_progress: false,
+              os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+              gateway: { base_domain: 'gw2.phala.network' },
+            }),
+          )}
         fi
         exit 0
       fi
@@ -235,6 +273,14 @@ case "$1" in
     ;;
 esac
 exit 1
+`,
+      );
+
+      installStubBun(
+        tmp.binDir,
+        `
+echo "bun $*" >> ${JSON.stringify(logFile)}
+printf '{"status":"ok","tee_mode":"production","commit":"0123456789abcdef0123456789abcdef01234567","version":"0.0.4"}\\n'
 `,
       );
 
@@ -291,6 +337,35 @@ exit 56
       const deploy2 = calls.find((line) => line.startsWith('phala deploy') && line.includes(UUID_2))!;
       expect(deploy1).toContain(`--image ${OS_PIN}`);
       expect(deploy2).not.toContain('--image');
+
+      const deploy1Idx = calls.findIndex((line) => line.startsWith('phala deploy') && line.includes(UUID_1));
+      const probe1Idx = calls.findIndex(
+        (line) =>
+          line.startsWith('bun scripts/probe-cvm-health.ts') &&
+          line.includes(`--instance-id ${INSTANCE_1}`) &&
+          line.includes('--gateway-domain gw1.phala.network') &&
+          line.includes('--ingress-url https://api.openkey.so') &&
+          line.includes('--expected-commit 0123456789abcdef0123456789abcdef01234567'),
+      );
+      const ingress1Idx = calls.findIndex((line) => line === 'curl https://api.openkey.so/health');
+      const deploy2Idx = calls.findIndex((line) => line.startsWith('phala deploy') && line.includes(UUID_2));
+      const patch2Idx = calls.findIndex(
+        (line) => line.startsWith('phala api -X PATCH') && line.includes(`/cvms/${UUID_2}/os-image`),
+      );
+      const probe2Idx = calls.findIndex(
+        (line) =>
+          line.startsWith('bun scripts/probe-cvm-health.ts') &&
+          line.includes(`--instance-id ${INSTANCE_2}`) &&
+          line.includes('--gateway-domain gw2.phala.network'),
+      );
+
+      expect(deploy1Idx).toBeGreaterThanOrEqual(0);
+      expect(probe1Idx).toBeGreaterThan(deploy1Idx);
+      expect(ingress1Idx).toBeGreaterThan(probe1Idx);
+      expect(deploy2Idx).toBeGreaterThan(ingress1Idx);
+      expect(patch2Idx).toBeGreaterThan(deploy2Idx);
+      expect(probe2Idx).toBeGreaterThan(patch2Idx);
+
       expect(calls).toContain(`curl https://${APP_ID}-3001.gw1.phala.network/health`);
       expect(calls).toContain(`curl https://${APP_ID}-3001.gw2.phala.network/health`);
       expect(calls).toContain(`curl https://${INSTANCE_1}-3001.gw1.phala.network/health`);
@@ -344,10 +419,21 @@ if [[ "$1" == "deploy" && "$*" == *"${UUID_2}"* ]]; then
   exit 1
 fi
 if [[ "$1" == "cvms" && "$2" == "get" ]]; then
-  printf '%s\\n' ${JSON.stringify(JSON.stringify({ vm_uuid: UUID_1, app_id: APP_ID, status: 'running', in_progress: false, os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH } }))}
+  printf '%s\\n' ${JSON.stringify(
+    JSON.stringify({
+      vm_uuid: UUID_1,
+      app_id: APP_ID,
+      instance_id: INSTANCE_1,
+      status: 'running',
+      in_progress: false,
+      os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+      gateway: { base_domain: 'gw1.phala.network' },
+    }),
+  )}
 fi
 `,
       );
+      installStubBun(tmp.binDir, 'printf \'{"status":"ok","tee_mode":"production"}\\n\'');
       installStubCurl(tmp.binDir, 'printf "200"');
       res = runStepScript(tmp.dir, getDeployStepScript('Deploy to Phala Cloud'), commonEnv, tmp.binDir);
       expect(res.exitCode).not.toBe(0);
@@ -403,6 +489,360 @@ exit 56
         tmp.binDir,
       );
       expect(res.exitCode).not.toBe(0);
+    } finally {
+      rmSync(tmp.dir, { recursive: true, force: true });
+    }
+  });
+
+  test('SF-1: blocks advancing to CVM 2 when updated CVM 1 is unhealthy/wrong-commit even if shared ingress returns 200', () => {
+    const tmp = makeStubEnv();
+    try {
+      const logFile = resolve(tmp.dir, 'calls.log');
+      writeFileSync(logFile, '');
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-target-vm-uuids.txt'), `${UUID_1}\n${UUID_2}\n`);
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-switch-vm-uuids.txt'), '');
+
+      installStubPhala(
+        tmp.binDir,
+        `
+echo "phala $*" >> ${JSON.stringify(logFile)}
+if [[ "$1" == "deploy" ]]; then
+  exit 0
+fi
+if [[ "$1" == "cvms" && "$2" == "get" && "$3" == "${UUID_1}" ]]; then
+  printf '%s\\n' ${JSON.stringify(
+    JSON.stringify({
+      vm_uuid: UUID_1,
+      app_id: APP_ID,
+      instance_id: INSTANCE_1,
+      status: 'running',
+      in_progress: false,
+      os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+      gateway: { base_domain: 'gw1.phala.network' },
+    }),
+  )}
+  exit 0
+fi
+exit 1
+`,
+      );
+      installStubCurl(tmp.binDir, 'printf "200"');
+      installStubBun(
+        tmp.binDir,
+        `
+echo "bun $*" >> ${JSON.stringify(logFile)}
+echo "HTTP 503" >&2
+exit 1
+`,
+      );
+
+      const commonEnv = {
+        RUNNER_TEMP: tmp.runnerTemp,
+        GITHUB_ENV: tmp.githubEnv,
+        GITHUB_OUTPUT: tmp.githubOutput,
+        GITHUB_STEP_SUMMARY: tmp.githubSummary,
+      };
+
+      const res = runStepScript(tmp.dir, getDeployStepScript('Deploy to Phala Cloud'), commonEnv, tmp.binDir);
+      expect(res.exitCode).not.toBe(0);
+      expect(res.stderr.toString()).toContain(`CVM ${UUID_1}`);
+      expect(res.stderr.toString()).toContain('HTTP 503');
+
+      const calls = readFileSync(logFile, 'utf8');
+      expect(calls).toContain(`phala deploy --api-token test-phala-token --cvm-id ${UUID_1}`);
+      expect(calls).not.toContain(`--cvm-id ${UUID_2}`);
+      expect(readFileSync(tmp.githubOutput, 'utf8')).toContain('any_deployed=true');
+      expect(readFileSync(resolve(tmp.runnerTemp, 'api-deploy-record/record.json'), 'utf8')).toContain(
+        '0123456789abcdef',
+      );
+    } finally {
+      rmSync(tmp.dir, { recursive: true, force: true });
+    }
+  });
+
+  test('SF-1: retries transient CVM 1 probe failures, refreshes rotated instance_id, and catches unhealthy final CVM 2', () => {
+    const tmp = makeStubEnv();
+    try {
+      const logFile = resolve(tmp.dir, 'calls.log');
+      const probe1CountFile = resolve(tmp.dir, 'probe1-count');
+      const rotatedInstance1 = '3'.repeat(40);
+      writeFileSync(logFile, '');
+      writeFileSync(probe1CountFile, '0');
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-target-vm-uuids.txt'), `${UUID_1}\n${UUID_2}\n`);
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-switch-vm-uuids.txt'), '');
+
+      installStubPhala(
+        tmp.binDir,
+        `
+echo "phala $*" >> ${JSON.stringify(logFile)}
+if [[ "$1" == "deploy" ]]; then
+  exit 0
+fi
+if [[ "$1" == "cvms" && "$2" == "get" && "$3" == "${UUID_1}" ]]; then
+  n=$(cat ${JSON.stringify(probe1CountFile)})
+  if [[ "$n" -eq 0 ]]; then
+    printf '%s\\n' ${JSON.stringify(
+      JSON.stringify({
+        vm_uuid: UUID_1,
+        app_id: APP_ID,
+        instance_id: INSTANCE_1,
+        status: 'running',
+        in_progress: false,
+        os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+        gateway: { base_domain: 'gw1.phala.network' },
+      }),
+    )}
+  else
+    printf '%s\\n' ${JSON.stringify(
+      JSON.stringify({
+        vm_uuid: UUID_1,
+        app_id: APP_ID,
+        instance_id: rotatedInstance1,
+        status: 'running',
+        in_progress: false,
+        os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+        gateway: { base_domain: 'gw1.phala.network' },
+      }),
+    )}
+  fi
+  exit 0
+fi
+if [[ "$1" == "cvms" && "$2" == "get" && "$3" == "${UUID_2}" ]]; then
+  printf '%s\\n' ${JSON.stringify(
+    JSON.stringify({
+      vm_uuid: UUID_2,
+      app_id: APP_ID,
+      instance_id: INSTANCE_2,
+      status: 'running',
+      in_progress: false,
+      os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+      gateway: { base_domain: 'gw2.phala.network' },
+    }),
+  )}
+  exit 0
+fi
+exit 1
+`,
+      );
+      installStubCurl(tmp.binDir, 'printf "200"');
+      installStubBun(
+        tmp.binDir,
+        `
+echo "bun $*" >> ${JSON.stringify(logFile)}
+if [[ "$*" == *"--instance-id ${INSTANCE_1}"* ]]; then
+  echo "1" > ${JSON.stringify(probe1CountFile)}
+  echo "HTTP 503" >&2
+  exit 1
+fi
+if [[ "$*" == *"--instance-id ${rotatedInstance1}"* ]]; then
+  printf '{"status":"ok","tee_mode":"production","commit":"0123456789abcdef0123456789abcdef01234567","version":"0.0.4"}\\n'
+  exit 0
+fi
+if [[ "$*" == *"--instance-id ${INSTANCE_2}"* ]]; then
+  echo "commit=deadbeef, expected 0123456789abcdef0123456789abcdef01234567" >&2
+  exit 1
+fi
+exit 1
+`,
+      );
+
+      const commonEnv = {
+        RUNNER_TEMP: tmp.runnerTemp,
+        GITHUB_ENV: tmp.githubEnv,
+        GITHUB_OUTPUT: tmp.githubOutput,
+        GITHUB_STEP_SUMMARY: tmp.githubSummary,
+      };
+
+      const res = runStepScript(tmp.dir, getDeployStepScript('Deploy to Phala Cloud'), commonEnv, tmp.binDir);
+      expect(res.exitCode).not.toBe(0);
+      const calls = readFileSync(logFile, 'utf8');
+      expect(calls).toContain(`--instance-id ${INSTANCE_1}`);
+      expect(calls).toContain(`--instance-id ${rotatedInstance1}`);
+      expect(calls).toContain(`--cvm-id ${UUID_2}`);
+      expect(calls).toContain(`--instance-id ${INSTANCE_2}`);
+      expect(res.stderr.toString()).toContain(`CVM ${UUID_2}`);
+      expect(res.stderr.toString()).toContain('commit=deadbeef');
+    } finally {
+      rmSync(tmp.dir, { recursive: true, force: true });
+    }
+  });
+
+  test('SF-2: bounded retry recovers transient post-deploy phala cvms get failures on needs_os_switch == 0 and fails closed when exhausted', () => {
+    const tmp = makeStubEnv();
+    try {
+      const attemptFile = resolve(tmp.dir, 'attempt');
+      const logFile = resolve(tmp.dir, 'calls.log');
+      writeFileSync(attemptFile, '0');
+      writeFileSync(logFile, '');
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-target-vm-uuids.txt'), `${UUID_1}\n`);
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-switch-vm-uuids.txt'), '');
+
+      installStubPhala(
+        tmp.binDir,
+        `
+if [[ "$1" == "deploy" ]]; then
+  exit 0
+fi
+if [[ "$1" == "cvms" && "$2" == "get" && "$3" == "${UUID_1}" ]]; then
+  n=$(( $(cat ${JSON.stringify(attemptFile)}) + 1 ))
+  echo "$n" > ${JSON.stringify(attemptFile)}
+  echo "get_attempt_$n" >> ${JSON.stringify(logFile)}
+  if [[ "$n" -eq 1 ]]; then
+    exit 1
+  fi
+  if [[ "$n" -eq 2 ]]; then
+    printf '%s\\n' ${JSON.stringify(
+      JSON.stringify({
+        vm_uuid: UUID_1,
+        app_id: APP_ID,
+        instance_id: INSTANCE_1,
+        status: 'running',
+        in_progress: true,
+        os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+        gateway: { base_domain: 'gw1.phala.network' },
+      }),
+    )}
+    exit 0
+  fi
+  printf '%s\\n' ${JSON.stringify(
+    JSON.stringify({
+      vm_uuid: UUID_1,
+      app_id: APP_ID,
+      instance_id: INSTANCE_1,
+      status: 'running',
+      in_progress: false,
+      os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+      gateway: { base_domain: 'gw1.phala.network' },
+    }),
+  )}
+  exit 0
+fi
+exit 1
+`,
+      );
+      installStubBun(tmp.binDir, 'printf \'{"status":"ok","tee_mode":"production"}\\n\'');
+      installStubCurl(tmp.binDir, 'printf "200"');
+
+      const commonEnv = {
+        RUNNER_TEMP: tmp.runnerTemp,
+        GITHUB_ENV: tmp.githubEnv,
+        GITHUB_OUTPUT: tmp.githubOutput,
+        GITHUB_STEP_SUMMARY: tmp.githubSummary,
+      };
+
+      const passRes = runStepScript(tmp.dir, getDeployStepScript('Deploy to Phala Cloud'), commonEnv, tmp.binDir);
+      expect(passRes.exitCode, passRes.stderr.toString()).toBe(0);
+      expect(passRes.stdout.toString()).toContain('unreadable, attempt 1/3');
+      expect(passRes.stdout.toString()).toContain('"in_progress":true');
+      expect(readFileSync(logFile, 'utf8')).toContain('get_attempt_3');
+
+      // Exhausted retries (persistent in_progress=true) fail closed
+      installStubPhala(
+        tmp.binDir,
+        `
+if [[ "$1" == "deploy" ]]; then
+  exit 0
+fi
+if [[ "$1" == "cvms" && "$2" == "get" ]]; then
+  printf '%s\\n' ${JSON.stringify(
+    JSON.stringify({
+      vm_uuid: UUID_1,
+      app_id: APP_ID,
+      instance_id: INSTANCE_1,
+      status: 'running',
+      in_progress: true,
+      os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+      gateway: { base_domain: 'gw1.phala.network' },
+    }),
+  )}
+  exit 0
+fi
+exit 1
+`,
+      );
+      const failRes = runStepScript(tmp.dir, getDeployStepScript('Deploy to Phala Cloud'), commonEnv, tmp.binDir);
+      expect(failRes.exitCode).not.toBe(0);
+      expect(failRes.stderr.toString()).toContain(`CVM ${UUID_1}`);
+      expect(failRes.stderr.toString()).toContain('"in_progress":true');
+    } finally {
+      rmSync(tmp.dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Minor nit: handles empty or malformed $cvm safely during needs_os_switch == 1 polling without crashing jq', () => {
+    const tmp = makeStubEnv();
+    try {
+      const pollFile = resolve(tmp.dir, 'poll');
+      writeFileSync(pollFile, '0');
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-target-vm-uuids.txt'), `${UUID_2}\n`);
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-switch-vm-uuids.txt'), `${UUID_2}\n`);
+
+      installStubPhala(
+        tmp.binDir,
+        `
+case "$1" in
+  deploy) exit 0 ;;
+  api) exit 0 ;;
+  cvms)
+    n=$(( $(cat ${JSON.stringify(pollFile)}) + 1 ))
+    echo "$n" > ${JSON.stringify(pollFile)}
+    if [[ "$n" -eq 1 ]]; then
+      exit 1
+    fi
+    if [[ "$n" -eq 2 ]]; then
+      printf 'not-json\\n'
+      exit 0
+    fi
+    printf '%s\\n' ${JSON.stringify(
+      JSON.stringify({
+        vm_uuid: UUID_2,
+        app_id: APP_ID,
+        instance_id: INSTANCE_2,
+        status: 'running',
+        in_progress: false,
+        os: { name: OS_PIN, is_dev: false, os_image_hash: OS_HASH },
+        gateway: { base_domain: 'gw2.phala.network' },
+      }),
+    )}
+    exit 0
+    ;;
+esac
+exit 1
+`,
+      );
+      installStubBun(tmp.binDir, 'printf \'{"status":"ok","tee_mode":"production"}\\n\'');
+      installStubCurl(tmp.binDir, 'printf "200"');
+
+      const commonEnv = {
+        RUNNER_TEMP: tmp.runnerTemp,
+        GITHUB_ENV: tmp.githubEnv,
+        GITHUB_OUTPUT: tmp.githubOutput,
+        GITHUB_STEP_SUMMARY: tmp.githubSummary,
+      };
+
+      const res = runStepScript(tmp.dir, getDeployStepScript('Deploy to Phala Cloud'), commonEnv, tmp.binDir);
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const stdout = res.stdout.toString();
+      expect(stdout).toContain(`Waiting for CVM ${UUID_2} on ${OS_PIN}: unreadable, attempt 1/3`);
+      expect(stdout).toContain(`Waiting for CVM ${UUID_2} on ${OS_PIN}: unreadable, attempt 2/3`);
+      expect(stdout).toContain(`CVM ${UUID_2} runs ${OS_PIN} (attempt 3/3)`);
+
+      // Also verify exhausted empty responses fail cleanly with Last state: unreadable
+      installStubPhala(
+        tmp.binDir,
+        `
+case "$1" in
+  deploy) exit 0 ;;
+  api) exit 0 ;;
+  cvms) exit 1 ;;
+esac
+exit 1
+`,
+      );
+      const failRes = runStepScript(tmp.dir, getDeployStepScript('Deploy to Phala Cloud'), commonEnv, tmp.binDir);
+      expect(failRes.exitCode).not.toBe(0);
+      expect(failRes.stdout.toString()).toContain(`Waiting for CVM ${UUID_2} on ${OS_PIN}: unreadable, attempt 3/3`);
+      expect(failRes.stderr.toString()).toContain('Last state: unreadable');
     } finally {
       rmSync(tmp.dir, { recursive: true, force: true });
     }

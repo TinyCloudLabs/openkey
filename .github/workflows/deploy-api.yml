@@ -316,8 +316,11 @@ jobs:
         #      PATCH /cvms/<vm_uuid> whenever --image is set, which would race the 5m deploy --wait before prelaunch
         #      lands); instead land the compose + 0.6-safe prelaunch script on 0.5.15 first, then PATCH /os-image
         #      and wait up to 20 minutes for dstack-0.6.6 to come up running.
-        #    - Wait for this CVM to report running on PHALA_OS_IMAGE and, when rolling across multiple CVMs, wait for
-        #      ingress /health 200 before moving to the next CVM.
+        #    - Otherwise (needs_os_switch == 0), poll `phala cvms get` with bounded retries until this CVM reports
+        #      running on PHALA_OS_IMAGE with in_progress == false and valid instance_id/gateway.base_domain.
+        #    - Probe THIS specific CVM directly over TLS passthrough (`https://<instance_id>-443s.<gateway_domain>/health`,
+        #      verifying the ingress TLS certificate and requiring status=="ok", tee_mode=="production", commit==GITHUB_SHA),
+        #      then when rolling across multiple CVMs also verify shared $INGRESS_URL/health returns 200 before advancing.
         run: |
           set -euo pipefail
           (cd ops/phala-prelaunch && sha256sum -c prelaunch.sh.sha256)
@@ -329,8 +332,32 @@ jobs:
           fi
           os_poll_attempts="${OS_POLL_ATTEMPTS:-80}"
           os_poll_sleep="${POLL_SLEEP_SECONDS:-15}"
+          post_deploy_poll_attempts="${POST_DEPLOY_POLL_ATTEMPTS:-5}"
+          post_deploy_poll_sleep="${POST_DEPLOY_POLL_SLEEP_SECONDS:-5}"
           health_poll_attempts="${HEALTH_POLL_ATTEMPTS:-90}"
           health_poll_sleep="${HEALTH_POLL_SLEEP_SECONDS:-10}"
+          cvm_is_ready() {
+            local payload="$1"
+            [ -n "$payload" ] || return 1
+            jq -e \
+              --arg app_id "$PHALA_APP_ID" \
+              --arg name "$PHALA_OS_IMAGE" \
+              --arg hash "$PHALA_OS_IMAGE_HASH" \
+              '.app_id == $app_id and .status == "running" and (.in_progress // false) == false and .os.is_dev == false and .os.name == $name and .os.os_image_hash == $hash and ((.instance_id // "") | test("^[0-9a-f]{40}$")) and ((.gateway.base_domain // "") | test("^[a-z0-9-]+(\\.[a-z0-9-]+)+$"))' \
+              <<<"$payload" >/dev/null 2>&1
+          }
+          summarize_cvm_state() {
+            local payload="$1"
+            local summary=""
+            if [ -n "$payload" ]; then
+              summary=$(jq -c '{status, in_progress, os: (.os.name // null)}' <<<"$payload" 2>/dev/null || true)
+            fi
+            if [ -n "$summary" ]; then
+              printf '%s' "$summary"
+            else
+              printf 'unreadable'
+            fi
+          }
           idx=0
           for vm_uuid in "${target_uuids[@]}"; do
             idx=$((idx + 1))
@@ -363,34 +390,75 @@ jobs:
               phala api -X PATCH "/cvms/${vm_uuid}/os-image" -F "os_image_name=${PHALA_OS_IMAGE}" \
                 --api-token "$PHALA_CLOUD_API_KEY" --silent
               switched=0
+              cvm=""
               for i in $(seq 1 "$os_poll_attempts"); do
                 sleep "$os_poll_sleep"
                 cvm=$(phala cvms get "$vm_uuid" --api-token "$PHALA_CLOUD_API_KEY" --json || true)
-                if jq -e --arg name "$PHALA_OS_IMAGE" --arg hash "$PHALA_OS_IMAGE_HASH" \
-                  '.status == "running" and (.in_progress // false) == false and .os.is_dev == false and .os.name == $name and .os.os_image_hash == $hash' \
-                  <<<"$cvm" >/dev/null 2>&1; then
+                if cvm_is_ready "$cvm"; then
                   echo "CVM ${vm_uuid} runs ${PHALA_OS_IMAGE} (attempt ${i}/${os_poll_attempts})"
                   echo "### CVM \`${vm_uuid}\` moved to ${PHALA_OS_IMAGE}" >> "$GITHUB_STEP_SUMMARY"
                   switched=1
                   break
                 fi
-                echo "Waiting for CVM ${vm_uuid} on ${PHALA_OS_IMAGE}: $(jq -c '{status, in_progress, os: .os.name}' <<<"$cvm" 2>/dev/null || echo unreadable), attempt ${i}/${os_poll_attempts}"
+                echo "Waiting for CVM ${vm_uuid} on ${PHALA_OS_IMAGE}: $(summarize_cvm_state "$cvm"), attempt ${i}/${os_poll_attempts}"
               done
               if [ "$switched" -ne 1 ]; then
-                echo "::error::CVM ${vm_uuid} did not come back running on ${PHALA_OS_IMAGE} within expected window" >&2
+                echo "::error::CVM ${vm_uuid} did not come back running on ${PHALA_OS_IMAGE} within expected window. Last state: $(summarize_cvm_state "$cvm")" >&2
                 exit 1
               fi
             else
-              cvm=$(phala cvms get "$vm_uuid" --api-token "$PHALA_CLOUD_API_KEY" --json)
-              if ! jq -e --arg name "$PHALA_OS_IMAGE" --arg hash "$PHALA_OS_IMAGE_HASH" \
-                '.status == "running" and (.in_progress // false) == false and .os.is_dev == false and .os.name == $name and .os.os_image_hash == $hash' \
-                <<<"$cvm" >/dev/null; then
-                echo "::error::CVM ${vm_uuid} is not running on ${PHALA_OS_IMAGE} (${PHALA_OS_IMAGE_HASH}) after deploy. Found: $(jq -c '{status, in_progress, os}' <<<"$cvm")" >&2
+              verified=0
+              cvm=""
+              for i in $(seq 1 "$post_deploy_poll_attempts"); do
+                cvm=$(phala cvms get "$vm_uuid" --api-token "$PHALA_CLOUD_API_KEY" --json || true)
+                if cvm_is_ready "$cvm"; then
+                  verified=1
+                  break
+                fi
+                echo "Waiting for CVM ${vm_uuid} post-deploy readiness on ${PHALA_OS_IMAGE}: $(summarize_cvm_state "$cvm"), attempt ${i}/${post_deploy_poll_attempts}"
+                if [ "$i" -lt "$post_deploy_poll_attempts" ]; then
+                  sleep "$post_deploy_poll_sleep"
+                fi
+              done
+              if [ "$verified" -ne 1 ]; then
+                echo "::error::CVM ${vm_uuid} is not running on ${PHALA_OS_IMAGE} (${PHALA_OS_IMAGE_HASH}) with a usable gateway/instance endpoint after deploy. Last state: $(summarize_cvm_state "$cvm")" >&2
                 exit 1
               fi
             fi
+            instance_id=$(jq -r '.instance_id' <<<"$cvm")
+            gateway_domain=$(jq -r '.gateway.base_domain' <<<"$cvm")
+            cvm_healthy=0
+            last_probe_reason="not probed"
+            for i in $(seq 1 "$health_poll_attempts"); do
+              if [ "$i" -gt 1 ]; then
+                latest_cvm=$(phala cvms get "$vm_uuid" --api-token "$PHALA_CLOUD_API_KEY" --json || true)
+                if cvm_is_ready "$latest_cvm"; then
+                  instance_id=$(jq -r '.instance_id' <<<"$latest_cvm")
+                  gateway_domain=$(jq -r '.gateway.base_domain' <<<"$latest_cvm")
+                fi
+              fi
+              if probe_out=$(bun scripts/probe-cvm-health.ts \
+                --instance-id "$instance_id" \
+                --gateway-domain "$gateway_domain" \
+                --ingress-url "$INGRESS_URL" \
+                --expected-commit "$GITHUB_SHA" 2>&1); then
+                echo "CVM ${vm_uuid} (${instance_id} on ${gateway_domain}) is healthy on commit ${GITHUB_SHA}: ${probe_out}"
+                cvm_healthy=1
+                break
+              fi
+              last_probe_reason="${probe_out:-probe failed}"
+              echo "Waiting for CVM ${vm_uuid} (${instance_id} on ${gateway_domain}) /health on commit ${GITHUB_SHA} (${last_probe_reason}), attempt ${i}/${health_poll_attempts}"
+              if [ "$i" -lt "$health_poll_attempts" ]; then
+                sleep "$health_poll_sleep"
+              fi
+            done
+            if [ "$cvm_healthy" -ne 1 ]; then
+              echo "::error::CVM ${vm_uuid} (${instance_id} on ${gateway_domain}) failed per-CVM readiness check for commit ${GITHUB_SHA} (${last_probe_reason}), stopping rolling deploy" >&2
+              exit 1
+            fi
             if [ "$idx" -lt "$total" ]; then
               healthy=0
+              code="000"
               for i in $(seq 1 "$health_poll_attempts"); do
                 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$INGRESS_URL/health" || true)
                 if [ "$code" = "200" ]; then
@@ -398,7 +466,9 @@ jobs:
                   break
                 fi
                 echo "Waiting for $INGRESS_URL/health before next CVM (got $code), attempt ${i}/${health_poll_attempts}"
-                sleep "$health_poll_sleep"
+                if [ "$i" -lt "$health_poll_attempts" ]; then
+                  sleep "$health_poll_sleep"
+                fi
               done
               if [ "$healthy" -ne 1 ]; then
                 echo "::error::$INGRESS_URL/health returned $code after updating ${vm_uuid}, stopping rolling deploy" >&2
