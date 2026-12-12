@@ -9,6 +9,7 @@ export const SWEEP_LEASE_NAMES = [
   'native_stepup_revoke_pending',
   'key_export',
   'biometric_retention',
+  'social_continuation_cleanup',
 ] as const;
 
 export type SweepLeaseName = (typeof SWEEP_LEASE_NAMES)[number];
@@ -65,6 +66,7 @@ export async function withSweepLease<T>(
     throw new Error('Sweep lease ownerId must be non-empty');
   }
 
+  const acquireStartedMonoMs = performance.now();
   const acquired = await db.$queryRaw<Array<{ name: string; ownerId: string; leaseUntil: Date | null }>>`
     INSERT INTO "sweep_lease" ("name", "ownerId", "acquiredAt", "heartbeatAt", "leaseUntil")
     VALUES (
@@ -87,11 +89,12 @@ export async function withSweepLease<T>(
     return { acquired: false };
   }
 
-  let lastRenewedMonoMs = performance.now();
+  let lastRenewedMonoMs = acquireStartedMonoMs;
   let releasing = false;
   let lost = false;
   let inFlightHeartbeat: Promise<void> | null = null;
   const abort = new AbortController();
+  const hasExpiredLocally = () => performance.now() - lastRenewedMonoMs >= leaseTtlMs;
 
   const markLost = () => {
     if (lost) return;
@@ -104,7 +107,13 @@ export async function withSweepLease<T>(
   };
 
   const timer = setInterval(() => {
-    if (releasing || lost || inFlightHeartbeat) return;
+    if (releasing || lost) return;
+    if (hasExpiredLocally()) {
+      markLost();
+      return;
+    }
+    if (inFlightHeartbeat) return;
+    const renewStartedMonoMs = performance.now();
     inFlightHeartbeat = (async () => {
       try {
         const renewed = await db.$queryRaw<Array<{ name: string }>>`
@@ -116,13 +125,17 @@ export async function withSweepLease<T>(
              AND "leaseUntil" > clock_timestamp()
           RETURNING "name"
         `;
+        if (lost) return;
         if (renewed.length === 1) {
-          lastRenewedMonoMs = performance.now();
+          lastRenewedMonoMs = renewStartedMonoMs;
+          if (!releasing && hasExpiredLocally()) {
+            markLost();
+          }
         } else {
           markLost();
         }
       } catch {
-        if (performance.now() - lastRenewedMonoMs >= leaseTtlMs) {
+        if (!lost && hasExpiredLocally()) {
           markLost();
         }
       } finally {
@@ -131,12 +144,18 @@ export async function withSweepLease<T>(
     })();
   }, heartbeatMs);
   timer.unref();
+  if (hasExpiredLocally()) {
+    markLost();
+  }
 
   const lease: ActiveSweepLease = {
     name,
     ownerId,
     signal: abort.signal,
     get lost() {
+      if (!lost && hasExpiredLocally()) {
+        markLost();
+      }
       return lost;
     },
   };
@@ -147,9 +166,31 @@ export async function withSweepLease<T>(
   } finally {
     releasing = true;
     clearInterval(timer);
+    if (!lost && hasExpiredLocally()) {
+      markLost();
+    }
     const pendingHeartbeat = inFlightHeartbeat as Promise<void> | null;
-    if (pendingHeartbeat) {
-      await pendingHeartbeat.catch(() => undefined);
+    if (pendingHeartbeat && !lost) {
+      const remainingMs = Math.max(0, leaseTtlMs - (performance.now() - lastRenewedMonoMs));
+      if (remainingMs === 0) {
+        markLost();
+      } else {
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          pendingHeartbeat.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(() => {
+              markLost();
+              resolve();
+            }, remainingMs);
+            drainTimer.unref();
+          }),
+        ]);
+        if (drainTimer) clearTimeout(drainTimer);
+      }
+    }
+    if (!lost && hasExpiredLocally()) {
+      markLost();
     }
     if (!lost) {
       try {

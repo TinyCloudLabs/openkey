@@ -153,11 +153,11 @@ export async function sweepRevokePendingOnce(
     const attempt = async (
       userId: string | null,
       record: { address: string; delegationCid: string; tinycloudHost: string; siweDomain: string; expiresAt: string },
-      clear: () => Promise<unknown>,
+      clear: () => Promise<{ count: number }>,
       later: () => Promise<unknown>,
     ) => {
-      if (!userId) { await clear(); report.expired += 1; return; }
-      if (Date.parse(record.expiresAt) <= deps.now().getTime()) { await clear(); report.expired += 1; return; }
+      if (!userId) { report.expired += (await clear()).count; return; }
+      if (Date.parse(record.expiresAt) <= deps.now().getTime()) { report.expired += (await clear()).count; return; }
       const wait = async () => { report.pending += 1; await later(); };
       // The server signs unattended here, so it is as strict as every other signing path: a node OpenKey may talk to,
       // and never for an account that took its key back (USER_CONTROLLED_EXCLUSIVE). Both leave the entry to expire.
@@ -171,7 +171,7 @@ export async function sweepRevokePendingOnce(
         const revoked = await revokeOwnerDelegation(record, record.siweDomain,
           (message) => deps.signManaged({ userId: key.userId, sealingContext: key.sealingContext }, key.sealedBlob!, message), deps.host,
           'native_stepup_revoke_pending_refused');
-        if (revoked) { await clear(); report.revoked += 1; } else await wait();
+        if (revoked) { report.revoked += (await clear()).count; } else await wait();
       } catch (error) {
         logError('warn', 'native_stepup_revoke_pending_failed', error);
         await wait();
@@ -192,7 +192,7 @@ export async function sweepRevokePendingOnce(
         data: { delegation: Prisma.DbNull },
       });
       // Not a usable record: nothing can ever be revoked from it, and keeping it would hold a place in every pass.
-      if (!isRevokePendingRecord(record)) { await clear(); report.expired += 1; continue; }
+      if (!isRevokePendingRecord(record)) { report.expired += (await clear()).count; continue; }
       // Rewriting the record bumps `updatedAt`, which is the queue order.
       await attempt(row.userId, record, clear,
         () => db.tinyCloudNativeRequest.updateMany({

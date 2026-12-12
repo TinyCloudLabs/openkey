@@ -11,7 +11,8 @@ import {
   type AppleCallbackProfile, type GoogleCallbackProfile, type SocialProviderId,
 } from '../social-providers';
 import { sendSocialAccountNotice } from './social-mailbox-review';
-import { log } from '../log';
+import { log, withScheduledLogContext } from '../log';
+import { withSweepLease, type SweepLeaseOptions } from './sweep-lease';
 
 const COOKIE = '__Host-openkey_social_continuation';
 const PREFIX: Record<SocialProviderId, string> = {
@@ -44,10 +45,10 @@ function invalid(): APIError {
     message: 'This confirmation has expired. Start social sign-in again.',
   });
 }
-async function revokeGoogleToken(accessToken: string | undefined): Promise<boolean> {
+async function revokeGoogleToken(accessToken: string | undefined, fetchImpl: typeof fetch = fetch): Promise<boolean> {
   if (!accessToken) return true;
   try {
-    const response = await fetch('https://oauth2.googleapis.com/revoke', {
+    const response = await fetchImpl('https://oauth2.googleapis.com/revoke', {
       method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ token: accessToken }),
     });
@@ -57,11 +58,15 @@ async function revokeGoogleToken(accessToken: string | undefined): Promise<boole
   }
 }
 
-export async function revokeAppleToken(token: string | undefined, clientId: string | undefined): Promise<boolean> {
+export async function revokeAppleToken(
+  token: string | undefined,
+  clientId: string | undefined,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
   if (!token) return true;
   if (!clientId || !process.env.APPLE_TEAM_ID || !process.env.APPLE_KEY_ID || !process.env.APPLE_PRIVATE_KEY) return false;
   try {
-    const response = await fetch('https://appleid.apple.com/auth/revoke', {
+    const response = await fetchImpl('https://appleid.apple.com/auth/revoke', {
       method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
       // A stalled Apple call must not hold the caller (deletion awaits it).
       signal: AbortSignal.timeout(5_000),
@@ -78,11 +83,11 @@ export async function revokeAppleToken(token: string | undefined, clientId: stri
   }
 }
 
-async function revokeAbandoned(stored: Continuation): Promise<boolean> {
+async function revokeAbandoned(stored: Continuation, fetchImpl: typeof fetch = fetch): Promise<boolean> {
   if (stored.providerId === 'apple') {
-    return revokeAppleToken(stored.tokens?.refreshToken ?? stored.tokens?.accessToken, stored.profile.clientId);
+    return revokeAppleToken(stored.tokens?.refreshToken ?? stored.tokens?.accessToken, stored.profile.clientId, fetchImpl);
   }
-  return revokeGoogleToken(stored.tokens?.accessToken);
+  return revokeGoogleToken(stored.tokens?.accessToken, fetchImpl);
 }
 
 async function hasMatchingUser(database: PrismaClient, email: string): Promise<boolean> {
@@ -90,6 +95,71 @@ async function hasMatchingUser(database: PrismaClient, email: string): Promise<b
     SELECT id FROM "user" WHERE LOWER(email) = LOWER(${email}) LIMIT 1
   `;
   return rows.length > 0;
+}
+
+export type SocialContinuationSweepDatabase = Pick<
+  PrismaClient,
+  'verification' | 'appleSocialContinuation' | 'account' | '$queryRaw'
+>;
+export type SocialContinuationDecryptKey = Parameters<typeof symmetricDecrypt>[0]['key'];
+export interface SocialContinuationSweepDeps {
+  fetch?: typeof fetch;
+}
+
+async function sweepRows(
+  database: SocialContinuationSweepDatabase,
+  rows: { id: string; value: string }[],
+  key: SocialContinuationDecryptKey,
+  apple: boolean,
+  isLost?: () => boolean,
+  fetchImpl: typeof fetch = fetch,
+) {
+  for (const row of rows) {
+    if (isLost?.()) break;
+    try {
+      const stored = JSON.parse(await symmetricDecrypt({ key, data: row.value })) as Continuation;
+      if (stored.tokens && (stored.outcome === 'new_account' || stored.providerId === 'apple')) {
+        const linked = await database.account.findFirst({
+          where: { providerId: stored.providerId, accountId: stored.profile.id }, select: { id: true },
+        });
+        if (isLost?.()) break;
+        if (!linked && !await revokeAbandoned(stored, fetchImpl)) continue;
+      }
+    } catch {
+      withScheduledLogContext(() => log('warn', 'auth_social_continuation_cleanup_failed'));
+      continue;
+    }
+    if (apple) await database.appleSocialContinuation.deleteMany({ where: { id: row.id } });
+    else await database.verification.deleteMany({ where: { id: row.id } });
+  }
+}
+
+/**
+ * Runs one lease-coordinated cleanup pass for expired Google and Apple social continuations,
+ * revoking abandoned provider tokens before deleting the stored continuation rows.
+ */
+export async function sweepExpiredSocialContinuationsOnce(
+  database: SocialContinuationSweepDatabase,
+  key: SocialContinuationDecryptKey,
+  leaseOptions?: SweepLeaseOptions,
+  deps: SocialContinuationSweepDeps = {},
+): Promise<boolean> {
+  const fetchImpl = deps.fetch ?? fetch;
+  const leased = await withSweepLease(database, 'social_continuation_cleanup', async (lease) => {
+    const now = new Date();
+    const googleExpired = await database.verification.findMany({
+      where: { identifier: { startsWith: PREFIX.google }, expiresAt: { lte: now } },
+    });
+    if (lease.lost) return;
+    const appleDue = await database.appleSocialContinuation.findMany({
+      where: { expiresAt: { lte: now } },
+    });
+    if (lease.lost) return;
+    await sweepRows(database, googleExpired, key, false, () => lease.lost, fetchImpl);
+    if (lease.lost) return;
+    await sweepRows(database, appleDue, key, true, () => lease.lost, fetchImpl);
+  }, leaseOptions);
+  return leased.acquired;
 }
 
 export function socialConfirmation(database: PrismaClient) {
@@ -102,44 +172,16 @@ export function socialConfirmation(database: PrismaClient) {
       where: { identifier: PREFIX.apple + hash, expiresAt: { gt: now } },
     });
   }
-  async function sweepRows(rows: { id: string; value: string }[], key: Parameters<typeof symmetricDecrypt>[0]['key'], apple: boolean) {
-    for (const row of rows) {
-      try {
-        const stored = JSON.parse(await symmetricDecrypt({ key, data: row.value })) as Continuation;
-        if (stored.tokens && (stored.outcome === 'new_account' || stored.providerId === 'apple')) {
-          const linked = await database.account.findFirst({
-            where: { providerId: stored.providerId, accountId: stored.profile.id }, select: { id: true },
-          });
-          if (!linked && !await revokeAbandoned(stored)) continue;
-        }
-      } catch {
-        log('warn', 'auth_social_continuation_cleanup_failed');
-        continue;
-      }
-      if (apple) await database.appleSocialContinuation.deleteMany({ where: { id: row.id } });
-      else await database.verification.deleteMany({ where: { id: row.id } });
-    }
-  }
-  async function sweepExpired(key: Parameters<typeof symmetricDecrypt>[0]['key']) {
-    const now = new Date();
-    const googleExpired = await database.verification.findMany({
-      where: { identifier: { startsWith: PREFIX.google }, expiresAt: { lte: now } },
-    });
-    const appleDue = await database.appleSocialContinuation.findMany({
-      where: { expiresAt: { lte: now } },
-    });
-    await sweepRows(googleExpired, key, false);
-    await sweepRows(appleDue, key, true);
-  }
   let sweeping = false;
   let sweepStarted = false;
-  function scheduleSweep(key: Parameters<typeof symmetricDecrypt>[0]['key']) {
+  function scheduleSweep(key: SocialContinuationDecryptKey) {
     if (sweepStarted) return;
     sweepStarted = true;
     const timer = setInterval(async () => {
       if (sweeping) return;
       sweeping = true;
-      try { await sweepExpired(key); } catch { log('warn', 'auth_social_continuation_cleanup_failed'); }
+      try { await sweepExpiredSocialContinuationsOnce(database, key); }
+      catch { withScheduledLogContext(() => log('warn', 'auth_social_continuation_cleanup_failed')); }
       finally { sweeping = false; }
     }, 60_000);
     timer.unref();

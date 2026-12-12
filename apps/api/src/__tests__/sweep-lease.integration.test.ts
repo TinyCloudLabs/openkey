@@ -1,15 +1,17 @@
-// Concurrency and crash-recovery tests for DB-level sweep leases (`sweep_lease`) across all six
-// background sweeps in `apps/api/src/index.ts`. Runs in an isolated child process on PGlite, and on
-// real Postgres when OPENKEY_TEST_POSTGRES_URL is set (with two separate PrismaClient connection pools
-// simulating two concurrent `openkey-api` CVMs).
+// Concurrency and crash-recovery tests for DB-level sweep leases (`sweep_lease`) across all seven
+// boot-started background sweeps (the six loops in `apps/api/src/index.ts` plus Better Auth's
+// social continuation cleanup). Runs in an isolated child process on PGlite, and on real Postgres
+// when OPENKEY_TEST_POSTGRES_URL is set (with two separate PrismaClient connection pools simulating
+// two concurrent `openkey-api` CVMs).
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { PGlite } from '@electric-sql/pglite';
 import { Client } from 'pg';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { symmetricEncrypt } from 'better-auth/crypto';
 import { privateKeyToAccount } from 'viem/accounts';
 import { createPrismaClient, Prisma, type PrismaClient } from '@openkey/db';
 import {
@@ -19,7 +21,8 @@ import {
   seal,
   TIMELOCK_RECEIPT_KEY_PATH,
 } from '@openkey/tee';
-import { withSweepLease, SWEEP_LEASE_NAMES } from '../services/sweep-lease';
+import { withSweepLease, SWEEP_LEASE_NAMES, type SweepLeaseDatabase } from '../services/sweep-lease';
+import { sweepExpiredSocialContinuationsOnce } from '../services/social-confirmation';
 import { runReviewerCleanup, type ReviewerCleanupAdapter } from '../services/reviewer-cleanup';
 import {
   setTinyCloudBootstrapExecutorForTests,
@@ -172,6 +175,7 @@ if (!backend) {
     await cvmA.tinyCloudNativeStepUp.deleteMany();
     await cvmA.tinyCloudNativeGrant.deleteMany();
     await cvmA.oauthClient.deleteMany();
+    await cvmA.appleSocialContinuation.deleteMany();
     await cvmA.verification.deleteMany();
     await cvmA.user.deleteMany();
   });
@@ -369,9 +373,124 @@ if (!backend) {
         withSweepLease({} as PrismaClient, 'key_export', async () => 'never'),
       ).rejects.toThrow('$queryRaw');
     });
+
+    test('fences a holder when a heartbeat query stalls past leaseTtlMs without hanging teardown', async () => {
+      const stalledHeartbeat = deferred<unknown[]>();
+      const heartbeatStarted = deferred();
+      let queryCalls = 0;
+
+      const stallingDb: SweepLeaseDatabase = {
+        $queryRaw: ((strings: TemplateStringsArray, ...values: unknown[]) => {
+          queryCalls += 1;
+          if (queryCalls === 2) {
+            heartbeatStarted.resolve();
+            return stalledHeartbeat.promise;
+          }
+          return cvmA.$queryRaw(strings, ...values);
+        }) as SweepLeaseDatabase['$queryRaw'],
+      };
+
+      try {
+        const result = await withSweepLease(
+          stallingDb,
+          'key_export',
+          async (lease) => {
+            await heartbeatStarted.promise;
+            const aborted = deferred();
+            if (lease.signal.aborted) aborted.resolve();
+            else lease.signal.addEventListener('abort', () => aborted.resolve(), { once: true });
+            await aborted.promise;
+            expect(lease.signal.aborted).toBe(true);
+            expect(lease.lost).toBe(true);
+            return 'fenced';
+          },
+          { leaseTtlMs: 240, heartbeatMs: 40, ownerId: 'stalled-owner' },
+        );
+
+        expect(result).toEqual({ acquired: true, value: 'fenced' });
+        expect(queryCalls).toBe(2);
+
+        await delay(80);
+        const recovered = await withSweepLease(cvmB, 'key_export', async () => 'taken-over');
+        expect(recovered).toEqual({ acquired: true, value: 'taken-over' });
+      } finally {
+        stalledHeartbeat.resolve([]);
+      }
+    });
+
+    test('tracks monotonic TTL before queries and fences via lease.lost getter before the next interval tick', async () => {
+      // Part A: slow acquire query exceeding leaseTtlMs fences immediately upon entry.
+      let acquireCalls = 0;
+      const slowAcquireDb: SweepLeaseDatabase = {
+        $queryRaw: (async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          acquireCalls += 1;
+          const rows = await cvmA.$queryRaw(strings, ...values);
+          if (acquireCalls === 1) {
+            await delay(130);
+          }
+          return rows;
+        }) as SweepLeaseDatabase['$queryRaw'],
+      };
+
+      let lostAtEntry = false;
+      let abortedAtEntry = false;
+      const slowResult = await withSweepLease(
+        slowAcquireDb,
+        'reviewer_cleanup',
+        async (lease) => {
+          lostAtEntry = lease.lost;
+          abortedAtEntry = lease.signal.aborted;
+          return 'slow-acquire';
+        },
+        { leaseTtlMs: 80, heartbeatMs: 70, ownerId: 'slow-acquire-owner' },
+      );
+      expect(slowResult).toEqual({ acquired: true, value: 'slow-acquire' });
+      expect(lostAtEntry).toBe(true);
+      expect(abortedAtEntry).toBe(true);
+      expect(acquireCalls).toBe(1);
+
+      await delay(20);
+      await cvmA.$executeRawUnsafe('DELETE FROM "sweep_lease"');
+
+      // Part B: reading lease.lost after TTL elapses while heartbeat #1 is stalled fences before tick #2.
+      const stalledHeartbeat = deferred<unknown[]>();
+      const heartbeatStarted = deferred();
+      let hbCalls = 0;
+      const stalledGetterDb: SweepLeaseDatabase = {
+        $queryRaw: ((strings: TemplateStringsArray, ...values: unknown[]) => {
+          hbCalls += 1;
+          if (hbCalls === 2) {
+            heartbeatStarted.resolve();
+            return stalledHeartbeat.promise;
+          }
+          return cvmA.$queryRaw(strings, ...values);
+        }) as SweepLeaseDatabase['$queryRaw'],
+      };
+
+      try {
+        const getterResult = await withSweepLease(
+          stalledGetterDb,
+          'reviewer_cleanup',
+          async (lease) => {
+            await heartbeatStarted.promise;
+            // Tick #1 started at ~130ms; after 60ms (~190ms > 160ms TTL) and before tick #2 (~260ms).
+            await delay(60);
+            expect(lease.lost).toBe(true);
+            expect(lease.signal.aborted).toBe(true);
+            return 'fenced-via-getter';
+          },
+          { leaseTtlMs: 160, heartbeatMs: 130, ownerId: 'getter-fence-owner' },
+        );
+
+        expect(getterResult).toEqual({ acquired: true, value: 'fenced-via-getter' });
+        expect(hbCalls).toBe(2);
+      } finally {
+        stalledHeartbeat.resolve([]);
+      }
+    });
   });
 
-  describe('all six sweeps under two-CVM concurrency', () => {
+  describe('all seven sweeps under two-CVM concurrency', () => {
     test('1. runReviewerCleanup runs wipe exactly once across two concurrent CVMs', async () => {
       const past = new Date(Date.now() - 60_000);
       const cleanupId = randomUUID();
@@ -866,6 +985,105 @@ if (!backend) {
         actions: [],
       });
     });
+
+    test('7. sweepExpiredSocialContinuationsOnce revokes expired Google and Apple continuations once across two CVMs', async () => {
+      const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const applePrivatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+      const prevTeam = process.env.APPLE_TEAM_ID;
+      const prevKey = process.env.APPLE_KEY_ID;
+      const prevPrivate = process.env.APPLE_PRIVATE_KEY;
+      process.env.APPLE_TEAM_ID = 'TESTTEAMID';
+      process.env.APPLE_KEY_ID = 'TESTKEYID';
+      process.env.APPLE_PRIVATE_KEY = applePrivatePem;
+
+      try {
+        const secretKey = 'sweep-lease-social-confirmation-secret-key';
+        const expiredAt = new Date(Date.now() - 60_000);
+        const googleValue = await symmetricEncrypt({
+          key: secretKey,
+          data: JSON.stringify({
+            providerId: 'google',
+            bindingHash: 'unused-google-binding',
+            outcome: 'new_account',
+            profile: { id: 'google-sub-1', email: 'g1@example.test', emailVerified: true, name: 'G1' },
+            tokens: { accessToken: 'google-access-token-1' },
+          }),
+        });
+        const appleValue = await symmetricEncrypt({
+          key: secretKey,
+          data: JSON.stringify({
+            providerId: 'apple',
+            bindingHash: 'unused-apple-binding',
+            outcome: 'new_account',
+            profile: {
+              id: 'apple-sub-1',
+              email: 'a1@example.test',
+              emailVerified: true,
+              name: 'A1',
+              clientId: 'so.openkey.test',
+            },
+            tokens: { refreshToken: 'apple-refresh-token-1' },
+          }),
+        });
+
+        await cvmA.verification.create({
+          data: {
+            id: randomUUID(),
+            identifier: `openkey-google-confirm:${randomUUID()}`,
+            value: googleValue,
+            expiresAt: expiredAt,
+          },
+        });
+        await cvmA.appleSocialContinuation.create({
+          data: {
+            id: randomUUID(),
+            identifier: `openkey-apple-confirm:${randomUUID()}`,
+            value: appleValue,
+            expiresAt: expiredAt,
+          },
+        });
+
+        const firstRevokeEntered = deferred();
+        const firstRevokeRelease = deferred();
+        const revokes: Array<{ url: string; token: string | null }> = [];
+
+        const stubFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const body = init?.body instanceof URLSearchParams
+            ? init.body
+            : new URLSearchParams(typeof init?.body === 'string' ? init.body : '');
+          revokes.push({ url, token: body.get('token') });
+          if (revokes.length === 1) {
+            firstRevokeEntered.resolve();
+            await firstRevokeRelease.promise;
+          }
+          return new Response('', { status: 200 });
+        }) as typeof fetch;
+
+        const passA = sweepExpiredSocialContinuationsOnce(cvmA, secretKey, undefined, { fetch: stubFetch });
+        await firstRevokeEntered.promise;
+        const passB = sweepExpiredSocialContinuationsOnce(cvmB, secretKey, undefined, { fetch: stubFetch });
+        await delay(50);
+        firstRevokeRelease.resolve();
+        const [acquiredA, acquiredB] = await Promise.all([passA, passB]);
+
+        expect(acquiredA).toBe(true);
+        expect(acquiredB).toBe(false);
+        expect(revokes).toEqual([
+          { url: 'https://oauth2.googleapis.com/revoke', token: 'google-access-token-1' },
+          { url: 'https://appleid.apple.com/auth/revoke', token: 'apple-refresh-token-1' },
+        ]);
+        expect(await cvmA.verification.count({ where: { identifier: { startsWith: 'openkey-google-confirm:' } } })).toBe(0);
+        expect(await cvmA.appleSocialContinuation.count()).toBe(0);
+      } finally {
+        if (prevTeam === undefined) delete process.env.APPLE_TEAM_ID;
+        else process.env.APPLE_TEAM_ID = prevTeam;
+        if (prevKey === undefined) delete process.env.APPLE_KEY_ID;
+        else process.env.APPLE_KEY_ID = prevKey;
+        if (prevPrivate === undefined) delete process.env.APPLE_PRIVATE_KEY;
+        else process.env.APPLE_PRIVATE_KEY = prevPrivate;
+      }
+    });
   });
 
   test('revoke-pending clear/later predicates never overwrite an already cleared delegation record', async () => {
@@ -965,5 +1183,178 @@ if (!backend) {
 
     const stored = await cvmA.tinyCloudNativeRequest.findUniqueOrThrow({ where: { id: reqId } });
     expect(stored.delegation).toBeNull();
+  });
+
+  test('revoke-pending clear() counts only affected rows when rows were already cleared', async () => {
+    const acct = await seedManagedAccount('rp-count');
+    const clientId = `client-${randomUUID()}`;
+    const grantId = `grant-${randomUUID()}`;
+    const stepUpId = `stepup-${randomUUID()}`;
+    const appId = 'xyz.tinycloud.explorer';
+    const soon = new Date(Date.now() + 600_000);
+    const past = new Date(Date.now() - 60_000);
+
+    await cvmA.oauthClient.create({
+      data: {
+        id: `oauth-${randomUUID()}`,
+        clientId,
+        name: 'Test Native App',
+        redirectUris: ['myapp://callback'],
+        scopes: ['openid', 'tinycloud:delegation'],
+        contacts: [],
+        public: true,
+        tokenEndpointAuthMethod: 'none',
+      },
+    });
+    await cvmA.tinyCloudNativeGrant.create({
+      data: {
+        id: grantId,
+        userId: acct.userId,
+        clientId,
+        consentId: 'consent-1',
+        consentGeneration: 1n,
+        keyId: acct.key.id,
+        address: acct.wallet.address,
+        sessionDid: 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK',
+        sessionJwk: { kty: 'OKP', crv: 'Ed25519', x: 'test' },
+        sessionJkt: 'jkt-1',
+        spaceId: 'space-1',
+        approvedPermissions: [],
+        ttlSeconds: 3600,
+        tinycloudHost: 'https://node.tinycloud.xyz',
+        absoluteExpiresAt: soon,
+      },
+    });
+    await cvmA.tinyCloudNativeStepUp.create({
+      data: {
+        id: stepUpId,
+        grantId,
+        appId,
+        approvedPermissions: [],
+        status: 'REVOKED',
+        revokedAt: new Date(),
+        revokedReason: 'app_revoked',
+      },
+    });
+
+    const baseRequest = {
+      clientId,
+      redirectUri: 'myapp://callback',
+      state: 'a'.repeat(32),
+      codeChallenge: 'b'.repeat(43),
+      scopes: ['tinycloud:delegation'],
+      sessionDid: 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK',
+      sessionJwk: { kty: 'OKP', crv: 'Ed25519', x: 'test' },
+      sessionJkt: 'jkt-1',
+      requestedPermissions: [],
+      ttlSeconds: 300,
+      requestUriExpiresAt: soon,
+      expiresAt: soon,
+      kind: 'STEPUP' as const,
+      grantId,
+      appId,
+      userId: acct.userId,
+      status: 'DENIED' as const,
+    };
+    const validReqId = `req-valid-${randomUUID()}`;
+    const expiredReqId = `req-expired-${randomUUID()}`;
+    const malformedReqId = `req-malformed-${randomUUID()}`;
+    const stepUpDelId = `sud-${randomUUID()}`;
+
+    await cvmA.tinyCloudNativeRequest.create({
+      data: {
+        ...baseRequest,
+        id: validReqId,
+        updatedAt: new Date(Date.now() - 30_000),
+        delegation: revokePendingRecord(
+          {
+            delegationCid: `bafy-valid-${randomUUID()}`,
+            tinycloudHost: 'https://node.tinycloud.xyz',
+            address: acct.wallet.address,
+            grantId,
+            appId,
+            expiresAt: soon.toISOString(),
+          },
+          'openkey.so',
+        ),
+      },
+    });
+    await cvmA.tinyCloudNativeRequest.create({
+      data: {
+        ...baseRequest,
+        id: expiredReqId,
+        updatedAt: new Date(Date.now() - 20_000),
+        delegation: revokePendingRecord(
+          {
+            delegationCid: `bafy-expired-${randomUUID()}`,
+            tinycloudHost: 'https://node.tinycloud.xyz',
+            address: acct.wallet.address,
+            grantId,
+            appId,
+            expiresAt: past.toISOString(),
+          },
+          'openkey.so',
+        ),
+      },
+    });
+    await cvmA.tinyCloudNativeRequest.create({
+      data: {
+        ...baseRequest,
+        id: malformedReqId,
+        updatedAt: new Date(Date.now() - 10_000),
+        delegation: { revokePending: true },
+      },
+    });
+    await cvmA.tinyCloudNativeStepUpDelegation.create({
+      data: {
+        id: stepUpDelId,
+        grantId,
+        appId,
+        delegationCid: `bafy-sud-${randomUUID()}`,
+        tinycloudHost: 'https://node.tinycloud.xyz',
+        address: acct.wallet.address,
+        siweDomain: 'openkey.so',
+        expiresAt: soon,
+        revokeRequestedAt: new Date(),
+      },
+    });
+
+    const reqEntered = deferred();
+    const reqRelease = deferred();
+    const sudEntered = deferred();
+    const sudRelease = deferred();
+    let calls = 0;
+
+    const pass = sweepRevokePendingOnce(cvmA, {
+      signManaged: signManagedKey,
+      now: () => new Date(),
+      host: {
+        revokeDelegation: async () => {
+          calls += 1;
+          if (calls === 1) {
+            reqEntered.resolve();
+            await reqRelease.promise;
+          } else {
+            sudEntered.resolve();
+            await sudRelease.promise;
+          }
+          return { ok: true, status: 200 };
+        },
+      },
+    });
+
+    await reqEntered.promise;
+    await cvmB.tinyCloudNativeRequest.updateMany({
+      where: { id: { in: [validReqId, expiredReqId, malformedReqId] } },
+      data: { delegation: Prisma.DbNull },
+    });
+    reqRelease.resolve();
+
+    await sudEntered.promise;
+    await cvmB.tinyCloudNativeStepUpDelegation.deleteMany({ where: { id: stepUpDelId } });
+    sudRelease.resolve();
+
+    expect(await pass).toEqual({ pending: 0, revoked: 0, expired: 0 });
+    expect(calls).toBe(2);
   });
 }
