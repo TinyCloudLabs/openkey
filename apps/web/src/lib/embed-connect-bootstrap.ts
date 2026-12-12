@@ -39,9 +39,11 @@ export async function readEmbedBootstrap(
       headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
       signal,
     });
+    if (run !== generation) return { state: 'failed' };
     if (response.status === 401) return { state: 'signed-out' };
     if (!response.ok) return null;
     body = await response.json();
+    if (run !== generation) return { state: 'failed' };
   } catch {
     return signal.aborted || run !== generation ? { state: 'failed' } : null;
   }

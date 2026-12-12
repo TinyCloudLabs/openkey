@@ -94,4 +94,69 @@ describe('the embedded connect bootstrap', () => {
     // The older read for token-1 finished last, but the newer read's keys are the ones held.
     expect(takeEmbedBootstrapKeys('token-2')).toEqual([]);
   });
+
+  test('stale non-OK responses after a sign-out or a newer read fail without falling back', async () => {
+    let release!: () => void;
+    const deferredStatus = (status: number, body: unknown) =>
+      (async () => {
+        await new Promise<void>((resolve) => { release = resolve; });
+        return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof fetch;
+
+    const pending = readEmbedBootstrap('token-1', deferredStatus(403, { error: 'refused' }));
+    clearEmbedBootstrap();
+    release();
+    expect(await pending).toEqual({ state: 'failed' });
+    expect(takeEmbedBootstrapKeys('token-1')).toBeNull();
+
+    const older = readEmbedBootstrap('token-1', deferredStatus(500, {}));
+    const releaseOlder = release;
+    await readEmbedBootstrap('token-2', replying(200, { authenticated: true, session: SESSION, terms: TERMS, keys: KEYS }).impl);
+    releaseOlder();
+    expect(await older).toEqual({ state: 'failed' });
+    expect(takeEmbedBootstrapKeys('token-2')).toEqual(KEYS);
+  });
+
+  test('stale malformed responses after a sign-out or a newer read fail without falling back', async () => {
+    let releaseFetch!: () => void;
+    const deferredFetch = (async () => {
+      await new Promise<void>((resolve) => { releaseFetch = resolve; });
+      return new Response(JSON.stringify({ nope: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+
+    const pendingFetch = readEmbedBootstrap('token-1', deferredFetch);
+    clearEmbedBootstrap();
+    releaseFetch();
+    expect(await pendingFetch).toEqual({ state: 'failed' });
+
+    const deferredJson = (body: unknown) => {
+      let jsonStarted!: () => void;
+      const started = new Promise<void>((resolve) => { jsonStarted = resolve; });
+      let releaseJson!: () => void;
+      const impl = (async () => ({
+        ok: true,
+        status: 200,
+        json: () => {
+          jsonStarted();
+          return new Promise<unknown>((resolve) => { releaseJson = () => resolve(body); });
+        },
+      })) as unknown as typeof fetch;
+      return { impl, started, releaseJson: () => releaseJson() };
+    };
+
+    const signOutBody = deferredJson({ nope: true });
+    const pendingJson = readEmbedBootstrap('token-1', signOutBody.impl);
+    await signOutBody.started;
+    clearEmbedBootstrap();
+    signOutBody.releaseJson();
+    expect(await pendingJson).toEqual({ state: 'failed' });
+
+    const olderBody = deferredJson({ authenticated: true, session: SESSION, terms: OWED, keys: KEYS });
+    const olderJson = readEmbedBootstrap('token-1', olderBody.impl);
+    await olderBody.started;
+    await readEmbedBootstrap('token-2', replying(200, { authenticated: true, session: SESSION, terms: TERMS, keys: [] }).impl);
+    olderBody.releaseJson();
+    expect(await olderJson).toEqual({ state: 'failed' });
+    expect(takeEmbedBootstrapKeys('token-2')).toEqual([]);
+  });
 });

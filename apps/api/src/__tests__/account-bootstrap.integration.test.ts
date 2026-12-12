@@ -307,6 +307,7 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
       const other = await createAccount(`${label}-boot`, true);
       const boot = await counted('/api/account/bootstrap', { authorization: other.bearer });
       expect(boot.res.status).toBe(200);
+      expect(boot.res.headers.get('cache-control')).toBe('no-store');
       expect(boot.body).toMatchObject({ authenticated: true, session: { user: { id: other.userId } }, terms: { requiresAcceptance: false } });
       expect(boot.sql.length).toBeLessThan(terms.sql.length + keys.sql.length);
 
@@ -314,6 +315,8 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
       const warmTerms = await counted('/api/account/terms', { authorization: bearer });
       const warmKeys = await counted('/api/keys', { authorization: bearer });
       const warmBoot = await counted('/api/account/bootstrap', { authorization: bearer });
+      expect(warmBoot.res.status).toBe(200);
+      expect(warmBoot.res.headers.get('cache-control')).toBe('no-store');
       expect(warmBoot.body.session.user.id).toBe(userId);
       expect(warmBoot.body.keys).toEqual(warmKeys.body.keys);
       expect(warmBoot.sql.length).toBeLessThan(warmTerms.sql.length + warmKeys.sql.length);
@@ -326,6 +329,7 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
     const { userId, bearer } = await createAccount('bearer-unaccepted', false);
     const boot = await counted('/api/account/bootstrap', { authorization: bearer });
     expect(boot.res.status).toBe(200);
+    expect(boot.res.headers.get('cache-control')).toBe('no-store');
     expect(boot.body).toMatchObject({ authenticated: true, session: { user: { id: userId } }, terms: { requiresAcceptance: true }, keys: null });
     expect(boot.sql.some((sql) => sql.includes('ethereum_keys'))).toBe(false);
   });
@@ -336,11 +340,12 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
     for (const authorization of [bearer, `Bearer ${randomUUID()}`]) {
       const res = await call('/api/account/bootstrap', { authorization });
       expect(res.status).toBe(200);
+      expect(res.headers.get('cache-control')).toBe('no-store');
       expect(await res.json()).toEqual({ authenticated: false, session: null, terms: null, keys: null });
     }
   });
 
-  test('a bearer session from a foreign origin is refused before it is read', async () => {
+  test('a bearer session from a foreign origin is refused with 403', async () => {
     const { bearer } = await createAccount('bearer-foreign', true);
     const res = await app.fetch(new Request(`${api}/api/account/bootstrap`, {
       headers: { origin: 'https://evil.example', authorization: bearer },
