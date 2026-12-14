@@ -6,7 +6,11 @@
 // TC-1441: key export pages (the export ceremony, the email cancel link, and the settings where factors are
 // managed) refuse every parent too, so no frame can steer a click onto Export, Claim or Freeze.
 const UNFRAMEABLE_PATHS: Record<string, true> = {
-  '/auth/login': true, '/widget/account-setup': true, '/export/cancel': true, '/dashboard/settings': true,
+  '/auth/login': true,
+  '/widget/account-setup': true,
+  '/widget/space-register': true,
+  '/export/cancel': true,
+  '/dashboard/settings': true,
 };
 const UNFRAMEABLE_PATTERNS: readonly RegExp[] = [
   /^\/dashboard\/keys\/[^/]+\/export$/,
