@@ -194,7 +194,7 @@ describe('the expiry line', () => {
 
   test('shows the chosen time instead of the requested one', () => {
     const { target, cleanup } = render({ onExpiryChange() {}, expiryMs: 5600 * S });
-    expect(line(target)).toContain('5600 seconds');
+    expect(line(target)).toContain('1 hour 33 minutes 20 seconds');
     expect(line(target)).not.toContain('7 days');
     cleanup();
   });
@@ -208,7 +208,7 @@ describe('the expiry line', () => {
     expect(current(asked.target)).toBe('7 days');
     asked.cleanup();
     const chosen = render({ onExpiryChange() {}, expiryMs: 5600 * S });
-    expect(current(chosen.target)).toBe('5600 seconds');
+    expect(current(chosen.target)).toBe('1 hour 33 minutes 20 seconds');
     chosen.cleanup();
   });
 

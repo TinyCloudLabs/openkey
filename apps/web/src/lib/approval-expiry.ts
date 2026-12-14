@@ -283,7 +283,14 @@ export function formatDuration(ms: number): string {
   if (ms % D === 0) return count(ms / D, 'day');
   if (ms % H === 0) return count(ms / H, 'hour');
   if (ms % M === 0) return count(ms / M, 'minute');
-  return count(Math.round(ms / S), 'second');
+  // Not a whole day, hour or minute (and so 48 hours or less): every unit it holds, largest first, never one big count of seconds.
+  const total = Math.round(ms / S);
+  const parts = [
+    [Math.floor(total / 3600), 'hour'],
+    [Math.floor((total % 3600) / 60), 'minute'],
+    [total % 60, 'second'],
+  ] as const;
+  return parts.filter(([value]) => value > 0).map(([value, unit]) => count(value, unit)).join(' ') || count(0, 'second');
 }
 
 /** The window as the access line says it: over two days the day it ends too ("29 days, until Dec 17"); otherwise just the length ("45 minutes"). */
