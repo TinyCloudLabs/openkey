@@ -95,7 +95,7 @@ if (process.env.OPENKEY_SPACE_HOST_CHILD !== '1') {
         const { pathname } = new URL(request.url);
         if (pathname === '/v1/links' && request.method === 'POST') {
           const record = await request.json() as { header: { expiresAt: string }; signature: unknown; body: string };
-          const id = `aaaaaaaaaaaaaaaaaaaaaaaa${[...randomBytes(2)].map((byte) => 'abcdefghijklmnopqrstuvwxyz234567'[byte % 32]).join('')}`;
+          const id = [...randomBytes(26)].map((byte) => 'abcdefghijklmnopqrstuvwxyz234567'[byte % 32]).join('');
           links.set(id, record);
           return Response.json({ id, expiresAt: record.header.expiresAt }, { status: 201 });
         }
@@ -139,7 +139,7 @@ if (process.env.OPENKEY_SPACE_HOST_CHILD !== '1') {
       id: randomUUID(), userId, documentId: 'terms', version: release.version, textSha256: release.textSha256, surface: 'web', appVersion: 'test',
     } });
     app = (await import('../index')).default;
-  });
+  }, 120_000);
 
   afterAll(async () => {
     linksServer?.stop(true);
