@@ -104,6 +104,7 @@ const preTc488AdditiveMigrations: ReadonlyMap<string, string> = new Map([
   ['20261210_0001_biometric_storage_host', 'ce962ff6d1d708ec948f086d01a0c332ce7d4960cdc9afdca6dc7ce57a4749fd'],
   ['20261210_0002_biometric_session_grant', '00091c854e4177b00c55e7ef32b9aa1ce0be5cd15824702925e3ac4afad2c179'],
   ['20261210_0003_biometric_template_store_failed', 'e2dacfc8bb69244cc8ccbd8419413e9039361c2667dccb4bf8d45772d6a82472'],
+  ['20261212_0001_sweep_lease', 'b7e0d4879e059faf98015a7b6d2172b99292189215a4792c7722fb2f86ced227'],
 ]);
 
 export type MigrationRow = {

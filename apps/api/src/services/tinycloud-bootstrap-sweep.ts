@@ -10,6 +10,7 @@ import {
 import { SWEEP_RETRYABLE_CODES } from './tinycloud-bootstrap-budget';
 import { retryableStoredAuthorities, sweepProvisionAuthority } from './provision-authority';
 import { logError, logTinyCloudBootstrapSweep, withScheduledLogContext } from '../log';
+import { withSweepLease, type SweepLeaseOptions } from './sweep-lease';
 
 const SWEEP_TICK_MS = 60_000;
 /** Wait after the failure (or stale lock) before sweep attempt N+1. The length is also the attempt cap. */
@@ -44,6 +45,7 @@ export interface SweepOptions {
   delaysMs?: readonly number[];
   batch?: number;
   resolveKey?: (key: SweepKey) => Promise<string>;
+  lease?: SweepLeaseOptions;
 }
 
 const defaultResolveKey = async (key: SweepKey): Promise<string> => {
@@ -59,7 +61,12 @@ const defaultResolveKey = async (key: SweepKey): Promise<string> => {
  * code, the existing sweep route below) can run it again. Each write is a compare-and-set on the
  * state read, so an approval that claims the row first is never overwritten.
  */
-async function reapAbandonedLeases(prisma: PrismaClient, now: Date, batch: number): Promise<number> {
+async function reapAbandonedLeases(
+  prisma: PrismaClient,
+  now: Date,
+  batch: number,
+  isLost?: () => boolean,
+): Promise<number> {
   const rows = await prisma.tinyCloudBootstrapState.findMany({
     where: {
       bootstrapVersion: TINYCLOUD_BOOTSTRAP_VERSION,
@@ -80,7 +87,7 @@ async function reapAbandonedLeases(prisma: PrismaClient, now: Date, batch: numbe
 
   let reaped = 0;
   for (const row of rows) {
-    if (process.env.TINYCLOUD_BOOTSTRAP_SWEEP === 'off') break;
+    if (process.env.TINYCLOUD_BOOTSTRAP_SWEEP === 'off' || isLost?.()) break;
     const failureCode = row.failureCode ?? LEASE_EXPIRED_CODE;
     const written = await prisma.tinyCloudBootstrapState.updateMany({
       where: {
@@ -117,130 +124,134 @@ export async function sweepTinyCloudBootstrapOnce(opts: SweepOptions = {}): Prom
   if (process.env.TINYCLOUD_BOOTSTRAP_SWEEP === 'off') return summary;
 
   const prisma = opts.prisma ?? getPrisma();
-  const now = opts.now ?? new Date();
-  const delays = opts.delaysMs ?? SWEEP_DELAYS_MS;
-  const resolveKey = opts.resolveKey ?? defaultResolveKey;
-  const rows = await prisma.tinyCloudBootstrapState.findMany({
-    where: {
-      bootstrapVersion: TINYCLOUD_BOOTSTRAP_VERSION,
-      tinycloudHost: trustedTinyCloudBootstrapHost(),
-      chainId: 1,
-      failureCode: { in: [...SWEEP_RETRYABLE_CODES] },
-      // A row with no stored authority (every row made before the column) is not first-party and is not retried.
-      authority: { in: retryableStoredAuthorities() },
-      sweepAttempts: { lt: delays.length },
-      checkedAt: { gte: new Date(now.getTime() - SWEEP_MAX_AGE_MS) },
-      AND: [
-        { OR: [{ status: 'failed' }, { status: 'in_progress', lockExpiresAt: { lt: now } }] },
-        { OR: delays.map((delay, attempt) => ({ sweepAttempts: attempt, checkedAt: { lte: new Date(now.getTime() - delay) } })) },
-      ],
-      user: { is: { autoSignEnabled: true } },
-      key: { is: { keyType: 'MANAGED', archivedAt: null, sealedBlob: { not: null } } },
-    },
-    select: {
-      id: true,
-      userId: true,
-      keyId: true,
-      chainId: true,
-      tinycloudHost: true,
-      status: true,
-      attemptId: true,
-      sweepAttempts: true,
-      checkedAt: true,
-      key: {
-        select: { id: true, userId: true, address: true, keyType: true, sealedBlob: true, sealingContext: true },
+  const leased = await withSweepLease(prisma, 'tinycloud_bootstrap', async (lease) => {
+    const now = opts.now ?? new Date();
+    const delays = opts.delaysMs ?? SWEEP_DELAYS_MS;
+    const resolveKey = opts.resolveKey ?? defaultResolveKey;
+    const rows = await prisma.tinyCloudBootstrapState.findMany({
+      where: {
+        bootstrapVersion: TINYCLOUD_BOOTSTRAP_VERSION,
+        tinycloudHost: trustedTinyCloudBootstrapHost(),
+        chainId: 1,
+        failureCode: { in: [...SWEEP_RETRYABLE_CODES] },
+        // A row with no stored authority (every row made before the column) is not first-party and is not retried.
+        authority: { in: retryableStoredAuthorities() },
+        sweepAttempts: { lt: delays.length },
+        checkedAt: { gte: new Date(now.getTime() - SWEEP_MAX_AGE_MS) },
+        AND: [
+          { OR: [{ status: 'failed' }, { status: 'in_progress', lockExpiresAt: { lt: now } }] },
+          { OR: delays.map((delay, attempt) => ({ sweepAttempts: attempt, checkedAt: { lte: new Date(now.getTime() - delay) } })) },
+        ],
+        user: { is: { autoSignEnabled: true } },
+        key: { is: { keyType: 'MANAGED', archivedAt: null, sealedBlob: { not: null } } },
       },
-    },
-    orderBy: { checkedAt: 'asc' },
-    take: opts.batch ?? SWEEP_BATCH,
-  });
-  summary.candidates = rows.length;
-
-  for (const row of rows) {
-    // Read per row, like per tick: a switch flipped during a long tick stops it at the next row.
-    if (process.env.TINYCLOUD_BOOTSTRAP_SWEEP === 'off') break;
-    const status = row.status;
-    if (status !== 'failed' && status !== 'in_progress') {
-      summary.skipped++;
-      continue;
-    }
-    const sweepAttempt = row.sweepAttempts + 1;
-    const startedAt = Date.now();
-    const claim = { won: false };
-    let outcome: TinyCloudBootstrapOutcome;
-    try {
-      const sweepClaim: TinyCloudBootstrapSweepClaim = {
-        observed: { status, sweepAttempts: row.sweepAttempts, checkedAt: row.checkedAt, attemptId: row.attemptId },
-        onClaimed: () => {
-          claim.won = true;
-          summary.claimed++;
+      select: {
+        id: true,
+        userId: true,
+        keyId: true,
+        chainId: true,
+        tinycloudHost: true,
+        status: true,
+        attemptId: true,
+        sweepAttempts: true,
+        checkedAt: true,
+        key: {
+          select: { id: true, userId: true, address: true, keyType: true, sealedBlob: true, sealingContext: true },
         },
-      };
-      outcome = await ensureTinyCloudBootstrap({
-        prisma,
-        // The row query above reads only rows a first-party approval made (their stored authority); a row with none is not retried.
-        // The authority carries this claim: a sweep run is allowed only as a claim on a row that query read.
-        authority: sweepProvisionAuthority(sweepClaim),
-        userId: row.userId,
-        key: { id: row.key.id, address: row.key.address, keyType: row.key.keyType },
-        privateKey: () => resolveKey(row.key),
-        host: row.tinycloudHost,
-        chainId: row.chainId,
-        sweepClaim,
-      });
-    } catch (error) {
-      withScheduledLogContext(() => logError('error', 'tinycloud_bootstrap_sweep_failed', error));
-      // A throw before the claim was won touched nothing. After it, the attempt was spent: count it
-      // and log it below, so the last attempt still ends in `exhausted`.
-      if (!claim.won) continue;
-      outcome = {
-        status: 'failed',
-        errorCode: 'tinycloud_bootstrap_failed',
-        errorMessage: error instanceof Error ? error.message : String(error),
-      };
-    } finally {
-      // The sealed key is only needed for the run; do not keep it in memory after the row is handled.
-      row.key.sealedBlob = null;
+      },
+      orderBy: { checkedAt: 'asc' },
+      take: opts.batch ?? SWEEP_BATCH,
+    });
+    summary.candidates = rows.length;
+
+    for (const row of rows) {
+      // Read per row, like per tick: a switch flipped during a long tick stops it at the next row.
+      if (process.env.TINYCLOUD_BOOTSTRAP_SWEEP === 'off' || lease.lost) break;
+      const status = row.status;
+      if (status !== 'failed' && status !== 'in_progress') {
+        summary.skipped++;
+        continue;
+      }
+      const sweepAttempt = row.sweepAttempts + 1;
+      const startedAt = Date.now();
+      const claim = { won: false };
+      let outcome: TinyCloudBootstrapOutcome;
+      try {
+        const sweepClaim: TinyCloudBootstrapSweepClaim = {
+          observed: { status, sweepAttempts: row.sweepAttempts, checkedAt: row.checkedAt, attemptId: row.attemptId },
+          onClaimed: () => {
+            claim.won = true;
+            summary.claimed++;
+          },
+        };
+        outcome = await ensureTinyCloudBootstrap({
+          prisma,
+          // The row query above reads only rows a first-party approval made (their stored authority); a row with none is not retried.
+          // The authority carries this claim: a sweep run is allowed only as a claim on a row that query read.
+          authority: sweepProvisionAuthority(sweepClaim),
+          userId: row.userId,
+          key: { id: row.key.id, address: row.key.address, keyType: row.key.keyType },
+          privateKey: () => resolveKey(row.key),
+          host: row.tinycloudHost,
+          chainId: row.chainId,
+          sweepClaim,
+        });
+      } catch (error) {
+        withScheduledLogContext(() => logError('error', 'tinycloud_bootstrap_sweep_failed', error));
+        // A throw before the claim was won touched nothing. After it, the attempt was spent: count it
+        // and log it below, so the last attempt still ends in `exhausted`.
+        if (!claim.won) continue;
+        outcome = {
+          status: 'failed',
+          errorCode: 'tinycloud_bootstrap_failed',
+          errorMessage: error instanceof Error ? error.message : String(error),
+        };
+      } finally {
+        // The sealed key is only needed for the run; do not keep it in memory after the row is handled.
+        row.key.sealedBlob = null;
+      }
+
+      if (!claim.won) {
+        summary.skipped++;
+        continue;
+      }
+      const durationMs = Date.now() - startedAt;
+      if (outcome.status === 'complete') {
+        summary.healed++;
+        withScheduledLogContext(() => logTinyCloudBootstrapSweep('tinycloud_bootstrap_sweep_healed', { sweepAttempt, durationMs }));
+      } else {
+        summary.still_failed++;
+        const errorCode = outcome.status === 'failed' ? outcome.errorCode : undefined;
+        withScheduledLogContext(() =>
+          logTinyCloudBootstrapSweep(
+            sweepAttempt >= delays.length ? 'tinycloud_bootstrap_sweep_exhausted' : 'tinycloud_bootstrap_sweep_still_failed',
+            { sweepAttempt, errorCode, durationMs },
+          ),
+        );
+      }
     }
 
-    if (!claim.won) {
-      summary.skipped++;
-      continue;
+    // After the re-run loop: reaping never signs, so it does not compete with the loop for time or for rows.
+    if (process.env.TINYCLOUD_BOOTSTRAP_SWEEP !== 'off' && !lease.lost) {
+      summary.reaped = await reapAbandonedLeases(prisma, now, opts.batch ?? SWEEP_BATCH, () => lease.lost);
     }
-    const durationMs = Date.now() - startedAt;
-    if (outcome.status === 'complete') {
-      summary.healed++;
-      withScheduledLogContext(() => logTinyCloudBootstrapSweep('tinycloud_bootstrap_sweep_healed', { sweepAttempt, durationMs }));
-    } else {
-      summary.still_failed++;
-      const errorCode = outcome.status === 'failed' ? outcome.errorCode : undefined;
+
+    if (summary.candidates > 0 || summary.reaped) {
       withScheduledLogContext(() =>
-        logTinyCloudBootstrapSweep(
-          sweepAttempt >= delays.length ? 'tinycloud_bootstrap_sweep_exhausted' : 'tinycloud_bootstrap_sweep_still_failed',
-          { sweepAttempt, errorCode, durationMs },
-        ),
+        logTinyCloudBootstrapSweep('tinycloud_bootstrap_sweep_tick', {
+          candidates: summary.candidates,
+          claimed: summary.claimed,
+          healed: summary.healed,
+          stillFailed: summary.still_failed,
+          skipped: summary.skipped,
+          reaped: summary.reaped || undefined,
+        }),
       );
     }
-  }
+    return summary;
+  }, opts.lease);
 
-  // After the re-run loop: reaping never signs, so it does not compete with the loop for time or for rows.
-  if (process.env.TINYCLOUD_BOOTSTRAP_SWEEP !== 'off') {
-    summary.reaped = await reapAbandonedLeases(prisma, now, opts.batch ?? SWEEP_BATCH);
-  }
-
-  if (summary.candidates > 0 || summary.reaped) {
-    withScheduledLogContext(() =>
-      logTinyCloudBootstrapSweep('tinycloud_bootstrap_sweep_tick', {
-        candidates: summary.candidates,
-        claimed: summary.claimed,
-        healed: summary.healed,
-        stillFailed: summary.still_failed,
-        skipped: summary.skipped,
-        reaped: summary.reaped || undefined,
-      }),
-    );
-  }
-  return summary;
+  return leased.acquired ? leased.value : summary;
 }
 
 let sweepTimer: ReturnType<typeof setInterval> | undefined;

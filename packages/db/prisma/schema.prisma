@@ -1441,3 +1441,16 @@ model KeyExportAuditEvent {
   @@index([exportId, occurredAt])
   @@map("key_export_audit_event")
 }
+
+// Distributed lease for background sweeps so multiple API instances never run the same sweep concurrently.
+// Single auto-committed statements using Postgres clock_timestamp() work across transaction-mode pooling
+// and automatically expire for crash takeover.
+model SweepLease {
+  name        String    @id
+  ownerId     String
+  acquiredAt  DateTime  @db.Timestamptz(3)
+  heartbeatAt DateTime  @db.Timestamptz(3)
+  leaseUntil  DateTime? @db.Timestamptz(3)
+
+  @@map("sweep_lease")
+}

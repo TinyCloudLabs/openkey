@@ -131,3 +131,10 @@ jobs:
         env:
           OPENKEY_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
         run: bun test apps/api/src/__tests__/account-setup-budget-race.integration.test.ts
+
+      # Two API CVMs running the seven background sweeps at once must coordinate on sweep_lease
+      # rather than duplicating wipes, bootstrap calls, lease revocations, reminders, or purges.
+      - name: Sweep lease concurrency tests (PGlite and Postgres)
+        env:
+          OPENKEY_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+        run: bun test apps/api/src/__tests__/sweep-lease.integration.test.ts

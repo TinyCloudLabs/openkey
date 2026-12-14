@@ -1,7 +1,7 @@
 import './log'; // Keep first: patches dependency console output before any dependency module runs.
 import './install-process-handlers'; // Install fatal handlers before dependency startup.
 import { appleReviewEnabled } from './services/reviewer-apple-policy';
-import { runReviewerCleanup } from './services/reviewer-cleanup';
+import { startReviewerCleanup } from './services/reviewer-cleanup';
 import { reviewerCleanupNode } from './services/reviewer-cleanup-node';
 import type { JSONWebKeySet } from 'jose';
 import { Hono, type MiddlewareHandler } from 'hono';
@@ -563,19 +563,7 @@ try {
 await initializeReviewersAtBoot(authPrisma);
 
 // Persisted cleanup runs outside account transactions and survives restarts.
-if (process.env.NODE_ENV !== 'test') {
-  let running = false;
-  const tick = async () => {
-    if (running) return;
-    running = true;
-    try { await runReviewerCleanup(authPrisma, reviewerCleanupNode); }
-    catch { log('error', 'reviewer_cleanup'); }
-    finally { running = false; }
-  };
-  const timer = setInterval(() => { void tick(); }, 60_000);
-  timer.unref();
-  void tick();
-}
+if (process.env.NODE_ENV !== 'test') startReviewerCleanup(authPrisma, reviewerCleanupNode);
 
 // Start server
 const port = parseInt(process.env.API_PORT || '3001');

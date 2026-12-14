@@ -7,12 +7,13 @@
 import type { PrismaClient } from '@openkey/db';
 import { logError, logMetric, withScheduledLogContext } from '../log';
 import { nativeStopsPendingWhere, revokeRenewalLeases, type LeaseRevocationDeps } from './renewal-lease-revocation';
+import { withSweepLease, type SweepLeaseOptions } from './sweep-lease';
 
 export const SWEEP_INTERVAL_MS = 5 * 60_000;
 /** Lets the database and the node connections settle after boot before the first pass. */
 const FIRST_PASS_DELAY_MS = 30_000;
 
-export type RenewalLeaseSweepDatabase = Pick<PrismaClient, 'renewalLease' | 'ethereumKey' | '$transaction'>;
+export type RenewalLeaseSweepDatabase = Pick<PrismaClient, 'renewalLease' | 'ethereumKey' | '$transaction' | '$queryRaw'>;
 
 export interface RenewalLeaseSweepReport {
   /** Accounts that held a live lease at the start of the pass. */
@@ -28,37 +29,52 @@ export function renewalLeaseStopSweepEnabled(): boolean {
   return process.env.OPENKEY_RENEWAL_LEASES === 'stop';
 }
 
+async function stopAllRenewalLeasesWithLease(
+  db: RenewalLeaseSweepDatabase,
+  deps?: LeaseRevocationDeps,
+  now: () => Date = () => new Date(),
+  nativeOnly = false,
+  leaseOptions?: SweepLeaseOptions,
+) {
+  return withSweepLease(db, 'renewal_lease_stop', async (lease) => {
+    const report: RenewalLeaseSweepReport = { users: 0, stopped: 0, walletRequired: 0, notStopped: 0 };
+    // The same set the owner's list shows: not stopped, not refused by the node, not past its end.
+    const holders = await db.renewalLease.findMany({
+      where: nativeOnly ? { nativeRenewal: { is: nativeStopsPendingWhere(now()) } } : {
+        OR: [{ revokedAt: null, neverAdmittedAt: null, leaseExpiresAt: { gt: now() } }, { nativeRenewal: { is: nativeStopsPendingWhere(now()) } }],
+      },
+      select: { userId: true },
+      distinct: ['userId'],
+    });
+    report.users = holders.length;
+    for (const { userId } of holders) {
+      if (lease.lost) break;
+      try {
+        // Another stop already holds this account: its leases are counted on the next pass.
+        const result = await revokeRenewalLeases(db, userId, nativeOnly ? { kind: 'native-stop' } : { kind: 'all', includeNativeStops: true }, deps, { waitForLock: false });
+        report.stopped += result.stopped.length;
+        for (const left of result.notStopped) {
+          if (left.reason === 'wallet_required') report.walletRequired += 1;
+          else report.notStopped += 1;
+        }
+      } catch {
+        report.notStopped += 1;
+      }
+    }
+    return report;
+  }, leaseOptions);
+}
+
 /** One pass: asks the node to revoke every live lease an OpenKey-held key signed. Safe to run twice. */
 export async function stopAllRenewalLeasesOnce(
   db: RenewalLeaseSweepDatabase,
   deps?: LeaseRevocationDeps,
   now: () => Date = () => new Date(),
   nativeOnly = false,
+  leaseOptions?: SweepLeaseOptions,
 ): Promise<RenewalLeaseSweepReport> {
-  const report: RenewalLeaseSweepReport = { users: 0, stopped: 0, walletRequired: 0, notStopped: 0 };
-  // The same set the owner's list shows: not stopped, not refused by the node, not past its end.
-  const holders = await db.renewalLease.findMany({
-    where: nativeOnly ? { nativeRenewal: { is: nativeStopsPendingWhere(now()) } } : {
-      OR: [{ revokedAt: null, neverAdmittedAt: null, leaseExpiresAt: { gt: now() } }, { nativeRenewal: { is: nativeStopsPendingWhere(now()) } }],
-    },
-    select: { userId: true },
-    distinct: ['userId'],
-  });
-  report.users = holders.length;
-  for (const { userId } of holders) {
-    try {
-      // Another stop already holds this account: its leases are counted on the next pass.
-      const result = await revokeRenewalLeases(db, userId, nativeOnly ? { kind: 'native-stop' } : { kind: 'all', includeNativeStops: true }, deps, { waitForLock: false });
-      report.stopped += result.stopped.length;
-      for (const left of result.notStopped) {
-        if (left.reason === 'wallet_required') report.walletRequired += 1;
-        else report.notStopped += 1;
-      }
-    } catch {
-      report.notStopped += 1;
-    }
-  }
-  return report;
+  const result = await stopAllRenewalLeasesWithLease(db, deps, now, nativeOnly, leaseOptions);
+  return result.acquired ? result.value : { users: 0, stopped: 0, walletRequired: 0, notStopped: 0 };
 }
 
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -75,8 +91,10 @@ export function startRenewalLeaseStopSweep(db: RenewalLeaseSweepDatabase, deps?:
       if (running) return;
       running = true;
       const nativeOnly = !renewalLeaseStopSweepEnabled();
-      void stopAllRenewalLeasesOnce(db, deps, undefined, nativeOnly)
-        .then((report) => withScheduledLogContext(() => {
+      void stopAllRenewalLeasesWithLease(db, deps, undefined, nativeOnly)
+        .then((leased) => withScheduledLogContext(() => {
+          if (!leased.acquired) return;
+          const report = leased.value;
           if (nativeOnly && report.users === 0) return;
           logMetric('info', 'renewal_lease_sweep_stopped', { count: report.stopped });
           logMetric(report.walletRequired > 0 ? 'warn' : 'info', 'renewal_lease_sweep_wallet_required', { count: report.walletRequired });
