@@ -133,6 +133,17 @@ export interface AccountSetupResult {
   outcome: 'published' | 'present' | 'skipped';
 }
 
+export type SpaceRegistrationOutcome = 'published' | 'present' | 'skipped';
+
+export interface SpaceRegistrationRequestOptions {
+  spaceName: string;
+  keyId?: string;
+}
+
+export interface SpaceRegistrationResult {
+  outcome: SpaceRegistrationOutcome;
+}
+
 /**
  * Confirmation returned by {@link OpenKey.signOut}. `requestId` is generated
  * by the SDK and echoed by the OpenKey-owned widget, so callers can associate
@@ -162,11 +173,12 @@ export type OpenKeyRefusalCode =
 export interface OpenKeyError {
   code:
     | 'USER_CANCELLED' | 'POPUP_BLOCKED' | 'TIMEOUT' | 'NO_KEY' | 'UNAUTHORIZED' | 'UNKNOWN' | 'STATE_MISMATCH'
-    | 'ACCOUNT_SETUP_FAILED' | 'ACCOUNT_SETUP_UNAVAILABLE' | OpenKeyRefusalCode;
+    | 'ACCOUNT_SETUP_FAILED' | 'ACCOUNT_SETUP_UNAVAILABLE'
+    | 'SPACE_REGISTRATION_FAILED' | 'SPACE_REGISTRATION_UNAVAILABLE' | OpenKeyRefusalCode;
   message: string;
   /** On `POPUP_BLOCKED`: `'embedded-webview'` when the page runs in an app WebView that cannot open popups. */
   reason?: 'embedded-webview';
-  /** On `ACCOUNT_SETUP_UNAVAILABLE`: where the owner finishes setup (TinyCloud One). */
+  /** On `ACCOUNT_SETUP_UNAVAILABLE` or `SPACE_REGISTRATION_UNAVAILABLE`: where the owner finishes setup (TinyCloud One). */
   setupUrl?: string;
 }
 
@@ -569,6 +581,9 @@ type MessageType =
   | { type: 'openkey:account-setup:request'; requestId: string; protocolVersion: 1; keyId?: string }
   | { type: 'openkey:account-setup:response'; success: true; requestId: string; protocolVersion: 1; outcome: 'published' | 'present' | 'skipped' }
   | { type: 'openkey:account-setup:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
+  | { type: 'openkey:space-register:request'; requestId: string; protocolVersion: 1; spaceName: string; keyId?: string }
+  | { type: 'openkey:space-register:response'; success: true; requestId: string; protocolVersion: 1; outcome: SpaceRegistrationOutcome }
+  | { type: 'openkey:space-register:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
   | { type: 'openkey:resize'; height: number; requestId?: string; protocolVersion?: number; layoutId?: number; step?: 'biometrics' }
   | { type: 'openkey:layout-applied'; height: number; requestId: string; protocolVersion: 2; layoutId: number }
   | { type: 'openkey:layout-ready'; requestId: string; protocolVersion: 2; layoutId: number }
@@ -1432,6 +1447,45 @@ export class OpenKey {
     }
     if (result.outcome !== 'published' && result.outcome !== 'present' && result.outcome !== 'skipped') {
       throw { code: 'ACCOUNT_SETUP_FAILED', message: 'OpenKey answered account setup with an unknown outcome.' } satisfies OpenKeyError;
+    }
+    return { outcome: result.outcome };
+  }
+
+  /**
+   * Register a named TinyCloud space in the owner's v2 location record via OpenKey's self-correcting popup.
+   */
+  async registerSpace(opts: SpaceRegistrationRequestOptions): Promise<SpaceRegistrationResult> {
+    if (!opts || typeof opts.spaceName !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,62}$/.test(opts.spaceName)) {
+      throw {
+        code: 'SPACE_REGISTRATION_FAILED',
+        message: 'Invalid TinyCloud space name.',
+      } satisfies OpenKeyError;
+    }
+    const keyId = opts.keyId ?? (this.lastAuth?.keyType === 'MANAGED' ? this.lastAuth.keyId : undefined);
+    if (keyId?.startsWith('external:') || (opts.keyId === undefined && this.lastAuth?.keyType === 'EXTERNAL')) {
+      throw {
+        code: 'SPACE_REGISTRATION_UNAVAILABLE',
+        message: "OpenKey can't register a space for a wallet key. Finish registration in TinyCloud One.",
+        setupUrl: 'https://tinycloud.one/?finish-setup=registry',
+      } satisfies OpenKeyError;
+    }
+    const message = {
+      type: 'openkey:space-register:request',
+      requestId: crypto.randomUUID(),
+      protocolVersion: 1 as const,
+      spaceName: opts.spaceName,
+      ...(keyId ? { keyId } : {}),
+    };
+    let result: SpaceRegistrationResult;
+    try {
+      result = await this.openFlow<SpaceRegistrationResult>('space-register', message, 'popup');
+    } catch (error) {
+      const failure = error as OpenKeyError;
+      if (failure?.code !== 'POPUP_BLOCKED' || failure.reason === 'embedded-webview') throw error;
+      result = await this.openFlow<SpaceRegistrationResult>('space-register', message, 'iframe');
+    }
+    if (result.outcome !== 'published' && result.outcome !== 'present' && result.outcome !== 'skipped') {
+      throw { code: 'SPACE_REGISTRATION_FAILED', message: 'OpenKey answered space registration with an unknown outcome.' } satisfies OpenKeyError;
     }
     return { outcome: result.outcome };
   }
@@ -2345,7 +2399,9 @@ export class OpenKey {
   ): Promise<T> {
     // Account setup is OpenKey's own page, a popup by design with an embedded card only when the popup is blocked: it
     // neither switches the instance to popups nor follows that switch.
-    const mode = action === 'account-setup' ? modeOverride ?? this.mode : this.resolveMode(modeOverride);
+    const mode = (action === 'account-setup' || action === 'space-register')
+      ? modeOverride ?? this.mode
+      : this.resolveMode(modeOverride);
     const origin = encodeURIComponent(window.location.origin);
     const eoaFlag = action === 'connect' && this.hasDetectedEoa() ? '&hasEoa=true' : '';
     const passkeysFlag = passkeysQueryFlag(this.passkeysSupported);
@@ -2510,6 +2566,8 @@ export class OpenKey {
                   resolve({ address: data.address, keyId: data.keyId } as T);
                 } else if (data.type === 'openkey:account-setup:response') {
                   resolve({ outcome: data.outcome } as T);
+                } else if (data.type === 'openkey:space-register:response') {
+                  resolve({ outcome: data.outcome } as T);
                 } else if (data.type === 'openkey:sign-out:response') {
                   resolve({ requestId: data.requestId, revoked: data.revoked === true } as T);
                 } else if (data.type === 'openkey:externalSign:approve') {
@@ -2619,6 +2677,7 @@ export class OpenKey {
     if (action === 'link-wallet') return type === 'openkey:link-wallet:response';
     if (action === 'sign-out') return type === 'openkey:sign-out:response';
     if (action === 'account-setup') return type === 'openkey:account-setup:response';
+    if (action === 'space-register') return type === 'openkey:space-register:response';
     return false;
   }
 
@@ -2753,7 +2812,7 @@ export class OpenKey {
       return;
     }
     this.popup = popup;
-    if (action !== 'account-setup') this.popupFlowSeen = true;
+    if (action !== 'account-setup' && action !== 'space-register') this.popupFlowSeen = true;
 
     let settled = false;
     let cancel: () => void;
@@ -2870,6 +2929,8 @@ export class OpenKey {
             resolve({ address: data.address, keyId: data.keyId } as T);
           } else if (data.type === 'openkey:account-setup:response') {
             resolve({ outcome: data.outcome } as T);
+          } else if (data.type === 'openkey:space-register:response') {
+            resolve({ outcome: data.outcome } as T);
           } else if (data.type === 'openkey:sign-out:response') {
             resolve({ requestId: data.requestId, revoked: data.revoked === true } as T);
           } else if (data.type === 'openkey:externalSign:approve') {
@@ -2943,6 +3004,7 @@ export class OpenKey {
  */
 
 export class OpenKeyProvider implements EIP1193Provider {
+  readonly isOpenKeyProvider = true;
   private openkey: OpenKey;
   private address: string;
   private keyId: string;
@@ -2953,6 +3015,36 @@ export class OpenKeyProvider implements EIP1193Provider {
     this.address = authResult.address;
     this.keyId = authResult.keyId;
     this.keyType = authResult.keyType;
+  }
+
+  getOpenKeyClient(): OpenKey {
+    return this.openkey;
+  }
+
+  getAuth(): { address: string; keyId: string; keyType: 'MANAGED' | 'EXTERNAL' } {
+    return { address: this.address, keyId: this.keyId, keyType: this.keyType };
+  }
+
+  async registerSpace(opts: { spaceName: string }): Promise<SpaceRegistrationResult> {
+    if (this.keyType === 'EXTERNAL' || this.keyId.startsWith('external:')) {
+      throw {
+        code: 'SPACE_REGISTRATION_UNAVAILABLE',
+        message: "OpenKey can't register a space for a wallet key. Finish registration in TinyCloud One.",
+        setupUrl: 'https://tinycloud.one/?finish-setup=registry',
+      } satisfies OpenKeyError;
+    }
+    return this.openkey.registerSpace({ spaceName: opts.spaceName, keyId: this.keyId });
+  }
+
+  async setupAccount(): Promise<AccountSetupResult> {
+    if (this.keyType === 'EXTERNAL' || this.keyId.startsWith('external:')) {
+      throw {
+        code: 'ACCOUNT_SETUP_UNAVAILABLE',
+        message: "OpenKey can't set this up for a wallet key. Finish setup in TinyCloud One.",
+        setupUrl: 'https://tinycloud.one/?finish-setup=registry',
+      } satisfies OpenKeyError;
+    }
+    return this.openkey.setupAccount({ keyId: this.keyId });
   }
 
   async request({ method, params }: { method: string; params?: any[] }): Promise<any> {

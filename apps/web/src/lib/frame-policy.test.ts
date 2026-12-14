@@ -9,8 +9,8 @@ import { framePolicyFor, withFramePolicy } from './frame-policy';
 const POLICY = "frame-ancestors 'none'";
 
 describe('which pages refuse framing', () => {
-  test('the login page, with or without a trailing slash', () => {
-    for (const path of ['/auth/login', '/auth/login/']) {
+  test('the login and top-level widget setup/registration pages, with or without a trailing slash', () => {
+    for (const path of ['/auth/login', '/auth/login/', '/widget/account-setup', '/widget/account-setup/', '/widget/space-register', '/widget/space-register/']) {
       expect(framePolicyFor(path), path).toBe(POLICY);
     }
   });
@@ -28,7 +28,7 @@ describe('which pages refuse framing', () => {
   test('the sign pages stay framable, and so does every other page', () => {
     for (const path of [
       '/widget/sign', '/widget/sign/', '/widget/sign/extra',
-      '/widget/embed/sign', '/widget/embed/connect', '/widget/embed', '/widget/connect', '/widget/sign-typed-data', '/widget/signing',
+      '/widget/embed/sign', '/widget/embed/connect', '/widget/embed/space-register', '/widget/embed', '/widget/connect', '/widget/sign-typed-data', '/widget/signing',
       '/widget', '/auth/login/extra', '/auth/register', '/auth/recover', '/auth/terms', '/auth/social',
       '/', '/dashboard', '/delegate', '/oauth/consent', '/console', '/device', '/constructor', '/__proto__', '/toString',
     ]) {
