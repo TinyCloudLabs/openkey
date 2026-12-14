@@ -71,3 +71,36 @@ describe('unknown-token revoke', () => {
     expect((await response).status).toBe(500);
   });
 });
+
+describe('authorize requests', () => {
+  function authorizeThrough(init: RequestInit, search = '') {
+    const app = new Hono();
+    app.use('/api/auth/*', createProviderInterceptors({
+      database: emptyDatabase,
+      tokens: {},
+      authorizationCodes: {
+        find: async () => { throw new Error('authorize never reads authorization codes'); },
+        delete: async () => { throw new Error('authorize never spends authorization codes'); },
+      },
+      provider: async () => { throw new Error('the provider is not called here'); },
+      getSessionUserId: async () => null,
+    }));
+    app.all('/api/auth/*', () => new Response('reached the provider', { status: 418 }));
+    return app.fetch(new Request(`https://api.openkey.test/api/auth/oauth2/authorize${search}`, init));
+  }
+
+  // The provider (>= 1.7) takes the parameters of a POST from its form body; the guards read only the URL query.
+  test('a POST never reaches the provider, with or without a form body', async () => {
+    const body = 'client_id=ordinary&scope=openid+tinycloud%3Adelegation&response_type=code';
+    for (const search of ['', '?client_id=ordinary']) {
+      const response = await authorizeThrough({ method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body }, search);
+      expect(response.status).toBe(405);
+      expect(await response.json()).toMatchObject({ error: 'invalid_request' });
+    }
+  });
+
+  test('a GET still reaches the provider', async () => {
+    const response = await authorizeThrough({ method: 'GET' }, '?client_id=ordinary&scope=openid&response_type=code');
+    expect(response.status).toBe(418);
+  });
+});
