@@ -5,6 +5,7 @@
 import { Hono } from 'hono';
 import { auth } from '../auth';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
+import { attachSetCookies, extractSessionSetCookies } from '../services/session-cookies';
 import {
   beginPasskeyCeremony,
   completePasskeyCeremony,
@@ -171,6 +172,7 @@ passkeyProxyRouter.post('/verify-registration', async (c) => {
   const sessionToken = extractSessionToken(response.headers);
 
   if (sessionToken) {
+    attachSetCookies(c, extractSessionSetCookies(response.headers));
     return c.json({ ...responseBody, sessionToken });
   }
 
@@ -268,6 +270,7 @@ passkeyProxyRouter.post('/verify-authentication', async (c) => {
   const sessionToken = extractSessionToken(response.headers);
 
   if (sessionToken) {
+    attachSetCookies(c, extractSessionSetCookies(response.headers));
     return c.json({ ...responseBody, sessionToken });
   }
 

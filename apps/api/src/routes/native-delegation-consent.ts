@@ -12,6 +12,11 @@ import { ensureEip55, generateHostSIWEMessage, completeSessionSetup, siweToDeleg
 import { activateSessionWithHost, submitHostDelegation } from '@tinycloud/sdk-core';
 import { createWalletFromPrivateKey } from '@openkey/tee';
 import type { SessionContext } from '../middleware/session';
+import {
+  attachSetCookies,
+  ensureSetCookiesOnResponse,
+  extractCookieSessionSetCookies,
+} from '../services/session-cookies';
 import { auth } from '../auth';
 import { isAccountOriginAllowed, resolveOriginPolicy } from '../origin-policy';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
@@ -161,7 +166,19 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
   router.use('/:id/deny', requireAccountOriginForBearer);
   router.use('/:id/approve', requireAccountOrigin);
   router.use('*', async (c, next) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    const resolved = await auth.api.getSession({
+      headers: c.req.raw.headers,
+      returnHeaders: true,
+    }) as {
+      headers?: Headers;
+      response: {
+        user: SessionContext['Variables']['user'];
+        session: SessionContext['Variables']['session'];
+      } | null;
+    };
+    const setCookies = extractCookieSessionSetCookies(c.req.raw.headers, resolved.headers);
+    attachSetCookies(c, setCookies);
+    const session = resolved.response;
     if (!session) return c.json({ error: 'unauthorized' }, 401);
     // TC-3232: no new grant is prepared or approved until the account accepts the Terms. Denying stays open.
     const action = c.req.path.split('/').at(-1);
@@ -171,6 +188,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     c.set('user', session.user);
     c.set('session', session.session);
     await next();
+    ensureSetCookiesOnResponse(c, setCookies);
   });
   router.use('*', async (c, next) => {
     const action = c.req.path.split('/').at(-1);

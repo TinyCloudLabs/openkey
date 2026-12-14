@@ -17,9 +17,37 @@ export function isEmbedContext(): boolean {
   }
 }
 
+function readStorage(kind: 'localStorage' | 'sessionStorage'): string | null {
+  try {
+    const storage = (globalThis as Record<string, unknown>)[kind] as Pick<Storage, 'getItem'> | undefined;
+    return typeof storage?.getItem === 'function' ? storage.getItem(SESSION_TOKEN_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(kind: 'localStorage' | 'sessionStorage', token: string): boolean {
+  try {
+    const storage = (globalThis as Record<string, unknown>)[kind] as Pick<Storage, 'setItem'> | undefined;
+    if (typeof storage?.setItem !== 'function') return false;
+    storage.setItem(SESSION_TOKEN_KEY, token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function removeStorage(kind: 'localStorage' | 'sessionStorage'): void {
+  try {
+    const storage = (globalThis as Record<string, unknown>)[kind] as Pick<Storage, 'removeItem'> | undefined;
+    if (typeof storage?.removeItem === 'function') storage.removeItem(SESSION_TOKEN_KEY);
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
 export function getSessionToken(): string | null {
-  if (typeof sessionStorage === 'undefined') return null;
-  return sessionStorage.getItem(SESSION_TOKEN_KEY);
+  return readStorage('localStorage') ?? readStorage('sessionStorage');
 }
 
 /**
@@ -40,7 +68,11 @@ export function withSessionCredential(init: RequestInit): RequestInit {
 }
 
 export function setSessionToken(token: string): void {
-  sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+  if (writeStorage('localStorage', token)) {
+    removeStorage('sessionStorage');
+    return;
+  }
+  writeStorage('sessionStorage', token);
 }
 
 export async function embedSendEmailOtp(
@@ -115,7 +147,8 @@ function persistEmbeddedSession(
 }
 
 export function clearSessionToken(): void {
-  sessionStorage.removeItem(SESSION_TOKEN_KEY);
+  removeStorage('localStorage');
+  removeStorage('sessionStorage');
 }
 
 /**
@@ -157,7 +190,7 @@ async function bearerAuthenticates(token: string, fetchImpl: typeof fetch): Prom
  * revocation.
  */
 export async function revokeEmbeddedSession(
-  sessionToken: string | null = getSessionToken(),
+  sessionToken: string | null = isEmbedContext() ? getSessionToken() : null,
   fetchImpl: typeof fetch = fetch,
 ): Promise<boolean> {
   let tokenToVerify = sessionToken;
@@ -265,7 +298,7 @@ export async function embedSignInPasskey(flowHeaders: Record<string, string> = {
 
   // 4. Store session token for subsequent API calls
   if (result.sessionToken) {
-    sessionStorage.setItem(SESSION_TOKEN_KEY, result.sessionToken);
+    setSessionToken(result.sessionToken);
   }
 
   return result;
@@ -301,7 +334,7 @@ export async function embedRegisterPasskey(name?: string): Promise<any> {
   const result = await verifyRes.json();
 
   if (result.sessionToken) {
-    sessionStorage.setItem(SESSION_TOKEN_KEY, result.sessionToken);
+    setSessionToken(result.sessionToken);
   }
 
   return result;

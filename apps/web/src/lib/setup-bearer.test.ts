@@ -35,13 +35,16 @@ let touched: Touch[] = [];
 function installStorage(stored: string | null) {
   const record = (name: string) => (...args: unknown[]) => { touched.push(`${name}(${args.join(',')})`); return null; };
   (globalThis as { sessionStorage?: unknown }).sessionStorage = {
-    getItem: (key: string) => key === 'openkey_session_token' ? stored : null,
+    getItem: () => null,
     setItem: record('session.setItem'),
     removeItem: record('session.removeItem'),
     clear: record('session.clear'),
   };
   (globalThis as { localStorage?: unknown }).localStorage = {
-    getItem: record('local.getItem'), setItem: record('local.setItem'), removeItem: record('local.removeItem'), clear: record('local.clear'),
+    getItem: (key: string) => key === 'openkey_session_token' ? stored : null,
+    setItem: record('local.setItem'),
+    removeItem: record('local.removeItem'),
+    clear: record('local.clear'),
   };
   (globalThis as { document?: unknown }).document = {
     get cookie() { touched.push('cookie.get'); return ''; },

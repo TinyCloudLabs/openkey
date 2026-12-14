@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import type { PrismaClient } from '@openkey/db';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
+import { attachSetCookies, extractCookieSessionSetCookies } from '../services/session-cookies';
 import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tinycloud-account';
 import { listKeysForUser } from '../services/key-listing';
 import { liveLeaseWhere } from '../services/renewal-lease-revocation';
@@ -67,9 +68,7 @@ export function createAccountBootstrapRouter(
   router.get('/', async (c) => {
     c.header('Cache-Control', 'no-store');
     const resolved = await resolveSession(c.req.raw.headers);
-    for (const cookie of resolved.headers?.getSetCookie?.() ?? []) {
-      c.header('Set-Cookie', cookie, { append: true });
-    }
+    attachSetCookies(c, extractCookieSessionSetCookies(c.req.raw.headers, resolved.headers));
 
     if (!resolved.response) {
       return c.json({
