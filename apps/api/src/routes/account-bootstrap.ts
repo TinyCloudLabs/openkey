@@ -97,6 +97,12 @@ export function createAccountBootstrapRouter(
       });
     }
 
+    // Signing popups need only the session and Terms before they can receive a request.
+    // The request selects either a single key or the list, read by the widget as usual.
+    if (c.req.query('include') === 'session') {
+      return c.json({ authenticated: true, session, terms, keys: null, sessionOnly: true });
+    }
+
     scheduleDefaultTinyCloudAccountForUser(database, userId);
     // Only once the Terms are accepted, like the keys and like the routes these replace.
     const includeDashboard = c.req.query('include') === 'dashboard';

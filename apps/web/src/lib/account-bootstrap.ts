@@ -86,6 +86,17 @@ export function parseAccountBootstrapPayload(raw: unknown): AccountBootstrapPayl
     };
   }
 
+  // A signing popup has no key choice until its opener sends the request.
+  // Distinguish that response from an incomplete dashboard or connect payload.
+  if (raw.sessionOnly === true) {
+    if (raw.keys !== null) return null;
+    return {
+      authenticated: true,
+      session: raw.session as unknown as AccountBootstrapSession,
+      terms: raw.terms as unknown as TermsStatus,
+      keys: null,
+    };
+  }
   if (!Array.isArray(raw.keys)) return null;
   const dashboard = raw.dashboard;
   return {

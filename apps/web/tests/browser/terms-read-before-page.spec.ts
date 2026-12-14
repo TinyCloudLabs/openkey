@@ -136,3 +136,39 @@ test('bootstrap with unaccepted Terms shows Terms and makes no keys call', async
   await page.waitForTimeout(300);
   expect(accountCalls).toEqual([]);
 });
+
+for (const widget of ['sign', 'sign-typed-data']) {
+  test(`${widget} popup waits for the session and Terms together before asking for the request`, async ({ page }) => {
+    await page.addInitScript(() => {
+      const w = window as unknown as { ready: boolean };
+      w.ready = false;
+      Object.defineProperty(window, 'opener', {
+        configurable: true,
+        value: { closed: false, postMessage: (data: { type?: string }) => {
+          if (data.type === 'openkey:ready') w.ready = true;
+        } },
+      });
+    });
+    const ready = () => page.evaluate(() => (window as unknown as { ready: boolean }).ready);
+    const { accountCalls, answerBootstrap } = await holdBootstrap(page);
+    const started = page.waitForRequest('**/api/account/bootstrap?include=session');
+    await page.goto(`/widget/${widget}?origin=https%3A%2F%2Fapp.example`);
+    await started;
+    await expect(page.getByTestId('terms-checking')).toBeVisible();
+    expect(await ready()).toBe(false);
+    answerBootstrap({ authenticated: true, session: SESSION, terms: TERMS_ACCEPTED, keys: null, sessionOnly: true });
+    await expect.poll(ready).toBe(true);
+    expect(accountCalls).toEqual([]);
+  });
+}
+
+test('a sign popup that owes Terms stays on the Terms screen without reading keys', async ({ page }) => {
+  const { accountCalls, answerBootstrap } = await holdBootstrap(page);
+  await page.goto('/widget/sign?origin=https%3A%2F%2Fapp.example');
+  answerBootstrap({
+    authenticated: true, session: SESSION, keys: null,
+    terms: { ...TERMS_ACCEPTED, requiresAcceptance: true, previouslyAccepted: false },
+  });
+  await expect(page.getByRole('heading', { name: 'Accept the Terms and Privacy Policy' })).toBeVisible();
+  expect(accountCalls).toEqual([]);
+});
