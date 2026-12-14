@@ -90,9 +90,7 @@ services:
       # _dstack-app-address TXT record, so TLS stays end-to-end into the CVM.
       - GATEWAY_DOMAIN=gateway.${DSTACK_GATEWAY_DOMAIN}
       - CERTBOT_EMAIL=${CERTBOT_EMAIL}
-      # Disabled for DNS-only multi-CVM Load Balancing: each CVM holds its own
-      # Let's Encrypt account URI in its local cert-data volume, so locking a
-      # single accounturi via CAA would block the peer CVM from renewing via dns-01.
+      # DNS and CAA records for api.openkey.so are managed outside the CVMs.
       - SET_CAA=false
       - DNS_PROVIDER=cloudflare
     # Serve the existing valid certificate (>1 day remaining) immediately on container
@@ -115,11 +113,15 @@ services:
         fi
         # Build a no-DNS-write copy of the pinned entrypoint used by BOTH paths.
         # Keeps certbot dns-01, evidence generation, and nginx setup intact.
-        sed -e 's/^\([[:space:]]*\)set_alias_record /\1echo "[ingress-wrapper] skipping set_alias_record (DNS managed externally):" # /' \
-            -e 's/^\([[:space:]]*\)set_txt_record /\1echo "[ingress-wrapper] skipping set_txt_record (DNS managed externally):" # /' \
+        sed -e 's/^\([[:space:]]*\)set_alias_record .*$$/\1echo "[ingress-wrapper] skipping CNAME alias update (DNS managed externally)"/' \
+            -e 's/^\([[:space:]]*\)set_txt_record .*$$/\1echo "[ingress-wrapper] skipping TXT app-address update (DNS managed externally)"/' \
             /scripts/entrypoint.sh > /tmp/entrypoint.no-dns.sh
-        if grep -Eq '^[[:space:]]*(set_alias_record|set_txt_record)[[:space:]]+' /tmp/entrypoint.no-dns.sh; then
-          echo "[ingress-wrapper] ERROR: failed to strip DNS record writes from /scripts/entrypoint.sh" >&2
+        if sed -e '/^set_alias_record() {$$/,/^}$$/d' \
+               -e '/^set_txt_record() {$$/,/^}$$/d' \
+               -e 's/#.*$$//' \
+               /tmp/entrypoint.no-dns.sh \
+           | grep -Eq '(^|[^[:alnum:]_])(set_alias_record|set_txt_record)([^[:alnum:]_]|$$)|dnsman\.py[[:space:]]+set_(alias|txt)([^[:alnum:]_]|$$)'; then
+          echo "[ingress-wrapper] ERROR: unexpected DNS record writes remain in /scripts/entrypoint.sh" >&2
           exit 1
         fi
         if [ -n "$${DOMAIN}" ] && [ -n "$${TARGET_ENDPOINT}" ] && [ -s "$${CERT}" ] && [ -s "$${KEY}" ] \
