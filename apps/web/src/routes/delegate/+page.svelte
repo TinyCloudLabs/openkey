@@ -40,6 +40,7 @@
   import PreparedHandoff from './PreparedHandoff.svelte';
   import OwnerRevocationHandoff from './OwnerRevocationHandoff.svelte';
   import RegistryPublishApproval, { type RegistryPublishApprovalState } from './RegistryPublishApproval.svelte';
+  import SpaceHostApproval, { type SpaceHostApprovalState } from './SpaceHostApproval.svelte';
   import DeviceRequestNotice from '$lib/components/device/device-request-notice.svelte';
   import { publicDelegationForCode } from '$lib/delegation-code-body';
   import {
@@ -350,6 +351,9 @@
   let approvalRequestLoading = $state(approvalRequestMode);
   let approvalRequestLoaded = $state(false);
   let registryPublishRequest = $state<RegistryPublishApprovalState | null>(null);
+  let spaceHostRequest = $state<SpaceHostApprovalState | null>(null);
+  /** A typed request has its own page, which loads the keys and picks the one it names: the key steps below don't run. */
+  const typedRequest = $derived(registryPublishRequest !== null || spaceHostRequest !== null);
   // The owner declined this request (TC-2459): from the Decline button, or the link was declined before.
   let declined = $state(false);
   let declining = $state(false);
@@ -925,6 +929,24 @@
         loading = false;
         return;
       }
+      if (request.context?.kind === 'space-host' && request.context?.version === 1 && request.context?.payload) {
+        if (typeof result.spaceHost?.message !== 'string') throw new ServerReplyError(status);
+        spaceHostRequest = {
+          requestId: approvalRequestId,
+          reference,
+          payload: request.context.payload,
+          message: result.spaceHost.message,
+          approved: Boolean(result.approved),
+          denied: result.denied === true,
+          bootstrap: result.bootstrap && typeof result.bootstrap === 'object' ? result.bootstrap : null,
+        };
+        if (result.approved || result.denied === true) {
+          sessionStorage.removeItem(storageKey);
+        }
+        approvalRequestLoaded = true;
+        loading = false;
+        return;
+      }
       did = request.targetDid;
       jwk = request.targetPublicJwk;
       host = request.nodeOrigin;
@@ -1072,7 +1094,7 @@
 
   // Reactively load keys when session becomes available
   $effect(() => {
-    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && effectiveSession && !keysLoaded) {
+    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !typedRequest && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && effectiveSession && !keysLoaded) {
       keysLoaded = true;
       loadKeys();
     }
@@ -1106,7 +1128,7 @@
   // Only runs on the initial 'select-key' step so revisiting the picker
   // doesn't trap the user in an auto-advance loop.
   $effect(() => {
-    if (!dispatchReady || (approvalRequestMode && !approvalRequestLoaded) || linkStop || deviceLinkPending || failure || done || preparedMode || loading || preselectAttempted || !effectiveSession) return;
+    if (!dispatchReady || (approvalRequestMode && !approvalRequestLoaded) || typedRequest || linkStop || deviceLinkPending || failure || done || preparedMode || loading || preselectAttempted || !effectiveSession) return;
     if (step !== 'select-key') return;
     preselectAttempted = true;
     const match = autoSelectKey(keys, expectedAddress);
@@ -2262,6 +2284,18 @@
     onDeclined={() => {
       sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
       registryPublishRequest = { ...registryPublishRequest!, denied: true };
+    }}
+  />
+{:else if spaceHostRequest}
+  <SpaceHostApproval
+    request={spaceHostRequest}
+    onApproved={() => {
+      sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
+      spaceHostRequest = { ...spaceHostRequest!, approved: true };
+    }}
+    onDeclined={() => {
+      sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
+      spaceHostRequest = { ...spaceHostRequest!, denied: true };
     }}
   />
 {:else if preparedMode}

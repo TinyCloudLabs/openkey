@@ -1,0 +1,328 @@
+<script lang="ts">
+  // A command asks the owner to host one of their spaces on one server (a typed `space-host` request). The API built
+  // the host message from that request; this page shows the space and the server, and approving signs that message.
+  import { onMount } from 'svelte';
+  import { authClient, authErrorMessage } from '$lib/auth-client';
+  import { api, type EthereumKey } from '$lib/api';
+  import { activeKeys } from '$lib/delegate-key-selection';
+  import { answerApprovalPasskey, isPasskeyApprovalRefusal, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { probeOriginsFor, watchHostPeer, type PeerRecognitionState } from '$lib/host-peer-recognition';
+  import { shortWallet } from '$lib/approval-stop';
+  import Button from '$lib/components/ui/button.svelte';
+  import CloseTabButton from '$lib/components/ui/close-tab-button.svelte';
+  import DonePage from '$lib/components/approval/done-page.svelte';
+  import { focusHeading } from '$lib/components/approval/focus-heading';
+  import Loader from '$lib/components/approval/loader.svelte';
+  import SignInCard from '$lib/components/approval/sign-in-card.svelte';
+  import Slip from '$lib/components/approval/slip.svelte';
+  import SigningApproval from '$lib/components/signing/signing-approval.svelte';
+  import { UNVERIFIED_REQUESTER } from '@openkey/sdk/approval-copy';
+  import { parseCapabilityReview, readSpaceHostFacts, type CapabilityReviewModel } from '@openkey/capability-review';
+
+  export interface SpaceHostApprovalState {
+    requestId: string;
+    reference: string;
+    payload: { spaceId: string; nodeOrigin: string; nodeDid: string };
+    /** The host message OpenKey built: what is shown and what is signed. */
+    message: string;
+    approved: boolean;
+    denied: boolean;
+    bootstrap?: {
+      session?: { user?: { id?: string; email?: string } } | null;
+      keys?: EthereumKey[] | null;
+    } | null;
+  }
+
+  interface Props {
+    request: SpaceHostApprovalState;
+    onApproved: () => void;
+    onDeclined: () => void;
+  }
+
+  let { request, onApproved, onDeclined }: Props = $props();
+
+  const API_URL = import.meta.env.VITE_API_URL || '';
+  const KNOWN_NODES = import.meta.env.VITE_DELEGATE_NODE_ORIGINS;
+  // Answers a retry cannot change: Approve stays off, Decline still works where the request is open.
+  const FINAL_CODES = new Set(['host_signing_first_party_only', 'account_mismatch', 'expired_request', 'not_found']);
+  const session = authClient.useSession();
+
+  let keys = $state<EthereumKey[]>([]);
+  let keysLoaded = $state(false);
+  let loadingKeys = $state(false);
+  let passkeyOffer = $state<ApprovalPasskeyNeed | null>(null);
+  let signingIn = $state(false);
+  let approving = $state(false);
+  let declining = $state(false);
+  let refused = $state(false);
+  let error = $state('');
+  let peerRecognition = $state<PeerRecognitionState | null>(null);
+
+  const effectiveSession = $derived($session.data ?? (request.bootstrap?.session?.user?.id ? request.bootstrap.session : null));
+  const sessionPending = $derived($session.isPending && !request.bootstrap?.session);
+  const ownerAddress = $derived(/^tinycloud:pkh:eip155:\d+:(0x[a-fA-F0-9]{40}):/.exec(request.payload.spaceId)?.[1] ?? null);
+  const matchedKey = $derived(
+    ownerAddress ? keys.find((key) => key.address.toLowerCase() === ownerAddress.toLowerCase()) ?? null : null,
+  );
+  const returnHref = $derived(typeof location === 'undefined' ? '/a/' + request.requestId : location.pathname);
+
+  const model = $derived.by<CapabilityReviewModel | null>(() => {
+    if (!matchedKey) return null;
+    try {
+      const parsed = parseCapabilityReview({
+        message: request.message,
+        signer: {
+          label: matchedKey.label ?? `Key ${matchedKey.keyIndex}`,
+          address: matchedKey.address,
+          chainId: 1,
+          provenance: matchedKey.keyType === 'EXTERNAL' ? 'external' : 'managed',
+        },
+        editable: false,
+        metadataTrust: { status: 'unsigned', reason: 'no manifest supplied' },
+        reason: { text: '', source: 'none' },
+        requester: {
+          displayName: '',
+          verifiedOrigin: null,
+          appId: null,
+          manifestName: null,
+          manifestNameProvenance: 'none',
+          manifestId: null,
+          manifestIdProvenance: 'none',
+          manifestDigest: null,
+          domainWarning: false,
+          originWarning: false,
+        },
+      });
+      // The message must host exactly the space the request names, on the server key the request names.
+      const facts = readSpaceHostFacts(parsed);
+      return facts?.spaces.length === 1 && facts.spaces[0]!.spaceId === request.payload.spaceId && facts.peerDid === request.payload.nodeDid
+        ? parsed
+        : null;
+    } catch {
+      return null;
+    }
+  });
+  const selection = $derived(new Set(model?.permissions.flatMap((grant) => grant.actions.map((action) => action.id)) ?? []));
+
+  // The node key is checked on the server the request names, when that is a TinyCloud node OpenKey knows.
+  $effect(() => {
+    const facts = model ? readSpaceHostFacts(model) : null;
+    return watchHostPeer(facts, KNOWN_NODES, (next) => { peerRecognition = next; }, request.payload.nodeOrigin);
+  });
+  // A request that names a TinyCloud node must carry that node's own key for this space, or the address shown is wrong.
+  const blockedReason = $derived(
+    peerRecognition !== null && peerRecognition.state !== 'known' && peerRecognition.state !== 'checking'
+      && probeOriginsFor(request.payload.nodeOrigin, KNOWN_NODES).length > 0
+      ? `OpenKey could not confirm that this request is for ${request.payload.nodeOrigin}. Nothing was signed. Run the command again to get a new link.`
+      : null,
+  );
+
+  async function post(path: string, body: unknown) {
+    const response = await fetch(`${API_URL}/api/approval-requests/${request.requestId}/${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(body),
+    });
+    return { ok: response.ok, body: await response.json().catch(() => null) as ({ error?: string; code?: string } & Record<string, unknown>) | null };
+  }
+
+  function showRefusal(body: { error?: string; code?: string } | null, fallback: string) {
+    error = body?.error || fallback;
+    refused = FINAL_CODES.has(body?.code ?? '');
+  }
+
+  async function fetchPasskeyOffer(key: EthereumKey | null) {
+    if (!key || key.keyType === 'EXTERNAL') {
+      passkeyOffer = { required: false };
+      return;
+    }
+    const result = await post('space-host/passkey', { keyId: key.id });
+    if (result.ok) passkeyOffer = result.body as unknown as ApprovalPasskeyNeed;
+    else showRefusal(result.body, 'Could not get this request ready. Try again.');
+  }
+
+  async function refreshKeysAndPasskey() {
+    if (!effectiveSession?.user?.id || request.approved || request.denied) return;
+    loadingKeys = true;
+    error = '';
+    refused = false;
+    try {
+      keys = activeKeys((await api.listKeys()).keys ?? []);
+      keysLoaded = true;
+      await fetchPasskeyOffer(matchedKey);
+    } catch {
+      error = 'Could not load your account keys. Try again.';
+    } finally {
+      loadingKeys = false;
+    }
+  }
+
+  onMount(() => {
+    if (request.approved || request.denied || !Array.isArray(request.bootstrap?.keys)) return;
+    keys = activeKeys(request.bootstrap.keys);
+    keysLoaded = true;
+    void fetchPasskeyOffer(matchedKey).catch(() => { error = 'Could not get this request ready. Try again.'; });
+  });
+
+  $effect(() => {
+    if (!keysLoaded && !loadingKeys && !error && effectiveSession?.user?.id && !Array.isArray(request.bootstrap?.keys)) {
+      void refreshKeysAndPasskey();
+    }
+  });
+
+  async function signInWithPasskey() {
+    signingIn = true;
+    error = '';
+    try {
+      const result = await authClient.signIn.passkey();
+      if (result.error) error = authErrorMessage(result.error, 'Passkey sign-in failed');
+      else await refreshKeysAndPasskey();
+    } catch (cause) {
+      error = authErrorMessage(cause instanceof Error ? cause : null, 'Passkey sign-in failed');
+    } finally {
+      signingIn = false;
+    }
+  }
+
+  async function switchAccount() {
+    await authClient.signOut().catch(() => null);
+    location.reload();
+  }
+
+  async function externalSignature(key: EthereumKey): Promise<unknown> {
+    const ethereum = (window as unknown as { ethereum?: { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> } }).ethereum;
+    if (!ethereum) throw new Error('Connect your external wallet in this browser to sign this request.');
+    const accounts = await ethereum.request({ method: 'eth_requestAccounts' }) as string[];
+    const account = accounts.find((entry) => entry.toLowerCase() === key.address.toLowerCase());
+    if (!account) throw new Error(`Switch your browser wallet to ${shortWallet(key.address)} to sign this request.`);
+    return ethereum.request({ method: 'personal_sign', params: [request.message, account] });
+  }
+
+  async function approve() {
+    if (!matchedKey || !model || approving || declining || refused || blockedReason) return;
+    approving = true;
+    error = '';
+    try {
+      const payload: Record<string, unknown> = { keyId: matchedKey.id };
+      if (matchedKey.keyType === 'EXTERNAL') payload.externalSignature = await externalSignature(matchedKey);
+      else if (!passkeysSupportedInRuntime()) payload.passkeyUnsupported = true;
+      else {
+        if (!passkeyOffer) await fetchPasskeyOffer(matchedKey);
+        if (!passkeyOffer) return;
+        if (passkeyOffer.required) payload.passkeyAssertion = await answerApprovalPasskey(passkeyOffer);
+      }
+      const result = await post('space-host/approve', payload);
+      if (result.ok) {
+        onApproved();
+        return;
+      }
+      if (isPasskeyApprovalRefusal(result.body)) await fetchPasskeyOffer(matchedKey);
+      showRefusal(result.body, 'Could not approve this request. Try again.');
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Could not approve this request. Try again.';
+    } finally {
+      approving = false;
+    }
+  }
+
+  async function decline() {
+    if (approving || declining) return;
+    declining = true;
+    error = '';
+    try {
+      const result = await post('deny', { reference: request.reference });
+      if (result.ok) onDeclined();
+      else error = result.body?.error || 'Could not decline right now. Nothing was changed. Try again.';
+    } catch {
+      error = 'Could not decline right now. Nothing was changed. Try again.';
+    } finally {
+      declining = false;
+    }
+  }
+</script>
+
+{#if request.approved}
+  <Slip at={4} last="terminal" center>
+    <DonePage
+      outcome="approved"
+      line="Approved. Return to your terminal, where the command finishes setting up the space."
+      rows={[
+        { label: 'Space', value: request.payload.spaceId, mono: true },
+        { label: 'Server', value: request.payload.nodeOrigin, mono: true },
+      ]}
+    />
+  </Slip>
+{:else if request.denied}
+  <Slip at={3} last="terminal" center>
+    <DonePage outcome="declined" line="Nothing was signed. The space was not set up on this server." />
+  </Slip>
+{:else if sessionPending || (effectiveSession && loadingKeys && !keysLoaded)}
+  <Slip at={0} center>
+    <Loader phases={['link', 'session', 'keys']} lit={sessionPending ? 'session' : 'keys'} />
+  </Slip>
+{:else if !effectiveSession}
+  <Slip at={1} last="terminal">
+    <SignInCard
+      emailHref={`/auth/login?redirect=${encodeURIComponent(returnHref)}`}
+      registerHref={`/auth/register?redirect=${encodeURIComponent(returnHref)}`}
+      {error}
+      {signingIn}
+      onPasskey={signInWithPasskey}
+      onBegin={() => { error = ''; }}
+      onSignedIn={() => { void refreshKeysAndPasskey(); }}
+    />
+  </Slip>
+{:else}
+  <Slip at={2} last="terminal" email={effectiveSession.user?.email ?? null} onSignOut={switchAccount}>
+    <div class="w-full text-left" data-testid="space-host-approval">
+      {#if model}
+        {#snippet server()}
+          <dl class="m-0 rounded-xl border border-surface-200 bg-surface-50 px-3.5 py-3 text-[13px]" data-testid="space-host-server">
+            <dt class="font-semibold text-surface-600">Server</dt>
+            <dd class="m-0 mt-0.5 font-mono text-surface-950 [overflow-wrap:anywhere]">{request.payload.nodeOrigin}</dd>
+          </dl>
+        {/snippet}
+        <SigningApproval
+          {model}
+          {selection}
+          editing={false}
+          {approving}
+          {declining}
+          {refused}
+          error={error || null}
+          approveBlockedReason={blockedReason}
+          {peerRecognition}
+          passkeyRequired={passkeyOffer?.required === true}
+          previewPending={passkeyOffer === null && !error}
+          context={server}
+          showSigner={keys.length > 1}
+          unverifiedRequester={{ name: UNVERIFIED_REQUESTER.name, line: UNVERIFIED_REQUESTER.line }}
+          cancelText="Switch account"
+          onApprove={approve}
+          onCancel={switchAccount}
+          onDecline={decline}
+          onSelectionChange={() => {}}
+          onEditingChange={() => {}}
+        />
+      {:else if keysLoaded && !matchedKey}
+        <h1 use:focusHeading class="m-0 mb-2 text-[24px] leading-[1.2] font-bold tracking-[-0.012em] text-surface-950">This request is for another account</h1>
+        <p class="m-0 mb-4 text-pretty" data-testid="space-host-other-account">
+          It is for the account <span class="font-mono">{ownerAddress ? shortWallet(ownerAddress) : 'that owns the space'}</span>, which is not in your signed-in OpenKey account. Switch accounts to review it.
+        </p>
+        {#if error}<p class="m-0 mb-3 text-[13px] text-[#b42318]" role="alert">{error}</p>{/if}
+        <div class="grid w-full gap-2.5">
+          <Button class="w-full" onclick={switchAccount}>Switch account</Button>
+          <Button variant="ghost" class="w-full" disabled={declining} onclick={decline}>Decline</Button>
+        </div>
+      {:else if !keysLoaded}
+        <p class="m-0 mb-3 text-[14px] text-[#b42318]" role="alert">{error || 'Could not load your account keys.'}</p>
+        <Button class="w-full" onclick={refreshKeysAndPasskey}>Try again</Button>
+      {:else}
+        <p class="m-0 mb-4 text-[14px] text-[#b42318]" role="alert">This request could not be read. Nothing was signed.</p>
+        <CloseTabButton />
+      {/if}
+    </div>
+  </Slip>
+{/if}

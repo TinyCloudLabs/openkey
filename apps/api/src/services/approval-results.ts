@@ -15,6 +15,7 @@ import {
   isRegistryPublishApprovalRequest,
   type RegistryPublishApprovalRequest,
 } from './registry-publish-approval';
+import { buildSpaceHostMessage, isSpaceHostApprovalRequest, type SpaceHostApprovalRequest } from './space-host-approval';
 
 async function encryptRelayEnvelope(
   recipientJwk: JsonWebKey,
@@ -52,7 +53,7 @@ export interface ApprovalRequestRecord {
   id: string;
   bodyCid: string;
   issuer: string;
-  request: OpenKeyApprovalRequestV1 | RegistryPublishApprovalRequest;
+  request: OpenKeyApprovalRequestV1 | RegistryPublishApprovalRequest | SpaceHostApprovalRequest;
   expiresAt: Date;
   createdAt: Date;
   resultRef: string | null;
@@ -173,6 +174,9 @@ export class ApprovalResultService {
     if (record?.deniedAt) throw deniedError(record.deniedAt);
     if (!record || (!admitted && record.expiresAt <= now) || record.resultRef) throw new ApprovalResultError('expired_request', 'Approval request is no longer pending', 410);
     const request = record.request;
+    if (isSpaceHostApprovalRequest(request)) {
+      throw new ApprovalResultError('request_binding', 'A space-host approval request is not a delegation request', 400);
+    }
     const jwk = input.jwk as JsonWebKey | null;
     if (!jwk || jwk.kty !== 'OKP' || jwk.crv !== 'Ed25519' || jwk.x !== request.targetPublicJwk.x || hasPrivateJwkMember(jwk) ||
       input.host !== request.nodeOrigin || !sameJson(input.permissions, request.permissions)) {
@@ -331,6 +335,51 @@ export class ApprovalResultService {
       throw new ApprovalResultError('expired_request', 'Approval request expired or was already approved', 410);
     }
     return { approved: true, ownerDid: payload.subject };
+  }
+
+  /**
+   * Stores the owner-signed host message of a `space-host` approval request, encrypted to the requester's relay key.
+   * The message is built here again from the saved request, so only a signature over exactly that message is saved.
+   */
+  async approveSpaceHost(id: string, userId: string, signature: string, marker: Date): Promise<{ approved: true; ownerDid: string }> {
+    const record = await this.store.findById(id);
+    if (!record) throw new ApprovalResultError('not_found', 'Approval request not found', 404);
+    if (record.deniedAt) throw deniedError(record.deniedAt);
+    if (record.resultRef) throw new ApprovalResultError('expired_request', 'Approval request was already approved', 410);
+    const { message, ownerAddress, ownerDid } = buildSpaceHostMessage(record);
+    let recovered: string;
+    try {
+      recovered = verifyMessage(message, signature);
+    } catch {
+      throw new ApprovalResultError('invalid_request', 'Host message signature is invalid', 400);
+    }
+    if (recovered !== ownerAddress) {
+      throw new ApprovalResultError('request_binding', 'Host message signature does not match the space owner', 400);
+    }
+    const now = this.options.now?.() ?? new Date();
+    const resultExpiresAt = new Date(now.getTime() + this.options.retentionSeconds * 1000);
+    const envelope = await encryptRelayEnvelope(record.request.resultEncryptionPublicJwk, record.id, {
+      resultVersion: 1,
+      kind: 'space-host',
+      requestId: record.id,
+      requestDigest: record.bodyCid,
+      requesterDid: record.issuer,
+      targetDid: record.request.targetDid,
+      ownerDid,
+      siwe: message,
+      signature,
+    });
+    if (!await this.store.approve(id, {
+      resultRef: randomBytes(24).toString('base64url'),
+      approvedByUserId: userId,
+      ownerDid,
+      encryptedResult: JSON.stringify(envelope),
+      delegationExpiresAt: resultExpiresAt,
+      resultExpiresAt,
+    }, now, marker)) {
+      throw new ApprovalResultError('expired_request', 'Approval request expired or was already approved', 410);
+    }
+    return { approved: true, ownerDid };
   }
 
   /**
