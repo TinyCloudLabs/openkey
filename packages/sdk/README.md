@@ -231,7 +231,7 @@ app makes the voiceprint on the device; TinyCloud receives only a voiceprint, ne
 const tcw = new TinyCloudWeb({
   openkey: { client: openkey },
   manifest: {
-    app_id: 'xyz.tinycloud.vp',
+    app_id: 'xyz.tinycloud.voiceprints',
     name: 'TinyCloud Voiceprints',
     biometrics: {
       modality: 'voiceprint',
