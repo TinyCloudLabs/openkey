@@ -200,7 +200,7 @@ describe('the renewal box', () => {
   test('ticked, it says how long renewal can go on', () => {
     const { target, cleanup } = render();
     expect(box(target)!.checked).toBe(true);
-    expect(line(target)).toBe('This permission renews automatically for up to 90 days');
+    expect(line(target)).toBe('Access lasts 30 days at a time and renews automatically for up to 90 days from approval.');
     cleanup();
   });
 
@@ -236,7 +236,7 @@ describe('the renewal box', () => {
 
   test('ticked, the renewing sentence labels the box and there is no separate plain line', () => {
     const { target, cleanup } = render();
-    expect(text(target.querySelector('label.renewal-line'))).toBe('This permission renews automatically for up to 90 days');
+    expect(text(target.querySelector('label.renewal-line'))).toBe('Access lasts 30 days at a time and renews automatically for up to 90 days from approval.');
     expect(target.querySelector('p[data-testid="approval-expiry-line"]')).toBeNull();
     cleanup();
   });
@@ -314,7 +314,7 @@ describe('a 90-day renewal ask on encrypted data is capped at 30 days upfront', 
     for (const leaseMs of [null, 90 * D]) {
       const { target, cleanup } = render({ sensitive: true, leaseMs, maxLeaseMs: 90 * D, expiryMs: 7 * D });
       const label = text(target.querySelector('label.renewal-line'));
-      expect(label).toBe(leaseMs === null ? 'Renew automatically for up to 30 days' : 'These permissions renew automatically for up to 30 days');
+      expect(label).toBe(leaseMs === null ? 'Renew automatically for up to 30 days' : 'Access lasts 7 days at a time and renews automatically for up to 30 days from approval.');
       expect(target.textContent).not.toContain('90 days');
       expect(target.textContent).not.toContain('at most 30 days');
       expect(target.querySelectorAll('[role="alert"]')).toHaveLength(0);

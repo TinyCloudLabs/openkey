@@ -1335,7 +1335,6 @@
         {renewalPending}
         sensitive={renewalSensitive}
         chooser={false}
-        permissionCount={effectiveStatements.length}
       />
     {:else if !onExpiryChange && signedAsWrittenMs !== null}
       <p class="summary-note" data-testid="approval-access-line">{accessLastsLine("app", signedAsWrittenMs)}</p>

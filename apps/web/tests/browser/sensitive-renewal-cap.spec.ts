@@ -30,7 +30,7 @@ async function expectCappedAt30Days(view: View, approve: () => Promise<void>) {
   await expect(view.getByText('Choose 30 days or less')).toHaveCount(0);
 
   await box.check();
-  await expect(label).toHaveText('These permissions renew automatically for up to 30 days');
+  await expect(label).toHaveText('Access lasts 7 days at a time and renews automatically for up to 30 days from approval.');
   await approve();
   await expect(view.locator('[role="alert"]')).toHaveCount(0);
 
