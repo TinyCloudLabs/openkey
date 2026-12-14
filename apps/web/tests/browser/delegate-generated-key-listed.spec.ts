@@ -26,7 +26,7 @@ test('a failed prepare stops after generating one key', async ({ page }) => {
   await expect(page.getByText('No keys found. Generate your first key to connect.')).toBeVisible();
   await page.getByRole('button', { name: 'Generate Key' }).click();
 
-  await expect(page.getByRole('heading', { name: 'The app’s request has a mistake in it' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'This link looks garbled and caused this error.' })).toBeVisible();
   await expect(page.getByText('No keys found. Generate your first key to connect.')).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Key 0/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Generate Key' })).toHaveCount(0);

@@ -53,11 +53,28 @@ describe('approval reply Stop content', () => {
 
   test('only S19 has a separate developer detail and it is capped', () => {
     const detail = '<div>'.repeat(100);
-    expect(stopForReply({ status: 400, code: 'invalid_permissions', detail })).toMatchObject({
-      id: 'S19', placement: 'page', support: 'HTTP 400 · invalid_permissions', detail: detail.slice(0, 300),
+    const s19 = stopForReply({ status: 400, code: 'invalid_permissions', detail });
+    expect(s19).toMatchObject({
+      id: 'S19', placement: 'page',
+      marker: 'Nothing was approved',
+      title: 'This link looks garbled and caused this error.',
+      support: 'HTTP 400 · invalid_permissions', detail: detail.slice(0, 300),
       buttons: ['copy-details', 'close'],
     });
+    expect(s19.body).toContain('Get a fresh link from the app or agent that sent it');
     expect(stopForReply({ status: 403, code: 'app_key_grant_refused', detail }).detail).toBeUndefined();
+  });
+
+  test('S11 leads with garbled link wording and next step', () => {
+    const s11 = stopForReply({ status: 400, code: 'invalid_siwe_recap' });
+    expect(s11).toMatchObject({
+      id: 'S11', placement: 'page',
+      marker: 'Nothing was approved',
+      title: 'This link looks garbled and caused this error.',
+      support: 'HTTP 400 · invalid_siwe_recap',
+      buttons: ['close', 'copy-details'],
+    });
+    expect(s11.body).toContain('Get a fresh link from the app or agent that sent it');
   });
 
   test('local stops use known values and the exact approved copy', () => {

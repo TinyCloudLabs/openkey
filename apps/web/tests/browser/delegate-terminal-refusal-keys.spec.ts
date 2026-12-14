@@ -67,7 +67,7 @@ test.describe('TC-3343 terminal refusal at the key step', () => {
   });
 
   for (const refusal of [
-    { status: 400, body: { code: 'invalid_permissions', error: 'x' }, heading: 'The app’s request has a mistake in it' },
+    { status: 400, body: { code: 'invalid_permissions', error: 'x' }, heading: 'This link looks garbled and caused this error.' },
     { status: 403, body: { code: 'app_key_grant_refused', error: 'x' }, heading: 'App keys can’t be asked for this way' },
     { status: 500, body: { code: 'authorization_context_failed', error: 'x' }, heading: 'The request changed while you were reading it' },
   ]) {

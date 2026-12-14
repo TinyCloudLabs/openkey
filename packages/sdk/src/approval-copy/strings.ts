@@ -349,7 +349,7 @@ export const STOP_PARTS = {
   buttons: {
     close: CLOSE_TAB,
     tryAgain: 'Try again',
-    copyDetails: 'Copy details for the developer',
+    copyDetails: 'Copy error details',
     copiedDetails: 'Copied',
     switchAccount: 'Switch account',
     linkWallet: 'Link wallet {short}',
