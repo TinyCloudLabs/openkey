@@ -12,9 +12,10 @@ const space = `tinycloud:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.addre
 /** A signed grant as the approval screen saw it: its rows come from the same statements. */
 const grant = (att: Record<string, Record<string, unknown[]>>) => siweWithResources([makeRecapResource(att)]);
 const KV_GRANT = grant({ [`${space}/kv/courier/`]: { 'tinycloud.kv/get': [{}], 'tinycloud.kv/put': [{}] } });
+const DAY_MS = 86_400_000;
 const lease = (leaseCid: string, overrides: Record<string, unknown> = {}) => ({
-  leaseCid, originalCid: 'bafkr4ioriginal', nodeOrigin: 'https://node.tinycloud.xyz', approvedAt: '2026-11-13T12:00:00.000Z',
-  leaseExpiresAt: '2027-02-11T12:00:00.000Z', grantExpiresAt: '2026-12-13T12:00:00.000Z', signer: 'openkey', reason: 'Courier keeps your inbox in sync',
+  leaseCid, originalCid: 'bafkr4ioriginal', nodeOrigin: 'https://node.tinycloud.xyz', approvedAt: new Date(Date.now() - 30 * DAY_MS).toISOString(),
+  leaseExpiresAt: new Date(Date.now() + 90 * DAY_MS).toISOString(), grantExpiresAt: new Date(Date.now() + 30 * DAY_MS).toISOString(), signer: 'openkey', reason: 'Courier keeps your inbox in sync',
   grantSiwe: KV_GRANT, ...overrides,
 });
 
