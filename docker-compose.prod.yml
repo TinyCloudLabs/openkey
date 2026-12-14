@@ -90,13 +90,16 @@ services:
       # _dstack-app-address TXT record, so TLS stays end-to-end into the CVM.
       - GATEWAY_DOMAIN=gateway.${DSTACK_GATEWAY_DOMAIN}
       - CERTBOT_EMAIL=${CERTBOT_EMAIL}
-      - SET_CAA=true
+      # DNS and CAA records for api.openkey.so are managed outside the CVMs.
+      - SET_CAA=false
       - DNS_PROVIDER=cloudflare
     # Serve the existing valid certificate (>1 day remaining) immediately on container
-    # restart instead of blocking port 443 behind pip install, Cloudflare DNS/CAA updates,
-    # and certbot renewal. The stock entrypoint still runs in the background (tolerant of
-    # transient DNS/API errors) and reloads nginx when done. With no valid cert, falls back
-    # to the stock entrypoint unchanged (fail closed).
+    # restart instead of blocking port 443 behind pip install and certbot renewal.
+    # Both the fast-start background path and the cold/fallback path strip
+    # set_alias_record (CNAME) and set_txt_record (TXT) so externally managed
+    # DNS-only Load Balancer records are never overwritten on boot, while keeping
+    # Let's Encrypt dns-01 cert issuance/renewal, evidence generation, and nginx
+    # reload intact.
     # Explicit `command` is required whenever `entrypoint` is overridden in Compose because
     # Compose clears the image's default CMD (["nginx", "-g", "daemon off;"]).
     entrypoint:
@@ -107,6 +110,19 @@ services:
         KEY="/etc/letsencrypt/live/$${DOMAIN}/privkey.pem"
         if [ "$$#" -eq 0 ]; then
           set -- nginx -g "daemon off;"
+        fi
+        # Build a no-DNS-write copy of the pinned entrypoint used by BOTH paths.
+        # Keeps certbot dns-01, evidence generation, and nginx setup intact.
+        sed -e 's/^\([[:space:]]*\)set_alias_record .*$$/\1echo "[ingress-wrapper] skipping CNAME alias update (DNS managed externally)"/' \
+            -e 's/^\([[:space:]]*\)set_txt_record .*$$/\1echo "[ingress-wrapper] skipping TXT app-address update (DNS managed externally)"/' \
+            /scripts/entrypoint.sh > /tmp/entrypoint.no-dns.sh
+        if sed -e '/^set_alias_record() {$$/,/^}$$/d' \
+               -e '/^set_txt_record() {$$/,/^}$$/d' \
+               -e 's/#.*$$//' \
+               /tmp/entrypoint.no-dns.sh \
+           | grep -Eq '(^|[^[:alnum:]_])(set_alias_record|set_txt_record)([^[:alnum:]_]|$$)|dnsman\.py[[:space:]]+set_(alias|txt)([^[:alnum:]_]|$$)'; then
+          echo "[ingress-wrapper] ERROR: unexpected DNS record writes remain in /scripts/entrypoint.sh" >&2
+          exit 1
         fi
         if [ -n "$${DOMAIN}" ] && [ -n "$${TARGET_ENDPOINT}" ] && [ -s "$${CERT}" ] && [ -s "$${KEY}" ] \
            && openssl x509 -checkend 86400 -noout -in "$${CERT}" >/dev/null 2>&1; then
@@ -119,21 +135,21 @@ services:
           if [ -n "$${FUNC_BODY}" ] && eval "$${FUNC_BODY}
         }" && setup_nginx_conf \
              && grep -q "ssl_certificate /etc/letsencrypt/live/$${DOMAIN}/fullchain.pem;" /etc/nginx/conf.d/default.conf; then
-            echo "[ingress-wrapper] valid cert for $${DOMAIN} found: starting nginx first, DNS/certbot run in background"
-            # Original entrypoint, tolerant: no set -e, exit -> return, and the final
+            echo "[ingress-wrapper] valid cert for $${DOMAIN} found: starting nginx first, certbot renewal runs in background (DNS writes skipped)"
+            # Tolerant no-DNS entrypoint: no set -e, exit -> return, and the final
             # `exec "$$@"` becomes a reload. Runs in the background; nginx is PID 1 below.
             sed -e '/^set -e$$/d' \
                 -e 's/^\( *\)exit 1$$/\1return 1/' \
                 -e 's/^exec "\$$@"$$/nginx -s reload || true/' \
-                /scripts/entrypoint.sh > /tmp/entrypoint.tolerant.sh
+                /tmp/entrypoint.no-dns.sh > /tmp/entrypoint.tolerant.sh
             bash /tmp/entrypoint.tolerant.sh </dev/null &
             exec "$$@"
           fi
-          echo "[ingress-wrapper] could not render nginx conf from image script: stock entrypoint"
+          echo "[ingress-wrapper] could not render nginx conf from image script: no-DNS fallback entrypoint"
         else
-          echo "[ingress-wrapper] no cert valid for >1 day: stock entrypoint"
+          echo "[ingress-wrapper] no cert valid for >1 day: no-DNS fallback entrypoint"
         fi
-        exec /scripts/entrypoint.sh "$$@"
+        exec bash /tmp/entrypoint.no-dns.sh "$$@"
       - ingress-wrapper
     command:
       - nginx
