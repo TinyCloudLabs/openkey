@@ -23,9 +23,10 @@ const FIRST = {
   requiresAcceptance: true, previouslyAccepted: false,
 };
 const space = `tinycloud:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}:default`;
+const DAY_MS = 86_400_000;
 const LEASE = {
-  leaseCid: 'bafkr4ilease', originalCid: 'bafkr4ioriginal', nodeOrigin: 'https://node.tinycloud.xyz', approvedAt: '2026-11-13T12:00:00.000Z',
-  leaseExpiresAt: '2027-02-11T12:00:00.000Z', grantExpiresAt: '2026-12-13T12:00:00.000Z', signer: 'openkey', reason: 'Courier keeps your inbox in sync',
+  leaseCid: 'bafkr4ilease', originalCid: 'bafkr4ioriginal', nodeOrigin: 'https://node.tinycloud.xyz', approvedAt: new Date(Date.now() - 30 * DAY_MS).toISOString(),
+  leaseExpiresAt: new Date(Date.now() + 90 * DAY_MS).toISOString(), grantExpiresAt: new Date(Date.now() + 30 * DAY_MS).toISOString(), signer: 'openkey', reason: 'Courier keeps your inbox in sync',
   grantSiwe: siweWithResources([makeRecapResource({ [`${space}/kv/courier/`]: { 'tinycloud.kv/get': [{}], 'tinycloud.kv/put': [{}] } })]),
 };
 const SIGNING_APP = {
