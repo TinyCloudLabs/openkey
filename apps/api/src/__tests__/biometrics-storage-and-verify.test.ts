@@ -77,6 +77,8 @@ function ledgerRow(overrides: Partial<BiometricConsentRecordRow>): BiometricCons
     delegationCid: null,
     requesterUserId: null,
     requesterClientId: null,
+    familyRequesterId: null,
+    familyConsent: null,
     storageHost: null,
     storageOutcome: null,
     requesterOrigin: null,

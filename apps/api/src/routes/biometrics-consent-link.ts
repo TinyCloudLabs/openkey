@@ -41,7 +41,7 @@ export function createBiometricsConsentLinkRouter(
   const requester = requireBiometricRequester({ database: database as never, ...requesterDeps });
   const principal = (c: Context<SessionContext & BiometricRequesterContext>): ConsentLinkPrincipal => {
     const who = c.get('biometricRequester');
-    return { userId: who.userId, clientId: who.kind === 'oauth' ? who.clientId : null };
+    return { userId: who.userId, clientId: who.kind === 'oauth' ? who.clientId : null, origin: c.req.header('origin') };
   };
 
   router.use('*', async (c, next) => {
@@ -64,6 +64,10 @@ export function createBiometricsConsentLinkRouter(
   router.post('/', smallBody, requester, async (c) => {
     const body = await c.req.json().catch(() => null);
     return c.json(await service.create(body, c.get('biometricRequester')), 201);
+  });
+
+  router.get('/family-grants', requester, async (c) => {
+    return c.json(await service.familyGrants(principal(c)));
   });
 
   router.get('/:id', async (c) => {

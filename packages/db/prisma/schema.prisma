@@ -131,6 +131,10 @@ model BiometricConsentRecord {
   // For a delegation: the OpenKey account that created the consent link, and its OAuth client when one did.
   requesterUserId      String?
   requesterClientId    String?
+  // Family grants deliberately leave requesterUserId null: older match servers must not
+  // reinterpret them as creator-client grants. requesterClientId records the creator.
+  familyRequesterId    String?
+  familyConsent        Json?
   // For a delegation granted at sign-in: the site origin, and the actions it carries (`match`, `enroll`).
   requesterOrigin      String?
   grantedActions       String[]
@@ -149,6 +153,7 @@ model BiometricConsentRecord {
 
   @@index([userId, createdAt])
   @@index([delegationCid])
+  @@index([familyRequesterId, eventType])
   @@map("biometric_consent_record")
 }
 
@@ -736,6 +741,17 @@ model OauthDailyStats {
   @@map("oauth_daily_stats")
 }
 
+// Operator-only allowlist for TinyCloud One voiceprint peer match v1. A membership
+// incarnation, not just a reusable OAuth client identifier, is part of every approval.
+model BiometricFamilyMember {
+  id       String      @id @default(dbgenerated("(gen_random_uuid())::text"))
+  clientId String      @unique
+  kind     String
+  client   OauthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade, onUpdate: Restrict)
+
+  @@map("biometric_family_member")
+}
+
 // Registered OAuth clients (third-party applications)
 model OauthClient {
   id                      String   @id
@@ -786,6 +802,7 @@ model OauthClient {
   user                             User?                             @relation(fields: [userId], references: [id], onDelete: SetNull)
   organization                     Organization?                     @relation(fields: [organizationId], references: [id], onDelete: SetNull, map: "oauth_client_org_fkey")
   oauthClientResources             OauthClientResource[]
+  biometricFamilyMember            BiometricFamilyMember?
   tinyCloudManageKeyAppPreferences TinyCloudManageKeyAppPreference[]
   tinyCloudNativeRequests          TinyCloudNativeRequest[]
   tinyCloudNativeGrants            TinyCloudNativeGrant[]

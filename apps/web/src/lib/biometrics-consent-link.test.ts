@@ -150,6 +150,24 @@ describe('invite fields (backward compatible)', () => {
     expect(invite).toMatchObject({ requesterVerified: false, appName: 'Notetaker', callbackHost: 'app.example', appOrigins: ['https://app.example'] });
   });
 
+  test('only accepts the complete OpenKey family disclosure for an account-bound peer match', () => {
+    const family = {
+      scope: 'tinycloud-one/v1', name: 'TinyCloud One',
+      surfaces: ['Web', 'macOS', 'iOS', 'Android'], digest: 'c'.repeat(64),
+    } as const;
+    const invite = { ...base, requesterDid: `did:pkh:eip155:1:0x${'a'.repeat(40)}`, family };
+    expect(normalizeInvite(invite)).toMatchObject({ family, requesterVerified: false });
+    expect(normalizeInvite({ ...base, appName: family.name }).family).toBeUndefined();
+    for (const change of [
+      { family: null }, { family: { ...family, scope: 'tinycloud-one/v2' } }, { family: { ...family, name: 'Other app' } },
+      { family: { ...family, surfaces: ['Web'] } }, { family: { ...family, surfaces: [...family.surfaces, 'Desktop'] } },
+      { family: { ...family, digest: 'z'.repeat(64) } }, { family: { ...family, digest: undefined } },
+      { purpose: 'voiceprint_app_match' }, { processingSurface: 'on_device' }, { requesterDid: base.requesterDid },
+    ]) {
+      expect(() => normalizeInvite({ ...invite, ...change } as ConsentLinkInvite)).toThrow('family_scope_changed');
+    }
+  });
+
   test('read() normalizes the answer', async () => {
     const fetcher = (async () => new Response(JSON.stringify({ invite: base, signedIn: false }), { status: 200 })) as unknown as typeof fetch;
     const view = await consentLinkApi.read('bcl_1', fetcher);

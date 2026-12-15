@@ -34,6 +34,9 @@ import { hasStoredTemplate, nodeTemplateEraser, type EraseStoredTemplate } from 
 import { logBiometricsEnrollmentCleanupFailed } from '../log';
 import { evaluateUserDelegations } from './biometrics-delegation-verify';
 import {
+  callingMember, disclosure, familyConsent, familySnapshot, includesMember, ONE_SCOPE, verifiedMembers, type FamilySnapshot,
+} from './biometrics-family';
+import {
   consentLinkAnsweredEvent,
   deliverBiometricWebhook,
   generateWebhookSecret,
@@ -78,6 +81,12 @@ export const BIOMETRIC_CONSENT_LINK_INVITE_TTL_SECONDS = 7 * DAY;
 export const BIOMETRIC_CONSENT_LINK_ID_PREFIX = 'bcl_';
 export const CONSENT_LINK_IDENTIFIER_PREFIX = 'biometric:consent-link:';
 export const CONSENT_LINK_RESULT_IDENTIFIER_PREFIX = 'biometric:consent-link-result:';
+
+// Keep family invites invisible to binaries that would approve them without disclosure.
+// Legacy bcl_ IDs have exactly 24 random characters after the prefix.
+function inviteIdentifier(linkId: string): string {
+  return (/^bcl_f1_[A-Za-z0-9_-]{24}$/.test(linkId) ? 'biometric:family-link:' : CONSENT_LINK_IDENTIFIER_PREFIX) + linkId;
+}
 export const ENROLLED_IDENTIFIER_PREFIX = 'biometric:enrolled:';
 /** Enrolled-template metadata outlives no release: it is ignored once the release it was made under ends. */
 const ENROLLED_METADATA_TTL_MS = 365 * DAY * 1000;
@@ -114,6 +123,7 @@ export type ConsentLinkInvite = {
   createdBy: string | null;
   /** The OpenKey OAuth client that created the link, its registered name and its redirect-URI origins. */
   requesterClientId?: string | null;
+  family?: FamilySnapshot;
   appName?: string | null;
   appOrigins?: string[];
   /** Signs the `webhookUrl` notification; returned once to the creator. */
@@ -221,7 +231,7 @@ function allowInsecureLocalhost(env: Record<string, string | undefined> = proces
 const INVITE_FIELDS = new Set([
   'schema', 'requesterDid', 'requesterName', 'requesterLegalEntity', 'purpose', 'processingSurface', 'scopePreset',
   'durationSeconds', 'meetingId', 'groupName', 'callbackUrl', 'webhookUrl', 'state', 'capability',
-  'displayNameOnly', 'noAppInstall', 'biometricOnly',
+  'displayNameOnly', 'noAppInstall', 'biometricOnly', 'familyScope',
 ]);
 /** Fields that try to widen what is granted; refused with 403 rather than 400. */
 const WIDENING_FIELDS = new Set([
@@ -232,8 +242,8 @@ const WIDENING_FIELDS = new Set([
 export type InviteInput = Omit<
   ConsentLinkInvite,
   'linkId' | 'createdBy' | 'createdAt' | 'expiresAt' | 'status' | 'delegationCid' | 'answeredBy'
-  | 'requesterClientId' | 'appName' | 'appOrigins' | 'webhookSecret'
->;
+  | 'requesterClientId' | 'appName' | 'appOrigins' | 'webhookSecret' | 'family'
+> & { familyScope?: typeof ONE_SCOPE };
 
 /**
  * Who creates a link: a signed-in OpenKey session on the account origin, or an OpenKey OAuth client acting for one
@@ -241,10 +251,10 @@ export type InviteInput = Omit<
  */
 export type ConsentLinkRequester =
   | { kind: 'session'; userId: string }
-  | { kind: 'oauth'; userId: string; clientId: string; appName: string; appOrigins: string[]; redirectUris?: string[] };
+  | { kind: 'oauth'; userId: string; clientId: string; appName: string; appOrigins: string[]; redirectUris?: string[]; origin?: string };
 
 /** Who asks for a link's result: the same account, through the same OAuth client when one created the link. */
-export type ConsentLinkPrincipal = { userId: string; clientId: string | null };
+export type ConsentLinkPrincipal = { userId: string; clientId: string | null; origin?: string };
 
 function originOf(url: string): string | null {
   try {
@@ -293,6 +303,8 @@ export function validateInviteRequest(body: unknown): InviteInput {
   const requesterLegalEntity = text(body.requesterLegalEntity, 'requesterLegalEntity')!;
   const purpose = oneOf(BIOMETRIC_CONSENT_LINK_PURPOSES, body.purpose, 'purpose');
   const processingSurface = oneOf(BIOMETRIC_CONSENT_LINK_SURFACES, body.processingSurface, 'processingSurface');
+  if (body.familyScope !== undefined && (body.familyScope !== ONE_SCOPE || purpose !== 'voiceprint_peer_match'
+    || processingSurface !== 'attested_tee')) return fail(400, 'invalid_request', { field: 'familyScope' });
   const scopePreset = body.scopePreset === undefined
     ? (body.durationSeconds === undefined ? 'this_meeting' : 'custom')
     : oneOf(BIOMETRIC_CONSENT_LINK_PRESETS, body.scopePreset, 'scopePreset');
@@ -312,6 +324,7 @@ export function validateInviteRequest(body: unknown): InviteInput {
   }
 
   return {
+    ...(body.familyScope === ONE_SCOPE ? { familyScope: ONE_SCOPE } : {}),
     requesterDid: body.requesterDid,
     requesterName,
     requesterLegalEntity,
@@ -354,6 +367,7 @@ export function newConsentLinkId(): string {
 export function publicInvite(invite: ConsentLinkInvite) {
   return {
     linkId: invite.linkId,
+    ...(invite.family ? { family: disclosure(invite.family) } : {}),
     requesterDid: invite.requesterDid,
     requesterName: invite.requesterName,
     requesterLegalEntity: invite.requesterLegalEntity,
@@ -385,7 +399,7 @@ export type ApprovalInput = { durationSeconds: number; optionalDisplayName: stri
 
 const APPROVAL_FIELDS = new Set([
   'consentConfirmed', 'ageAndExplicitConfirmed', 'expiresInSeconds', 'optionalDisplayName',
-  'passkeyAssertion',
+  'passkeyAssertion', 'familyDigest',
 ]);
 
 /**
@@ -399,6 +413,7 @@ export function validateApproval(body: unknown, invite: ConsentLinkInvite): Appr
     if (WIDENING_FIELDS.has(key)) return fail(403, 'biometric_scope_not_grantable', { field: key });
     if (!APPROVAL_FIELDS.has(key)) return fail(400, 'invalid_request', { field: key });
   }
+  if (body.familyDigest !== invite.family?.digest) return fail(409, 'family_scope_changed');
   if (body.consentConfirmed !== true) return fail(400, 'biometric_explicit_consent_required', { field: 'consentConfirmed' });
   if (body.ageAndExplicitConfirmed !== true) {
     return fail(400, 'biometric_explicit_consent_required', { field: 'ageAndExplicitConfirmed' });
@@ -720,16 +735,16 @@ export function verificationConsentLinkStore(database: VerificationDatabase, now
       await database.verification.create({
         data: {
           id: invite.linkId.startsWith(BIOMETRIC_CONSENT_LINK_ID_PREFIX) ? invite.linkId : `${BIOMETRIC_CONSENT_LINK_ID_PREFIX}${invite.linkId}`,
-          identifier: CONSENT_LINK_IDENTIFIER_PREFIX + invite.linkId,
+          identifier: inviteIdentifier(invite.linkId),
           value: JSON.stringify(invite),
           expiresAt: new Date(invite.expiresAt),
         },
       });
     },
-    get: (linkId) => read<ConsentLinkInvite>(CONSENT_LINK_IDENTIFIER_PREFIX + linkId),
+    get: (linkId) => read<ConsentLinkInvite>(inviteIdentifier(linkId)),
     async update(invite) {
       await database.verification.updateMany({
-        where: { identifier: CONSENT_LINK_IDENTIFIER_PREFIX + invite.linkId },
+        where: { identifier: inviteIdentifier(invite.linkId) },
         data: { value: JSON.stringify(invite) },
       });
     },
@@ -777,7 +792,7 @@ export const ENROLL_NODE_WRITE_TIMEOUT_MS = 30_000;
 
 type ServiceDatabase = Pick<
   PrismaClient,
-  'biometricConsentRecord' | 'verification' | 'ethereumKey' | 'user' | 'passkey' | 'accountSetupRequest' | '$transaction'
+  'biometricConsentRecord' | 'biometricFamilyMember' | 'verification' | 'ethereumKey' | 'user' | 'passkey' | 'accountSetupRequest' | '$transaction'
 >;
 type ServiceTransaction = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
 
@@ -1140,6 +1155,10 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
     const invite = await openInvite(linkId);
     if (!invite.createdBy || invite.createdBy !== principal.userId) return fail(404, 'not_found');
     if ((invite.requesterClientId ?? null) !== principal.clientId) return fail(404, 'not_found');
+    if (invite.family) {
+      const member = callingMember(await verifiedMembers(database), principal.clientId, principal.origin);
+      if (!includesMember(invite.family, member) || !await requesterAvailable(principal.userId)) return fail(404, 'not_found');
+    }
     return invite;
   }
 
@@ -1148,7 +1167,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
    * approval or a decline waits and then sees the first answer.
    */
   async function lockInvite(tx: ServiceTransaction, linkId: string): Promise<void> {
-    await tx.$queryRawUnsafe('SELECT "id" FROM "verification" WHERE "identifier" = $1 FOR UPDATE', CONSENT_LINK_IDENTIFIER_PREFIX + linkId);
+    await tx.$queryRawUnsafe('SELECT "id" FROM "verification" WHERE "identifier" = $1 FOR UPDATE', inviteIdentifier(linkId));
   }
 
   /** Best-effort, non-blocking: the notification carries no delegation; the creator claims the result itself. */
@@ -1161,11 +1180,75 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
     }).catch(() => undefined);
   }
 
+  async function requesterAvailable(userId: string, db: Pick<ServiceDatabase, 'user'> = database) {
+    const user = await db.user.findUnique({ where: { id: userId }, select: { lockedAt: true, reviewerHoldAt: true } });
+    return !!user && !user.lockedAt && !user.reviewerHoldAt;
+  }
+
+  async function familyRequesterDid(userId: string): Promise<string> {
+    if (!await requesterAvailable(userId)) return fail(403, 'requester_unavailable');
+    const key = await ownerKey(userId);
+    if (!key) return fail(403, 'requester_unavailable');
+    return ownerDidOf(key.address);
+  }
+
   return {
     store,
 
+    /** A repeatable live projection, not a claim. No result rows, invite state or app secrets are read. */
+    async familyGrants(principal: ConsentLinkPrincipal) {
+      const members = await verifiedMembers(database);
+      const member = callingMember(members, principal.clientId, principal.origin);
+      if (!member) return fail(403, 'family_unavailable');
+      const requesterDid = await familyRequesterDid(principal.userId);
+      const at = now();
+      const candidates = await database.biometricConsentRecord.findMany({
+        where: {
+          familyRequesterId: principal.userId, eventType: 'delegation_granted', expiresAt: { gt: at },
+          user: { lockedAt: null, reviewerHoldAt: null, tinyCloudManageKeyMode: { not: 'USER_CONTROLLED_EXCLUSIVE' } },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        distinct: ['userId'],
+      });
+      const ledgers = new Map<string, BiometricConsentRecordRow[]>();
+      if (candidates.length) {
+        const rows = await database.biometricConsentRecord.findMany({
+          where: { userId: { in: candidates.map(grant => grant.userId) } },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
+        for (const row of rows) {
+          const ledger = ledgers.get(row.userId);
+          if (ledger) ledger.push(row);
+          else ledgers.set(row.userId, [row]);
+        }
+      }
+      const grants = [];
+      for (const grant of candidates) {
+        const consent = familyConsent(grant);
+        const cid = grant.delegationCid;
+        const ledger = ledgers.get(grant.userId);
+        if (!consent || !includesMember(consent, member) || !cid || !grant.expiresAt || !ledger ||
+            !hasStoredTemplate(ledger) || evaluateUserDelegations(ledger, new Set([cid]), at).get(cid) !== 'active') continue;
+        grants.push({
+          delegationCid: cid, ownerDid: consent.ownerDid, optionalDisplayName: consent.optionalDisplayName,
+          purpose: grant.purpose, expiresAt: grant.expiresAt.toISOString(),
+        });
+      }
+      return { familyScope: ONE_SCOPE, requesterDid, canInvite: familySnapshot(members) !== null, grants };
+    },
+
     async create(body: unknown, requester: ConsentLinkRequester) {
-      const input = validateInviteRequest(body);
+      const { familyScope, ...input } = validateInviteRequest(body);
+      let family: FamilySnapshot | null = null;
+      if (familyScope) {
+        if (requester.kind !== 'oauth') return fail(403, 'family_unavailable');
+        const members = await verifiedMembers(database);
+        family = familySnapshot(members);
+        if (!family || !callingMember(members, requester.clientId, requester.origin)) return fail(403, 'family_unavailable');
+        const did = await familyRequesterDid(requester.userId);
+        if (input.requesterDid.toLowerCase() !== did.toLowerCase()) return fail(403, 'requester_unavailable');
+        input.requesterDid = did;
+      }
       const appOrigins = requester.kind === 'oauth' ? requester.appOrigins : [];
       // A return address must be one the requester proved it controls: the callback is one of the redirect URIs its
       // OAuth client registered, exactly; the webhook is on one of their origins.
@@ -1182,7 +1265,8 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
       const webhookSecret = input.webhookUrl ? generateWebhookSecret() : null;
       const invite: ConsentLinkInvite = {
         ...input,
-        linkId: newConsentLinkId(),
+        ...(family ? { family } : {}),
+        linkId: family ? `bcl_f1_${randomBytes(18).toString('base64url')}` : newConsentLinkId(),
         createdBy: requester.userId,
         requesterClientId: requester.kind === 'oauth' ? requester.clientId : null,
         appName: requester.kind === 'oauth' ? requester.appName : null,
@@ -1200,6 +1284,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         path: `/a/${invite.linkId}`,
         consentLinkPath: `/biometrics/consent-link/${invite.linkId}`,
         expiresAt: invite.expiresAt,
+        ...(family ? { familyScope: family.scope } : {}),
         ...(webhookSecret ? { webhookSecret } : {}),
       };
     },
@@ -1315,16 +1400,27 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         const issuedAt = now();
         const signingRefusal = await signingAllowed(userId, tx);
         if (signingRefusal) return fail(403, signingRefusal);
-        const release = deriveBiometricState(await biometricAuditLog(tx, userId), issuedAt).activeRelease;
+        const records = await biometricAuditLog(tx, userId);
+        const release = deriveBiometricState(records, issuedAt).activeRelease;
         if (!release) return fail(403, 'biometric_release_required');
         const enrolled = await enrolledFor(userId, release, txStore);
         if (!enrolled) return fail(409, 'enrollment_required');
         if (!key) return fail(409, 'managed_key_required');
+        if (invite.family) {
+          // Serialize the disclosure check with operator adds/removals and OAuth disable/redirect edits.
+          await tx.$executeRawUnsafe('LOCK TABLE \"biometric_family_member\" IN SHARE MODE');
+          await tx.$queryRawUnsafe('SELECT c.id FROM oauth_client c JOIN biometric_family_member m ON m.\"clientId\" = c.\"clientId\" FOR SHARE OF c');
+          const current = familySnapshot(await verifiedMembers(tx));
+          if (!current || current.digest !== invite.family.digest || !invite.createdBy ||
+              !current.members.some(m => m.clientId === invite.requesterClientId)) return fail(409, 'family_scope_changed');
+          if (!await requesterAvailable(invite.createdBy, tx)) return fail(403, 'requester_unavailable');
+        }
 
         const expiresAt = new Date(issuedAt.getTime() + approval.durationSeconds * 1000);
         const siwe = buildMatchOnlySiwe({
           domain: siweDomain, address: key.address, requesterDid: invite.requesterDid, issuedAt, expiresAt,
           statementPurpose: invite.purpose,
+          familyDigest: invite.family?.digest,
         });
         // The release check reads the same locked ledger, at the same instant, as the checks above.
         const lockedRelease: BiometricReleaseProvider = {
@@ -1350,6 +1446,18 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
 
         // Consume the invite before recording the grant; both commit together or not at all.
         await txStore.update({ ...invite, status: 'approved', delegationCid, answeredBy: userId });
+        if (invite.family) {
+          // The owner lock also serializes distinct invites for the same requester.
+          // Re-approval replaces only the family permission, never independent v1 grants.
+          const previous = records.filter(row => row.familyRequesterId === invite.createdBy && row.delegationCid && familyConsent(row));
+          const live = evaluateUserDelegations(records, new Set(previous.map(row => row.delegationCid!)), issuedAt);
+          for (const row of previous) {
+            if (live.get(row.delegationCid!) !== 'active') continue;
+            await appendBiometricEvent(tx, row, {
+              eventType: 'delegation_revoked', signatureMethod: WITHDRAWAL_SIGNATURE_METHOD, context, delegationCid: row.delegationCid,
+            });
+          }
+        }
         await tx.biometricConsentRecord.create({
           data: {
             id: biometricLedgerId(),
@@ -1367,7 +1475,12 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
             requesterDid: invite.requesterDid,
             requesterName: invite.requesterName,
             requesterLegalEntity: invite.requesterLegalEntity,
-            requesterUserId: invite.createdBy,
+            requesterUserId: invite.family ? null : invite.createdBy,
+            ...(invite.family ? {
+              familyRequesterId: invite.createdBy,
+              familyConsent: { ...invite.family, ownerDid: ownerDidOf(key.address), optionalDisplayName: approval.optionalDisplayName },
+              grantedActions: ['match'],
+            } : {}),
             requesterClientId: invite.requesterClientId ?? null,
             delegationCid,
             expiresAt,
@@ -1463,7 +1576,9 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
       const state = invite.state;
       if (changed) notify(invite, 'declined', state);
       let redirectUrl: string | null = null;
-      if (invite.callbackUrl) {
+      // Decline is public. Do not disclose a family creator's redirect or state to
+      // another client holding the link; the creator can still poll its result.
+      if (invite.callbackUrl && !invite.family) {
         const url = new URL(invite.callbackUrl);
         url.searchParams.set('error', 'access_denied');
         url.searchParams.set('linkId', invite.linkId);
@@ -1519,6 +1634,7 @@ export function buildMatchOnlySiwe(input: {
   expiresAt: Date;
   statementPurpose: ConsentLinkPurpose | 'voiceprint_app_enroll';
   nonce?: string;
+  familyDigest?: string;
   /** The voiceprint abilities to grant; match only when omitted. Listed sorted, as ReCap orders them. */
   abilities?: readonly string[];
 }): string {
@@ -1538,7 +1654,7 @@ export function buildMatchOnlySiwe(input: {
     `${input.domain} wants you to sign in with your Ethereum account:`,
     address,
     '',
-    `${heading} ${recapClause}`,
+    `${heading} ${input.familyDigest ? `TinyCloud One family v1 only (${input.familyDigest}). ` : ''}${recapClause}`,
     '',
     `URI: ${input.requesterDid}`,
     'Version: 1',

@@ -3,6 +3,7 @@
 // answers only whether they match, with no score. The template itself never leaves OpenKey.
 import type { PrismaClient } from '@openkey/db';
 import { biometricAuditLog } from './biometrics-consent';
+import { callingMember, familyConsent, includesMember, ONE_SCOPE, verifiedMembers } from './biometrics-family';
 import { hasStoredTemplate } from './biometrics-template-erasure';
 import { storedTemplateHost } from './biometrics-storage-host';
 import {
@@ -40,14 +41,15 @@ function fail(status: MatchFailure['status'], error: string, field?: string): ne
   throw new MatchError({ status, body: field ? { error, field } : { error } });
 }
 
-type MatchDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'user' | 'ethereumKey' | 'verification'>;
+type MatchDatabase = Pick<PrismaClient, 'biometricConsentRecord' | 'biometricFamilyMember' | 'user' | 'ethereumKey' | 'verification'>;
 type GrantRow = Awaited<ReturnType<PrismaClient['biometricConsentRecord']['findFirstOrThrow']>>;
 
 /**
  * The app a grant was made to, for the per-app limits: its OAuth client, else the site origin of a sign-in grant,
  * else the requester account, else the delegate DID.
  */
-export function grantAppKey(grant: Pick<GrantRow, 'requesterClientId' | 'requesterOrigin' | 'requesterUserId' | 'requesterDid'>): string {
+export function grantAppKey(grant: Pick<GrantRow, 'requesterClientId' | 'requesterOrigin' | 'requesterUserId' | 'requesterDid' | 'familyRequesterId'>): string {
+  if (grant.familyRequesterId) return `family:${ONE_SCOPE}`;
   if (grant.requesterClientId) return `client:${grant.requesterClientId}`;
   if (grant.requesterOrigin) return `origin:${grant.requesterOrigin}`;
   if (grant.requesterUserId) return `account:${grant.requesterUserId}`;
@@ -112,18 +114,21 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
     return recent.filter((t) => at - t < windowMs).length < max;
   }
 
-  function rateLimited(cid: string, ownerId: string, appKey: string, at: number): boolean {
+  function rateLimited(cid: string, ownerId: string, appKey: string, at: number, poolLegacy: boolean): boolean {
     if (attempts.size > 10_000) {
       for (const [key, times] of attempts) if (times.every((t) => at - t >= DAY_MS)) attempts.delete(key);
     }
     const grant = `grant:${cid}`;
     const owner = `owner:${ownerId}:${appKey}`;
+    const family = poolLegacy ? `owner:${ownerId}:family:${ONE_SCOPE}` : null;
     if (!within(grant, at, RATE_WINDOW_MS, RATE_MAX) || !within(grant, at, DAY_MS, GRANT_DAILY_MAX)
-      || !within(owner, at, RATE_WINDOW_MS, RATE_MAX) || !within(owner, at, DAY_MS, OWNER_APP_DAILY_MAX)) {
+      || !within(owner, at, RATE_WINDOW_MS, RATE_MAX) || !within(owner, at, DAY_MS, OWNER_APP_DAILY_MAX)
+      || (family && (!within(family, at, RATE_WINDOW_MS, RATE_MAX) || !within(family, at, DAY_MS, OWNER_APP_DAILY_MAX)))) {
       return true;
     }
     attempts.get(grant)!.push(at);
     attempts.get(owner)!.push(at);
+    if (family) attempts.get(family)!.push(at);
     return false;
   }
 
@@ -142,19 +147,34 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
 
   /** Refuses a grant whose requester account (the one that created the consent link) is locked or held. */
   async function requesterAllowed(grant: GrantRow): Promise<void> {
-    if (!grant.requesterUserId) return;
+    const id = grant.familyRequesterId ?? grant.requesterUserId;
+    if (!id) return;
     const requester = await database.user.findUnique({
-      where: { id: grant.requesterUserId }, select: { lockedAt: true, reviewerHoldAt: true },
+      where: { id }, select: { lockedAt: true, reviewerHoldAt: true },
     });
     if (!requester || requester.lockedAt || requester.reviewerHoldAt) fail(403, 'requester_unavailable');
   }
 
-  async function matchUnder(grant: GrantRow, probeInput: { b64: unknown; dim: number; modelId: string }): Promise<{ match: boolean }> {
+  async function authorizeFamily(grant: GrantRow, principal: ConsentLinkPrincipal) {
+    const consent = familyConsent(grant);
+    if (!consent || grant.familyRequesterId !== principal.userId || !principal.clientId ||
+        !includesMember(consent, callingMember(await verifiedMembers(database), principal.clientId, principal.origin))) {
+      fail(404, 'delegation_not_found');
+    }
+  }
+
+  async function matchUnder(
+    grant: GrantRow, probeInput: { b64: unknown; dim: number; modelId: string }, familyPrincipal?: ConsentLinkPrincipal,
+  ): Promise<{ match: boolean }> {
     const cid = grant.delegationCid!;
     const { dim } = probeInput;
     await requesterAllowed(grant);
     const at = now();
-    if (rateLimited(cid, grant.userId, grantAppKey(grant), at.getTime())) fail(429, 'rate_limited');
+    // Count coexisting legacy peer grants on verified clients against the same owner budget,
+    // without changing which client or account may use one.
+    const poolLegacy = !familyPrincipal && !!grant.requesterClientId && grant.purpose === 'voiceprint_peer_match'
+      && (await verifiedMembers(database)).some(member => member.clientId === grant.requesterClientId);
+    if (rateLimited(cid, grant.userId, grantAppKey(grant), at.getTime(), poolLegacy)) fail(429, 'rate_limited');
 
     const records = await biometricAuditLog(database, grant.userId);
     if (evaluateUserDelegations(records, new Set([cid]), at).get(cid) !== 'active') fail(403, 'delegation_inactive');
@@ -189,6 +209,15 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
       stored = decodeEmbedding(template.embedding_fp32_b64, template.dim);
       template.embedding_fp32_b64 = '';
       if (!stored) fail(409, 'template_not_enrolled');
+      // The node read is an external round trip. Do not release an answer under consent
+      // revoked while it was in flight, or through a client removed during that read.
+      if (familyPrincipal) {
+        await authorizeFamily(grant, familyPrincipal);
+        const latest = await biometricAuditLog(database, grant.userId);
+        if (!hasStoredTemplate(latest) || evaluateUserDelegations(latest, new Set([cid]), now()).get(cid) !== 'active') {
+          fail(403, 'delegation_inactive');
+        }
+      }
       // Only the answer: no score, so a requester cannot learn the template from its responses.
       const match = cosine(probe, stored) >= threshold();
       if (match) {
@@ -219,7 +248,12 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
         where: { eventType: 'delegation_granted', delegationCid: cid },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       });
-      if (!grant || grant.requesterUserId !== principal.userId || (grant.requesterClientId ?? null) !== principal.clientId) {
+      if (!grant) fail(404, 'delegation_not_found');
+      if (grant.familyRequesterId != null || grant.familyConsent != null) {
+        await authorizeFamily(grant, principal);
+        return await matchUnder(grant, probeInput, principal);
+      }
+      if (grant.requesterUserId !== principal.userId || (grant.requesterClientId ?? null) !== principal.clientId) {
         fail(404, 'delegation_not_found');
       }
       return await matchUnder(grant, probeInput);
@@ -227,6 +261,7 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
 
     /** A match under a grant its holder has already proved (the session-key invocation route). */
     async matchGrant(grant: GrantRow, body: unknown): Promise<{ match: boolean }> {
+      if (grant.familyRequesterId != null || grant.familyConsent != null) fail(404, 'delegation_not_found');
       return await matchUnder(grant, readProbe(body, new Set()));
     },
   };
