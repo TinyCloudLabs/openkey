@@ -2,6 +2,7 @@
 // cookie-only. The API returns metadata only (model, processing surface, timestamps); nothing here handles a
 // voiceprint itself.
 // Details: TC-4608
+import type { BiometricFamily } from './biometrics-consent-link';
 
 export const BIOMETRICS_SETTINGS_PATH = '/dashboard/settings/biometrics';
 
@@ -17,6 +18,7 @@ export interface BiometricsLedgerEntry {
   requesterName: string | null;
   requesterLegalEntity: string | null;
   delegationCid: string | null;
+  family?: BiometricFamily;
   signatureMethod: string;
   policyVersion: string;
   expiresAt: string | null;
@@ -41,6 +43,7 @@ export interface BiometricsDelegation {
   requesterDid: string | null;
   requesterName: string | null;
   requesterLegalEntity: string | null;
+  family?: BiometricFamily;
   purpose: string;
   processingSurface: string;
   grantedAt: string;
@@ -225,10 +228,15 @@ export const biometricsCopy = {
   noExpiry: 'Until you withdraw',
   delegationsHeading: 'Access to your voiceprint',
   noDelegations: 'No app or person can currently match against your voiceprint.',
+  revokeExplanation: 'Revoking here stops matching at OpenKey. Removing a local contact in an app does not revoke access.',
+  individualPermission: 'Individual permission · Not shared across apps',
+  familyEffect: 'Revoking on all devices also ends this account’s separate voice matching permissions for the listed apps.',
+  revokeFamily: 'Revoke on all devices',
   revoke: 'Revoke',
   revoking: 'Revoking…',
   revokeLabel: (name: string) => `Revoke voiceprint access for ${name}`,
-  revoked: (name: string) => `${name} can no longer match against your voiceprint.`,
+  revoked: (name: string) => `Revoked this permission for ${name}. Other permissions are unchanged.`,
+  revokedFamily: (name: string, app: string) => `Revoked voice matching for ${name} across all approved ${app} apps, including separate permissions for those apps.`,
   revokeFailed: 'Could not revoke this access. Try again.',
   revokeGone: 'This access had already ended.',
   // Nothing was recorded and the access is still listed, so trying again is safe.

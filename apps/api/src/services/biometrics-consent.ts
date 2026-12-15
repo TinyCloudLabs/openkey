@@ -5,6 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import type { PrismaClient } from '@openkey/db';
 import { readBuildInfo } from '../build-info';
+import { familyView } from './biometrics-family';
 import {
   biometricConsentCopy,
   biometricPolicyUrl,
@@ -314,6 +315,7 @@ export function serializeRecord(record: BiometricConsentRecordRow) {
     requesterName: record.requesterName,
     requesterLegalEntity: record.requesterLegalEntity,
     requesterClientId: record.requesterClientId,
+    ...familyView(record),
     // Only on grants made at sign-in, so the receipts of every other record keep their exact shape.
     ...(record.requesterOrigin ? { requesterOrigin: record.requesterOrigin } : {}),
     ...(record.grantedActions && record.grantedActions.length > 0 ? { grantedActions: [...record.grantedActions] } : {}),

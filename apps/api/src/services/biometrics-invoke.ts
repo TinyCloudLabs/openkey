@@ -120,7 +120,7 @@ export type VerifiedInvocation = {
 
 type InvokeDatabase = Pick<
   PrismaClient,
-  'biometricConsentRecord' | 'user' | 'ethereumKey' | 'verification' | 'accountSetupRequest' | '$transaction'
+  'biometricConsentRecord' | 'biometricFamilyMember' | 'user' | 'ethereumKey' | 'verification' | 'accountSetupRequest' | '$transaction'
 >;
 
 export type BiometricsInvokeDeps = {
@@ -236,7 +236,8 @@ export function createBiometricsInvokeService(database: InvokeDatabase, deps: Bi
       where: { eventType: 'delegation_granted', delegationCid: cid },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
-    if (!grant || !grant.requesterDid || didWithoutFragment(grant.requesterDid) !== issuer) fail(404, 'delegation_not_found');
+    if (!grant || grant.familyRequesterId != null || grant.familyConsent != null ||
+        !grant.requesterDid || didWithoutFragment(grant.requesterDid) !== issuer) fail(404, 'delegation_not_found');
     // A refused site may still revoke what it holds.
     if (operation !== 'revoke' && biometricsOriginDenied(grant.requesterOrigin)) fail(403, 'requester_unavailable');
     const actions = grantActionsOf(grant);

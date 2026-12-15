@@ -38,7 +38,9 @@ export function createBiometricsMatchRouter(
   router.post('/', matchBody, requireBiometricRequester({ database: database as never, ...requesterDeps }), async (c: Context<BiometricRequesterContext>) => {
     const body = await c.req.json().catch(() => null);
     const who = c.get('biometricRequester');
-    return c.json(await service.match(body, { userId: who.userId, clientId: who.kind === 'oauth' ? who.clientId : null }));
+    return c.json(await service.match(body, {
+      userId: who.userId, clientId: who.kind === 'oauth' ? who.clientId : null, origin: c.req.header('origin'),
+    }));
   });
 
   return router;

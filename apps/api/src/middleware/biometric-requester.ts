@@ -32,7 +32,7 @@ export type BiometricRequesterDeps = {
 };
 
 /** A live OAuth access token of an enabled client, or null. */
-async function oauthRequester(deps: BiometricRequesterDeps, token: string): Promise<ConsentLinkRequester | null> {
+async function oauthRequester(deps: BiometricRequesterDeps, token: string): Promise<Extract<ConsentLinkRequester, { kind: 'oauth' }> | null> {
   const stored = await (deps.storedAccessToken ?? ((raw) => storedOpaqueAccessToken(providerTokenOptions(auth), raw)))(token)
     .catch(() => null);
   if (!stored) return null;
@@ -61,7 +61,7 @@ export function requireBiometricRequester(deps: BiometricRequesterDeps): Middlew
       const requester = await oauthRequester(deps, bearer);
       if (requester) {
         if (!await hasAcceptedTerms(deps.database as never, requester.userId)) return c.json(termsRequired(), 403);
-        c.set('biometricRequester', requester);
+        c.set('biometricRequester', { ...requester, origin });
         c.set('sessionId', null);
         return next();
       }
@@ -83,6 +83,7 @@ export function requireBiometricRequester(deps: BiometricRequesterDeps): Middlew
 /** The requester paths: creating a consent link, claiming its result, the match, and the session-key invocations. */
 export function isBiometricRequesterPath(method: string, pathname: string): boolean {
   if (pathname === '/api/biometrics/match') return true;
+  if (pathname === '/api/biometrics/consent-links/family-grants') return method === 'GET' || method === 'OPTIONS';
   if (/^\/api\/biometrics\/invoke\/(match|enroll|status|revoke)$/.test(pathname)) return true;
   if (pathname === '/api/biometrics/consent-links' || pathname === '/api/biometrics/consent-links/') {
     return method === 'POST' || method === 'OPTIONS';

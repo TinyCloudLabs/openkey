@@ -8,6 +8,7 @@
   import { answerApprovalPasskey, PasskeyPromptError, type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
   import { authClient, authErrorMessage, confirmEmailSignUp } from '$lib/auth-client';
   import { newAccountSignupToken } from '$lib/email-signup';
+  import { BIOMETRICS_SETTINGS_PATH } from '$lib/biometrics-settings';
   import {
     acceptTemplateMessage,
     consentLinkApi,
@@ -81,11 +82,12 @@
 
   const allowLoopback = typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname);
   const invite = $derived(view?.invite ?? null);
+  const family = $derived(invite?.family);
   const choices = $derived(invite ? durationChoices(invite.durationSeconds) : []);
   // `window.opener` is not reactive; it is read once (an opener cannot appear later).
   const opener: Window | null = typeof window !== 'undefined' ? window.opener ?? null : null;
   const canHandoff = $derived(handoffAvailable(opener, invite?.appOrigins));
-  const appLabel = $derived(invite?.appName ?? null);
+  const appLabel = $derived(family?.name ?? invite?.appName ?? null);
   const appHosts = $derived((invite?.appOrigins ?? []).map((origin) => {
     try {
       return new URL(origin).host;
@@ -98,6 +100,9 @@
     errorText = '';
     try {
       const next = await consentLinkApi.read(linkId);
+      if (view && next.invite.family?.digest !== view.invite.family?.digest) {
+        throw new ConsentLinkApiError(409, 'family_scope_changed', {});
+      }
       view = next;
       if (next.invite.status === 'declined') { step = 'declined'; return; }
       if (next.invite.status === 'approved') { errorText = 'This link has already been answered.'; step = 'error'; return; }
@@ -194,8 +199,10 @@
       errorText = (error as Error).message;
       return;
     }
+    busy = true;
     await load();
-    if (!view?.signedIn) return;
+    busy = false;
+    if (step !== 'signin' || !view?.signedIn) return;
     if (view.hasEnrolledVoiceprint) { step = 'permission'; return; }
     if (!view.hasActiveRelease) { await openRelease(); return; }
     step = 'enroll';
@@ -219,7 +226,7 @@
     try {
       await consentLinkApi.release({ copy, invite });
       await load();
-      step = view?.hasEnrolledVoiceprint ? 'permission' : 'enroll';
+      if (step === 'release') step = view?.hasEnrolledVoiceprint ? 'permission' : 'enroll';
     } catch (error) {
       if (error instanceof ConsentLinkApiError && error.code === 'policy_version_mismatch') {
         copy = await consentLinkApi.copy().catch(() => copy);
@@ -285,7 +292,8 @@
   });
 
   async function allow() {
-    if (!consentChecked || !invite) return;
+    if (busy || !consentChecked || !invite) return;
+    const familyDigest = family?.digest;
     busy = true; errorText = '';
     // An offer is used once: take it now; a fresh one is fetched if this approval does not go through.
     let need: ApprovalPasskeyNeed | null = passkeyNeed;
@@ -306,6 +314,7 @@
       const answer = await consentLinkApi.approve(linkId, {
         expiresInSeconds: durationSeconds,
         optionalDisplayName: normalizeDisplayName(displayName),
+        ...(familyDigest ? { familyDigest } : {}),
         ...(passkeyAssertion ? { passkeyAssertion } : {}),
       });
       callback = sanitizeCallback(answer.callback);
@@ -320,7 +329,14 @@
         }, 1500);
       }
     } catch (error) {
-      if (error instanceof ConsentLinkApiError && error.code === 'enrollment_required') step = 'enroll';
+      if (error instanceof ConsentLinkApiError && error.code === 'family_scope_changed') {
+        consentChecked = false;
+        step = 'error';
+      }
+      if (error instanceof ConsentLinkApiError && error.code === 'enrollment_required') {
+        consentChecked = false;
+        step = 'enroll';
+      }
       errorText = error instanceof PasskeyPromptError ? error.message : consentLinkErrorMessage(error);
       // The challenge (if any) is spent: get a fresh offer for the next tap.
       if (!destroyed && step === 'permission' && !passkeyNeed && !passkeyFetch) void fetchPasskeyNeed().catch(() => undefined);
@@ -377,28 +393,39 @@
     {:else if step === 'declined'}
       <section class="rounded-xl border border-surface-200 bg-white p-5" data-testid="declined">
         <h1 class="text-lg font-semibold">You declined</h1>
-        <p class="mt-2 text-sm text-surface-600">Nothing was shared. Meeting features keep working without voice recognition.</p>
+        <p class="mt-2 text-sm text-surface-600">
+          {#if family}No new access was granted. Existing permissions are unchanged.
+          {:else}Nothing was shared. Meeting features keep working without voice recognition.{/if}
+        </p>
         {#if redirectUrl}
           <a class="mt-4 inline-block text-sm font-medium text-primary-700 underline" href={redirectUrl}>Return to {invite?.requesterName ?? 'the requester'}</a>
         {/if}
       </section>
     {:else if invite}
-      <!-- Requester summary: shown on every step. -->
-      <section class="mb-4 rounded-xl border border-surface-200 bg-white p-4" data-testid="requester">
-        <p class="text-xs uppercase tracking-wide text-surface-500">Request from</p>
-        <p class="mt-1 break-words text-base font-semibold" data-testid="requester-name">{invite.requesterName} <span class="text-xs font-normal text-surface-500">(name given by the requester, not verified by OpenKey)</span></p>
-        <p class="break-words text-sm text-surface-600" data-testid="requester-legal-entity">{invite.requesterLegalEntity} <span class="text-xs text-surface-500">(legal entity given by the requester, not verified by OpenKey)</span></p>
-        {#if invite.appName}
-          <p class="mt-1 break-words text-sm text-surface-700"><span data-testid="requester-app">Requested through {invite.appName}</span> <span class="text-xs text-surface-500">(app name not verified by OpenKey)</span></p>
-          {#if appHosts.length > 0}
-            <p class="break-words text-xs text-surface-600" data-testid="requester-app-hosts">App web address: {appHosts.join(', ')}</p>
+      {#if !family || step !== 'permission'}
+        <section class="mb-4 rounded-xl border border-surface-200 bg-white p-4" data-testid="requester">
+          <p class="text-xs uppercase tracking-wide text-surface-500">Request from</p>
+          <p class="mt-1 break-words text-base font-semibold" data-testid="requester-name"><bdi>{invite.requesterName}</bdi> <span class="text-xs font-normal text-surface-500">(name given by the requester, not verified by OpenKey)</span></p>
+          <p class="break-words text-sm text-surface-600" data-testid="requester-legal-entity"><bdi>{invite.requesterLegalEntity}</bdi> <span class="text-xs text-surface-500">(legal entity given by the requester, not verified by OpenKey)</span></p>
+          {#if family}
+            <p class="mt-2 text-sm font-medium text-primary-800">Verified by OpenKey: {family.name}</p>
+            <p class="text-sm">{family.surfaces.join(' · ')}</p>
+            <p class="mt-1 break-all font-mono text-xs text-surface-600">Account: {invite.requesterDid}</p>
+            {#if invite.status === 'pending' && step !== 'done'}
+              <p class="mt-2 text-sm">This is a new request across devices. Declining leaves existing permissions unchanged.</p>
+            {/if}
+          {:else if invite.appName}
+            <p class="mt-1 break-words text-sm text-surface-700"><span data-testid="requester-app">Requested through {invite.appName}</span> <span class="text-xs text-surface-500">(app name not verified by OpenKey)</span></p>
+            {#if appHosts.length > 0}
+              <p class="break-words text-xs text-surface-600" data-testid="requester-app-hosts">App web address: {appHosts.join(', ')}</p>
+            {/if}
           {/if}
-        {/if}
-        <p class="mt-2 break-words text-sm">{purposeLabel(invite.purpose)}</p>
-        {#if invite.groupName || invite.meetingId}
-          <p class="mt-1 break-words text-xs text-surface-500">{invite.groupName ?? invite.meetingId}</p>
-        {/if}
-      </section>
+          <p class="mt-2 break-words text-sm">{purposeLabel(invite.purpose)}</p>
+          {#if invite.groupName || invite.meetingId}
+            <p class="mt-1 break-words text-xs text-surface-500">{invite.groupName ?? invite.meetingId}</p>
+          {/if}
+        </section>
+      {/if}
 
       {#if errorText}
         <p class="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800" role="alert">{errorText}</p>
@@ -490,24 +517,53 @@
             <svg aria-hidden="true" viewBox="0 0 24 24" class="h-6 w-6 shrink-0 text-primary-700" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z" /></svg>
             <h1 class="text-lg font-semibold">Biometric permission</h1>
           </div>
+          {#if family}
+            <div class="mt-3 rounded-lg bg-primary-50 p-3 text-primary-950" data-testid="family-scope">
+              <p class="font-semibold">{family.name} <span class="text-xs font-medium text-primary-800">· Verified by OpenKey</span></p>
+              <p class="mt-1 text-sm font-medium">{family.surfaces.join(' · ')}</p>
+              <p class="mt-1 text-sm">Only this requester’s account, signed in separately on each device.</p>
+              <p class="mt-1 break-all font-mono text-xs">{invite.requesterDid}</p>
+            </div>
+          {/if}
           <dl class="mt-3 space-y-2 text-sm">
-            <div><dt class="text-surface-500">Who</dt><dd class="break-words"><span class="font-medium">{invite.requesterName} · {invite.requesterLegalEntity}</span> <span class="text-xs text-surface-500" data-testid="who-unverified">(given by the requester, not verified by OpenKey)</span></dd></div>
-            {#if invite.appName}
-              <div><dt class="text-surface-500">Through</dt><dd class="break-words">Requested through {invite.appName} <span class="text-xs text-surface-500">(app name not verified by OpenKey{appHosts.length > 0 ? `; web address ${appHosts.join(', ')}` : ''})</span></dd></div>
+            <div><dt class="text-surface-500">Who</dt><dd class="break-words"><span class="font-medium"><bdi>{invite.requesterName}</bdi> · <bdi>{invite.requesterLegalEntity}</bdi></span> <span class="text-xs text-surface-500" data-testid="who-unverified">(given by the requester, not verified by OpenKey)</span></dd></div>
+            {#if family}
+              {#if invite.groupName || invite.meetingId}
+                <div><dt class="text-surface-500">Meeting or group</dt><dd class="break-words">{invite.groupName ?? invite.meetingId}</dd></div>
+              {/if}
+            {:else if invite.appName}
+              <div>
+                <dt class="text-surface-500">Through</dt>
+                <dd class="break-words">Requested through {invite.appName} <span class="text-xs text-surface-500">(app name not verified by OpenKey{appHosts.length > 0 ? `; web address ${appHosts.join(', ')}` : ''})</span></dd>
+                <dd class="text-xs text-surface-600">Only this app registration. Access is not shared across apps.</dd>
+              </div>
             {/if}
             <div><dt class="text-surface-500">What</dt><dd class="break-words">{purposeLabel(invite.purpose)}. They get a yes or no answer; OpenKey never gives them your voiceprint.</dd></div>
             <div><dt class="text-surface-500">Where</dt><dd><span class="inline-block rounded-full bg-primary-50 px-2.5 py-0.5 text-xs font-medium text-primary-800" data-testid="surface-badge">{surfaceLabel(invite.processingSurface)}</span></dd></div>
           </dl>
           <label class="mt-4 block text-sm font-medium" for="bcl-duration">For how long</label>
-          <select id="bcl-duration" class="mt-1 w-full rounded-lg border border-surface-300 bg-white px-3 py-2 text-base" bind:value={durationSeconds}>
+          <select id="bcl-duration" class="mt-1 w-full rounded-lg border border-surface-300 bg-white px-3 py-2 text-base" disabled={busy}
+            bind:value={durationSeconds} onchange={() => { consentChecked = false; }}>
             {#each choices as choice (choice.seconds)}
               <option value={choice.seconds}>{choice.label}</option>
             {/each}
           </select>
-          <p class="mt-1 text-xs text-surface-500">At most {durationLabel(Math.min(invite.durationSeconds, 365 * 86_400))}. Never renewed automatically.</p>
+          {#if family}
+            <p class="mt-1 text-xs text-surface-600">Expires {durationLabel(durationSeconds)} after approval. Never renewed automatically.</p>
+            <div class="mt-4 space-y-2 border-t border-surface-200 pt-3 text-sm text-surface-700">
+              <p>Approval replaces any previous all-device approval for this account. Separate single-app permissions keep their original expiry. Denying changes nothing.</p>
+              <p><strong>Revoke in OpenKey Settings → Biometrics.</strong> This stops matching on all devices and also ends this account’s separate voice matching permissions for the listed apps.</p>
+            </div>
+          {:else}
+            <p class="mt-1 text-xs text-surface-500">At most {durationLabel(Math.min(invite.durationSeconds, 365 * 86_400))}. Never renewed automatically.</p>
+          {/if}
           <label class="mt-4 flex items-start gap-3 text-sm">
-            <input type="checkbox" class="mt-0.5 h-5 w-5 shrink-0" bind:checked={consentChecked} data-testid="permission-checkbox" />
-            <span>I explicitly allow {invite.requesterName} to match against my voiceprint for this purpose and time.</span>
+            <input type="checkbox" class="mt-0.5 h-5 w-5 shrink-0" disabled={busy} bind:checked={consentChecked} data-testid="permission-checkbox" />
+            {#if family}
+              <span>I allow this account to match my voice across all four {family.name} apps for {durationLabel(durationSeconds)}.</span>
+            {:else}
+              <span>I explicitly allow {invite.requesterName} to match against my voiceprint for this purpose and time.</span>
+            {/if}
           </label>
           {#if invite.callbackHost}
             <p class="mt-4 break-words text-xs text-surface-600" data-testid="callback-host">When you answer, you will return to {invite.callbackHost}</p>
@@ -521,12 +577,12 @@
         <section class="rounded-xl border border-surface-200 bg-white p-5" data-testid="step-done">
           <h1 class="text-lg font-semibold">Done</h1>
           <p class="mt-2 text-sm text-surface-600">
-            {invite.requesterName} can match against your voiceprint until {new Date(callback.expiresAt).toLocaleDateString()}.
+            <bdi>{invite.requesterName}</bdi> can match against your voiceprint{#if family} in {family.name} ({family.surfaces.join(', ')}){/if} until {new Date(callback.expiresAt).toLocaleString()}.
             They received a match-only permission{callback.optionalDisplayName ? ` and your display name, ${callback.optionalDisplayName}` : ''}. OpenKey never gives them your voiceprint.
           </p>
           <p class="mt-2 break-all text-xs text-surface-500">Receipt: {callback.delegationCid}</p>
           <div class="mt-4 flex flex-col gap-2">
-            <a class="text-sm underline" href="/dashboard/settings">View receipts or withdraw in your OpenKey settings</a>
+            <a class="text-sm underline" href={BIOMETRICS_SETTINGS_PATH}>View receipts or revoke access in OpenKey Settings → Biometrics</a>
             {#if redirectUrl}
               <a class="inline-block rounded-lg bg-surface-950 px-4 py-2.5 text-center text-sm font-medium text-white" href={redirectUrl} data-testid="return-link">Return to {invite.requesterName}</a>
             {/if}
