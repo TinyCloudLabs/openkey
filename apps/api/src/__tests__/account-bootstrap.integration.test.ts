@@ -334,6 +334,22 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
     expect(boot.sql.some((sql) => sql.includes('ethereum_keys'))).toBe(false);
   });
 
+  test('the signing popup reads its cookie session and Terms without loading keys', async () => {
+    for (const accepted of [true, false]) {
+      const { cookie, userId } = await createAccount('sign-popup', accepted);
+      const boot = await counted('/api/account/bootstrap?include=session', { cookie });
+      expect(boot.res.status).toBe(200);
+      expect(boot.res.headers.get('cache-control')).toBe('no-store');
+      expect(boot.body).toMatchObject({
+        authenticated: true, session: { user: { id: userId } },
+        terms: { requiresAcceptance: !!shipped.version && !accepted }, keys: null,
+      });
+      if (!boot.body.terms.requiresAcceptance) expect(boot.body.sessionOnly).toBe(true);
+      expect(boot.body.session.session).not.toHaveProperty('token');
+      expect(boot.sql.some((sql) => sql.includes('ethereum_keys'))).toBe(false);
+    }
+  });
+
   test('an expired or unknown bearer session is signed out', async () => {
     const { userId, bearer } = await createAccount('bearer-expired', true);
     await prisma.session.update({ where: { id: `session-${userId}` }, data: { expiresAt: new Date(Date.now() - 1000) } });
