@@ -1,0 +1,44 @@
+name: One voiceprint client membership
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Audit only, pin implicit PKCE, enable reviewed clients or remove membership'
+        type: choice
+        required: true
+        default: audit
+        options: [audit, prepare, enable, disable]
+      confirm:
+        description: 'For writes type <mode>-one-voiceprints. Enable only after verifying signed origins and callback custody.'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: one-voiceprint-clients
+  cancel-in-progress: false
+
+jobs:
+  manage:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - run: bun install --frozen-lockfile
+      - run: bun node_modules/.bin/prisma generate --schema=./packages/db/prisma/schema.prisma
+      - name: Check both registrations and apply the requested operation
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ONE_MODE: ${{ inputs.mode }}
+          ONE_CONFIRM: ${{ inputs.confirm }}
+        run: bun scripts/one-voiceprint-clients.ts
