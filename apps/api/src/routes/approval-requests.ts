@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { createPrismaClient } from '@openkey/db';
-import { parseLink, resolveLink, validateLinkHeader, verifyHeader, linkIssuerPublicKey } from '@tinycloud/share-envelope/links';
+import { isLinkError, openLinkRecord, parseLink, resolveLink, validateLinkHeader, verifyHeader, linkIssuerPublicKey } from '@tinycloud/share-envelope/links';
 import { approvalLifetimeCapSeconds } from '@openkey/capability-review';
 import { LATEST_SIWE_TIME_MS, MIN_DELEGATION_EXPIRY_MS } from '../services/approval-expiry';
 import { isAccountOriginAllowed } from '../origin-policy';
@@ -10,8 +10,10 @@ import { approvalPasskeyOffer, approvalRequestDigest, checkApprovalPasskey } fro
 import {
   inspectRegistryPublishPayload,
   isRegistryPublishApprovalRequest,
-  parseApprovalOrRegistryPublishRequest,
 } from '../services/registry-publish-approval';
+import { buildSpaceHostMessage, isSpaceHostApprovalRequest, isTypedApprovalRequest, parseOpenKeyApprovalRequest } from '../services/space-host-approval';
+import { HOST_SIGNING_FIRST_PARTY_ONLY, refusesThirdPartySpaceHost } from '../services/space-host-signing';
+import { ownPageProvisionAuthority } from '../services/provision-authority';
 import { listKeysForUser } from '../services/key-listing';
 import { reviewerForUser } from '../services/reviewer-accounts';
 import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tinycloud-account';
@@ -80,6 +82,32 @@ async function fetchLink(input: Parameters<typeof fetch>[0], init?: Parameters<t
     source.protocol = local.protocol; source.host = local.host;
   }
   return fetch(source, { ...init, redirect: 'error', credentials: 'omit' });
+}
+
+/**
+ * Opens an approval link. The links library reads the request last, after it has checked the link, the stored record,
+ * its signature and its audience, and refuses a typed request kind it does not know yet (`body_validation_failed`).
+ * Such a request is read here from the same record instead, by the same strict parser that saves it.
+ */
+async function openApprovalLink(link: string): ReturnType<typeof resolveLink> {
+  let stored: Response | undefined;
+  const observed = async (...args: Parameters<typeof fetchLink>) => {
+    const response = await fetchLink(...args);
+    stored = response.clone();
+    return response;
+  };
+  try {
+    return await resolveLink(link, { trustedOrigins: [viewerOrigin], apiOrigin: linksOrigin, fetch: Object.assign(observed, { preconnect: fetch.preconnect }) });
+  } catch (error) {
+    if (!isLinkError(error) || error.code !== 'body_validation_failed' || !stored) throw error;
+    const parsed = parseLink(link, { trustedOrigins: [viewerOrigin] });
+    if (parsed.form !== 'short') throw error;
+    const signed = JSON.parse(Buffer.from(stored.headers.get('x-link-record')!, 'base64url').toString());
+    const opened = await openLinkRecord({ ...signed, body: Buffer.from(await stored.arrayBuffer()).toString('base64url') }, parsed.key);
+    if (!isTypedApprovalRequest(opened.value)) throw error;
+    parseOpenKeyApprovalRequest(opened.value, { issuer: opened.header.issuer });
+    return { ...opened, form: 'short', id: parsed.id };
+  }
 }
 
 function validateGrantLifetime(value: unknown): asserts value is { grantLifetimeSeconds: number } {
@@ -211,10 +239,10 @@ async function resolveAndStoreApprovalRequest(id: string, reference: string): Pr
   if (parsed.form !== 'short' || parsed.pathType !== 'openkey-approval-request' || parsed.id !== id) {
     throw new ApprovalResultError('invalid_request', 'Approval request reference does not match this request', 400);
   }
-  const opened = await resolveLink(link, { trustedOrigins: [viewerOrigin], apiOrigin: linksOrigin, fetch: Object.assign(fetchLink, { preconnect: fetch.preconnect }) });
+  const opened = await openApprovalLink(link);
   if (opened.type !== 'openkey-approval-request') throw new ApprovalResultError('invalid_request', 'Not an approval request', 400);
   validateGrantLifetime(opened.value);
-  const request = parseApprovalOrRegistryPublishRequest(opened.value, { issuer: opened.header.issuer });
+  const request = parseOpenKeyApprovalRequest(opened.value, { issuer: opened.header.issuer });
   assertBiometricApprovalRequest(request.permissions, request.grantLifetimeSeconds);
   return store.register({ id, bodyCid: opened.header.bodyCid, issuer: opened.header.issuer, request, expiresAt: new Date(opened.header.expiresAt), createdAt: new Date(), resultRef: null, encryptedResult: null, resultExpiresAt: null });
 }
@@ -253,7 +281,7 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
           matchedKeyId: matchedKey?.id ?? null,
           subjectAddress,
         };
-      } else if (!record.resultRef && !record.deniedAt && record.expiresAt.getTime() > Date.now()) {
+      } else if (!isSpaceHostApprovalRequest(record.request) && !record.resultRef && !record.deniedAt && record.expiresAt.getTime() > Date.now()) {
         const expected = expectedSignerForRequest(record.request.permissions);
         const matchedKey = expected.kind === 'owner'
           ? keys.find((key) => key.address.toLowerCase() === expected.address) ?? null
@@ -323,6 +351,8 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
     approved: !!record.resultRef,
     denied: !!record.deniedAt,
     renewalAvailable: renewalLeasesEnabled(),
+    // The host message OpenKey built for a `space-host` request: what the page shows and what is signed.
+    ...(isSpaceHostApprovalRequest(record.request) ? { spaceHost: { message: buildSpaceHostMessage(record).message } } : {}),
     ...(bootstrap ? { bootstrap } : {}),
   });
 });
@@ -456,7 +486,7 @@ approvalRequestRouter.post('/approval-requests/:id/deny', requireAccountOriginFo
     const link = viewerOrigin + reference;
     const parsed = parseLink(link, { trustedOrigins: [viewerOrigin] });
     if (parsed.form !== 'short' || parsed.pathType !== 'openkey-approval-request' || parsed.id !== id) throw linkRequiredError();
-    const opened = await resolveLink(link, { trustedOrigins: [viewerOrigin], apiOrigin: linksOrigin, fetch: Object.assign(fetchLink, { preconnect: fetch.preconnect }) });
+    const opened = await openApprovalLink(link);
     if (opened.type !== 'openkey-approval-request') throw linkRequiredError();
     header = opened.header;
   } catch (error) {
@@ -584,6 +614,96 @@ approvalRequestRouter.post('/approval-requests/:id/registry-publish/approve', re
     }, marker);
     c.header('Cache-Control', 'no-store');
     return c.json(result);
+  } catch (error) {
+    await service.release(id, marker).catch(() => undefined);
+    throw error;
+  }
+});
+
+/**
+ * The pending `space-host` request, its host message and the caller's key, or the refusal to send. A managed key that
+ * OpenKey does not host-sign for is refused here by the rule every signing route uses (`refusesThirdPartySpaceHost`,
+ * TC-4436): the page that asks is OpenKey's own, so what is left is an owner whose account setup chose their own node.
+ */
+async function pendingSpaceHost(id: string, userId: string, keyId: unknown) {
+  if (typeof keyId !== 'string') throw new ApprovalResultError('invalid_request', 'keyId is required', 400);
+  const record = await store.findById(id);
+  if (!record) throw new ApprovalResultError('not_found', 'Approval request not found', 404);
+  if (record.deniedAt || record.resultRef || record.expiresAt.getTime() <= Date.now()) {
+    throw new ApprovalResultError('expired_request', 'Approval request is no longer pending', 410);
+  }
+  const { message, ownerAddress } = buildSpaceHostMessage(record);
+  const key = await prisma.ethereumKey.findFirst({ where: { id: keyId, userId, archivedAt: null } });
+  if (!key) throw new ApprovalResultError('key_not_found', 'Key not found', 404);
+  if (key.address.toLowerCase() !== ownerAddress.toLowerCase()) {
+    throw new ApprovalResultError('account_mismatch', 'The selected account does not own this space', 403);
+  }
+  if (key.keyType !== 'EXTERNAL' && await refusesThirdPartySpaceHost({
+    prisma, message, key, authorities: [ownPageProvisionAuthority('approval-request')],
+  })) {
+    throw new ApprovalResultError(
+      HOST_SIGNING_FIRST_PARTY_ONLY,
+      "OpenKey can't approve hosting for this account, because you chose your own node when you set it up, or OpenKey couldn't check that choice.",
+      403,
+    );
+  }
+  const binding = {
+    purpose: 'key_sign' as const,
+    requestDigest: approvalRequestDigest('space_host', id, record.bodyCid, key.id, message),
+  };
+  return { message, key, binding };
+}
+
+approvalRequestRouter.post('/approval-requests/:id/space-host/passkey', requireAccountOriginForBearer, requireSession, async (c) => {
+  const originRefusal = rejectNonOpenKeySignRequest(c);
+  if (originRefusal) return originRefusal;
+  const user = c.get('user');
+  const body = await c.req.json<{ keyId?: unknown }>().catch(() => null);
+  const { key, binding } = await pendingSpaceHost(c.req.param('id'), user.id, body?.keyId);
+  if (key.keyType === 'EXTERNAL') return c.json({ required: false });
+  return c.json(await approvalPasskeyOffer(prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, binding, 'sensitive'));
+});
+
+approvalRequestRouter.post('/approval-requests/:id/space-host/approve', requireAccountOriginForBearer, requireSession, async (c) => {
+  const originRefusal = rejectNonOpenKeySignRequest(c);
+  if (originRefusal) return originRefusal;
+  const id = c.req.param('id');
+  const user = c.get('user');
+  const service = approvalResultService();
+  const body = await c.req.json<{
+    keyId?: unknown;
+    passkeyAssertion?: unknown;
+    passkeyUnsupported?: unknown;
+    externalSignature?: unknown;
+  }>().catch(() => null);
+  const { message, key, binding } = await pendingSpaceHost(id, user.id, body?.keyId);
+  if (key.keyType !== 'EXTERNAL') {
+    const passkeyRefusal = await checkApprovalPasskey(
+      prisma,
+      { userId: user.id, sessionId: c.get('session')?.id ?? null },
+      binding,
+      'sensitive',
+      body?.passkeyAssertion,
+      undefined,
+      undefined,
+      { passkeyUnsupported: body?.passkeyUnsupported === true },
+    );
+    if (passkeyRefusal) return c.json(passkeyRefusal, 403);
+  }
+  const marker = await service.admit(id);
+  try {
+    let signature: string;
+    if (key.keyType === 'EXTERNAL') {
+      if (typeof body?.externalSignature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(body.externalSignature)) {
+        throw new ApprovalResultError('invalid_request', 'External wallet signature is required', 400);
+      }
+      signature = body.externalSignature;
+    } else {
+      if (!key.sealedBlob) throw new ApprovalResultError('invalid_request', 'Managed key material is unavailable', 400);
+      const { signManagedKey } = await import('../services/managed-key-signing');
+      signature = await signManagedKey(key, key.sealedBlob, message);
+    }
+    return c.json(await service.approveSpaceHost(id, user.id, signature, marker));
   } catch (error) {
     await service.release(id, marker).catch(() => undefined);
     throw error;

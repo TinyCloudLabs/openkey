@@ -102,18 +102,14 @@ export function inspectRegistryPublishPayload(rawPayload: unknown): {
 }
 
 /**
- * Parses an OpenKey approval request, supporting both standard delegation / share-invitation
- * requests (via `@tinycloud/share-envelope/links`) and `registry-publish` requests (TC-4651).
+ * Checks everything around `context` of a typed approval request: the fields, the key bindings and the lifetime.
+ * A typed request asks the owner to sign one message OpenKey builds itself, so it carries no permissions.
  */
-export function parseApprovalOrRegistryPublishRequest(
-  value: unknown,
+export function parseTypedApprovalEnvelope(
+  raw: Record<string, unknown>,
   options: { readonly issuer: string },
-): OpenKeyApprovalRequestV1 | RegistryPublishApprovalRequest {
-  if (!isRegistryPublishApprovalRequest(value)) {
-    return parseApprovalRequest(value, options);
-  }
-
-  const raw = value as Record<string, unknown>;
+  kind: string,
+): Omit<OpenKeyApprovalRequestV1, 'context'> {
   const allowedTop = new Set([
     'issuer',
     'requestVersion',
@@ -129,10 +125,10 @@ export function parseApprovalOrRegistryPublishRequest(
     'context',
   ]);
   if (Object.keys(raw).some((key) => !allowedTop.has(key))) {
-    throw new ApprovalResultError('invalid_request', 'Invalid registry-publish approval request fields', 400);
+    throw new ApprovalResultError('invalid_request', `Invalid ${kind} approval request fields`, 400);
   }
   if (raw.requestVersion !== 1 || !Array.isArray(raw.permissions) || raw.permissions.length !== 0) {
-    throw new ApprovalResultError('invalid_request', 'Registry-publish approval requests must carry no permissions', 400);
+    throw new ApprovalResultError('invalid_request', `A ${kind} approval request must carry no permissions`, 400);
   }
   if (!isValidOrigin(raw.nodeOrigin)) {
     throw new ApprovalResultError('invalid_request', 'Invalid nodeOrigin in approval request', 400);
@@ -194,12 +190,6 @@ export function parseApprovalOrRegistryPublishRequest(
     throw new ApprovalResultError('invalid_request', 'Invalid resultEncryptionPublicJwk in approval request', 400);
   }
 
-  const ctx = raw.context as Record<string, unknown>;
-  if (Object.keys(ctx).sort().join(',') !== 'kind,payload,version') {
-    throw new ApprovalResultError('invalid_request', 'Invalid registry-publish context fields', 400);
-  }
-  const { payload } = inspectRegistryPublishPayload(ctx.payload);
-
   return {
     issuer: raw.issuer as string,
     ...(raw.requesterDid !== undefined ? { requesterDid: raw.requesterDid as string } : {}),
@@ -212,6 +202,31 @@ export function parseApprovalOrRegistryPublishRequest(
     grantLifetimeSeconds: raw.grantLifetimeSeconds,
     ...(raw.suggestedLifetimeSeconds !== undefined ? { suggestedLifetimeSeconds: raw.suggestedLifetimeSeconds } : {}),
     resultEncryptionPublicJwk: { kty: 'EC', crv: 'P-256', x: encJwk.x as string, y: encJwk.y as string },
+  };
+}
+
+/**
+ * Parses an OpenKey approval request, supporting both standard delegation / share-invitation
+ * requests (via `@tinycloud/share-envelope/links`) and `registry-publish` requests (TC-4651).
+ */
+export function parseApprovalOrRegistryPublishRequest(
+  value: unknown,
+  options: { readonly issuer: string },
+): OpenKeyApprovalRequestV1 | RegistryPublishApprovalRequest {
+  if (!isRegistryPublishApprovalRequest(value)) {
+    return parseApprovalRequest(value, options);
+  }
+
+  const raw = value as Record<string, unknown>;
+  const envelope = parseTypedApprovalEnvelope(raw, options, 'registry-publish');
+  const ctx = raw.context as Record<string, unknown>;
+  if (Object.keys(ctx).sort().join(',') !== 'kind,payload,version') {
+    throw new ApprovalResultError('invalid_request', 'Invalid registry-publish context fields', 400);
+  }
+  const { payload } = inspectRegistryPublishPayload(ctx.payload);
+
+  return {
+    ...envelope,
     context: {
       kind: 'registry-publish',
       version: 1,
