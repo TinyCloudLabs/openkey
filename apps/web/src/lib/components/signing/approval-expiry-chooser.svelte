@@ -4,7 +4,7 @@
   // server writes the window into the signed message and signs the lease. The
   // line that says how long it lasts, and the renewal box, are in
   // approval-expiry-control.svelte; a screen puts this inside a fold of its own.
-  import { EXPIRY_PRESETS, MAX_LEASE_MS, expiryLimitNote, leaseCapMs, leaseLimitNote, leasePresetsFor } from "$lib/approval-expiry";
+  import { EXPIRY_PRESETS, MAX_LEASE_MS, SENSITIVE_RENEWAL_WINDOW_MS, expiryLimitNote, leaseCapMs, leaseLimitNote, leasePresetsFor, sensitiveWindowLimitNote } from "$lib/approval-expiry";
   import { formatLocalAccessEnd } from "$lib/access-end";
   import DurationChoice from "$lib/components/signing/duration-choice.svelte";
   import type { RenewalChoice } from "$lib/components/signing/signing-adapter-types";
@@ -37,6 +37,11 @@
   const shownMs = $derived(chosenMs ?? requestedMs);
   const leaseMaxMs = $derived(renewal ? leaseCapMs(renewal.maxLeaseMs, sensitive) : MAX_LEASE_MS);
   const leasePresets = $derived(leasePresetsFor(leaseMaxMs));
+  // TC-4627: with renewal on for a sensitive grant, each renewal lasts at most 30 days, so "Expires after" offers no
+  // more than that, and says why when it is that cap (not the app's ask) that holds it.
+  const renewingSensitive = $derived(sensitive && renewal !== null && renewal.leaseMs !== null);
+  const windowCappedBySensitive = $derived(renewingSensitive && (maxMs === null || SENSITIVE_RENEWAL_WINDOW_MS < maxMs));
+  const effectiveWindowMaxMs = $derived(renewingSensitive ? Math.min(maxMs ?? SENSITIVE_RENEWAL_WINDOW_MS, SENSITIVE_RENEWAL_WINDOW_MS) : maxMs);
 
   function chooseWindow(ms: number) {
     // On device sign-in, the default window changes with the renewal checkbox.
@@ -52,8 +57,8 @@
       detail={endsAt ? formatLocalAccessEnd(endsAt) : null}
       presets={EXPIRY_PRESETS}
       valueMs={shownMs}
-      {maxMs}
-      {limitNote}
+      maxMs={effectiveWindowMaxMs}
+      limitNote={windowCappedBySensitive ? sensitiveWindowLimitNote : limitNote}
       {disabled}
       onChoose={chooseWindow}
     />
@@ -62,7 +67,7 @@
         id="approval-lease"
         legend="Renews for up to"
         presets={leasePresets}
-        valueMs={renewal.leaseMs}
+        valueMs={Math.min(renewal.leaseMs, leaseMaxMs)}
         maxMs={leaseMaxMs}
         limitNote={leaseLimitNote}
         {disabled}

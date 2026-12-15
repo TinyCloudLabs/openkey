@@ -81,7 +81,8 @@
   import DelegateSigningHint from '$lib/components/signing/delegate-signing-hint.svelte';
   import { shouldShowLoopbackHint } from '$lib/delegate-signing-hint';
   import { startCodeCountdown, remainingFromServerClock, CODE_AND_APPROVAL_EXPIRED_TEXT, type CodeCountdownSnapshot } from '$lib/delegate-code-countdown';
-  import { MAX_LEASE_MS, MIN_EXPIRY_MS, SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS, accessLastsLine, approvalRequestStartSeconds, defaultLeaseMs, formatDuration, remainingAccessMs, requestedExpiryMs } from '$lib/approval-expiry';
+  import { MAX_LEASE_MS, MIN_EXPIRY_MS, SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS, SENSITIVE_RENEWAL_WINDOW_MS, accessLastsLine, approvalRequestStartSeconds, defaultLeaseMs, formatDuration, leaseCapMs, remainingAccessMs, requestedExpiryMs, sensitiveRenewalWindowMs } from '$lib/approval-expiry';
+  import { selectedGrantsOf } from '$lib/widget-selection';
   import {
     parseSpaceSetup,
     spaceReadinessResult,
@@ -94,6 +95,7 @@
     biometricEntryOfGrant,
     classifyBiometricCapabilities,
     parseCapabilityReview,
+    parseSiweFields,
     defaultSelection,
     siweExpirationTime,
     type CapabilityReviewModel,
@@ -489,6 +491,11 @@
   let renewalPurpose: unknown = undefined;
   let renewalDefaulted = false;
   let renewalLeaseMs = $state<number | null>(null);
+  // TC-4627: the selected grants decide the renewal caps: on access to secrets or encrypted data the lease lasts at
+  // most 30 days, and so does each renewal.
+  const selectedReviewGrants = $derived(selectedGrantsOf(reviewModel, reviewSelection));
+  const renewalSensitive = $derived(renewalNeedsSensitiveConfirm(selectedReviewGrants));
+  const effectiveRenewalMaxLeaseMs = $derived(renewalMaxLeaseMs === null ? null : leaseCapMs(renewalMaxLeaseMs, renewalSensitive));
   // A renewed grant repeats this window. Use the device suggestion while the owner leaves the window at its default.
   const deviceRenewalDefaultMs = $derived(renewalLeaseMs !== null && !expiryChosen ? deviceRenewalSuggestedMs : null);
   const reviewedExpiryParam = $derived(deviceRenewalDefaultMs === null ? expiryParam : `${deviceRenewalDefaultMs / 1000}s`);
@@ -500,7 +507,7 @@
     // Biometric access never renews on its own (TC-4607).
     const shouldTick = renewalStartsTicked(renewalPurpose, reviewModel.permissions) && !biometricClassification?.hasBiometric;
     if (shouldTick && renewalLeaseMs === null) {
-      void changeRenewal(defaultLeaseMs(renewalMaxLeaseMs));
+      void changeRenewal(defaultLeaseMs(leaseCapMs(renewalMaxLeaseMs, renewalNeedsSensitiveConfirm(reviewModel.permissions))));
     } else if (!shouldTick && renewalLeaseMs !== null) {
       void changeRenewal(null);
     }
@@ -509,7 +516,8 @@
   function renewalChoiceBody(forceFinite = false) {
     if (deviceRenewalMaxLeaseMs === null && renewalMaxLeaseMs === null) return null;
     if (forceFinite || renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
+    const leaseMs = Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs ?? renewalLeaseMs);
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(leaseMs / 1000) };
   }
   const RENEWAL_NOT_SET_UP = "Renewal wasn't set up, so nothing was approved. Try again.";
   // While an external wallet signs the lease: how long renewal lasts, shown in the prompt.
@@ -520,6 +528,9 @@
       error = 'Missing key or JWK parameter.';
       return;
     }
+    // TC-4627: never past the caps of the selected grants (30 days of lease, 30 days each renewal on a sensitive grant).
+    if (leaseMs !== null && effectiveRenewalMaxLeaseMs !== null) leaseMs = Math.min(leaseMs, effectiveRenewalMaxLeaseMs);
+    if (renewalSensitive && windowMs !== undefined && windowMs !== null && windowMs > SENSITIVE_RENEWAL_WINDOW_MS) windowMs = SENSITIVE_RENEWAL_WINDOW_MS;
     const previous = { lease: renewalLeaseMs, choice: expiryChoiceMs, chosen: expiryChosen, param: expiryParam, requested: requestedExpiryParam };
     renewalLeaseMs = leaseMs;
     if (windowMs !== undefined) {
@@ -1285,7 +1296,7 @@
           signer: {
             label: selectedKey.label ?? `Key ${selectedKey.keyIndex}`,
             address: selectedKey.address,
-            chainId: 1,
+            chainId: siweChainId(siweMessage),
             provenance: selectedKey.keyType === 'EXTERNAL' ? 'external' : 'managed',
           },
           editable: true,
@@ -1326,6 +1337,13 @@
     approveBlockedByFailure = false;
   }
 
+  // The chain the prepared message names (1 when it does not parse), so the review shows the signer on that chain.
+  function siweChainId(message: string): number {
+    const parsed = parseSiweFields(message);
+    const chainId = parsed.ok ? Number(parsed.fields.chainId) : NaN;
+    return Number.isSafeInteger(chainId) && chainId > 0 ? chainId : 1;
+  }
+
   function resetDelegationState() {
     preparedData = null;
     siweMessage = '';
@@ -1348,6 +1366,9 @@
     expiryChosen = false;
     if (requestedExpiryParam !== null) expiryParam = requestedExpiryParam;
     requestedExpiryParam = null;
+    // The next key starts the renewal box afresh (its default tick included).
+    renewalDefaulted = false;
+    renewalLeaseMs = null;
   }
 
   function showLinkWallet() {
@@ -2558,7 +2579,7 @@
               onEditingStateChange={(editing) => { reviewEditing = editing; }}
               showSigner={keys.length > 1}
               oneSecret={oneSecretWords}
-              unverifiedRequester={approvalRequestMode && !requester ? { name: UNVERIFIED_REQUESTER.name, line: UNVERIFIED_REQUESTER.line, reason: requesterRefusalText } : null}
+              unverifiedRequester={!requester ? { name: UNVERIFIED_REQUESTER.name, line: UNVERIFIED_REQUESTER.line, reason: requesterRefusalText } : null}
               recipientKey={approvalRequestMode && did ? did : null}
               requesterKey={approvalRequestMode && approvalIssuer ? approvalIssuer : null}
               signInApp={requester?.displayName ?? null}
@@ -2588,6 +2609,21 @@
                   });
                   const forceFinite = Boolean(deviceTransactionId) && renewalLeaseMs !== null
                     && selected !== undefined && renewalNeedsSensitiveConfirm(selected);
+                  // TC-4627: elsewhere renewal stays on, within the caps the added access to secrets or encrypted data
+                  // brings: the lease, and a window longer than each renewal may last, come down before the prepare.
+                  if (!forceFinite && renewalLeaseMs !== null && selected !== undefined && renewalNeedsSensitiveConfirm(selected)) {
+                    renewalLeaseMs = Math.min(renewalLeaseMs, leaseCapMs(renewalMaxLeaseMs ?? renewalLeaseMs, true));
+                    const windowMs = sensitiveRenewalWindowMs(
+                      expiryChoiceMs,
+                      approvalRequestStartMs ?? requestedExpiryMs(reviewModel?.immutable?.issuedAt, reviewModel?.immutable?.expirationTime),
+                    );
+                    if (windowMs !== null) {
+                      requestedExpiryParam ??= expiryParam;
+                      expiryChoiceMs = windowMs;
+                      expiryChosen = true;
+                      expiryParam = `${Math.round(windowMs / 1000)}s`;
+                    }
+                  }
                   return updatePermissions(nextServerKeys, forceFinite);
                 },
                 expiry: {
@@ -2610,8 +2646,8 @@
                 },
                 ...(renewalMaxLeaseMs !== null ? {
                   renewal: {
-                    leaseMs: renewalLeaseMs,
-                    maxLeaseMs: renewalMaxLeaseMs,
+                    leaseMs: renewalLeaseMs === null || effectiveRenewalMaxLeaseMs === null ? renewalLeaseMs : Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs),
+                    maxLeaseMs: effectiveRenewalMaxLeaseMs ?? renewalMaxLeaseMs,
                     ...(deviceTransactionId ? { deviceSignIn: true } : {}),
                     onChange: (ms: number | null, windowMs?: number | null) => { void changeRenewal(ms, windowMs); },
                   },

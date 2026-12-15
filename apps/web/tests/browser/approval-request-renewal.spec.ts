@@ -99,7 +99,7 @@ async function open(page: Page, options: Options = {}) {
 test('ongoing access starts ticked, and its preview carries the 90-day lease', async ({ page }) => {
   const calls = await open(page, { purpose: 'standing' });
   await expect(box(page)).toBeChecked();
-  await expect(line(page)).toHaveText('This permission renews automatically for up to 90 days');
+  await expect(line(page)).toHaveText('Access lasts 30 days at a time and renews automatically for up to 90 days from approval.');
   await expect(page.getByText('(Change)')).toHaveCount(0);
   await expect.poll(() => lastPrepare(calls)).toMatchObject({ renewal: { choice: 'leased', leaseLifetimeSeconds: 90 * DAY } });
   await approve(page).click();
@@ -147,7 +147,7 @@ test('the lease is changed under the fold, as a new preview', async ({ page }) =
   await page.getByText('Advanced details', { exact: true }).click();
   await page.getByText('How long it lasts').click();
   await page.getByRole('button', { name: '1 year' }).click();
-  await expect(line(page)).toHaveText('This permission renews automatically for up to 1 year');
+  await expect(line(page)).toHaveText('Access lasts 30 days at a time and renews automatically for up to 1 year from approval.');
   await expect.poll(() => lastPrepare(calls)).toMatchObject({ renewal: { choice: 'leased', leaseLifetimeSeconds: 365 * DAY } });
 });
 

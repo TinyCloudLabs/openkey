@@ -1,7 +1,7 @@
 <script lang="ts">
   // One "how long" choice inside the approval line's fold (TC-2933): a few
   // presets and a typed time (5600s, 90m, 40d, 1y), refused above `maxMs`.
-  import { formatDuration, parseExpiry } from "$lib/approval-expiry";
+  import { durationPlaceholder, formatDuration, parseExpiry } from "$lib/approval-expiry";
 
   interface Props {
     id: string;
@@ -80,7 +80,7 @@
         autocomplete="off"
         autocapitalize="off"
         spellcheck="false"
-        placeholder="e.g. 40d"
+        placeholder={durationPlaceholder(maxMs)}
         bind:this={input}
         bind:value={text}
         oninput={() => (error = "")}

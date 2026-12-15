@@ -263,6 +263,24 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       });
     });
 
+    test('a POST authorize request is refused before the provider reads its form body, so no code is issued on an old sign-in', async () => {
+      const { cookie, userId } = await signedIn(24 * DAY);
+      const clientId = await register(MCP_SCOPES);
+      await prisma.oauthConsent.create({ data: { id: `post-authorize-consent-${userId}`, userId, clientId, scopes: MCP_SCOPES.split(' '), resources: [resource] } });
+      const before = await codes();
+      const response = await call('/oauth2/authorize', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId, response_type: 'code', redirect_uri: callback, scope: MCP_SCOPES, resource,
+          state: 'state', code_challenge: await generateCodeChallenge(verifier), code_challenge_method: 'S256',
+        }),
+      }, cookie);
+      expect(response.status).toBe(405);
+      expect(response.headers.get('location')).toBeNull();
+      expect(await codes()).toBe(before);
+    });
+
     describe('the other ways a request is resumed on the sign-in the browser holds', () => {
       const exchange = (clientId: string, code: string, audience: string | null = resource) => form('/oauth2/token', {
         client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: verifier,
