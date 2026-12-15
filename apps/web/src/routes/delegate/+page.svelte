@@ -924,6 +924,11 @@
         sessionStorage.removeItem(storageKey);
       }
       const request = result.request;
+      // The signed-in account's Terms answer seeds the page's Terms gate for every kind of request, typed ones included.
+      const bootSession = result.bootstrap && typeof result.bootstrap === 'object' ? result.bootstrap.session : null;
+      if (bootSession && typeof bootSession === 'object' && bootSession.user?.id && result.bootstrap.terms && typeof result.bootstrap.terms === 'object') {
+        termsGate.seed(bootSession.user.id, result.bootstrap.terms);
+      }
       if (request.context?.kind === 'registry-publish' && request.context?.version === 1 && request.context?.payload) {
         registryPublishRequest = {
           requestId: approvalRequestId,
@@ -986,9 +991,6 @@
         } else if (boot.session && typeof boot.session === 'object' && boot.session.user?.id) {
           bootstrapSession = boot.session;
           bootstrapSessionKnown = true;
-          if (boot.terms && typeof boot.terms === 'object') {
-            termsGate.seed(boot.session.user.id, boot.terms);
-          }
           if (!done && !declined && Array.isArray(boot.keys)) {
             keys = activeKeys(boot.keys);
             keysLoaded = true;

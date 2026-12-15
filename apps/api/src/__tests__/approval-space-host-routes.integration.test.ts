@@ -84,6 +84,8 @@ if (process.env.OPENKEY_SPACE_HOST_CHILD !== '1') {
   let newManagedKey: () => Promise<{ address: string; sealedBlob: string; sealingContext: string }>;
 
   const links = new Map<string, { header: { expiresAt: string }; signature: unknown; body: string }>();
+  /** Links the test links service returns without their signed record. */
+  const withoutRecord = new Set<string>();
   let linksServer: ReturnType<typeof Bun.serve>;
 
   beforeAll(async () => {
@@ -101,9 +103,12 @@ if (process.env.OPENKEY_SPACE_HOST_CHILD !== '1') {
         }
         const found = links.get(/^\/v1\/links\/([a-z2-7]{26})$/.exec(pathname)?.[1] ?? '');
         if (!found || request.method !== 'GET') return Response.json({ error: 'not_found' }, { status: 404 });
+        const id = /^\/v1\/links\/([a-z2-7]{26})$/.exec(pathname)![1]!;
         return new Response(Buffer.from(found.body, 'base64url'), { headers: {
           'content-type': 'application/octet-stream',
-          'x-link-record': Buffer.from(canonical({ header: found.header, signature: found.signature })).toString('base64url'),
+          ...(withoutRecord.has(id) ? {} : {
+            'x-link-record': Buffer.from(canonical({ header: found.header, signature: found.signature })).toString('base64url'),
+          }),
         } });
       },
     });
@@ -384,6 +389,15 @@ if (process.env.OPENKEY_SPACE_HOST_CHILD !== '1') {
       expect(loaded.request.context).toEqual({ kind: 'registry-publish', version: 1, payload });
       expect(loaded.spaceHost).toBeUndefined();
       await refusal(act(link, owner, 'approve'), 400);
+    });
+
+    test('a stored link without its signed record is refused as a bad request and not saved', async () => {
+      const owner = await managedOwner();
+      const link = await makeLink(owner.address);
+      withoutRecord.add(link.id);
+      const response = await load(link, owner.cookie);
+      expect(response.status, await response.clone().text()).toBe(400);
+      expect(await prisma.approvalRequest.count({ where: { id: link.id } })).toBe(0);
     });
 
     test.each<[string, Parameters<typeof makeLink>[1]]>([

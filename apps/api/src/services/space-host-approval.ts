@@ -70,8 +70,9 @@ export function inspectSpaceHostPayload(raw: unknown): SpaceHostTarget {
   if (!owner || owner[2] !== address) throw invalid('Invalid space in space-host approval request');
   const nodeKey = typeof nodeDid === 'string' ? linkIssuerPublicKey(nodeDid) : null;
   if (!nodeKey || ed25519KeyProblem(nodeKey) !== null) throw invalid('Invalid storage server key in space-host approval request');
+  if (typeof nodeOrigin !== 'string') throw invalid('Invalid storage server address in space-host approval request');
   return {
-    payload: { spaceId: spaceId as string, nodeOrigin: String(nodeOrigin), nodeDid: nodeDid as string },
+    payload: { spaceId: spaceId as string, nodeOrigin, nodeDid: nodeDid as string },
     ownerAddress: address,
     ownerDid: `did:pkh:eip155:${chainId}:${address}`,
     chainId,

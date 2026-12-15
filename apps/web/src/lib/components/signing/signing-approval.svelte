@@ -222,6 +222,11 @@
      */
     oneSecret?: { headline: string; hint: string; decryptNote: string } | null;
     /**
+     * The words for hosting one space on one server, set only by the space-host approval page: its heading and the
+     * line saying how long the server keeps the space, given the time left on the signed message.
+     */
+    spaceHost?: { headline: string; lastsLine: (ms: number) => string } | null;
+    /**
      * Set only by a one-tap approval whose signer OpenKey can't name: the "Requested by" value, with a line under
      * it, while the request names no requester.
      */
@@ -285,6 +290,7 @@
     approveVisibility = null,
     claimed = null,
     oneSecret = null,
+    spaceHost = null,
     signInApp = null,
     unverifiedRequester = null,
     recipientKey = null,
@@ -605,11 +611,13 @@
   );
   const headingApp = $derived(hostsSpace ? null : (verifiedAppName ?? originHost ?? signInApp));
   const headline = $derived(
-    registryRecordCopy
-      ? registryRecordCopy.headline
-      : oneSecretShown
-        ? oneSecret!.headline
-        : protocolHeadline(model.protocol, headingApp),
+    spaceHost
+      ? spaceHost.headline
+      : registryRecordCopy
+        ? registryRecordCopy.headline
+        : oneSecretShown
+          ? oneSecret!.headline
+          : protocolHeadline(model.protocol, headingApp),
   );
   // The id on a matched manifest comes from that manifest; an id the app sent beside a matched manifest that names
   // none is the app's own word, which the manifest neither confirms nor contradicts.
@@ -1337,7 +1345,7 @@
         chooser={false}
       />
     {:else if !onExpiryChange && signedAsWrittenMs !== null}
-      <p class="summary-note" data-testid="approval-access-line">{accessLastsLine("app", signedAsWrittenMs)}</p>
+      <p class="summary-note" data-testid="approval-access-line">{spaceHost ? spaceHost.lastsLine(signedAsWrittenMs) : accessLastsLine("app", signedAsWrittenMs)}</p>
     {/if}
 
     {#if hostFacts}
