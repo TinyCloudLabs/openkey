@@ -284,7 +284,12 @@ async function withPage(
   }
 }
 
-const accountCalls = (requests: string[]) => requests.filter((request) => !request.endsWith('/api/account/terms'));
+// TC-1441: the pending key export banner reads the account's active export once the Terms read has resolved. That read
+// is a way out of the Terms gate (the banner can always offer Cancel), so it is not one of the page's account calls;
+// the tests below check it never goes out before the Terms read answers.
+const EXPORT_STATUS = 'GET /api/account/exports/active';
+const accountCalls = (requests: string[]) =>
+  requests.filter((request) => !request.endsWith('/api/account/terms') && request !== EXPORT_STATUS);
 
 beforeEach(() => {
   document.body.innerHTML = '';
@@ -323,7 +328,9 @@ for (const name of ['connect', 'dashboard'] as const) {
         answer(true);
         await until(() => target.querySelector('[data-testid="terms-step"]') !== null, 'the Terms');
         await settle();
-        expect(requests).toEqual(['GET /api/account/terms']);
+        // The dashboard (an account page) reads the pending export for its banner, after the Terms read; the pop-up
+        // (a widget) shows no banner.
+        expect(requests).toEqual(name === 'dashboard' ? ['GET /api/account/terms', EXPORT_STATUS] : ['GET /api/account/terms']);
       });
     });
 

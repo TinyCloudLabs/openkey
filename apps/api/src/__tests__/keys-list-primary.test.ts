@@ -17,6 +17,7 @@ const record = (
 ) => ({
   id, userId: user.id, address: `0x${String(keyIndex + 1).repeat(40)}`, publicKey: '0x', keyType, keyIndex,
   label: null, isCanonicalTinyCloud, archivedAt, createdAt, sealedBlob: keyType === 'MANAGED' ? 'sealed' : null,
+  lastExportedAt: null, exportCount: 0,
 });
 const records = [
   record('key_primary', 0, 'MANAGED', true),
@@ -85,7 +86,7 @@ describe('GET /api/keys isPrimary (TC-703)', () => {
     expect(key).not.toHaveProperty('isCanonicalTinyCloud');
     expect(key).not.toHaveProperty('sealedBlob');
     expect(Object.keys(key!).sort()).toEqual(
-      ['address', 'archivedAt', 'createdAt', 'id', 'isPrimary', 'keyIndex', 'keyType', 'label', 'publicKey'],
+      ['address', 'archivedAt', 'createdAt', 'exportCount', 'id', 'isPrimary', 'keyIndex', 'keyType', 'label', 'lastExportedAt', 'publicKey'],
     );
   });
 });
