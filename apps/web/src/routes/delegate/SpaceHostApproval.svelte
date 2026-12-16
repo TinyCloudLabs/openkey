@@ -9,6 +9,10 @@
   import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import { probeOriginsFor, watchHostPeer, type PeerRecognitionState } from '$lib/host-peer-recognition';
   import { shortWallet } from '$lib/approval-stop';
+  import { formatEndDay } from '$lib/approval-expiry';
+  import { OwnerMessageError } from '$lib/delegate-failure-text';
+  import { isTermsRequired } from '$lib/terms';
+  import { termsRefused } from '$lib/terms-gate';
   import Button from '$lib/components/ui/button.svelte';
   import CloseTabButton from '$lib/components/ui/close-tab-button.svelte';
   import DonePage from '$lib/components/approval/done-page.svelte';
@@ -17,7 +21,7 @@
   import SignInCard from '$lib/components/approval/sign-in-card.svelte';
   import Slip from '$lib/components/approval/slip.svelte';
   import SigningApproval from '$lib/components/signing/signing-approval.svelte';
-  import { UNVERIFIED_REQUESTER } from '@openkey/sdk/approval-copy';
+  import { STOPS, UNVERIFIED_REQUESTER, fill } from '@openkey/sdk/approval-copy';
   import { parseCapabilityReview, readSpaceHostFacts, type CapabilityReviewModel } from '@openkey/capability-review';
 
   export interface SpaceHostApprovalState {
@@ -42,6 +46,8 @@
 
   let { request, onApproved, onDeclined }: Props = $props();
 
+  type Eip1193 = { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> };
+
   const API_URL = import.meta.env.VITE_API_URL || '';
   const KNOWN_NODES = import.meta.env.VITE_DELEGATE_NODE_ORIGINS;
   // Answers a retry cannot change: Approve stays off, Decline still works where the request is open.
@@ -58,10 +64,26 @@
   let refused = $state(false);
   let error = $state('');
   let peerRecognition = $state<PeerRecognitionState | null>(null);
+  /** Browser wallets that announced themselves (EIP-6963), as on the other approval pages. */
+  let wallets = $state<Eip1193[]>([]);
 
   const effectiveSession = $derived($session.data ?? (request.bootstrap?.session?.user?.id ? request.bootstrap.session : null));
   const sessionPending = $derived($session.isPending && !request.bootstrap?.session);
-  const ownerAddress = $derived(/^tinycloud:pkh:eip155:\d+:(0x[a-fA-F0-9]{40}):/.exec(request.payload.spaceId)?.[1] ?? null);
+  const spaceOwner = $derived(/^tinycloud:pkh:eip155:(\d+):(0x[a-fA-F0-9]{40}):/.exec(request.payload.spaceId));
+  const ownerAddress = $derived(spaceOwner?.[2] ?? null);
+  const ownerChainId = $derived(Number(spaceOwner?.[1] ?? 1));
+  const spaceName = $derived(request.payload.spaceId.slice(request.payload.spaceId.lastIndexOf(':') + 1));
+  const serverName = $derived.by(() => {
+    try {
+      return new URL(request.payload.nodeOrigin).host;
+    } catch {
+      return request.payload.nodeOrigin;
+    }
+  });
+  const spaceHostCopy = $derived({
+    headline: `Host your "${spaceName}" space on ${serverName}`,
+    lastsLine: (ms: number) => `This lets ${serverName} host the space for 1 year, until ${formatEndDay(ms)}.`,
+  });
   const matchedKey = $derived(
     ownerAddress ? keys.find((key) => key.address.toLowerCase() === ownerAddress.toLowerCase()) ?? null : null,
   );
@@ -75,7 +97,7 @@
         signer: {
           label: matchedKey.label ?? `Key ${matchedKey.keyIndex}`,
           address: matchedKey.address,
-          chainId: 1,
+          chainId: ownerChainId,
           provenance: matchedKey.keyType === 'EXTERNAL' ? 'external' : 'managed',
         },
         editable: false,
@@ -125,7 +147,10 @@
       credentials: 'include',
       body: JSON.stringify(body),
     });
-    return { ok: response.ok, body: await response.json().catch(() => null) as ({ error?: string; code?: string } & Record<string, unknown>) | null };
+    const answer = await response.json().catch(() => null) as ({ error?: string; code?: string } & Record<string, unknown>) | null;
+    // The account owes the Terms (a release went live while the page was open): the page's Terms gate shows them.
+    if (isTermsRequired(response.status, answer)) termsRefused();
+    return { ok: response.ok, body: answer };
   }
 
   function showRefusal(body: { error?: string; code?: string } | null, fallback: string) {
@@ -160,6 +185,16 @@
   }
 
   onMount(() => {
+    const announced = ((event: CustomEvent<{ info?: { uuid?: string }; provider?: Eip1193 }>) => {
+      const provider = event.detail?.provider;
+      if (provider && typeof provider.request === 'function' && !wallets.includes(provider)) wallets = [...wallets, provider];
+    }) as EventListener;
+    window.addEventListener('eip6963:announceProvider', announced);
+    window.dispatchEvent(new Event('eip6963:requestProvider'));
+    return () => window.removeEventListener('eip6963:announceProvider', announced);
+  });
+
+  onMount(() => {
     if (request.approved || request.denied || !Array.isArray(request.bootstrap?.keys)) return;
     keys = activeKeys(request.bootstrap.keys);
     keysLoaded = true;
@@ -191,13 +226,34 @@
     location.reload();
   }
 
-  async function externalSignature(key: EthereumKey): Promise<unknown> {
-    const ethereum = (window as unknown as { ethereum?: { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> } }).ethereum;
-    if (!ethereum) throw new Error('Connect your external wallet in this browser to sign this request.');
-    const accounts = await ethereum.request({ method: 'eth_requestAccounts' }) as string[];
-    const account = accounts.find((entry) => entry.toLowerCase() === key.address.toLowerCase());
-    if (!account) throw new Error(`Switch your browser wallet to ${shortWallet(key.address)} to sign this request.`);
-    return ethereum.request({ method: 'personal_sign', params: [request.message, account] });
+  /** Asks each browser wallet in turn for the account that owns the space, then has that wallet sign the host message. */
+  async function externalSignature(key: EthereumKey): Promise<string> {
+    const injected = (window as unknown as { ethereum?: Eip1193 }).ethereum;
+    const providers = wallets.length > 0 ? wallets : injected && typeof injected.request === 'function' ? [injected] : [];
+    if (providers.length === 0) throw new OwnerMessageError(STOPS.S32.lines.noWallet);
+    let found: { provider: Eip1193; account: string } | null = null;
+    for (const provider of providers) {
+      try {
+        const accounts = await provider.request({ method: 'eth_requestAccounts' });
+        if (!Array.isArray(accounts)) continue;
+        const account = accounts.find((entry): entry is string => typeof entry === 'string' && entry.toLowerCase() === key.address.toLowerCase());
+        if (account) {
+          found = { provider, account };
+          break;
+        }
+      } catch {
+        // This wallet refused or failed; try the next one.
+      }
+    }
+    if (!found) throw new OwnerMessageError(fill(STOPS.S32.lines.walletLacks, { short: shortWallet(key.address) }));
+    let signature: unknown;
+    try {
+      signature = await found.provider.request({ method: 'personal_sign', params: [request.message, found.account] });
+    } catch {
+      throw new OwnerMessageError(STOPS.S32.lines.walletDeclined);
+    }
+    if (typeof signature !== 'string') throw new OwnerMessageError(STOPS.S32.lines.walletDeclined);
+    return signature;
   }
 
   async function approve() {
@@ -286,6 +342,7 @@
         {/snippet}
         <SigningApproval
           {model}
+          spaceHost={spaceHostCopy}
           {selection}
           editing={false}
           {approving}

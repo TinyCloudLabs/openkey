@@ -11,7 +11,7 @@ import {
   type Ed25519PrivateJwk,
 } from '@tinycloud/share-envelope/links';
 import { ApprovalResultService, type ApprovalRequestRecord, type ApprovalRequestStore } from '../services/approval-results';
-import { buildSpaceHostMessage, parseOpenKeyApprovalRequest } from '../services/space-host-approval';
+import { buildSpaceHostMessage, inspectSpaceHostPayload, parseOpenKeyApprovalRequest } from '../services/space-host-approval';
 
 const NODE_DID = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
 const NODE_ORIGIN = 'https://storage.example.test';
@@ -117,6 +117,15 @@ describe('space-host approval requests (TC-4651)', () => {
   ])('refuses a request with %s', (_label, change) => {
     const { key, value } = makeRequest(owner.address);
     expect(() => parseOpenKeyApprovalRequest(change(value), { issuer: key.did })).toThrow();
+  });
+
+  test.each<[string, unknown]>([
+    ['a number', 443],
+    ['a URL object', new URL(NODE_ORIGIN)],
+    ['a list', [NODE_ORIGIN]],
+  ])('reads a server address only as text, not %s', (_label, nodeOrigin) => {
+    const { value } = makeRequest(owner.address);
+    expect(() => inspectSpaceHostPayload({ ...value.context.payload, nodeOrigin })).toThrow('Invalid storage server address');
   });
 
   test('refuses a request whose signed issuer is another key', () => {

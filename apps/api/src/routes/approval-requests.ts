@@ -102,8 +102,19 @@ async function openApprovalLink(link: string): ReturnType<typeof resolveLink> {
     if (!isLinkError(error) || error.code !== 'body_validation_failed' || !stored) throw error;
     const parsed = parseLink(link, { trustedOrigins: [viewerOrigin] });
     if (parsed.form !== 'short') throw error;
-    const signed = JSON.parse(Buffer.from(stored.headers.get('x-link-record')!, 'base64url').toString());
-    const opened = await openLinkRecord({ ...signed, body: Buffer.from(await stored.arrayBuffer()).toString('base64url') }, parsed.key);
+    const recordHeader = stored.headers.get('x-link-record');
+    let signed: Record<string, unknown>;
+    try {
+      signed = recordHeader ? JSON.parse(Buffer.from(recordHeader, 'base64url').toString()) as Record<string, unknown> : {};
+    } catch {
+      signed = {};
+    }
+    if (!signed || typeof signed !== 'object' || Array.isArray(signed) || !signed.header) {
+      throw new ApprovalResultError('invalid_request', 'The approval link could not be read', 400);
+    }
+    const opened = await openLinkRecord({ ...signed, body: Buffer.from(await stored.arrayBuffer()).toString('base64url') } as Parameters<typeof openLinkRecord>[0], parsed.key);
+    // The same link checks the library made before it read the request: this link's type, its body and this audience.
+    if (opened.type !== parsed.pathType || opened.header.bodyCid !== parsed.c || opened.header.audience !== linksOrigin) throw error;
     if (!isTypedApprovalRequest(opened.value)) throw error;
     parseOpenKeyApprovalRequest(opened.value, { issuer: opened.header.issuer });
     return { ...opened, form: 'short', id: parsed.id };

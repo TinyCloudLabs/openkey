@@ -13,13 +13,13 @@ const NODE_DID = 'did:key:z6Mkj8ZndSavdU1RqiTepC1hj4jcKHC5qELaBUxBKrPteD25';
 const OTHER_DID = 'did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH';
 const OWN_SERVER = 'https://node.example.com';
 const TINYCLOUD = 'https://node.tinycloud.xyz';
-const spaceOf = (name: string, owner = address) => `tinycloud:pkh:eip155:1:${owner}:${name}`;
+const spaceOf = (name: string, owner = address, chainId = 1) => `tinycloud:pkh:eip155:${chainId}:${owner}:${name}`;
 const json = (route: Route, status: number, body: unknown) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
-function hostMessage(space: string, did: string) {
+function hostMessage(space: string, did: string, chainId = 1) {
   return [
     'cli.tinycloud.xyz wants you to sign in with your Ethereum account:', address, '', '',
-    `URI: ${did}`, 'Version: 1', 'Chain ID: 1', 'Nonce: abcdef1234567890', 'Issued At: 2026-12-14T00:00:00.000Z',
+    `URI: ${did}`, 'Version: 1', `Chain ID: ${chainId}`, 'Nonce: abcdef1234567890', 'Issued At: 2026-12-14T00:00:00.000Z',
     'Expiration Time: 2027-12-14T00:00:00.000Z', 'Resources:',
     `- ${makeRecapResource({ [`${space}/space`]: { 'tinycloud.space/host': [{}] } })}`,
   ].join('\n');
@@ -39,12 +39,54 @@ interface Options {
   approved?: boolean;
   /** Serve this request context instead of the space-host one. */
   context?: unknown;
+  keyType?: 'MANAGED' | 'EXTERNAL';
+  /** The chain the space's owner account is on. */
+  chainId?: number;
+  /** Browser wallets: announced through EIP-6963, or `injected` as window.ethereum only. */
+  wallets?: FakeWallet[];
+  injected?: FakeWallet;
+  /** How GET /api/account/terms is answered each time. */
+  terms?: () => unknown;
 }
+
+/** A browser wallet in the page: the accounts it gives and how it answers a signature request. */
+interface FakeWallet {
+  accounts: unknown;
+  sign: 'signs' | 'declines' | 'not-text';
+}
+
+async function installWallets(page: Page, wallets: FakeWallet[], injected: FakeWallet | null) {
+  await page.addInitScript(({ wallets, injected }) => {
+    const calls: Array<{ wallet: number; method: string; params?: unknown[] }> = [];
+    (window as unknown as { __walletCalls: typeof calls }).__walletCalls = calls;
+    const make = (wallet: { accounts: unknown; sign: string }, index: number) => ({
+      async request({ method, params }: { method: string; params?: unknown[] }) {
+        calls.push({ wallet: index, method, params });
+        if (method === 'eth_requestAccounts') return wallet.accounts;
+        if (method === 'personal_sign') {
+          if (wallet.sign === 'declines') throw Object.assign(new Error('User rejected the request.'), { code: 4001 });
+          return wallet.sign === 'not-text' ? { signature: '0x01' } : `0x${'ab'.repeat(65)}`;
+        }
+        throw new Error(`unsupported ${method}`);
+      },
+    });
+    const providers = wallets.map(make);
+    window.addEventListener('eip6963:requestProvider', () => {
+      providers.forEach((provider, index) => window.dispatchEvent(new CustomEvent('eip6963:announceProvider', {
+        detail: Object.freeze({ info: { uuid: `wallet-${index}`, name: `Wallet ${index}`, icon: 'data:,', rdns: `test.wallet${index}` }, provider }),
+      })));
+    });
+    if (injected) (window as unknown as { ethereum: unknown }).ethereum = make(injected, -1);
+  }, { wallets, injected });
+}
+
 
 async function open(page: Page, options: Options = {}) {
   const calls: Array<{ path: string; body: any; url: string }> = [];
   const nodeCalls: string[] = [];
-  const space = options.space ?? spaceOf('notes');
+  const chainId = options.chainId ?? 1;
+  const space = options.space ?? spaceOf('notes', address, chainId);
+  if (options.wallets || options.injected) await installWallets(page, options.wallets ?? [], options.injected ?? null);
   const nodeOrigin = options.server ?? OWN_SERVER;
   for (const origin of [TINYCLOUD, 'https://tee.node.tinycloud.xyz', OWN_SERVER]) {
     await page.route(`${origin}/**`, (route) => {
@@ -60,7 +102,7 @@ async function open(page: Page, options: Options = {}) {
       return json(route, 200, { session: { id: 's', userId: 'u', expiresAt: new Date(Date.now() + 3_600_000).toISOString() }, user: { id: 'u', email: 'owner@example.test' } });
     }
     if (url.pathname === '/api/keys') {
-      return json(route, 200, { keys: [{ id: 'key_0', address: options.keyAddress ?? address, publicKey: '0x', keyIndex: 0, label: null, keyType: 'MANAGED', isPrimary: true, createdAt: new Date().toISOString() }] });
+      return json(route, 200, { keys: [{ id: 'key_0', address: options.keyAddress ?? address, publicKey: '0x', keyIndex: 0, label: null, keyType: options.keyType ?? 'MANAGED', isPrimary: true, createdAt: new Date().toISOString() }] });
     }
     if (url.pathname === `/api/approval-requests/${id}/load`) {
       return json(route, 200, {
@@ -69,15 +111,15 @@ async function open(page: Page, options: Options = {}) {
           issuer: OTHER_DID, targetDid: OTHER_DID, targetPublicJwk: { kty: 'OKP', crv: 'Ed25519', x: 'A'.repeat(43) }, nodeOrigin, permissions: [],
           grantLifetimeSeconds: 600, context: options.context ?? { kind: 'space-host', version: 1, payload: { spaceId: space, nodeOrigin, nodeDid: NODE_DID } },
         },
-        spaceHost: { message: hostMessage(options.messageSpace ?? space, options.messageDid ?? NODE_DID) },
+        spaceHost: { message: hostMessage(options.messageSpace ?? space, options.messageDid ?? NODE_DID, chainId) },
       });
     }
     if (url.pathname === `/api/approval-requests/${id}/space-host/passkey`) return json(route, options.offer?.status ?? 200, options.offer?.body ?? { required: false });
-    if (url.pathname === `/api/approval-requests/${id}/space-host/approve`) return json(route, options.approve?.status ?? 200, options.approve?.body ?? { approved: true, ownerDid: `did:pkh:eip155:1:${address}` });
+    if (url.pathname === `/api/approval-requests/${id}/space-host/approve`) return json(route, options.approve?.status ?? 200, options.approve?.body ?? { approved: true, ownerDid: `did:pkh:eip155:${chainId}:${address}` });
     if (url.pathname === `/api/approval-requests/${id}/deny`) return json(route, 200, { status: 'denied' });
     return json(route, 404, { error: `unmocked ${url.pathname}` });
   });
-  await page.route('**/api/account/terms', (route) => route.fulfill({ json: TERMS_ACCEPTED }));
+  await page.route('**/api/account/terms', (route) => route.fulfill({ json: options.terms?.() ?? TERMS_ACCEPTED }));
   await page.goto(path + fragment);
   return { calls, nodeCalls };
 }
@@ -101,6 +143,82 @@ test('shows the space, the server and its key, and one press of Approve approves
   // A server OpenKey does not know is never contacted, and the link's key never travels in a URL.
   expect(nodeCalls).toEqual([]);
   for (const call of calls) expect(call.url).not.toContain(fragment.slice(1));
+});
+
+test('says in plain words that the server hosts this space for one year', async ({ page }) => {
+  await open(page);
+  await expect(page.getByRole('heading', { name: 'Host your "notes" space on node.example.com', exact: true })).toBeVisible();
+  await expect(page.getByTestId('approval-access-line')).toContainText('This lets node.example.com host the space for 1 year, until ');
+  await expect(page.getByText('Authorize capabilities')).toHaveCount(0);
+  await expect(page.getByText("This app's access")).toHaveCount(0);
+});
+
+test('a space on another EIP-155 chain reads as the owner\'s own space', async ({ page }) => {
+  const { calls } = await open(page, { chainId: 137 });
+  await expect(approve(page)).toBeEnabled();
+  await expect(page.getByText('This data belongs to another user.')).toHaveCount(0);
+  await expect(page.getByText("another user's")).toHaveCount(0);
+  await approve(page).click();
+  await expect(page.getByTestId('approved')).toBeVisible();
+  expect(to(calls, 'space-host/approve')).toHaveLength(1);
+});
+
+test('a Terms release that went live while the page was open shows the Terms when Approve is refused', async ({ page }) => {
+  let release = false;
+  const { calls } = await open(page, {
+    terms: () => release ? { version: '2027-03-15', effective: '2027-03-15', whatChanged: null, privacyChanged: false, requiresAcceptance: true, previouslyAccepted: false } : undefined,
+    approve: { status: 403, body: { error: 'terms_required' } },
+  });
+  await expect(approve(page)).toBeEnabled();
+  release = true;
+  await approve(page).click();
+  await expect(page.getByRole('heading', { name: 'Accept the Terms and Privacy Policy' })).toBeVisible();
+  expect(to(calls, 'space-host/approve')).toHaveLength(1);
+});
+
+test.describe('an external wallet signs the host message', () => {
+  const lines = {
+    noWallet: 'No browser wallet found. Open this page in the browser that has your wallet.',
+    walletLacks: "Your wallet doesn’t have 0xD559…f412. Switch to that account in your wallet, then press Approve.",
+    walletDeclined: 'Your wallet turned down the signature. Nothing was approved. Press Approve to try again.',
+  };
+  const walletCalls = (page: Page) => page.evaluate(() => (window as unknown as { __walletCalls: Array<{ wallet: number; method: string; params?: unknown[] }> }).__walletCalls);
+
+  test('the wallet that has the account signs, when several announce themselves', async ({ page }) => {
+    const { calls } = await open(page, {
+      keyType: 'EXTERNAL',
+      wallets: [{ accounts: [OTHER_ADDRESS], sign: 'signs' }, { accounts: [address.toLowerCase()], sign: 'signs' }],
+    });
+    await approve(page).click();
+    await expect(page.getByTestId('approved')).toBeVisible();
+    expect(to(calls, 'space-host/approve').map((call) => call.body)).toEqual([{ keyId: 'key_0', externalSignature: `0x${'ab'.repeat(65)}` }]);
+    const signed = (await walletCalls(page)).filter((call) => call.method === 'personal_sign');
+    expect(signed).toEqual([{ wallet: 1, method: 'personal_sign', params: [hostMessage(spaceOf('notes'), NODE_DID), address.toLowerCase()] }]);
+    expect(to(calls, 'space-host/passkey')).toEqual([]);
+  });
+
+  test('a page with only window.ethereum still signs with it', async ({ page }) => {
+    const { calls } = await open(page, { keyType: 'EXTERNAL', injected: { accounts: [address], sign: 'signs' } });
+    await approve(page).click();
+    await expect(page.getByTestId('approved')).toBeVisible();
+    expect(to(calls, 'space-host/approve')).toHaveLength(1);
+  });
+
+  for (const [label, options, line] of [
+    ['no wallet in the browser', {}, lines.noWallet],
+    ['a wallet without the account', { injected: { accounts: [OTHER_ADDRESS], sign: 'signs' } }, lines.walletLacks],
+    ['a wallet that gives no list of accounts', { injected: { accounts: { 0: address }, sign: 'signs' } }, lines.walletLacks],
+    ['a wallet that turns the signature down', { injected: { accounts: [address], sign: 'declines' } }, lines.walletDeclined],
+    ['a wallet that answers with something other than a signature', { injected: { accounts: [address], sign: 'not-text' } }, lines.walletDeclined],
+  ] as Array<[string, Options, string]>) {
+    test(`${label}: says what to do, sends nothing, and Approve can be pressed again`, async ({ page }) => {
+      const { calls } = await open(page, { keyType: 'EXTERNAL', ...options });
+      await approve(page).click();
+      await expect(page.getByRole('alert')).toHaveText(line);
+      await expect(approve(page)).toBeEnabled();
+      expect(to(calls, 'space-host/approve')).toEqual([]);
+    });
+  }
 });
 
 test('names a TinyCloud node once that node gives the same key for the space', async ({ page }) => {
