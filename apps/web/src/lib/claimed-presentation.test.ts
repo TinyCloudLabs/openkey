@@ -105,6 +105,7 @@ describe('reserved names', () => {
       reason: null,
     });
     expect(decide(claim({ displayName: 'Share' }), 'https://share.tinycloud.xyz')?.displayName).toBe('Share');
+    expect(decide(claim({ displayName: 'TinyCloud Courier' }), 'https://courier.tinycloud.xyz')?.displayName).toBe('TinyCloud Courier');
   });
 
   test('a desktop webview origin is not a trusted shell, so a reserved name from it is dropped', () => {
@@ -117,6 +118,9 @@ describe('reserved names', () => {
   test('a trusted shell origin is an exact match', () => {
     for (const origin of ['https://tinycloud.one.evil.example', 'https://www.tinycloud.one', 'http://tinycloud.one', 'https://tinycloud.one:8443']) {
       expect(decide(claim({ displayName: 'TinyCloud One' }), origin)).toBeNull();
+    }
+    for (const origin of ['http://courier.tinycloud.xyz', 'https://evil.courier.tinycloud.xyz', 'https://courier.tinycloud.xyz:8443']) {
+      expect(decide(claim({ displayName: 'TinyCloud Courier' }), origin)).toBeNull();
     }
   });
 
