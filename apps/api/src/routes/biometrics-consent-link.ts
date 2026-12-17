@@ -2,6 +2,8 @@ import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import type { PrismaClient } from '@openkey/db';
 import { auth } from '../auth';
+import { callingMember, verifiedMembers } from '../services/biometrics-family';
+import { providerTokenOptions, storedRefreshToken } from '../services/native-delegation/provider-tokens';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
 import { requireSession, type SessionContext } from '../middleware/session';
 import { requireBiometricRequester, type BiometricRequesterContext, type BiometricRequesterDeps } from '../middleware/biometric-requester';
@@ -68,6 +70,29 @@ export function createBiometricsConsentLinkRouter(
 
   router.get('/family-grants', requester, async (c) => {
     return c.json(await service.familyGrants(principal(c)));
+  });
+
+  // A public PKCE client cannot call confidential OAuth introspection. After
+  // losing a rotation response it must not retry a spent token: provider
+  // reuse detection would revoke other devices too. No replay or issuance.
+  router.post('/renewal-status', smallBody, async (c) => {
+    if (c.req.header('authorization') || c.req.header('cookie') ||
+        c.req.header('content-type')?.split(';')[0]?.trim() !== 'application/x-www-form-urlencoded') {
+      return c.json({ error: 'invalid_request' }, 400);
+    }
+    const form = new URLSearchParams(await c.req.text());
+    const clientId = form.get('client_id');
+    const token = form.get('refresh_token');
+    if (!clientId || !token || token.length > 8192 || form.size !== 2) return c.json({ error: 'invalid_request' }, 400);
+    if (!callingMember(await verifiedMembers(database), clientId, c.req.header('origin'))) {
+      return c.json({ error: 'family_unavailable' }, 403);
+    }
+    const stored = await storedRefreshToken(providerTokenOptions(auth), token);
+    const row = stored && await database.oauthRefreshToken.findUnique({
+      where: { token: stored }, select: { clientId: true, scopes: true, expiresAt: true, revoked: true },
+    });
+    return c.json({ active: !!row && row.clientId === clientId && !row.revoked && row.expiresAt.getTime() > Date.now() &&
+      row.scopes.length === 2 && row.scopes.includes('openid') && row.scopes.includes('offline_access') });
   });
 
   router.get('/:id', async (c) => {
