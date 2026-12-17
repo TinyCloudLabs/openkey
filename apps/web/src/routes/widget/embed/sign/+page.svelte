@@ -26,10 +26,10 @@
   import IframeSigningAdapter from '$lib/components/signing/iframe-signing-adapter.svelte';
   import { claimedPresentation, claimedPresentationView } from '$lib/claimed-presentation';
   import { originAuthority, requesterDisplayName } from '$lib/requester-display';
-  import { requestedActionIds, selectionFromPreview } from '$lib/widget-selection';
+  import { requestedActionIds, selectedGrantsOf, selectionFromPreview } from '$lib/widget-selection';
   import { serverActionId } from '$lib/delegate-review-selection';
   import { expiryAt, renewalWindowExpiryAt } from '$lib/approval-expiry';
-  import { MAX_LEASE_MS, defaultLeaseMs } from '$lib/approval-expiry';
+  import { MAX_LEASE_MS, SENSITIVE_RENEWAL_WINDOW_MS, defaultLeaseMs, leaseCapMs, requestedExpiryMs, sensitiveRenewalWindowMs } from '$lib/approval-expiry';
   import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
   import { PREVIEW_EXPIRED_MESSAGE, signingPreviewDeadline, type SigningPreview } from '$lib/signing-preview';
   import {
@@ -61,6 +61,8 @@
     type WidgetTransport,
   } from '$lib/widget-transport';
   import type { WidgetRenewalAsk } from '$lib/widget-transport';
+  import BiometricSessionGrantScreen from '$lib/components/biometrics/BiometricSessionGrantScreen.svelte';
+  import { readBiometricsAsk, requestBiometricsGrant, type BiometricsAnswer, type BiometricsAsk, type BiometricsCopy } from '$lib/biometrics-session-grant';
 
   const session = authClient.useSession();
   const inIframe = typeof window !== 'undefined' && isEmbedContext();
@@ -165,6 +167,11 @@
   // TC-2933: the app's renewal ask (only ever with expiryChangeable), sent at prepare. The box shows only where the
   // prepare answer offers it (`renewalMaxLeaseMs`); `renewalLeaseMs` is the owner's lease, null while unticked.
   let renewalAsk: WidgetRenewalAsk | null = null;
+  // The site's voiceprint ask, shown as a second screen once the sign-in is signed. `biometricsHeld` is the signed
+  // sign-in reply, held until the person agrees or declines; it is then sent with the `biometrics` answer.
+  let biometricsAsk = $state.raw<BiometricsAsk | null>(null);
+  let biometricsHeld = $state.raw<Record<string, unknown> | null>(null);
+  let biometricsBusy = $state(false);
   let renewalOnlyResources: string[] | undefined;
   let renewalTurnedOff = $state(false);
   let renewalMaxLeaseMs = $state<number | null>(null);
@@ -172,11 +179,28 @@
   // The app asked for renewal and the prepare answer has not arrived: the face holds its access line until it does.
   let renewalAnswerPending = $state(false);
   let renewalDefaulted = false;
+  // TC-4627: the selected grants decide the renewal caps: on access to secrets or encrypted data the lease lasts at
+  // most 30 days, and so does each renewal.
+  const selectedReviewGrants = $derived(selectedGrantsOf(reviewModel, reviewSelection));
+  const renewalSensitive = $derived(renewalNeedsSensitiveConfirm(selectedReviewGrants));
+  const effectiveRenewalMaxLeaseMs = $derived(renewalMaxLeaseMs === null ? null : leaseCapMs(renewalMaxLeaseMs, renewalSensitive));
+  // An edit that adds access to secrets or encrypted data while renewal is on brings the lease, and a window longer
+  // than each renewal may last, within the caps before the next preview.
+  function capRenewalForSelection(next: ReadonlySet<string>) {
+    if (renewalLeaseMs === null || !renewalNeedsSensitiveConfirm(selectedGrantsOf(reviewModel, next))) return;
+    renewalLeaseMs = Math.min(renewalLeaseMs, leaseCapMs(renewalMaxLeaseMs ?? renewalLeaseMs, true));
+    const windowMs = sensitiveRenewalWindowMs(
+      expiryChoiceMs,
+      requestedExpiryMs(reviewModel?.immutable?.issuedAt, reviewModel?.immutable?.expirationTime),
+    );
+    if (windowMs !== null) expiryChoiceMs = windowMs;
+  }
   // The owner's choice as the preview seals it; null when the box is not offered.
   function renewalChoiceBody() {
     if (renewalMaxLeaseMs === null) return null;
     if (renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
+    const leaseMs = Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs ?? renewalLeaseMs);
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(leaseMs / 1000) };
   }
   // Adopt the prepare answer's offer. The first offer sets the default tick (spec D11/D12, never the Once tier).
   function adoptRenewalOffer(offer: unknown) {
@@ -191,16 +215,29 @@
     }
     const maxLeaseMs = Math.min(seconds * 1000, MAX_LEASE_MS);
     renewalMaxLeaseMs = maxLeaseMs;
-    if (renewalLeaseMs !== null) renewalLeaseMs = Math.min(renewalLeaseMs, maxLeaseMs);
-    if (renewalDefaulted) return;
-    renewalDefaulted = true;
-    if (reviewModel && renewalStartsTicked(renewalAsk?.purpose, reviewModel.permissions)) renewalLeaseMs = defaultLeaseMs(maxLeaseMs);
+    if (renewalLeaseMs !== null) renewalLeaseMs = Math.min(renewalLeaseMs, leaseCapMs(maxLeaseMs, renewalSensitive));
+    applyRenewalDefault();
   }
+  // The default tick, once there is both an offer and a review model to judge it by (the prepare answer can arrive
+  // before the model is built). TC-4627: a default lease is never over the cap of the selected grants.
+  function applyRenewalDefault() {
+    if (renewalDefaulted || renewalMaxLeaseMs === null || reviewModel === null) return;
+    renewalDefaulted = true;
+    if (renewalStartsTicked(renewalAsk?.purpose, reviewModel.permissions)) {
+      renewalLeaseMs = defaultLeaseMs(leaseCapMs(renewalMaxLeaseMs, renewalSensitive));
+    }
+  }
+  $effect(() => {
+    if (renewalMaxLeaseMs !== null && reviewModel !== null && !renewalDefaulted) applyRenewalDefault();
+  });
   // A changed lease (and, for sensitive grants, the 7-day window) is a new preview carrying both.
   function changeRenewal(leaseMs: number | null, windowMs?: number | null) {
     renewalTurnedOff = leaseMs === null;
-    renewalLeaseMs = leaseMs;
-    if (windowMs !== undefined) expiryChoiceMs = windowMs;
+    // TC-4627: never past the caps of the selected grants (30 days of lease, 30 days each renewal on a sensitive grant).
+    renewalLeaseMs = leaseMs === null || effectiveRenewalMaxLeaseMs === null ? leaseMs : Math.min(leaseMs, effectiveRenewalMaxLeaseMs);
+    if (windowMs !== undefined) {
+      expiryChoiceMs = renewalSensitive && windowMs !== null && windowMs > SENSITIVE_RENEWAL_WINDOW_MS ? SENSITIVE_RENEWAL_WINDOW_MS : windowMs;
+    }
     invalidatePreviewForSelectionEdit();
   }
   // TC-2927: the extra permissions (decrypt, key creation, or blocking and unblocking keys on the encryption network
@@ -322,7 +359,7 @@
         try {
           if (v2) {
             layoutGate = createIframeLayoutGate(
-              (height, layoutId) => transport?.emitResize(height, layoutId),
+              (height, layoutId) => transport?.emitResize(height, layoutId, biometricsHeld ? 'biometrics' : undefined),
               (ready, layoutId) => {
                 transport?.emitLayoutSignal(ready, layoutId);
               },
@@ -451,6 +488,9 @@
     // approval shows no expiry control and the app's own expiry is signed.
     expiryChangeable = data.expiryChangeable === true;
     renewalAsk = data.renewal && typeof data.renewal === 'object' ? (data.renewal as WidgetRenewalAsk) : null;
+    biometricsAsk = readBiometricsAsk(data.biometrics);
+    biometricsHeld = null;
+    biometricsBusy = false;
     renewalOnlyResources = Array.isArray(data.renewalOnlyResources) ? data.renewalOnlyResources : undefined;
     renewalTurnedOff = false;
     renewalMaxLeaseMs = null;
@@ -506,7 +546,7 @@
         layoutGate?.measure(
           height,
           (!!review && review.getClientRects().length > 0 && getComputedStyle(review).visibility === 'visible') ||
-          ((personStep || !!keyError || accountSetupNeeded) && content.getClientRects().length > 0),
+          ((personStep || !!keyError || accountSetupNeeded || !!biometricsHeld) && content.getClientRects().length > 0),
         );
         return;
       }
@@ -572,9 +612,9 @@
   // binds its request ID. Measure the current step after that binding so
   // the hidden host frame always exposes Sign In or Cancel.
   $effect(() => {
-    if (!v2 || !requestSealed || !(personStep || keyError || accountSetupNeeded)) return;
+    if (!v2 || !requestSealed || !(personStep || keyError || accountSetupNeeded || biometricsHeld)) return;
     void tick().then(() => {
-      if (!(personStep || keyError || accountSetupNeeded) || !contentEl) return;
+      if (!(personStep || keyError || accountSetupNeeded || biometricsHeld) || !contentEl) return;
       layoutGate?.measure(
         Math.max(contentEl.scrollHeight, Math.ceil(contentEl.getBoundingClientRect().height)),
         true,
@@ -1174,7 +1214,7 @@
       // Resolve the renewal offer before narrowing the selection for this preview.
       const selectedIds = requestedActionIds(reviewModel, reviewSelection, renewalLeaseMs !== null);
       // Sensitive renewals count the 7-day window from the message's own start, as the node renews it.
-      const sensitiveRenewal = reviewModel !== null && renewalNeedsSensitiveConfirm(reviewModel.permissions);
+      const sensitiveRenewal = renewalNeedsSensitiveConfirm(selectedReviewGrants);
       const requestedExpiry = expiryChoiceMs === null
         ? null
         : sensitiveRenewal && renewalLeaseMs !== null ? renewalWindowExpiryAt(expiryChoiceMs, message) : expiryAt(expiryChoiceMs);
@@ -1341,7 +1381,7 @@
         if (authorizeResult.signedMessage !== signedMessage) {
           throw new Error('Server signed bytes differ from the previewed bytes — refusing to accept');
         }
-        sendResponse({
+        const signedReply = {
           type: 'openkey:sign:response',
           success: true,
           signature: authorizeResult.signature,
@@ -1351,7 +1391,16 @@
           permissions: authorizeResult.permissions,
           ...(authorizeResult.renewalChoice === undefined ? {} : { renewalChoice: authorizeResult.renewalChoice }),
           ...(authorizeResult.renewal === undefined ? {} : { renewal: authorizeResult.renewal }),
-        });
+        };
+        if (biometricsAsk) {
+          if (origin !== '*' && currentRequestId) {
+            biometricsHeld = signedReply;
+            return;
+          }
+          finishWithBiometrics(signedReply, { status: 'error', code: 'origin_required' });
+          return;
+        }
+        sendResponse(signedReply);
         sendClose();
         return;
       }
@@ -1579,7 +1628,40 @@
     sendClose();
   }
 
+  function finishWithBiometrics(reply: Record<string, unknown>, biometrics: BiometricsAnswer) {
+    const plainReply = $state.snapshot(reply) as Record<string, unknown>;
+    const plainBiometrics = $state.snapshot(biometrics) as BiometricsAnswer;
+    sendResponse({ ...plainReply, biometrics: plainBiometrics });
+    sendClose();
+    biometricsHeld = null;
+  }
+
+  async function agreeBiometrics(copy: BiometricsCopy, storageHost: string | null) {
+    const reply = biometricsHeld;
+    if (!reply || !biometricsAsk || biometricsBusy) return;
+    biometricsBusy = true;
+    const answer = await requestBiometricsGrant({
+      siwe: String(reply.signedMessage),
+      signature: String(reply.signature),
+      requestOrigin: origin,
+      ask: biometricsAsk,
+      copy,
+      storageHost,
+    });
+    biometricsBusy = false;
+    finishWithBiometrics(reply, answer);
+  }
+
+  function declineBiometrics() {
+    if (biometricsHeld && !biometricsBusy) finishWithBiometrics(biometricsHeld, { status: 'declined' });
+  }
+
   function cancel() {
+    // On the voiceprint screen the sign-in is already signed: closing declines the voiceprint only.
+    if (biometricsHeld) {
+      declineBiometrics();
+      return;
+    }
     keyReadGeneration++;
     releaseFlow();
     if (!refusalSent) {
@@ -1655,22 +1737,46 @@
     if (targetOrigin) window.parent.postMessage(closeMsg, targetOrigin);
   }
 
+  const showingBiometrics = $derived(Boolean(biometricsHeld && biometricsAsk));
+  const showingReview = $derived(
+    !showingBiometrics &&
+    !siweRefusal &&
+    replyFailureStatus === null &&
+    !(accountSetupNeeded && key) &&
+    signedIn &&
+    isAuthenticated &&
+    !loading &&
+    !!key &&
+    !!reviewModel
+  );
+
 </script>
 
-<div bind:this={contentEl} class="flex flex-col gap-4 bg-[#fafafa] p-4 rounded-2xl">
+<div bind:this={contentEl} class={showingBiometrics || showingReview ? 'flex flex-col gap-3 bg-[#fafafa] px-3.5 pt-2 pb-3.5 rounded-2xl' : 'flex flex-col gap-4 bg-[#fafafa] p-4 rounded-2xl'}>
   <!-- Header -->
-  <div class="flex flex-col items-center gap-3">
-    <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm">
-      <svg class="w-6 h-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+  <div class={showingBiometrics || showingReview ? 'flex flex-col items-center gap-2' : 'flex flex-col items-center gap-3'}>
+    <div class={showingBiometrics || showingReview ? 'w-9 h-9 rounded-xl bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm' : 'w-12 h-12 rounded-xl bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm'}>
+      <svg class={showingBiometrics || showingReview ? 'w-5 h-5 text-white' : 'w-6 h-6 text-white'} fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" />
       </svg>
     </div>
-    <h1 class="text-lg font-semibold text-surface-900">Sign Message</h1>
+    <h1 class="text-lg font-semibold text-surface-900">
+      {showingBiometrics ? 'Voiceprint access' : 'Sign Message'}
+    </h1>
   </div>
 
   <!-- Card body -->
-  <div class="bg-white border border-surface-200 rounded-2xl shadow-sm p-5">
-    {#if siweRefusal}
+  <div class={showingReview ? '' : showingBiometrics ? 'bg-white border border-surface-200 rounded-2xl shadow-sm p-4' : 'bg-white border border-surface-200 rounded-2xl shadow-sm p-5'}>
+    {#if showingBiometrics && biometricsAsk}
+      <BiometricSessionGrantScreen
+        ask={biometricsAsk}
+        requesterHost={originAuthority(origin) ?? origin}
+        busy={biometricsBusy}
+        showTitle={false}
+        onagree={agreeBiometrics}
+        ondecline={declineBiometrics}
+      />
+    {:else if siweRefusal}
       {#if siweRefusal.registry}
         <RegistryRecordRefusal variant="embed" onclose={closeRefused} />
       {:else}
@@ -1766,6 +1872,7 @@
           cancel,
           onSelectionEdited: (next) => {
             reviewSelection = next;
+            capRenewalForSelection(next);
           },
           expiry: canUseAuthorizeSignFn() && (expiryChangeable || onceTierRequest)
             ? {
@@ -1779,7 +1886,12 @@
               }
             : undefined,
           renewal: canUseAuthorizeSignFn() && renewalMaxLeaseMs !== null
-            ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
+            ? {
+                leaseMs: renewalLeaseMs === null || effectiveRenewalMaxLeaseMs === null ? renewalLeaseMs : Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs),
+                maxLeaseMs: effectiveRenewalMaxLeaseMs ?? renewalMaxLeaseMs,
+                turnedOff: renewalTurnedOff,
+                onChange: changeRenewal,
+              }
             : undefined,
           renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
           // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one

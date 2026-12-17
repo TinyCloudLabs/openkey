@@ -147,7 +147,7 @@ test('a malformed encryption entry shows the invalid-request error instead of cr
   const { path: _omitted, ...withoutPath } = request[1]!;
   await openDelegate(page, [request[0], withoutPath, request[2]]);
 
-  await expect(page.getByRole('heading', { name: 'OpenKey can’t read what this request asks for' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'This link looks garbled and caused this error.' })).toBeVisible();
   expect(pageErrors).toEqual([]);
   expect(calls.prepares).toEqual([]);
 });

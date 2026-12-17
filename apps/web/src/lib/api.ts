@@ -10,6 +10,12 @@ import type {
   ApprovalPasskeyAssertion, ApprovalPasskeyNeed, ApprovalPasskeyOffer, PasskeyApprovalMode, PasskeyApprovalSetting,
 } from './approval-passkey';
 import type { AccountSetupApprovalProof, AccountSetupPrepared, AccountSetupState, AccountSetupStepUp } from './account-setup';
+import type {
+  SpaceRegistrationApprovalProof,
+  SpaceRegistrationPrepared,
+  SpaceRegistrationState,
+  SpaceRegistrationStepUp,
+} from './space-registration';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
@@ -284,6 +290,48 @@ export const api = {
 
     async finish(id: string): Promise<AccountSetupState> {
       return fetchAPI(`/api/account-setup/${encodeURIComponent(id)}/finish`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
+    },
+  },
+
+  spaceRegistration: {
+    async keys(): Promise<{ keys: EthereumKey[] }> {
+      return fetchAPI('/api/keys', {}, false, heldSetupBearer());
+    },
+
+    async prepare(
+      keyId: string,
+      spaceName: string,
+      requestOrigin: string | null,
+      nodeDid: string | null = null,
+    ): Promise<SpaceRegistrationPrepared> {
+      return fetchAPI('/api/space-registration/prepare', {
+        method: 'POST',
+        body: JSON.stringify({
+          keyId,
+          spaceName,
+          ...(requestOrigin ? { requestOrigin } : {}),
+          ...(nodeDid ? { nodeDid } : {}),
+        }),
+      }, false, heldSetupBearer());
+    },
+
+    async stepUp(id: string): Promise<SpaceRegistrationStepUp> {
+      return fetchAPI(`/api/space-registration/${encodeURIComponent(id)}/passkey`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
+    },
+
+    async sendEmailCode(id: string): Promise<{ sent: boolean; email: string }> {
+      return fetchAPI(`/api/space-registration/${encodeURIComponent(id)}/email-code`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
+    },
+
+    async approve(id: string, proof: SpaceRegistrationApprovalProof): Promise<SpaceRegistrationState> {
+      return fetchAPI(`/api/space-registration/${encodeURIComponent(id)}/approve`, {
+        method: 'POST',
+        body: JSON.stringify(proof),
+      }, false, heldSetupBearer());
+    },
+
+    async finish(id: string): Promise<SpaceRegistrationState> {
+      return fetchAPI(`/api/space-registration/${encodeURIComponent(id)}/finish`, { method: 'POST', body: '{}' }, false, heldSetupBearer());
     },
   },
 

@@ -1,5 +1,5 @@
 import { writable } from 'svelte/store';
-import { checkTerms, type TermsStatus } from './terms';
+import { checkTerms, type TermsCheck, type TermsStatus } from './terms';
 import { termsCheckedFirst } from './terms-release';
 
 /**
@@ -37,10 +37,10 @@ export function createTermsGate(check: typeof checkTerms = checkTerms, checkedFi
     state.set(next);
   };
 
-  async function read(): Promise<void> {
+  async function read(reader: () => Promise<TermsCheck> = check): Promise<void> {
     const current = ++run;
     set({ phase: 'checking', status: null });
-    const result = await check();
+    const result = await reader();
     if (current !== run) return;
     switch (result.state) {
       case 'accepted':
@@ -64,9 +64,10 @@ export function createTermsGate(check: typeof checkTerms = checkTerms, checkedFi
     /**
      * The signed-in subject (an account id, or the frame's session token): check it, unless it is the subject already
      * being checked or found to have agreed. `null` resets the gate (signed out). `signedOut` runs when the check finds
-     * the credential no longer signs anyone in.
+     * the credential no longer signs anyone in. `firstCheck` reads a new subject in place of the Terms read (the
+     * embedded frame's bootstrap, which also reads its keys); a later `recheck()` reads the Terms.
      */
-    follow(next: string | null, signedOut?: () => void): void {
+    follow(next: string | null, signedOut?: () => void, firstCheck?: () => Promise<TermsCheck>): void {
       onSignedOut = signedOut ?? null;
       if (next === subject && phase !== 'idle') return;
       subject = next;
@@ -80,7 +81,7 @@ export function createTermsGate(check: typeof checkTerms = checkTerms, checkedFi
         set({ phase: 'open', status: null });
         return;
       }
-      void read();
+      void read(firstCheck);
     },
     /** Applies an already-resolved bootstrap Terms status without a second Terms request. */
     seedFromBootstrap(nextSubject: string | null, status: TermsStatus | null): void {

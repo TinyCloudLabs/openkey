@@ -222,6 +222,11 @@
      */
     oneSecret?: { headline: string; hint: string; decryptNote: string } | null;
     /**
+     * The words for hosting one space on one server, set only by the space-host approval page: its heading and the
+     * line saying how long the server keeps the space, given the time left on the signed message.
+     */
+    spaceHost?: { headline: string; lastsLine: (ms: number) => string } | null;
+    /**
      * Set only by a one-tap approval whose signer OpenKey can't name: the "Requested by" value, with a line under
      * it, while the request names no requester.
      */
@@ -285,6 +290,7 @@
     approveVisibility = null,
     claimed = null,
     oneSecret = null,
+    spaceHost = null,
     signInApp = null,
     unverifiedRequester = null,
     recipientKey = null,
@@ -502,11 +508,21 @@
     }
   });
   // An app's longer time on secret keys starts at the 7 days the server allows (the one-hour start, where it applies,
-  // is shorter and goes first).
+  // is shorter and goes first). TC-4627: a length already chosen over the cap (picked before the secret keys were part
+  // of the request) comes down to the cap too, and the start applies again if the secret keys leave and come back.
   let secretCapSent = $state(false);
   $effect(() => {
-    if (secretCapSent || approving || previewPending || !onExpiryChange || ownerChoseExpiry || onceDefaultMs !== null) return;
-    if (secretCapMs !== null && expiryMs === null && requestedExpiry !== null && requestedExpiry > secretCapMs) {
+    if (secretCapMs === null) {
+      if (secretCapSent) secretCapSent = false;
+      return;
+    }
+    if (approving || previewPending || !onExpiryChange || onceDefaultMs !== null) return;
+    if (expiryMs !== null && expiryMs > secretCapMs) {
+      onExpiryChange(secretCapMs);
+      return;
+    }
+    if (secretCapSent || ownerChoseExpiry) return;
+    if (expiryMs === null && requestedExpiry !== null && requestedExpiry > secretCapMs) {
       secretCapSent = true;
       onExpiryChange(secretCapMs);
     }
@@ -595,11 +611,13 @@
   );
   const headingApp = $derived(hostsSpace ? null : (verifiedAppName ?? originHost ?? signInApp));
   const headline = $derived(
-    registryRecordCopy
-      ? registryRecordCopy.headline
-      : oneSecretShown
-        ? oneSecret!.headline
-        : protocolHeadline(model.protocol, headingApp),
+    spaceHost
+      ? spaceHost.headline
+      : registryRecordCopy
+        ? registryRecordCopy.headline
+        : oneSecretShown
+          ? oneSecret!.headline
+          : protocolHeadline(model.protocol, headingApp),
   );
   // The id on a matched manifest comes from that manifest; an id the app sent beside a matched manifest that names
   // none is the app's own word, which the manifest neither confirms nor contradicts.
@@ -1325,10 +1343,9 @@
         {renewalPending}
         sensitive={renewalSensitive}
         chooser={false}
-        permissionCount={effectiveStatements.length}
       />
     {:else if !onExpiryChange && signedAsWrittenMs !== null}
-      <p class="summary-note" data-testid="approval-access-line">{accessLastsLine("app", signedAsWrittenMs)}</p>
+      <p class="summary-note" data-testid="approval-access-line">{spaceHost ? spaceHost.lastsLine(signedAsWrittenMs) : accessLastsLine("app", signedAsWrittenMs)}</p>
     {/if}
 
     {#if hostFacts}

@@ -25,6 +25,9 @@ import {
   defaultLeaseMs,
   leaseCapMs,
   leasePresetsFor,
+  durationPlaceholder,
+  sensitiveWindowLimitNote,
+  renewalLine,
 } from './approval-expiry';
 
 const S = 1000;
@@ -220,6 +223,22 @@ describe('formatDuration over two days', () => {
     });
   }
 
+  const exact: Array<[number, string]> = [
+    [5600 * S, '1 hour 33 minutes 20 seconds'],
+    [90 * S, '1 minute 30 seconds'],
+    [H + S, '1 hour 1 second'],
+    [2 * H + 5 * M + 7 * S, '2 hours 5 minutes 7 seconds'],
+    [H + 20 * S, '1 hour 20 seconds'],
+    [47 * H + 59 * M + 59 * S, '47 hours 59 minutes 59 seconds'],
+    [S, '1 second'],
+    [100, '0 seconds'],
+  ];
+  for (const [ms, label] of exact) {
+    test(`${ms} ms that is not a whole day, hour or minute names every unit, largest first: ${label}`, () => {
+      expect(formatDuration(ms)).toBe(label);
+    });
+  }
+
   test('no duration over two days is ever worded in hours', () => {
     for (let hours = 49; hours <= 24 * 400; hours += 7) {
       expect(formatDuration(hours * H)).not.toMatch(/hour|minute|second/);
@@ -322,15 +341,50 @@ describe('sensitive renewal caps (TC-4599)', () => {
     expect(leaseCapMs(90 * D, false)).toBe(90 * D);
   });
 
-  test('a sensitive opt-in proposes 30 days, a valid lease, and the presets offer 30 days', () => {
+  test('a sensitive opt-in proposes 30 days, a valid lease, and the presets go up to 30 days', () => {
     const cap = leaseCapMs(365 * D, true);
     expect(defaultLeaseMs(cap)).toBe(30 * D);
     expect(defaultLeaseMs(leaseCapMs(365 * D, false))).toBe(DEFAULT_LEASE_MS);
     expect(leasePresetsFor(cap)).toBe(SENSITIVE_LEASE_PRESETS);
-    expect(SENSITIVE_LEASE_PRESETS).toEqual([{ label: '30 days', ms: 30 * D }]);
+    expect(SENSITIVE_LEASE_PRESETS).toEqual([
+      { label: '7 days', ms: 7 * D },
+      { label: '14 days', ms: 14 * D },
+      { label: '30 days', ms: 30 * D },
+    ]);
     expect(leasePresetsFor(cap).every((preset) => preset.ms <= cap)).toBe(true);
     expect(leasePresetsFor(MAX_LEASE_MS)).toBe(LEASE_PRESETS);
+    expect(LEASE_PRESETS.map((preset) => preset.label)).toEqual(['90 days', '6 months', '1 year']);
     expect(formatDuration(30 * D)).toBe('30 days');
+  });
+
+  test('TC-4627: every lease cap has presets within it', () => {
+    const within = (cap: number) => leasePresetsFor(cap).filter((preset) => preset.ms <= cap).map((preset) => preset.label);
+    expect(within(14 * D)).toEqual(['7 days', '14 days']);
+    expect(within(30 * D)).toEqual(['7 days', '14 days', '30 days']);
+    expect(within(60 * D)).toEqual(['7 days', '14 days', '30 days']);
+    expect(within(90 * D)).toEqual(['90 days']);
+    expect(within(MAX_LEASE_MS)).toEqual(['90 days', '6 months', '1 year']);
+  });
+
+  test('TC-4627: the typed-time example never exceeds the longest allowed', () => {
+    expect(durationPlaceholder(null)).toBe('e.g. 40d');
+    expect(durationPlaceholder(365 * D)).toBe('e.g. 40d');
+    expect(durationPlaceholder(40 * D)).toBe('e.g. 40d');
+    expect(durationPlaceholder(30 * D)).toBe('e.g. 14d');
+    expect(durationPlaceholder(7 * D)).toBe('e.g. 3d');
+    expect(durationPlaceholder(D)).toBe('e.g. 12h');
+    expect(durationPlaceholder(H)).toBe('e.g. 30m');
+    expect(durationPlaceholder(10 * M)).toBe('e.g. 5m');
+    expect(durationPlaceholder(2 * M)).toBe('e.g. 1m');
+    for (const max of [2 * M, 10 * M, H, D, 7 * D, 30 * D, 365 * D]) {
+      const typed = parseExpiry(durationPlaceholder(max).slice('e.g. '.length));
+      expect(typed.ok && typed.ms <= max).toBe(true);
+    }
+  });
+
+  test('TC-4627: the renewed-window note says what each renewal may last, not what the app asked', () => {
+    expect(sensitiveWindowLimitNote(SENSITIVE_RENEWAL_WINDOW_MS)).toBe('Each renewal of this access can last up to 30 days. Choose that or less.');
+    expect(sensitiveWindowLimitNote(SENSITIVE_RENEWAL_WINDOW_MS)).not.toContain('asked');
   });
 
   test('secretDefaultLengthNote never attributes a 1-hour default start to the app', () => {
@@ -338,5 +392,20 @@ describe('sensitive renewal caps (TC-4599)', () => {
     const note = secretDefaultLengthNote(H, 7 * D);
     expect(note).toBe('Requests for secret keys start at 1 hour. You can choose up to 7 days.');
     expect(note).not.toContain('as the app asked');
+  });
+});
+
+describe('renewalLine', () => {
+  test('names the 30-day window and 90-day lease from approval', () => {
+    expect(renewalLine(30 * D, 90 * D)).toBe('Access lasts 30 days at a time and renews automatically for up to 90 days from approval.');
+  });
+
+  test('uses the duration formatter for a 7-day window, 30-day lease and one-year lease', () => {
+    expect(renewalLine(7 * D, 30 * D)).toBe('Access lasts 7 days at a time and renews automatically for up to 30 days from approval.');
+    expect(renewalLine(30 * D, 365 * D)).toBe('Access lasts 30 days at a time and renews automatically for up to 1 year from approval.');
+  });
+
+  test('a one-day window has singular units', () => {
+    expect(renewalLine(D, 7 * D)).toBe('Access lasts 1 day at a time and renews automatically for up to 7 days from approval.');
   });
 });

@@ -4,16 +4,15 @@
     <meta charset="utf-8" />
     %openkey.api_preconnect%
     <script>
-      // Preload session, Terms status, and active keys in 1 RTT on top-level /widget/connect and /dashboard.
+      // Signing popups learn which key to read only after the opener sends its request.
       try {
-        if (
-          (location.pathname === '/widget/connect' || location.pathname === '/dashboard') &&
-          window.self === window.top
-        ) {
-          var apiBase = %openkey.api_origin%;
-          // The dashboard also takes its admin link and renewal note from the same response.
-          var include = location.pathname === '/dashboard' ? '?include=dashboard' : '';
+        const path = location.pathname;
+        const signing = path === '/widget/sign' || path === '/widget/sign-typed-data';
+        if (window.self === window.top && (signing || path === '/widget/connect' || path === '/dashboard')) {
+          const apiBase = %openkey.api_origin%;
+          const include = signing ? '?include=session' : path === '/dashboard' ? '?include=dashboard' : '';
           window.__openkeyBootstrap = fetch(apiBase + '/api/account/bootstrap' + include, {
+            signal: signing ? AbortSignal.timeout(8000) : undefined,
             credentials: 'include',
             headers: { Accept: 'application/json' },
           }).catch(function () {

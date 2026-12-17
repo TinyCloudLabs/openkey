@@ -12,6 +12,11 @@ import { ensureEip55, generateHostSIWEMessage, completeSessionSetup, siweToDeleg
 import { activateSessionWithHost, submitHostDelegation } from '@tinycloud/sdk-core';
 import { createWalletFromPrivateKey } from '@openkey/tee';
 import type { SessionContext } from '../middleware/session';
+import {
+  attachSetCookies,
+  ensureSetCookiesOnResponse,
+  extractCookieSessionSetCookies,
+} from '../services/session-cookies';
 import { auth } from '../auth';
 import { isAccountOriginAllowed, resolveOriginPolicy } from '../origin-policy';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
@@ -31,7 +36,7 @@ import { approvalPasskeyOfferInFlow, approvalRequestDigest, checkApprovalPasskey
 
 import { log, logError, logSignInLeaseSigned } from '../log';
 import { enforceBiometricGuards } from '../services/biometric-guards';
-import { assertLeaseableGrant, leaseNeedsSensitiveConfirm, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled } from '../services/renewal-lease';
+import { assertLeaseableGrant, leaseNeedsSensitiveConfirm, offeredLeaseSeconds, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled } from '../services/renewal-lease';
 import { signInRenewalFailure } from '../services/signin-renewal';
 import { nativeRenewalHostAllowed, NATIVE_LEASED_WINDOW_SECONDS, recordNativeRenewal, type NativeRenewalAsk } from '../services/native-delegation/standing-renewal';
 export class NativeConsentError extends Error {
@@ -161,7 +166,19 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
   router.use('/:id/deny', requireAccountOriginForBearer);
   router.use('/:id/approve', requireAccountOrigin);
   router.use('*', async (c, next) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    const resolved = await auth.api.getSession({
+      headers: c.req.raw.headers,
+      returnHeaders: true,
+    }) as {
+      headers?: Headers;
+      response: {
+        user: SessionContext['Variables']['user'];
+        session: SessionContext['Variables']['session'];
+      } | null;
+    };
+    const setCookies = extractCookieSessionSetCookies(c.req.raw.headers, resolved.headers);
+    attachSetCookies(c, setCookies);
+    const session = resolved.response;
     if (!session) return c.json({ error: 'unauthorized' }, 401);
     // TC-3232: no new grant is prepared or approved until the account accepts the Terms. Denying stays open.
     const action = c.req.path.split('/').at(-1);
@@ -171,6 +188,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     c.set('user', session.user);
     c.set('session', session.session);
     await next();
+    ensureSetCookiesOnResponse(c, setCookies);
   });
   router.use('*', async (c, next) => {
     const action = c.req.path.split('/').at(-1);
@@ -274,8 +292,11 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       const digest = preparationDigest(preview);
       await tx.tinyCloudNativePreparation.create({ data: { id: randomUUID(), requestId: row.id, revision, userId, keyId: key.id, address, tinycloudHost: ceiling.tinycloudHost, sessionSiwe: preview.sessionSiwe, permissions, hostPlan: hostPlan ?? undefined, digest, ...(renewalChoice && { renewalChoice }) } });
       await tx.tinyCloudNativeRequest.update({ where: { id: row.id }, data: { userId, siweNonce: nonce, currentRevision: revision, ...(reviewer ? { reviewerEpoch: reviewer.binding.installEpoch, reviewerSessionId: reviewer.sessionId, reviewerDeadline: new Date(reviewer.deadline) } : {}) } });
+      // TC-4627: on a grant with the 30-day lease cap, the offer is the app's ask clamped to 30 days, so the screen
+      // never opens on a lease it cannot approve.
       const renewalOffer = renewalAvailable ? {
-        renewalMaxLeaseLifetimeSeconds: ask.leaseLifetimeSeconds, renewalPurpose: ask.purpose,
+        renewalMaxLeaseLifetimeSeconds: offeredLeaseSeconds(ask.leaseLifetimeSeconds, renewalSensitiveConfirmationRequired),
+        renewalPurpose: ask.purpose,
         renewalSensitiveConfirmationRequired, finiteTtlSeconds, leasedTtlSeconds,
       } : {};
       return { ...preview, ...renewalOffer, renewalAvailable, digest, kind: 'SIGNIN' as const, client: { clientId: client.clientId, name: client.name, icon: client.icon, organization: client.organization?.name }, redirectScheme: new URL(row.redirectUri).protocol.slice(0, -1), sessionDid: row.sessionDid, tinycloudHost: ceiling.tinycloudHost, ttlSeconds, grantLifetimeSeconds: reviewer ? reviewer.ttlSeconds : ceiling.grantLifetimeSeconds, permissionOptions: prepared.permissions, selectedActionKeys: prepared.selectedActionKeys };

@@ -103,6 +103,8 @@ export async function verifyBiometricDelegations(
   const grantRows = await database.biometricConsentRecord.findMany({
     where: {
       eventType: 'delegation_granted',
+      // Service-token verification has no authenticated OAuth account or family member.
+      familyRequesterId: null,
       delegationCid: { in: [...requestedSet] },
     },
     select: { userId: true },
@@ -119,6 +121,8 @@ export async function verifyBiometricDelegations(
   const byUser = new Map<string, BiometricConsentRecordRow[]>();
   for (const row of ledgerRows) {
     const list = byUser.get(row.userId);
+    // A batch can include a legacy grant and a family CID for the same owner.
+    if (row.familyRequesterId != null || row.familyConsent != null) continue;
     if (list) list.push(row);
     else byUser.set(row.userId, [row]);
   }

@@ -77,6 +77,8 @@ function ledgerRow(overrides: Partial<BiometricConsentRecordRow>): BiometricCons
     delegationCid: null,
     requesterUserId: null,
     requesterClientId: null,
+    familyRequesterId: null,
+    familyConsent: null,
     storageHost: null,
     storageOutcome: null,
     requesterOrigin: null,
@@ -138,10 +140,6 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
           async signIn() { steps.push('signIn'); },
           async ensureEncryptionNetwork() { steps.push('ensureEncryptionNetwork'); },
           vault: {
-            async unlock(signer) {
-              expect(signer.address).toBe(TEST_WALLET.address);
-              steps.push('vault.unlock');
-            },
             async put(key, value) {
               steps.push('vault.put');
               storedKey = key;
@@ -165,7 +163,7 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
       storageHost: null,
     });
 
-    expect(steps).toEqual(['signIn', 'ensureEncryptionNetwork', 'vault.unlock', 'vault.put']);
+    expect(steps).toEqual(['signIn', 'ensureEncryptionNetwork', 'vault.put']);
     expect(storedKey).toBe(BIOMETRICS_VOICEPRINT_TEMPLATE_PATH);
     expect(storedSnapshot).toMatchObject({
       schema: 'tinycloud.biometrics.voiceprint/v1',
@@ -191,7 +189,6 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
         async signIn() {},
         async ensureEncryptionNetwork() {},
         vault: {
-          async unlock() {},
           async put(_k, value) {
             ref = value as StoredVoiceprintRecordV1;
             return { ok: false, error: { message: 'node down' } };

@@ -98,6 +98,34 @@ describe('the Terms gate', () => {
     expect(get(gate).phase).toBe('required');
   });
 
+  test('a new subject is read by its own first check; a refused call reads the Terms', async () => {
+    const terms = deferredChecks();
+    const first = deferredChecks();
+    const gate = createTermsGate(terms.check, releaseOn);
+    gate.follow('token_1', undefined, first.check);
+    expect(first.checks).toHaveLength(1);
+    expect(terms.checks).toHaveLength(0);
+    await first.answer(0, { state: 'accepted' });
+    expect(get(gate).phase).toBe('open');
+    // The same subject reads nothing again, whatever first check it brings.
+    gate.follow('token_1', undefined, first.check);
+    expect(first.checks).toHaveLength(1);
+    gate.recheck();
+    expect(terms.checks).toHaveLength(1);
+    await terms.answer(0, { state: 'required', status: STATUS });
+    expect(get(gate).phase).toBe('required');
+  });
+
+  test('a first check for a token since replaced is ignored', async () => {
+    const first = deferredChecks();
+    const gate = createTermsGate(deferredChecks().check, releaseOn);
+    gate.follow('token_1', undefined, first.check);
+    gate.follow('token_2', undefined, first.check);
+    void first.answer(1, { state: 'required', status: STATUS });
+    await first.answer(0, { state: 'accepted' });
+    expect(get(gate)).toEqual({ phase: 'required', status: STATUS });
+  });
+
   test('a credential that signs no one in resets the gate and tells the page', async () => {
     const { check, checks, answer } = deferredChecks();
     const gate = createTermsGate(check, releaseOn);

@@ -189,9 +189,9 @@ test('new account: the popup asks first, and only Create makes the account and h
   await confirmation.getByRole('button', { name: 'Create a new account' }).click();
   await closed;
   expect(api.calls.filter((call) => call.path === '/api/auth/social/confirm').map((call) => call.body)).toEqual([{ continuation: 'cont-1' }]);
-  // The single handoff: the opener stored the session token and moved on.
+  // The single handoff: the opener moved on via its cookie session without storing a top-level bearer token.
   await expect(page).toHaveURL(/\/dashboard$/);
-  expect(await page.evaluate(() => sessionStorage.getItem('openkey_session_token'))).toBe('apple-session');
+  expect(await page.evaluate(() => localStorage.getItem('openkey_session_token') ?? sessionStorage.getItem('openkey_session_token'))).toBeNull();
 });
 
 test('Hide My Email: the confirmation says a new account is created, even from /auth/register', async ({ page }, info) => {
@@ -228,7 +228,8 @@ test('register: an explicit Apple sign-up with a shared email creates without as
   const popup = await openApplePopup(page);
   await closed(popup);
   expect(api.calls.filter((call) => call.path === '/api/auth/social/confirm').map((call) => call.body)).toEqual([{ continuation: 'cont-reg' }]);
-  expect(await page.evaluate(() => sessionStorage.getItem('openkey_session_token'))).toBe('apple-session');
+  await expect(page).toHaveURL(/\/dashboard$/);
+  expect(await page.evaluate(() => localStorage.getItem('openkey_session_token') ?? sessionStorage.getItem('openkey_session_token'))).toBeNull();
 });
 
 test('sign-up intent from any opener but /auth/register still asks first (R5)', async ({ page }) => {
@@ -285,7 +286,7 @@ test('apple_email_required: the opener explains, and stays signed out', async ({
   );
   await shot(page, info, '05-apple-email-required');
   expect(api.count('/api/auth/social/continuation')).toBe(0);
-  expect(await page.evaluate(() => sessionStorage.getItem('openkey_session_token'))).toBeNull();
+  expect(await page.evaluate(() => localStorage.getItem('openkey_session_token') ?? sessionStorage.getItem('openkey_session_token'))).toBeNull();
   await expect(page.getByRole('button', { name: 'Continue with email' })).toBeEnabled();
 });
 
@@ -454,8 +455,8 @@ test('embedded sign: Apple is a measured layout change, signs the iframe in, and
   api.state.signedIn = true;
   const popup = await openApplePopup(page, frame.getByRole('button', { name: 'Continue with Apple' }));
   await closed(popup);
-  // The session token the popup handed back lives in the iframe's own storage.
-  await expect.poll(() => frame.locator('body').evaluate(() => sessionStorage.getItem('openkey_session_token')))
+  // The session token the popup handed back lives in the iframe's own persistent storage.
+  await expect.poll(() => frame.locator('body').evaluate(() => localStorage.getItem('openkey_session_token')))
     .toBe('session-cookie-token');
   const approve = frame.getByRole('button', { name: 'Approve', exact: true });
   await expect(approve).toBeVisible();

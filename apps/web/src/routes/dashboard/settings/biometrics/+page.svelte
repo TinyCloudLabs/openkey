@@ -68,7 +68,7 @@
     try {
       const result = await revokeBiometricDelegation(API_BASE, delegation.delegationCid);
       overview = result.overview;
-      const parts = [text.revoked(name)];
+      const parts = [delegation.family ? text.revokedFamily(name, delegation.family.name) : text.revoked(name)];
       if (result.webhooks.length > 0) {
         parts.push(result.webhooks.every((report) => report.delivered) ? text.notified : text.notNotified);
       }
@@ -145,7 +145,7 @@
   <p class="mt-2 text-sm text-surface-500">{text.intro}</p>
 
   <div aria-live="polite" class="mt-4">
-    {#if notice}<p class="rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{notice}</p>{/if}
+    {#if notice}<p class="break-words rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{notice}</p>{/if}
   </div>
   {#if error}<p role="alert" class="mt-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>{/if}
 
@@ -185,21 +185,40 @@
       {#if overview.delegations.length === 0}
         <p class="mt-3 text-sm text-surface-500">{text.noDelegations}</p>
       {:else}
+        <p class="mt-2 text-sm text-surface-600">{text.revokeExplanation}</p>
         <ul class="mt-4 flex flex-col gap-3">
-          {#each overview.delegations as delegation (delegation.delegationCid)}
+          {#each overview.delegations as delegation, index (delegation.delegationCid)}
+            {@const family = delegation.family}
             <li class="flex flex-col gap-3 rounded-xl border border-surface-200 bg-surface-50 p-4 sm:flex-row sm:items-center sm:justify-between">
               <div class="min-w-0">
-                <p class="truncate font-semibold text-surface-900">{text.requesterLabel(delegation)}</p>
-                {#if delegation.requesterLegalEntity}<p class="truncate text-sm text-surface-600">{delegation.requesterLegalEntity}</p>{/if}
+                {#if family}
+                  <p class="font-semibold text-primary-900">{family.name} · Match only</p>
+                  <p class="mb-2 text-sm font-medium text-primary-800">{family.surfaces.join(' · ')}</p>
+                  <p class="break-all font-mono text-xs text-surface-700">{delegation.requesterDid}</p>
+                  <p class="mt-1 break-words text-sm text-surface-600">
+                    <bdi>{delegation.requesterName}</bdi>{#if delegation.requesterLegalEntity} · <bdi>{delegation.requesterLegalEntity}</bdi>{/if}
+                    <span class="text-xs">(name and legal entity not verified by OpenKey)</span>
+                  </p>
+                {:else}
+                  <p class="truncate font-semibold text-surface-900">{text.requesterLabel(delegation)}</p>
+                  {#if delegation.requesterLegalEntity}<p class="truncate text-sm text-surface-600">{delegation.requesterLegalEntity}</p>{/if}
+                  {#if delegation.purpose === 'voiceprint_peer_match'}
+                    <p class="mt-1 text-sm font-medium text-surface-700">{text.individualPermission}</p>
+                  {/if}
+                {/if}
                 <p class="mt-1 text-xs text-surface-500">
                   {text.purposeLabel(delegation.purpose)} · {text.surfaceLabel(delegation.processingSurface)} ·
                   {formatBiometricsDate(delegation.grantedAt)}{#if delegation.expiresAt} – {formatBiometricsDate(delegation.expiresAt)}{/if}
                 </p>
+                {#if family}
+                  <p id="family-effect-{index}" class="mt-2 text-sm text-surface-700">{text.familyEffect}</p>
+                {/if}
               </div>
               <button type="button" disabled={revokingCid !== null || deleting} onclick={() => revoke(delegation)}
                 class="shrink-0 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 hover:border-red-500 hover:bg-red-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-surface-900 disabled:cursor-not-allowed disabled:opacity-60"
-                aria-label={text.revokeLabel(text.requesterLabel(delegation))}>
-                {revokingCid === delegation.delegationCid ? text.revoking : text.revoke}
+                aria-describedby={family ? `family-effect-${index}` : undefined}
+                aria-label={family ? `${text.revokeFamily}: ${family.name} for ${text.requesterLabel(delegation)}` : text.revokeLabel(text.requesterLabel(delegation))}>
+                {revokingCid === delegation.delegationCid ? text.revoking : family ? text.revokeFamily : text.revoke}
               </button>
             </li>
           {/each}
@@ -217,10 +236,11 @@
             <li class="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div class="min-w-0">
                 <p class="text-sm font-medium text-surface-900">{text.eventLabel(entry.eventType)}</p>
-                <p class="text-xs text-surface-500">
+                <p class="break-words text-xs text-surface-500">
                   <time datetime={entry.createdAt}>{formatBiometricsDate(entry.createdAt)}</time>
                   {#if entry.requesterName || entry.requesterDid}· {entry.requesterName ?? entry.requesterDid}{/if}
                   · {text.purposeLabel(entry.purpose)}
+                  {#if entry.family}· {entry.family.name} ({entry.family.surfaces.join(', ')}){/if}
                 </p>
               </div>
               <button type="button" disabled={downloadingId !== null} onclick={() => download(entry.id)}
