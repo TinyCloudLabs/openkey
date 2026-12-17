@@ -689,6 +689,7 @@ export async function runSpaceRegistration(
   row: SpaceRegistrationRow,
   key: SpaceRegistrationKey,
   fetchImpl: SpaceRegistrationFetch = (...args) => globalThis.fetch(...args),
+  bootstrapAuthority: 'account-setup' | 'openkey-account' = 'account-setup',
 ): Promise<SpaceRegistrationRunResult> {
   if (key.keyType !== 'MANAGED' || !key.sealedBlob) {
     return {
@@ -736,7 +737,7 @@ export async function runSpaceRegistration(
         ? ({ nodeDid: row.nodeDid, fetch: ownNode.fetch } satisfies TinyCloudBootstrapOwnNode)
         : undefined;
       const bootstrap = await ensureTinyCloudBootstrap({
-        authority: ownPageProvisionAuthority('account-setup'),
+        authority: ownPageProvisionAuthority(bootstrapAuthority),
         prisma: prisma as unknown as BootstrapPrismaLike,
         userId: row.userId,
         key: { id: key.id, address: key.address, keyType: key.keyType },
