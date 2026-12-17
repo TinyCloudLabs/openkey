@@ -8,7 +8,7 @@ import {
   buildAuthorizationUrl,
 } from '@openkey/core';
 import { OpenKeyNostr } from './nostr';
-import { isEmbeddedAppWebView, isUsablePopup, popupUnavailableError } from './popup-capability';
+import { hasTransientUserActivation, isEmbeddedAppWebView, isUsablePopup, popupUnavailableError } from './popup-capability';
 
 export { OpenKeyNostr } from './nostr';
 export type {
@@ -1437,14 +1437,7 @@ export class OpenKey {
       protocolVersion: 1,
       ...(keyId ? { keyId } : {}),
     };
-    let result: AccountSetupResult;
-    try {
-      result = await this.openFlow<AccountSetupResult>('account-setup', message, 'popup');
-    } catch (error) {
-      const failure = error as OpenKeyError;
-      if (failure?.code !== 'POPUP_BLOCKED' || failure.reason === 'embedded-webview') throw error;
-      result = await this.openFlow<AccountSetupResult>('account-setup', message, 'iframe');
-    }
+    const result = await this.openPopupWithEmbeddedHandoff<AccountSetupResult>('account-setup', message);
     if (result.outcome !== 'published' && result.outcome !== 'present' && result.outcome !== 'skipped') {
       throw { code: 'ACCOUNT_SETUP_FAILED', message: 'OpenKey answered account setup with an unknown outcome.' } satisfies OpenKeyError;
     }
@@ -1476,14 +1469,7 @@ export class OpenKey {
       spaceName: opts.spaceName,
       ...(keyId ? { keyId } : {}),
     };
-    let result: SpaceRegistrationResult;
-    try {
-      result = await this.openFlow<SpaceRegistrationResult>('space-register', message, 'popup');
-    } catch (error) {
-      const failure = error as OpenKeyError;
-      if (failure?.code !== 'POPUP_BLOCKED' || failure.reason === 'embedded-webview') throw error;
-      result = await this.openFlow<SpaceRegistrationResult>('space-register', message, 'iframe');
-    }
+    const result = await this.openPopupWithEmbeddedHandoff<SpaceRegistrationResult>('space-register', message);
     if (result.outcome !== 'published' && result.outcome !== 'present' && result.outcome !== 'skipped') {
       throw { code: 'SPACE_REGISTRATION_FAILED', message: 'OpenKey answered space registration with an unknown outcome.' } satisfies OpenKeyError;
     }
@@ -2390,12 +2376,38 @@ export class OpenKey {
     return false;
   }
 
+  /**
+   * Runs an unframeable OpenKey flow (`account-setup` or `space-register`) in a
+   * top-level popup when a user gesture is active, or straight through the
+   * embedded hand-off card when no gesture is active so `window.open()` never
+   * trips a browser popup-blocked warning or flashes a popup-blocked error toast.
+   */
+  private async openPopupWithEmbeddedHandoff<T>(
+    action: 'account-setup' | 'space-register',
+    message: object,
+  ): Promise<T> {
+    if (isEmbeddedAppWebView()) {
+      throw popupUnavailableError(true);
+    }
+    if (!hasTransientUserActivation()) {
+      return this.openFlow<T>(action, message, 'iframe');
+    }
+    try {
+      return await this.openFlow<T>(action, message, 'popup', null, undefined, { suppressBlockedToast: true });
+    } catch (error) {
+      const failure = error as OpenKeyError;
+      if (failure?.code !== 'POPUP_BLOCKED' || failure.reason === 'embedded-webview') throw error;
+      return this.openFlow<T>(action, message, 'iframe');
+    }
+  }
+
   private async openFlow<T>(
     action: string,
     message: object,
     modeOverride?: OpenKeyMode,
     reserved?: ReservedPopup | null,
     registerCancel?: (cancel: () => void) => void,
+    popupOpts?: { suppressBlockedToast?: boolean },
   ): Promise<T> {
     // Account setup is OpenKey's own page, a popup by design with an embedded card only when the popup is blocked: it
     // neither switches the instance to popups nor follows that switch.
@@ -2408,7 +2420,9 @@ export class OpenKey {
 
     if (mode === 'popup') {
       const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}${passkeysFlag}`;
-      return new Promise((resolve, reject) => this.openPopup(action, url, message, resolve, reject, reserved ?? null, registerCancel));
+      return new Promise((resolve, reject) =>
+        this.openPopup(action, url, message, resolve, reject, reserved ?? null, registerCancel, popupOpts)
+      );
     }
 
     if (mode === 'redirect') {
@@ -2779,6 +2793,7 @@ export class OpenKey {
     reject: (error: OpenKeyError) => void,
     reserved: ReservedPopup | null = null,
     registerCancel?: (cancel: () => void) => void,
+    popupOpts?: { suppressBlockedToast?: boolean },
   ) {
     // Calculate popup position
     const left = window.screenX + (window.outerWidth - POPUP_WIDTH) / 2;
@@ -2807,7 +2822,9 @@ export class OpenKey {
     if (!isUsablePopup(popup)) {
       this.popup = null;
       const embedded = isEmbeddedAppWebView();
-      if (!embedded) showToast('Popup was blocked. Please allow popups for this site.', 'error');
+      if (!embedded && !popupOpts?.suppressBlockedToast) {
+        showToast('Popup was blocked. Please allow popups for this site.', 'error');
+      }
       reject(popupUnavailableError(embedded));
       return;
     }
