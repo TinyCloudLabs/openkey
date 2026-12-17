@@ -291,7 +291,7 @@ export function createBiometricsSessionGrantService(database: GrantDatabase, dep
   });
   const storageHost = deps.storageHost ?? configuredBiometricsStorageHost();
   const ownerKey = deps.ownerKey ?? (async (userId: string) => await database.ethereumKey.findFirst({
-    where: { userId, keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
+    where: { userId, custody: 'PERSONAL', keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
     select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
   }));
 

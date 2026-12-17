@@ -180,7 +180,7 @@ function userBlocked(user: UserRow | null): ExportError | null {
 
 async function loadExportableKey(db: PrismaClient, userId: string, keyId: string) {
   const key = await db.ethereumKey.findFirst({
-    where: { id: keyId, userId, archivedAt: null },
+    where: { id: keyId, userId, archivedAt: null, custody: 'PERSONAL' },
     select: { id: true, userId: true, address: true, label: true, keyType: true, sealedBlob: true, sealingContext: true },
   });
   if (!key) return { error: err(404, 'key_not_found', 'Key not found.') } as const;
@@ -225,7 +225,7 @@ export async function activeExportStatus(deps: KeyExportDeps, userId: string) {
   }
   let activeExport = null;
   if (row) {
-    const key = await deps.db.ethereumKey.findFirst({ where: { id: row.keyId }, select: { label: true } });
+    const key = await deps.db.ethereumKey.findFirst({ where: { id: row.keyId, custody: 'PERSONAL' }, select: { label: true } });
     activeExport = {
       id: row.id, keyId: row.keyId, keyLabel: key?.label ?? null, keyAddress: row.keyAddress, status: row.status,
       requestedAt: row.requestedAt.toISOString(), unlockAt: (exportUnlocksAt(row) ?? row.unlockAt).toISOString(),
@@ -237,7 +237,7 @@ export async function activeExportStatus(deps: KeyExportDeps, userId: string) {
 
 export async function keyExportStatus(deps: KeyExportDeps, userId: string, keyId: string) {
   const key = await deps.db.ethereumKey.findFirst({
-    where: { id: keyId, userId }, select: { id: true, keyType: true, archivedAt: true, sealedBlob: true, lastExportedAt: true, exportCount: true },
+    where: { id: keyId, userId, custody: 'PERSONAL' }, select: { id: true, keyType: true, archivedAt: true, sealedBlob: true, lastExportedAt: true, exportCount: true },
   });
   if (!key) return err(404, 'key_not_found', 'Key not found.');
   const status = await activeExportStatus(deps, userId);
@@ -597,7 +597,7 @@ export async function claimExport(deps: KeyExportDeps, ctx: ClaimCtx, body: Clai
         ?? (now.getTime() >= current.claimExpiresAt.getTime() ? err(410, 'export_expired', 'This export expired.') : null);
       if (windowError) throw new ClaimAbort(windowError);
       const key = await tx.ethereumKey.findFirst({
-        where: { id: current.keyId, userId: ctx.userId, archivedAt: null, keyType: 'MANAGED' },
+        where: { id: current.keyId, userId: ctx.userId, archivedAt: null, keyType: 'MANAGED', custody: 'PERSONAL' },
         select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
       });
       if (!key?.sealedBlob) throw new ClaimAbort(err(410, 'export_not_active', 'This key can no longer be exported.'));
@@ -622,7 +622,7 @@ export async function claimExport(deps: KeyExportDeps, ctx: ClaimCtx, body: Clai
         },
       });
       await tx.keyExportCancelToken.updateMany({ where: { exportId: current.id, consumedAt: null }, data: { consumedAt: claimedAt } });
-      await tx.ethereumKey.update({ where: { id: key.id }, data: { lastExportedAt: claimedAt, exportCount: { increment: 1 } } });
+      await tx.ethereumKey.update({ where: { id: key.id, custody: 'PERSONAL' }, data: { lastExportedAt: claimedAt, exportCount: { increment: 1 } } });
       await tx.keyExportAuditEvent.create({ data: {
         id: `kea_${randomUUID()}`, occurredAt: claimedAt, userId: ctx.userId, exportId: current.id, keyId: key.id,
         eventType: 'CLAIMED', actor: 'user_session', metadata: { factor1: gate.factor1.split(':')[0]!, factor2: gate.factor2, quote: includeQuote },
@@ -658,7 +658,7 @@ export async function sendCompletionAlert(deps: KeyExportDeps, exportId: string)
   const row = await deps.db.keyExportRequest.findUnique({ where: { id: exportId } });
   if (!row || row.status !== 'COMPLETED' || row.completionAlertSentAt) return;
   const user = await deps.db.user.findUnique({ where: { id: row.userId }, select: { email: true } });
-  const key = await deps.db.ethereumKey.findFirst({ where: { id: row.keyId }, select: { label: true } });
+  const key = await deps.db.ethereumKey.findFirst({ where: { id: row.keyId, custody: 'PERSONAL' }, select: { label: true } });
   if (!user) return;
   await deps.mailer(completedMail(user.email, { exportId: row.id, keyId: row.keyId, keyLabel: key?.label ?? null, keyAddress: row.keyAddress }));
   await deps.db.keyExportRequest.updateMany({ where: { id: row.id, completionAlertSentAt: null }, data: { completionAlertSentAt: nowOf(deps) } });
@@ -758,7 +758,7 @@ export async function cancelExport(deps: KeyExportDeps, input: CancelInput): Pro
   }
   if (target) {
     const user = await db.user.findUnique({ where: { id: input.userId }, select: { email: true } });
-    const key = await db.ethereumKey.findFirst({ where: { id: target.keyId }, select: { label: true } });
+    const key = await db.ethereumKey.findFirst({ where: { id: target.keyId, custody: 'PERSONAL' }, select: { label: true } });
     if (user) {
       await deps.mailer(cancelledMail(user.email, { exportId: target.id, keyId: target.keyId, keyLabel: key?.label ?? null, keyAddress: target.keyAddress },
         input.source === 'token' ? 'from the link in your email' : 'from your account')).catch(() => undefined);

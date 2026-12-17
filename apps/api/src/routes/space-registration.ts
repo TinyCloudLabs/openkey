@@ -25,6 +25,7 @@ import {
   verifyApprovalPasskey,
 } from '../services/approval-passkey';
 import { takeOwnNodeAttempt } from '../services/own-node-egress';
+import { personalKeyWhere } from '../services/primary-key';
 import {
   isValidSpaceName,
   resolveSpaceRegistrationPlan,
@@ -180,7 +181,7 @@ spaceRegistrationRouter.post('/prepare', async (c) => {
   }
 
   const key = await db().ethereumKey.findFirst({
-    where: { id: input.keyId, userId: user.id, archivedAt: null },
+    where: { id: input.keyId, ...personalKeyWhere(user.id), archivedAt: null },
     select: REGISTRATION_KEY_SELECT,
   });
   if (!key) return c.json(KEY_NOT_FOUND, 404);
@@ -516,7 +517,7 @@ async function advance(id: string, userId: string, sessionId: string): Promise<S
 
   try {
     const key = await db().ethereumKey.findFirst({
-      where: { id: row.keyId, userId, archivedAt: null },
+      where: { id: row.keyId, ...personalKeyWhere(userId), archivedAt: null },
       select: REGISTRATION_KEY_SELECT,
     });
     const result: SpaceRegistrationRunResult = key

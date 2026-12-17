@@ -143,7 +143,7 @@ export function createBiometricsInvokeService(database: InvokeDatabase, deps: Bi
   const spaceWriter = deps.spaceWriter ?? biometricsSpaceWriterFromEnv();
   const store = deps.store ?? verificationConsentLinkStore(database, now);
   const ownerKey = deps.ownerKey ?? (async (userId: string) => await database.ethereumKey.findFirst({
-    where: { userId, keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
+    where: { userId, custody: 'PERSONAL', keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true },
     select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
   }));
   const storageHost = deps.storageHost ?? configuredBiometricsStorageHost();

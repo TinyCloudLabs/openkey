@@ -59,7 +59,7 @@ export function nodeTemplateEraser(
   return async ({ userId, templateStored, storageHost }) => {
     if (!templateStored) return 'absent';
     const key = await database.ethereumKey.findFirst({
-      where: { userId, keyType: 'MANAGED', isCanonicalTinyCloud: true },
+      where: { userId, custody: 'PERSONAL', keyType: 'MANAGED', isCanonicalTinyCloud: true },
       orderBy: [{ archivedAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'desc' }],
       select: { id: true, userId: true, address: true, sealedBlob: true, sealingContext: true },
     });

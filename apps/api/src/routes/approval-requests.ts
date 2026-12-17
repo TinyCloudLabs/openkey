@@ -16,6 +16,7 @@ import { HOST_SIGNING_FIRST_PARTY_ONLY, refusesThirdPartySpaceHost } from '../se
 import { ownPageProvisionAuthority } from '../services/provision-authority';
 import { listKeysForUser } from '../services/key-listing';
 import { reviewerForUser } from '../services/reviewer-accounts';
+import { personalKeyWhere } from '../services/primary-key';
 import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tinycloud-account';
 import { termsRelease, termsStatus } from '../services/terms';
 import { MAX_ISSUED_AT_SKEW_MS } from '../services/tinycloud-manage-key-policy';
@@ -543,7 +544,7 @@ approvalRequestRouter.post('/approval-requests/:id/registry-publish/passkey', re
   }
   const { canonicalMessage, parsed } = inspectRegistryPublishPayload(record.request.context.payload);
   const key = await prisma.ethereumKey.findFirst({
-    where: { id: body.keyId, userId: user.id, archivedAt: null },
+    where: { id: body.keyId, ...personalKeyWhere(user.id), archivedAt: null },
     select: { id: true, address: true, keyType: true },
   });
   if (!key) return c.json({ error: 'Key not found' }, 404);
@@ -584,7 +585,7 @@ approvalRequestRouter.post('/approval-requests/:id/registry-publish/approve', re
   }
   const { payload, canonicalMessage, parsed } = inspectRegistryPublishPayload(record.request.context.payload);
   const key = await prisma.ethereumKey.findFirst({
-    where: { id: body.keyId, userId: user.id, archivedAt: null },
+    where: { id: body.keyId, ...personalKeyWhere(user.id), archivedAt: null },
   });
   if (!key) return c.json({ error: 'Key not found' }, 404);
   if (!parsed.subjectAddress || key.address.toLowerCase() !== parsed.subjectAddress.toLowerCase()) {
@@ -644,7 +645,7 @@ async function pendingSpaceHost(id: string, userId: string, keyId: unknown) {
     throw new ApprovalResultError('expired_request', 'Approval request is no longer pending', 410);
   }
   const { message, ownerAddress } = buildSpaceHostMessage(record);
-  const key = await prisma.ethereumKey.findFirst({ where: { id: keyId, userId, archivedAt: null } });
+  const key = await prisma.ethereumKey.findFirst({ where: { id: keyId, ...personalKeyWhere(userId), archivedAt: null } });
   if (!key) throw new ApprovalResultError('key_not_found', 'Key not found', 404);
   if (key.address.toLowerCase() !== ownerAddress.toLowerCase()) {
     throw new ApprovalResultError('account_mismatch', 'The selected account does not own this space', 403);
