@@ -9,6 +9,7 @@ type Harness = {
   posted: () => any;
   opened: string[];
   frames: string[];
+  toasts: string[];
   send: (data: any) => void;
 };
 
@@ -18,15 +19,17 @@ afterEach(() => {
   (globalThis as any).document = previous.document;
 });
 
-function harness(options: { blockPopup?: boolean } = {}): Harness {
+function harness(options: { blockPopup?: boolean; userActivationActive?: boolean; userAgent?: string } = {}): Harness {
   const listeners = new Set<(event: any) => void>();
   let posted: any;
   const opened: string[] = [];
   const frames: string[] = [];
+  const toasts: string[] = [];
   const source = { closed: false, close() {}, postMessage(value: any) { posted = value; } };
   const element = (): any => ({
     style: {}, contentWindow: source, children: [],
     set src(value: string) { frames.push(value); },
+    set innerHTML(value: string) { if (value.includes('ok-toast')) toasts.push(value); },
     setAttribute() {}, addEventListener() {}, remove() {},
     appendChild(child: any) { this.children.push(child); return child; },
     attachShadow: element,
@@ -34,7 +37,12 @@ function harness(options: { blockPopup?: boolean } = {}): Harness {
   (globalThis as any).document = { createElement: element, body: element() };
   (globalThis as any).window = {
     location: { origin: 'https://app.test', hostname: 'app.test' },
-    navigator: { userAgent: 'test' },
+    navigator: {
+      userAgent: options.userAgent ?? 'test',
+      ...(options.userActivationActive !== undefined
+        ? { userActivation: { isActive: options.userActivationActive } }
+        : {}),
+    },
     screenX: 0, screenY: 0, outerWidth: 1024, outerHeight: 768,
     innerHeight: 800, matchMedia: () => ({ matches: false }),
     open: (url: string) => { opened.push(url); return options.blockPopup ? null : source; },
@@ -47,6 +55,7 @@ function harness(options: { blockPopup?: boolean } = {}): Harness {
     posted: () => posted,
     opened,
     frames,
+    toasts,
     send: (data: any) => { for (const callback of [...listeners]) callback({ origin: HOST, source, data }); },
   };
 }
@@ -106,13 +115,15 @@ describe('setupAccount', () => {
     }
   });
 
-  test('a blocked popup opens the embedded hand-off card', async () => {
-    const { client, posted, frames, send } = harness({ blockPopup: true });
+  test('a blocked popup opens the embedded hand-off card without showing a popup-blocked toast', async () => {
+    const { client, posted, opened, frames, toasts, send } = harness({ blockPopup: true, userActivationActive: true });
     const result = client.setupAccount();
     try {
       // The fallback opens once the blocked popup's rejection has settled.
       for (let turn = 0; turn < 20 && frames.length === 0; turn += 1) await Promise.resolve();
+      expect(opened).toHaveLength(1);
       expect(frames[0]).toStartWith(`${HOST}/widget/embed/account-setup?origin=`);
+      expect(toasts).toEqual([]);
       send({ type: 'openkey:ready' });
       const { requestId } = posted();
       send({ type: 'openkey:account-setup:response', requestId, protocolVersion: 1, success: true, outcome: 'present' });
@@ -120,6 +131,37 @@ describe('setupAccount', () => {
     } finally {
       (client as any).cancelActiveFlows();
     }
+  });
+
+  test('skips window.open and opens the embedded hand-off card directly when user activation is inactive', async () => {
+    const { client, posted, opened, frames, toasts, send } = harness({ blockPopup: true, userActivationActive: false });
+    const result = client.setupAccount();
+    try {
+      for (let turn = 0; turn < 20 && frames.length === 0; turn += 1) await Promise.resolve();
+      expect(opened).toEqual([]);
+      expect(toasts).toEqual([]);
+      expect(frames[0]).toStartWith(`${HOST}/widget/embed/account-setup?origin=`);
+      send({ type: 'openkey:ready' });
+      const { requestId } = posted();
+      send({ type: 'openkey:account-setup:response', requestId, protocolVersion: 1, success: true, outcome: 'published' });
+      expect(await result).toEqual({ outcome: 'published' });
+    } finally {
+      (client as any).cancelActiveFlows();
+    }
+  });
+
+  test('rejects immediately in an embedded app WebView without opening a popup or frame', async () => {
+    const { client, opened, frames, toasts } = harness({
+      userActivationActive: false,
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148',
+    });
+    await expect(client.setupAccount()).rejects.toMatchObject({
+      code: 'POPUP_BLOCKED',
+      reason: 'embedded-webview',
+    });
+    expect(opened).toEqual([]);
+    expect(frames).toEqual([]);
+    expect(toasts).toEqual([]);
   });
 });
 

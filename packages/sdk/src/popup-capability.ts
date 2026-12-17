@@ -11,8 +11,21 @@ export interface PopupError {
 type PopupEnvironment = {
   Capacitor?: { isNativePlatform?: () => boolean };
   ReactNativeWebView?: unknown;
-  navigator?: { userAgent?: string };
+  navigator?: { userAgent?: string; userActivation?: { isActive?: boolean } };
 };
+
+/**
+ * Whether the browser currently has an active transient user gesture for `window.open`.
+ * Returns `false` only when `navigator.userActivation.isActive` is explicitly `false`
+ * (meaning `window.open` would be blocked and trigger a browser popup-blocked warning);
+ * returns `true` when active or when the User Activation API is unavailable.
+ */
+export function hasTransientUserActivation(env?: PopupEnvironment): boolean {
+  const target = env ?? (typeof window === 'undefined' ? undefined : (window as unknown as PopupEnvironment));
+  const activation = target?.navigator?.userActivation;
+  if (!activation || typeof activation.isActive !== 'boolean') return true;
+  return activation.isActive;
+}
 
 /** True inside a known embedded app WebView, where `window.open` cannot show a popup. */
 export function isEmbeddedAppWebView(env?: PopupEnvironment): boolean {

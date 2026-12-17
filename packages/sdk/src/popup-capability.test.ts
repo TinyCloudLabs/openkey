@@ -1,6 +1,6 @@
 // @ts-expect-error bun:test is a runtime-only module; tsc doesn't ship types
 import { describe, expect, test } from 'bun:test';
-import { isEmbeddedAppWebView, isUsablePopup, popupUnavailableError } from './popup-capability';
+import { hasTransientUserActivation, isEmbeddedAppWebView, isUsablePopup, popupUnavailableError } from './popup-capability';
 
 const CHROME_ANDROID =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
@@ -72,5 +72,21 @@ describe('popupUnavailableError', () => {
     expect(embedded.message).toContain('WebView');
     expect(embedded.reason).toBe('embedded-webview');
     expect('reason' in popupUnavailableError(false)).toBe(false);
+  });
+});
+
+describe('hasTransientUserActivation', () => {
+  test('returns false when navigator.userActivation.isActive is explicitly false', () => {
+    expect(hasTransientUserActivation({ navigator: { userActivation: { isActive: false } } })).toBe(false);
+  });
+
+  test('returns true when navigator.userActivation.isActive is true', () => {
+    expect(hasTransientUserActivation({ navigator: { userActivation: { isActive: true } } })).toBe(true);
+  });
+
+  test('returns true when User Activation API is absent', () => {
+    expect(hasTransientUserActivation({ navigator: { userAgent: DESKTOP_CHROME } })).toBe(true);
+    expect(hasTransientUserActivation({})).toBe(true);
+    expect(hasTransientUserActivation()).toBe(true);
   });
 });
