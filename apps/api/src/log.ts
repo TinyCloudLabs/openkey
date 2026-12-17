@@ -84,6 +84,7 @@ const EVENTS = {
   biometrics_space_registry_updated: true, biometrics_space_registry_failed: true,
   biometrics_storage_hosts_unavailable: true, biometrics_enrollment_cleanup_failed: true,
   tinycloud_bootstrap_space_registry_completed: true, tinycloud_bootstrap_skipped_own_node: true,
+  tinycloud_bootstrap_skipped_registry_placement: true,
   tinycloud_bootstrap_registry_published: true, tinycloud_bootstrap_registry_publish_failed: true,
   tinycloud_default_account_failed: true,
   native_par_valid_request_volume_threshold_reached: true,
