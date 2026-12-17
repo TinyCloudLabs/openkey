@@ -101,6 +101,7 @@ describe('the flow id carried across the login redirect', () => {
 const realGlobals = {
   window: Object.getOwnPropertyDescriptor(globalThis, 'window'),
   sessionStorage: Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage'),
+  localStorage: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'),
   navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
   PublicKeyCredential: Object.getOwnPropertyDescriptor(globalThis, 'PublicKeyCredential'),
   fetch: globalThis.fetch,
@@ -112,12 +113,17 @@ function installBrowser(options: { framed: boolean; token?: string }) {
   Object.defineProperty(globalThis, 'sessionStorage', {
     configurable: true,
     writable: true,
+    value: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  });
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    writable: true,
     value: { getItem: () => options.token ?? null, setItem: () => {}, removeItem: () => {} },
   });
 }
 
 afterEach(() => {
-  for (const name of ['window', 'sessionStorage', 'navigator', 'PublicKeyCredential'] as const) {
+  for (const name of ['window', 'sessionStorage', 'localStorage', 'navigator', 'PublicKeyCredential'] as const) {
     const real = realGlobals[name];
     if (real) Object.defineProperty(globalThis, name, real);
     else delete (globalThis as Record<string, unknown>)[name];

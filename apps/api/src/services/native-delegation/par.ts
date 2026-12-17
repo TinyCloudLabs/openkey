@@ -134,10 +134,23 @@ export function authoritativeQuery(row: { clientId: string; redirectUri: string;
   return query;
 }
 export function matchesAuthoritativeQuery(incoming: URLSearchParams, expected: URLSearchParams): boolean {
-  const envelope = new Set(['exp', 'ba_iat', 'ba_pl', 'sig']);
-  const keys = [...incoming.keys()];
-  if (new Set(keys).size !== keys.length) return false;
-  if (keys.some(k => !expected.has(k) && !envelope.has(k))) return false;
+  const envelope = new Set(['exp', 'ba_iat', 'ba_pl', 'ba_param', 'sig']);
+  // Better Auth 1.7 records all originally-signed parameter names in repeated `ba_param`
+  // entries; `login_hint` and `prompt` may be cleared later during resumption while
+  // remaining listed in `ba_param`.
+  const clearedAuthorizedKeys = new Set(['login_hint', 'prompt']);
+  const seen = new Set<string>();
+  const seenParams = new Set<string>();
+  for (const [k, v] of incoming.entries()) {
+    if (!expected.has(k) && !envelope.has(k)) return false;
+    if (k === 'ba_param') {
+      if (seenParams.has(v) || (!expected.has(v) && !envelope.has(v) && !clearedAuthorizedKeys.has(v))) return false;
+      seenParams.add(v);
+      continue;
+    }
+    if (seen.has(k)) return false;
+    seen.add(k);
+  }
   for (const [k, v] of expected) if (incoming.getAll(k).length !== 1 || incoming.get(k) !== v) return false;
   return true;
 }

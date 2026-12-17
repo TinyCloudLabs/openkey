@@ -49,6 +49,14 @@ const TWO_LINE_EXCEPTIONS: Record<string, string> = {
     "Sam approved this exact future-share explanation on 2026-10-31 (ask/openkey-388-share-approval).",
   "Read, change or delete any row in the ${} database":
     "states whole-database authority; Sam approved the wording 2026-11-03 15:04Z",
+  "Apps use this public record to find which TinyCloud server holds your spaces.":
+    "Location Registry signing review (not a permission row): wording set by Sam in TC-4593 / TC-3625.",
+  "This updates the public record that tells apps which TinyCloud server holds your spaces.":
+    "Location Registry signing review (not a permission row): wording set by Sam in TC-4593 / TC-3625.",
+  "This clears your public storage location record so apps can no longer look up your servers here.":
+    "Location Registry signing review (not a permission row): wording set by Sam in TC-4593 / TC-3625.",
+  "Only names your account address, space names, and server URLs — never your stored data.":
+    "Location Registry signing review (not a permission row): wording set by Sam in TC-4593 / TC-3625.",
 };
 
 const COPY_SOURCES = ["copy.ts", "statements.ts", "core-operations.ts", "classify.ts", "plain-words.ts"];

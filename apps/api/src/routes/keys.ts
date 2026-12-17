@@ -16,10 +16,13 @@ import { parseTinyCloudSiwe, requestedOwnSpaceForSiwe } from '../services/tinycl
 import { hostSigningRefusalBody, refusesThirdPartySpaceHost } from '../services/space-host-signing';
 import { originProvisionAuthority, UNATTRIBUTED_PROVISION_AUTHORITY } from '../services/provision-authority';
 import { createSealingContext, deriveKeyForRecord } from '../services/key-sealing';
+import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tinycloud-account';
 import { deviceTransactionUnsupportedError } from './device-delegation-window';
 import { isPrimaryKey, PrimaryKeyConflictError, setPrimaryKey } from '../services/primary-key';
+import { listKeysForUser } from '../services/key-listing';
 import { checkSignableMessage } from '../services/siwe-origin';
 import { invalidSiweMessage } from '../services/siwe-message-refusal';
+import { BIOMETRIC_REFUSAL_STATUS, biometricRefusalBody, enforceBiometricGuards } from '../services/biometric-guards';
 import {
   appKeyRefusalBody,
   appKeyRefusalForMessage,
@@ -178,38 +181,15 @@ keysRouter.post('/link', async (c) => {
   return c.json({ key }, 201);
 });
 
-async function listKeysWithPrimary(userId: string, includeArchived: boolean) {
-  const keys = await prisma.ethereumKey.findMany({
-    where: {
-      ...personalKeyWhere(userId),
-      ...(includeArchived ? {} : { archivedAt: null }),
-    },
-    select: {
-      id: true,
-      address: true,
-      publicKey: true,
-      keyType: true,
-      keyIndex: true,
-      label: true,
-      archivedAt: true,
-      createdAt: true,
-      isCanonicalTinyCloud: true,
-    },
-    orderBy: { keyIndex: 'asc' },
-  });
-
-  return keys.map(({ isCanonicalTinyCloud, ...key }) => ({
-    ...key,
-    isPrimary: isPrimaryKey({ ...key, isCanonicalTinyCloud }),
-  }));
-}
-
 // List user's keys (excludes archived by default)
 keysRouter.get('/', async (c) => {
   const user = c.get('user');
   const includeArchived = c.req.query('archived') === 'true';
+  // TC-4593: the owner is signed in to OpenKey (the connect and sign widgets read this list). An account with Auto-Sign
+  // on that never chose its own node gets its default TinyCloud spaces and location record in the background.
+  scheduleDefaultTinyCloudAccountForUser(prisma, user.id);
 
-  return c.json({ keys: await listKeysWithPrimary(user.id, includeArchived) });
+  return c.json({ keys: await listKeysForUser(prisma, user.id, includeArchived) });
 });
 
 // Generate a new key
@@ -283,6 +263,10 @@ keysRouter.get('/:keyId', async (c) => {
     return c.json({ error: 'Key not found' }, 404);
   }
 
+  // TC-4593: the owner's canonical managed key gets OpenKey's default account in the background, as on the key list.
+  if (!key.archivedAt && key.keyType === 'MANAGED' && key.isCanonicalTinyCloud) {
+    scheduleDefaultTinyCloudAccountForUser(prisma, user.id);
+  }
   const { isCanonicalTinyCloud, ...publicKey } = key;
   return c.json({ key: { ...publicKey, isPrimary: isPrimaryKey(key) } });
 });
@@ -462,6 +446,12 @@ keysRouter.post('/:keyId/sign', async (c) => {
   // before unseal.
   if (messageHasElevatedPermissions(body.message) && body.elevatedAcknowledged !== true) {
     return c.json({ ...elevatedNotDecidedBody(), code: ELEVATED_NOT_DECIDED_CODE }, 403);
+  }
+  // Biometric grants (text and `0x` hex are both read): match-only, on their own, at most 365 days, and only with an
+  // active biometric release on the account. Checked before the key lookup and unseal. Details: TC-4606.
+  const biometricRefusal = await enforceBiometricGuards({ siwe: body.message, userId: user.id });
+  if (biometricRefusal) {
+    return c.json(biometricRefusalBody(biometricRefusal), BIOMETRIC_REFUSAL_STATUS);
   }
 
   const key = await prisma.ethereumKey.findFirst({

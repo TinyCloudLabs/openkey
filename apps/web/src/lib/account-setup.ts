@@ -34,17 +34,26 @@ export const NODE_ADDRESS_FORMAT_ERROR = 'Use an https:// address.';
  * here and nowhere else. The own-node confirm screen keeps its own labels.
  */
 export const ACCOUNT_SETUP_COPY = {
+  /** The screen's heading. Most owners never see it: an account with Auto-Sign on is set up with no screen. */
+  title: 'Register where your TinyCloud lives',
+  /** The one sentence under the heading. */
+  body: 'Continue using TinyCloud hosting so apps can find your account.',
+  /** The owner goes on without setting the account up. Never traps the owner: the app gets `skipped`. */
+  skipButton: 'Skip',
+  /** The quiet link at the bottom: the record and the owner's own node. */
+  moreOptions: 'More options',
   /**
    * Directly above the one button that sets the account up, and on the own-node confirm screen. An empty string
    * hides it everywhere. Empty until the sentence is approved; to show it, set it to
    * 'Setup publishes a public record of where your data lives.'
    */
   publicRecord: '',
-  passkeyButton: 'Set up with your passkey',
+  /** The one primary button: confirms with a passkey (or, with no passkey that counts, the email code below). */
+  passkeyButton: 'Approve',
   /** No passkey that counts: the first tap mails a code, the second sets the account up with it. */
   emailButton: 'Email me a code',
-  codeButton: 'Set up your account',
-  /** Under "Advanced options", above the own-node choice: the node and the record the one button approves. */
+  codeButton: 'Approve',
+  /** Under "More options", above the own-node choice: the node and the record the one button approves. */
   recordHeading: 'Your public record',
   recordNode: 'Node address',
   recordText: 'The location record you approve:',
@@ -72,6 +81,12 @@ export function ownNodeAddress(raw: string): string | null {
 
 export type AccountSetupErrorCode = 'USER_CANCELLED' | 'ACCOUNT_SETUP_FAILED' | 'ACCOUNT_SETUP_UNAVAILABLE';
 
+/**
+ * How setup ended for the app. `published`: set up now (by the owner's approval, or by OpenKey's default for an account
+ * with Auto-Sign on); `present`: the account was already set up; `skipped`: the owner chose Skip and went on without it.
+ */
+export type AccountSetupOutcome = 'published' | 'present' | 'skipped';
+
 export interface AccountSetupRequest {
   requestId: string;
   protocolVersion: typeof ACCOUNT_SETUP_PROTOCOL_VERSION;
@@ -87,7 +102,7 @@ export type AccountSetupResponse =
     requestId: string;
     protocolVersion: typeof ACCOUNT_SETUP_PROTOCOL_VERSION;
     success: true;
-    outcome: 'published' | 'present';
+    outcome: AccountSetupOutcome;
   }
   | {
     type: typeof ACCOUNT_SETUP_RESPONSE;
@@ -155,7 +170,7 @@ export function readAccountSetupBearer(
   return typeof token === 'string' && SESSION_TOKEN.test(token) ? token : null;
 }
 
-export function accountSetupSuccess(request: AccountSetupRequest, outcome: 'published' | 'present'): AccountSetupResponse {
+export function accountSetupSuccess(request: AccountSetupRequest, outcome: AccountSetupOutcome): AccountSetupResponse {
   return {
     type: ACCOUNT_SETUP_RESPONSE,
     requestId: request.requestId,
@@ -177,9 +192,12 @@ export function accountSetupFailure(
   };
 }
 
-/** What `POST /api/account-setup/prepare` answers: a record to approve, or an account that is set up. */
+/**
+ * What `POST /api/account-setup/prepare` answers: a record to approve, or an account that is set up (`present`: it
+ * already was; `published`: OpenKey's default set it up just now, with no screen).
+ */
 export type AccountSetupPrepared =
-  | { state: 'present' }
+  | { state: 'present' | 'published' }
   | {
     state: 'ready';
     id: string;
@@ -279,7 +297,7 @@ export function readPasskeyTopLevelContext(): PasskeyTopLevelContext {
 }
 
 export type AccountSetupHandoffResult =
-  | { success: true; outcome: 'published' | 'present' }
+  | { success: true; outcome: AccountSetupOutcome }
   | { success: false; error: { code: AccountSetupErrorCode | 'POPUP_BLOCKED'; message: string; setupUrl?: string } };
 
 const POPUP_FEATURES = 'popup=true,width=440,height=720';
@@ -356,7 +374,7 @@ export function openAccountSetupWindow(input: { keyId: string | null; requestOri
 const ERROR_CODES: ReadonlySet<string> = new Set(['USER_CANCELLED', 'ACCOUNT_SETUP_FAILED', 'ACCOUNT_SETUP_UNAVAILABLE']);
 
 function readHandoffAnswer(data: Record<string, unknown>): AccountSetupHandoffResult {
-  if (data.success === true && (data.outcome === 'published' || data.outcome === 'present')) {
+  if (data.success === true && (data.outcome === 'published' || data.outcome === 'present' || data.outcome === 'skipped')) {
     return { success: true, outcome: data.outcome };
   }
   const error = data.error as { code?: unknown; message?: unknown } | null;
@@ -385,6 +403,13 @@ export const HOST_SIGNING_REFUSAL_CODE = 'host_signing_first_party_only';
  * spaces. Sent as the message of an `UNKNOWN` error, as the widget's other refusal identifiers are.
  */
 export const ACCOUNT_SETUP_COMPLETED = 'ACCOUNT_SETUP_COMPLETED';
+
+/**
+ * What the sign widget reports to the app when the owner chose Skip on its setup card: the account is not set up, and
+ * the app repeats its request without hosting the account's spaces (or goes on without TinyCloud). Sent as the
+ * message of an `UNKNOWN` error, as ACCOUNT_SETUP_COMPLETED is. The widget never shows the card again for the request.
+ */
+export const ACCOUNT_SETUP_SKIPPED = 'ACCOUNT_SETUP_SKIPPED';
 
 /**
  * A host-signing refusal from prepare: `setup` when the API says the account is not set up and the widget knows the

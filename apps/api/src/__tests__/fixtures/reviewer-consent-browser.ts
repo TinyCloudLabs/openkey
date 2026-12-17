@@ -45,7 +45,7 @@ async function main() {
     grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
   });
   const { client_id: clientId } = await registration.json() as { client_id: string };
-  if (registration.status !== 200 || !clientId) throw new Error('Registration failed');
+  if (registration.status !== 201 || !clientId) throw new Error('Registration failed');
   await database.oauthClient.update({ where: { clientId }, data: { clientSecret: 'synthetic-private-client-field' } });
   await database.user.create({ data: { id: 'reviewer-browser', email: 'openai-review@tinycloud.xyz', name: 'App review', emailVerified: true, autoSignEnabled: false, reviewerHoldAt: new Date() } });
   await database.reviewerAccount.update({ where: { store: 'openai' }, data: {

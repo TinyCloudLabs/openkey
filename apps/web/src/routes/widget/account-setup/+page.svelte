@@ -2,9 +2,10 @@
   // OpenKey's own account setup page. Unframeable (frame-policy.ts): it runs in its own window, opened by the app, by
   // an OpenKey hand-off (`?via=embed`) or on its own. Once it knows the key, the page asks the API for the record on
   // TinyCloud hosting by itself, with no tap: an account that is set up answers `present` and the window closes with
-  // nothing shown. Any other account sees one screen, whose one button confirms that record with a passkey (or starts
+  // nothing shown; an account with Auto-Sign on is set up by OpenKey's default and answers `published` (TC-4593).
+  // Nothing here blocks the app: Skip, signed in or not, answers `skipped` at once. Any other account sees one screen, whose one button confirms that record with a passkey (or starts
   // the email code when the account has no passkey that counts); the API then sets up the account and publishes the
-  // record. Under "Advanced options" the owner may type a node of their own instead (TC-4436), which keeps its own
+  // record. Under "More options" the owner may type a node of their own instead (TC-4436), which keeps its own
   // confirm screen. The address comes only from this page's field, never from the app. The app gets only the outcome.
   import { page } from '$app/stores';
   import { authClient } from '$lib/auth-client';
@@ -19,6 +20,7 @@
     accountSetupSuccess,
     readAccountSetupBearer,
     readAccountSetupRequest,
+    type AccountSetupOutcome,
     type AccountSetupPhase,
     type AccountSetupRequest,
     type AccountSetupResponse,
@@ -116,9 +118,17 @@
     counterparty!.postMessage(response, origin!);
   }
 
-  function handleDone(outcome: 'published' | 'present') {
+  let skipped = $state(false);
+
+  function handleDone(outcome: AccountSetupOutcome) {
     if (request) answer(accountSetupSuccess(request, outcome));
-    if (outcome === 'present' && !standalone) window.close();
+    if ((outcome === 'present' || outcome === 'skipped') && !standalone) window.close();
+  }
+
+  /** Skip: the app goes on without setup, signed in or not. Never a sign-in the owner has to get through. */
+  function handleSkip() {
+    skipped = true;
+    handleDone('skipped');
   }
 
   function handleCancel(reason: { unavailable: boolean; message: string }) {
@@ -140,25 +150,29 @@
 </script>
 
 <svelte:head>
-  <title>Set up your TinyCloud account · OpenKey</title>
+  <title>Register where your TinyCloud lives · OpenKey</title>
 </svelte:head>
 
 <div class="min-h-screen bg-[#fafafa] flex flex-col items-center justify-center px-4 py-8">
   <Card class="w-full max-w-[440px]" data-testid="account-setup-card" data-phase={phase}>
-    {#if $session.isPending}
+    {#if skipped}
+      <h1 class="text-lg font-semibold text-surface-900">Skipped</h1>
+      <p class="mt-3 text-sm text-surface-700">You can return to the app.</p>
+    {:else if $session.isPending}
       <p class="text-sm text-surface-500">Loading…</p>
     {:else if !signedIn}
-      <h1 class="text-lg font-semibold text-surface-900">Set up your TinyCloud account</h1>
-      <p class="mt-3 text-sm text-surface-600">Sign in to OpenKey to set up your account.</p>
+      <h1 class="text-lg font-semibold text-surface-900">Register where your TinyCloud lives</h1>
+      <p class="mt-3 text-sm text-surface-600">Sign in to OpenKey to continue, or skip this for now.</p>
       <div class="mt-5 flex flex-col gap-3">
         <Button href={loginHref} class="w-full rounded-xl">Sign in</Button>
-        <Button variant="secondary" onclick={cancelWindow} class="w-full rounded-xl">Cancel</Button>
+        <Button variant="secondary" onclick={handleSkip} class="w-full rounded-xl" data-testid="account-setup-skip">Skip</Button>
+        <Button variant="ghost" onclick={cancelWindow} class="w-full rounded-xl">Cancel</Button>
       </div>
     {:else if keyFailure}
       <h1 class="text-lg font-semibold text-surface-900">Setup didn't finish</h1>
       <p class="mt-3 text-sm text-surface-700" role="alert">{keyFailure}</p>
       <div class="mt-5 flex flex-col gap-3">
-        <Button variant="secondary" onclick={cancelWindow} class="w-full rounded-xl">Close</Button>
+        <Button variant="secondary" onclick={handleSkip} class="w-full rounded-xl" data-testid="account-setup-skip">Skip</Button>
       </div>
     {:else if !key}
       <p class="text-sm text-surface-500">{!standalone && !request ? 'Waiting for the app…' : 'Loading…'}</p>
@@ -173,6 +187,7 @@
         {standalone}
         ondone={handleDone}
         oncancel={handleCancel}
+        onskip={handleSkip}
         onleaveForTinyCloudOne={leaveForTinyCloudOne}
         onclose={() => window.close()}
         onphasechange={(next) => { phase = next; }}

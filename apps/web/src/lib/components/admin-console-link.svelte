@@ -2,6 +2,7 @@
   import { authClient } from '$lib/auth-client';
   import { api } from '$lib/api';
   import { consoleHref } from '$lib/console-host';
+  import { takeBootstrapDashboard } from '$lib/account-bootstrap';
 
   const session = authClient.useSession();
   let adminUserId = $state<string | null>(null);
@@ -10,6 +11,12 @@
     const userId = $session.data?.user.id;
     adminUserId = null;
     if ($session.isPending || !userId) return;
+    // The dashboard's first load already carries the answer; any later check asks the API.
+    const preloaded = takeBootstrapDashboard(userId, 'consoleAdmin');
+    if (preloaded !== null) {
+      if (preloaded) adminUserId = userId;
+      return;
+    }
     let current = true;
     void api.listConsoleOrganizations().then(({ organizations }) => {
       if (current && organizations.some((organization) => organization.role === 'ADMIN')) adminUserId = userId;

@@ -2,10 +2,11 @@
 // (widget/account-setup) with the real AccountSetupCard and AccountSetupFlow components. Verifies that:
 // - Host-signing refusals with `accountSetup: 'required'` run one-screen account setup inline without spawning a
 //   nested popup window (passkey confirmation, email code, `present` fast-path, and `passkeyUnsupported` fallback).
-// - In an embedded iframe, passkey confirmation falls back to `openAccountSetupWindow` only when WebAuthn requires a
-//   top-level browser context (Permissions Policy disallow, `SecurityError`, or policy `NotAllowedError`), and surfaces
-//   an explicit retry button if the browser blocks the popup.
-// - In a top-level sign popup, no nested popup is ever opened.
+// - An account OpenKey's default sets up (prepare answers `published`, Auto-Sign on) completes with no screen and no tap.
+// - Neither sign widget ever opens a second window (no second OpenKey sign-in), even when WebAuthn needs a top-level
+//   context in an iframe: the step stays in the same view with a notice, and Skip goes on (ACCOUNT_SETUP_SKIPPED once,
+//   the card never comes back for the request).
+// - The standalone page offers Skip signed in or not, and answers `skipped`.
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -162,11 +163,12 @@ const REAL_PASSKEY_MODULE = pathToFileURL(join(WEB_ROOT, 'src/lib/approval-passk
 const REAL_ACCOUNT_SETUP_MODULE = pathToFileURL(join(WEB_ROOT, 'src/lib/account-setup.ts')).href;
 const emptyUrl = compileSource(EMPTY_SOURCE, 'empty');
 
-function baseStubs(pageUrl: string, embedded: boolean): Record<string, string> {
+function baseStubs(pageUrl: string, embedded: boolean, signedIn = true): Record<string, string> {
+  const sessionData = signedIn ? `{ user: { id: 'user_1' }, session: { id: 'session_1' } }` : 'null';
   return {
     '$app/stores': `export const page = { subscribe(run) { run({ url: new URL(${JSON.stringify(pageUrl)}) }); return () => {}; } };`,
     '$lib/auth-client': `export const authErrorMessage = (e, fallback) => fallback;
-      export const authClient = { useSession: () => ({ subscribe(run) { run({ data: { user: { id: 'user_1' }, session: { id: 'session_1' } }, isPending: false }); return () => {}; } }) };`,
+      export const authClient = { useSession: () => ({ subscribe(run) { run({ data: ${sessionData}, isPending: false }); return () => {}; } }) };`,
     '$lib/api': `export const api = {
       getKey: async () => ({ key: ${JSON.stringify(KEY)} }),
       listKeys: async () => ({ keys: [${JSON.stringify(KEY)}] }),
@@ -304,6 +306,14 @@ const StandaloneSetupPage = (await import(
   )
 )).default;
 
+const SignedOutSetupPage = (await import(
+  compileComponent(
+    join(WEB_ROOT, 'src/routes/widget/account-setup/+page.svelte'),
+    'standalone-setup-signed-out',
+    baseStubs('https://openkey.test/widget/account-setup', false, false),
+  )
+)).default;
+
 function hostSiwe(): string {
   return siweWithResources([makeRecapResource({
     [`tinycloud:pkh:eip155:1:${KEY.address}:default/space`]: { 'tinycloud.space/host': [{}] },
@@ -378,7 +388,12 @@ for (const { name } of SIGN_PAGES) {
         await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline passkey button');
 
         expect(target.querySelector('[data-testid="account-setup-card"]')?.getAttribute('data-phase')).toBe('confirm');
-        expect(setUpButton()!.textContent?.trim()).toBe('Set up with your passkey');
+        expect(setUpButton()!.textContent?.trim()).toBe('Approve');
+        expect(target.querySelector('h2')?.textContent?.trim()).toBe('Register where your TinyCloud lives');
+        expect(target.querySelector('[data-testid="account-setup-body"]')?.textContent?.trim())
+          .toBe('Continue using TinyCloud hosting so apps can find your account.');
+        expect(target.querySelector('[data-testid="account-setup-skip"]')?.textContent?.trim()).toBe('Skip');
+        expect([...target.querySelectorAll('button')].some((b) => b.textContent?.trim().startsWith('More options'))).toBe(true);
         expect(shared().prepareCalls).toEqual([[KEY.id, APP_ORIGIN, null]]);
         expect(shared().stepUpCalls).toEqual(['setup-1']);
         expect(shared().popupCalls).toEqual([]);
@@ -409,6 +424,38 @@ for (const { name } of SIGN_PAGES) {
         expect(shared().responses).toMatchObject([
           { type: 'openkey:sign:response', success: false, error: { code: 'UNKNOWN', message: 'ACCOUNT_SETUP_COMPLETED' } },
         ]);
+      });
+    });
+
+    test('an account OpenKey sets up by default (Auto-Sign on) completes with no screen, no tap and no popup', async () => {
+      await withSignPage(name, {
+        overrides: { onPrepare: async () => ({ state: 'published' }) },
+      }, async ({ signPrepareCalls }) => {
+        await until(() => shared().responses.length === 1, 'ACCOUNT_SETUP_COMPLETED response after published');
+        expect(signPrepareCalls()).toBe(2);
+        expect(shared().stepUpCalls).toEqual([]);
+        expect(shared().approveCalls).toEqual([]);
+        expect(shared().popupCalls).toEqual([]);
+        expect(shared().responses).toMatchObject([
+          { type: 'openkey:sign:response', success: false, error: { code: 'UNKNOWN', message: 'ACCOUNT_SETUP_COMPLETED' } },
+        ]);
+      });
+    });
+
+    test('Skip goes on without setup: the app hears ACCOUNT_SETUP_SKIPPED once and the card does not come back', async () => {
+      await withSignPage(name, {}, async ({ target, signPrepareCalls }) => {
+        const skipButton = () => target.querySelector('[data-testid="account-setup-skip"]') as HTMLButtonElement | null;
+        await until(() => skipButton() !== null, 'inline Skip button');
+        skipButton()!.click();
+        await until(() => shared().responses.length === 1, 'ACCOUNT_SETUP_SKIPPED response');
+        expect(shared().responses).toMatchObject([
+          { type: 'openkey:sign:response', success: false, error: { code: 'UNKNOWN', message: 'ACCOUNT_SETUP_SKIPPED' } },
+        ]);
+        flushSync();
+        expect(target.querySelector('[data-testid="account-setup-card"]')).toBeNull();
+        expect(signPrepareCalls()).toBe(1);
+        expect(shared().approveCalls).toEqual([]);
+        expect(shared().popupCalls).toEqual([]);
       });
     });
 
@@ -445,7 +492,7 @@ for (const { name } of SIGN_PAGES) {
         const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
         await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'unsupported-runtime set-up button');
 
-        expect(setUpButton()!.textContent?.trim()).toBe('Set up your account');
+        expect(setUpButton()!.textContent?.trim()).toBe('Approve');
         expect(shared().stepUpCalls).toEqual([]);
 
         setUpButton()!.click();
@@ -501,91 +548,42 @@ for (const { name } of SIGN_PAGES) {
   });
 }
 
-describe('top-level popup fallback for embedded WebAuthn restrictions', () => {
-  test('embed falls back to openAccountSetupWindow on SecurityError and finishes signing', async () => {
-    await withSignPage('embed', {
-      overrides: {
-        onPasskey: async () => {
-          throw Object.assign(new Error('cross-origin iframe blocked'), { name: 'SecurityError' });
-        },
+describe('no second window from the sign widgets, even when WebAuthn needs a top-level context', () => {
+  for (const [label, overrides] of [
+    ['a SecurityError', {
+      onPasskey: async () => { throw Object.assign(new Error('cross-origin iframe blocked'), { name: 'SecurityError' }); },
+    }],
+    ['a permissions-policy NotAllowedError', {
+      onPasskey: async () => {
+        throw Object.assign(new Error("The 'publickey-credentials-get' feature is not enabled in this document."), { name: 'NotAllowedError' });
       },
-    }, async ({ target, signPrepareCalls }) => {
-      const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
-      await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline passkey button');
+    }],
+    ['a Permissions Policy that disallows publickey-credentials-get', {
+      credentialsGetAllowed: false,
+      onPasskey: async () => { throw Object.assign(new Error('blocked'), { name: 'SecurityError' }); },
+    }],
+  ] as const) {
+    test(`embed stays in the same view on ${label}, opens no window, and Skip goes on`, async () => {
+      await withSignPage('embed', { overrides: overrides as Partial<Shared> }, async ({ target, signPrepareCalls }) => {
+        const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
+        await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline Approve button');
 
-      setUpButton()!.click();
-      await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after popup fallback');
+        setUpButton()!.click();
+        await until(
+          () => (target.querySelector('[role="alert"]')?.textContent ?? '').includes("Your passkey can't open inside this app."),
+          'inline notice',
+        );
+        expect(shared().popupCalls).toEqual([]);
+        expect(target.querySelector('[data-testid="account-setup-open-window"]')).toBeNull();
 
-      expect(shared().popupCalls).toEqual([{ keyId: KEY.id, requestOrigin: APP_ORIGIN }]);
-      expect(shared().approveCalls).toEqual([]);
+        (target.querySelector('[data-testid="account-setup-skip"]') as HTMLButtonElement).click();
+        await until(() => shared().responses.length === 1, 'ACCOUNT_SETUP_SKIPPED response');
+        expect(shared().responses).toMatchObject([{ error: { code: 'UNKNOWN', message: 'ACCOUNT_SETUP_SKIPPED' } }]);
+        expect(signPrepareCalls()).toBe(1);
+        expect(shared().popupCalls).toEqual([]);
+      });
     });
-  });
-
-  test('embed falls back to openAccountSetupWindow on permissions-policy NotAllowedError', async () => {
-    await withSignPage('embed', {
-      overrides: {
-        onPasskey: async () => {
-          throw Object.assign(
-            new Error("The 'publickey-credentials-get' feature is not enabled in this document."),
-            { name: 'NotAllowedError' },
-          );
-        },
-      },
-    }, async ({ target, signPrepareCalls }) => {
-      const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
-      await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline passkey button');
-
-      setUpButton()!.click();
-      await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after policy NotAllowedError');
-
-      expect(shared().popupCalls).toEqual([{ keyId: KEY.id, requestOrigin: APP_ORIGIN }]);
-    });
-  });
-
-  test('embed opens openAccountSetupWindow directly when Permissions Policy disallows publickey-credentials-get', async () => {
-    await withSignPage('embed', {
-      overrides: { credentialsGetAllowed: false },
-    }, async ({ target, signPrepareCalls }) => {
-      const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
-      await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline passkey button');
-
-      setUpButton()!.click();
-      await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after direct policy fallback');
-
-      expect(shared().passkeyPrompts).toEqual([]);
-      expect(shared().popupCalls).toEqual([{ keyId: KEY.id, requestOrigin: APP_ORIGIN }]);
-    });
-  });
-
-  test('embed surfaces an explicit open-window button when popup fallback is blocked, then retries cleanly', async () => {
-    let attempts = 0;
-    await withSignPage('embed', {
-      overrides: {
-        onPasskey: async () => {
-          throw Object.assign(new Error('cross-origin iframe blocked'), { name: 'SecurityError' });
-        },
-        onPopup: async () => {
-          attempts += 1;
-          if (attempts === 1) {
-            return { success: false, error: { code: 'POPUP_BLOCKED', message: 'Allow pop-ups for OpenKey to finish setup.' } };
-          }
-          return { success: true, outcome: 'published' };
-        },
-      },
-    }, async ({ target, signPrepareCalls }) => {
-      const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
-      await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline passkey button');
-
-      setUpButton()!.click();
-      const retryButton = () => target.querySelector('[data-testid="account-setup-open-window"]') as HTMLButtonElement | null;
-      await until(() => retryButton() !== null && !retryButton()!.disabled, 'open-window retry button');
-      expect(target.querySelector('[role="alert"]')?.textContent).toContain('Allow pop-ups for OpenKey to finish setup.');
-
-      retryButton()!.click();
-      await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after retry open-window');
-      expect(shared().popupCalls).toHaveLength(2);
-    });
-  });
+  }
 
   test('top-level popup sign widget never opens a nested popup even on SecurityError', async () => {
     await withSignPage('popup', {
@@ -617,7 +615,8 @@ describe('standalone /widget/account-setup route with shared flow', () => {
     try {
       const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
       await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'standalone set-up button');
-      expect(target.querySelector('h1')?.textContent?.trim()).toBe('Set up your TinyCloud account');
+      expect(target.querySelector('h1')?.textContent?.trim()).toBe('Register where your TinyCloud lives');
+      expect(target.querySelector('[data-testid="account-setup-skip"]')).not.toBeNull();
       expect(target.querySelector('[data-testid="account-setup-card"]')?.getAttribute('data-phase')).toBe('confirm');
       expect(shared().prepareCalls).toEqual([[KEY.id, null, null]]);
 
@@ -628,6 +627,59 @@ describe('standalone /widget/account-setup route with shared flow', () => {
       );
       expect(target.querySelector('h1')?.textContent?.trim()).toBe('Your TinyCloud account is set up');
       expect(shared().approveCalls).toEqual([{ id: 'setup-1', proof: { passkeyAssertion: ASSERTION } }]);
+    } finally {
+      unmount(app);
+      target.remove();
+    }
+  });
+
+  test('an account OpenKey sets up by default shows done with no tap', async () => {
+    resetShared({ embedded: false, onPrepare: async () => ({ state: 'published' }) });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const app = mount(StandaloneSetupPage, { target, props: {} });
+    try {
+      await until(
+        () => target.querySelector('[data-testid="account-setup-card"]')?.getAttribute('data-phase') === 'done',
+        'standalone done phase with no tap',
+      );
+      expect(shared().stepUpCalls).toEqual([]);
+      expect(shared().approveCalls).toEqual([]);
+    } finally {
+      unmount(app);
+      target.remove();
+    }
+  });
+
+  test('Skip on the setup screen ends the page without setting anything up', async () => {
+    resetShared({ embedded: false });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const app = mount(StandaloneSetupPage, { target, props: {} });
+    try {
+      const skip = () => target.querySelector('[data-testid="account-setup-skip"]') as HTMLButtonElement | null;
+      await until(() => skip() !== null, 'Skip button');
+      skip()!.click();
+      await until(() => target.querySelector('h1')?.textContent?.trim() === 'Skipped', 'skipped message');
+      expect(shared().approveCalls).toEqual([]);
+    } finally {
+      unmount(app);
+      target.remove();
+    }
+  });
+
+  test('signed out: Sign in, Skip and Cancel; Skip never forces a sign-in', async () => {
+    resetShared({ embedded: false });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const app = mount(SignedOutSetupPage, { target, props: {} });
+    try {
+      const skip = () => target.querySelector('[data-testid="account-setup-skip"]') as HTMLButtonElement | null;
+      await until(() => skip() !== null, 'signed-out Skip button');
+      expect(target.textContent).toContain('Sign in');
+      skip()!.click();
+      await until(() => target.querySelector('h1')?.textContent?.trim() === 'Skipped', 'skipped message');
+      expect(shared().prepareCalls).toEqual([]);
     } finally {
       unmount(app);
       target.remove();

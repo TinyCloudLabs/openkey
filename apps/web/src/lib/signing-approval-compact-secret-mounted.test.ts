@@ -623,7 +623,8 @@ describe('where the renewal offer is made, the toggle states the length and the 
   test('the box offers renewal in its own words and the lifetime sentence is not on the face', () => {
     const { target, cleanup } = mounted(modelOf(ONE_SECRET), { renewal: renewal() });
     expect(segments(target).map((option) => option.checked)).toEqual([false, true]);
-    expect(text(target.querySelector('.renewal-line'))).toBe('Renew automatically for up to 90 days');
+    // TC-4599: renewal on a secret lasts at most 30 days.
+    expect(text(target.querySelector('.renewal-line'))).toBe('Renew automatically for up to 30 days');
     expect(face(target)).not.toContain("This app's access to your data");
     const order = target.querySelector('[data-testid="approval-expiry-toggle"]')!.compareDocumentPosition(target.querySelector('.renewal-box')!);
     expect(order & 4).toBe(4);
@@ -631,8 +632,9 @@ describe('where the renewal offer is made, the toggle states the length and the 
   });
 
   test('ticked, the box says how long it renews and the toggle names the window', () => {
+    // TC-4627: a 90-day lease handed to a secret's screen reads as the 30 days it can be approved for, never 90.
     const { target, cleanup } = mounted(modelOf(ONE_SECRET), { renewal: renewal(90 * D) });
-    expect(text(target.querySelector('.renewal-line'))).toBe('This permission renews automatically for up to 90 days');
+    expect(text(target.querySelector('.renewal-line'))).toBe('Access lasts 7 days at a time and renews automatically for up to 30 days from approval.');
     expect(segments(target)).toHaveLength(2);
     cleanup();
   });
@@ -653,7 +655,7 @@ describe('where the renewal offer is made, the toggle states the length and the 
     box.checked = true;
     box.dispatchEvent(new win.Event('change', { bubbles: true }) as unknown as Event);
     flushSync();
-    expect(leases).toEqual([90 * D]);
+    expect(leases).toEqual([30 * D]);
     expect(target.querySelector('.renewal-confirm-heading')).toBeNull();
     cleanup();
   });

@@ -100,7 +100,10 @@ export function emailSignupConfirmation(database: PrismaClient) {
         if (await ctx.context.internalAdapter.findUserByEmail(email)) throw accountExists();
         let user;
         try {
-          user = await ctx.context.internalAdapter.createUser({ email, emailVerified: true, name: '' });
+          user = await ctx.context.internalAdapter.createUser(
+            { email, emailVerified: true, name: '' },
+            { method: 'email-otp' },
+          );
         } catch (error) {
           // A concurrent sign-up for the same email (a second verified code,
           // or social sign-in) won the unique email constraint.

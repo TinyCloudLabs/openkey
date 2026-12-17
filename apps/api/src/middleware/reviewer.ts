@@ -28,6 +28,8 @@ export function createReviewerRouteGuard(
     const bindings = await Promise.all(principals.map((principal) => reviewerForUser(database, principal.userId)));
     if (!bindings.some(Boolean)) return next();
     const listed = ROUTES.has(`${c.req.method} ${c.req.path.replace(/\/$/, '')}`);
+    const approvalRequestRoute = c.req.method === 'POST'
+      && /^\/api\/approval-requests\/[a-z2-7]{26}\/(load|deny)$/.test(c.req.path.replace(/\/$/, ''));
     const nativeConsentRoute = c.req.method === 'POST'
       && (/^\/api\/oauth\/tinycloud\/requests\/[^/]+\/(prepare|approve|deny)$/.test(c.req.path)
         || ['/api/auth/oauth2/tinycloud/renew', '/api/auth/oauth2/tinycloud/revoke'].includes(c.req.path));
@@ -38,7 +40,7 @@ export function createReviewerRouteGuard(
       const binding = bindings[index];
       const session = principal.sessionId
         ? await database.session.findUnique({ where: { id: principal.sessionId } }) : null;
-      const allowed = binding?.store === 'apple' ? !hostedDelegate && (listed || nativeConsentRoute) : listed;
+      const allowed = binding?.store === 'apple' ? !hostedDelegate && (listed || nativeConsentRoute) : (listed || approvalRequestRoute);
       if (!allowed || !binding || !reviewerActive(binding, session?.reviewerEpoch ?? null)
         || session?.userId !== binding.userId || session.expiresAt <= new Date()
         || session.createdAt.getTime() + REVIEWER_MAX_SECONDS * 1000 <= Date.now()) {

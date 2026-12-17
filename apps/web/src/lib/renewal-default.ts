@@ -1,8 +1,8 @@
 // Two predicates for the approval screen: one for the one-hour expiry start
 // (`isOnceTier`: access to all secrets or all encrypted data), one for the
-// sensitive renewal default and 7-day window cap
+// sensitive renewal default and 30-day window and lease caps (TC-4599)
 // (`renewalNeedsSensitiveConfirm`: any secret or decryption access, plus every
-// grant covered by the API's sensitive-renewal 7-day window cap). Both read
+// grant covered by the API's sensitive-renewal caps). Both read
 // capability-review's structural classifiers so the catalog, the UI and the
 // server agree on the set.
 import {
@@ -11,6 +11,7 @@ import {
   grantOnceReach,
   grantReachesSecretDataOrDecryption,
   renewalEntryVerdict,
+  secretLifetimeCapApplies,
   type CapabilityGrant,
   type OnceReach,
 } from '@openkey/capability-review';
@@ -36,12 +37,13 @@ export function onceReachOf(grants: readonly CapabilityGrant[]): OnceReach | nul
 }
 
 /**
- * Sensitive grants for renewal: the checkbox starts unticked and renewing them caps each renewed window at 7 days.
+ * Sensitive grants for renewal: the checkbox starts unticked (the owner opts in), and renewing them caps each renewed
+ * window and the lease at 30 days (TC-4599).
  * Applies wherever any of three holds: the Once tier (`isOnceTier`), the grant reaches secret data or decryption
  * (`grantReachesSecretDataOrDecryption`), or the shared `renewalEntryVerdict` (the rule
  * `leaseReachesSecrets` in apps/api/src/services/renewal-lease.ts runs) does not call it `none`. The signer's own
  * `default/share/` folder (`grantIsOwnShareFolder`) is the app's working key and is not treated as sensitive here.
- * Used only for renewal (box default and 7-day window cap), never for the expiry tier.
+ * Used only for renewal (box default and the 30-day caps), never for the expiry tier.
  */
 export function renewalNeedsSensitiveConfirm(grants: readonly CapabilityGrant[]): boolean {
   return isOnceTier(grants) || grants.some((grant) =>
@@ -58,4 +60,30 @@ export function renewalNeedsSensitiveConfirm(grants: readonly CapabilityGrant[])
  */
 export function renewalStartsTicked(purpose: unknown, grants: readonly CapabilityGrant[]): boolean {
   return purpose === 'standing' && !renewalNeedsSensitiveConfirm(grants);
+}
+
+/**
+ * Conservative pre-SIWE default check for requested approval permissions so standing links
+ * can send their renewal choice on the initial `/prepare` without a second round-trip.
+ */
+export function initialApprovalRenewalStartsTicked(
+  purpose: unknown,
+  entries: readonly { service: string; space: string; path: string; actions: readonly string[] }[],
+): boolean {
+  if (purpose !== 'standing' || entries.length === 0) return false;
+  if (secretLifetimeCapApplies(entries, { networkDecrypt: true })) return false;
+  return entries.every((entry) => {
+    const service = entry.service.trim().toLowerCase();
+    const path = entry.path.trim().toLowerCase();
+    if (service === 'tinycloud.encryption' || service === 'encryption') return false;
+    if (service === 'tinycloud.secrets' || service === 'secrets') return false;
+    if (path === '' || path === '/') return false;
+    if (entry.actions.some((action) => {
+      const lower = action.toLowerCase();
+      return lower.includes('*') || lower.includes('decrypt') || lower.includes('secret') || lower.includes('host');
+    })) {
+      return false;
+    }
+    return renewalEntryVerdict(entry) === 'none';
+  });
 }

@@ -13,12 +13,13 @@ const isDev = process.env.NODE_ENV !== 'production' && process.env.TEE_MODE !== 
  * (link and unlink); every other purpose records its own single-use marker on
  * the session, so a code mailed for one purpose never authorizes another.
  */
-export type StepUpPurpose = 'link' | 'delete_account' | 'passkey_register' | 'passkey_remove';
+export type StepUpPurpose = 'link' | 'delete_account' | 'passkey_register' | 'passkey_remove' | 'totp_register' | 'totp_remove';
 type MarkerPurpose = Exclude<StepUpPurpose, 'link'>;
 
 export function parseStepUpPurpose(value: unknown): StepUpPurpose | null {
   if (value === undefined || value === 'link') return 'link';
-  if (value === 'delete_account' || value === 'passkey_register' || value === 'passkey_remove') return value;
+  if (value === 'delete_account' || value === 'passkey_register' || value === 'passkey_remove'
+    || value === 'totp_register' || value === 'totp_remove') return value;
   return null;
 }
 
@@ -27,6 +28,8 @@ const CODE_PREFIX: Record<StepUpPurpose, string> = {
   delete_account: 'openkey-account-delete-otp',
   passkey_register: 'openkey-passkey-register-otp',
   passkey_remove: 'openkey-passkey-remove-otp',
+  totp_register: 'openkey-totp-register-otp',
+  totp_remove: 'openkey-totp-remove-otp',
 };
 
 export function stepUpIdentifier(sessionId: string, email: string, purpose: StepUpPurpose = 'link'): string {
@@ -37,6 +40,8 @@ const MARKER_PREFIX: Record<MarkerPurpose, string> = {
   delete_account: 'openkey-account-delete-step-up',
   passkey_register: 'openkey-passkey-register-step-up',
   passkey_remove: 'openkey-passkey-remove-step-up',
+  totp_register: 'openkey-totp-register-step-up',
+  totp_remove: 'openkey-totp-remove-step-up',
 };
 
 /** The fresh (five-minute), single-use proof a verified code leaves on its session. */
@@ -67,6 +72,14 @@ const EMAILS: Record<StepUpPurpose, { subject: string; html: (code: string) => s
   passkey_remove: {
     subject: 'Your code to remove a passkey from your OpenKey account',
     html: (code) => `<p>Use this code to remove a passkey from your OpenKey account:</p><p>${code}</p><p>It expires in 5 minutes. If you didn't ask for this, don't share the code. You can ignore this email.</p>`,
+  },
+  totp_register: {
+    subject: 'Your code to add an authenticator app to your OpenKey account',
+    html: (code) => `<p>Use this code to add an authenticator app to your OpenKey account:</p><p>${code}</p><p>It expires in 5 minutes. If you didn't ask for this, don't share the code and review your account's security.</p>`,
+  },
+  totp_remove: {
+    subject: 'Your code to remove the authenticator app from your OpenKey account',
+    html: (code) => `<p>Use this code to remove the authenticator app from your OpenKey account:</p><p>${code}</p><p>It expires in 5 minutes. If you didn't ask for this, don't share the code and review your account's security.</p>`,
   },
 };
 

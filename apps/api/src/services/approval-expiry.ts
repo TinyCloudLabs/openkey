@@ -1,4 +1,5 @@
 import { grantIsBroadOnce, parseCapabilityReview, parseSiweChainId, parseSiweFields, serializeSiwe } from '@openkey/capability-review';
+import { biometricExpiryRefusal, biometricLifetimeOfSiwe, requestTouchesBiometrics } from './biometric-guards';
 
 // TC-2272: the user may change when an approval expires. The new time replaces
 // the `Expiration Time:` line of the SIWE the server is about to preview or
@@ -65,4 +66,15 @@ export function siweBroadOnceTier(siwe: string, signerAddress: string): boolean 
     },
   });
   return model.permissions.some(grantIsBroadOnce);
+}
+
+/**
+ * TC-4606: would this expiry take a biometric request past its 12-month cap (365 days from the message's Issued At,
+ * and from now)? False for a request that touches no biometric data. An owner's expiry pick, like the app's own
+ * time, is held to the cap; a missing or unreadable expiry is over it.
+ */
+export function exceedsBiometricExpiryCap(siwe: string, expirationTime: string | null | undefined, now: number = Date.now()): boolean {
+  if (!requestTouchesBiometrics({ siwe })) return false;
+  const { issuedAt } = biometricLifetimeOfSiwe(siwe);
+  return biometricExpiryRefusal({ issuedAt, expiresAt: expirationTime ?? null }, { now }) !== null;
 }

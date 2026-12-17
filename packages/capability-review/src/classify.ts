@@ -23,6 +23,7 @@
 // "standard".
 
 import { courierEntry } from "./courier.js";
+import { isSitePublishingEntry, siteStatementText } from "./tinycloud-site.js";
 import type { CapabilityFamily, PermissionSeverity } from "./model.js";
 import { isSecretsSpace } from "./app-scope.js";
 import { isMetadataOnlyAccess } from "./action-semantics.js";
@@ -238,6 +239,13 @@ export function classifyRecapEntry(entry: RecapEntryLike): {
   const courier = courierEntry(entry);
   if (courier && isOwnSpace && space.startsWith(`tinycloud:pkh:eip155:${entry.signerChainId}:`)) {
     return { family: "courier", displayLabel: new Set(entry.actions).size === courier.verbs.length ? ("exactText" in courier ? courier.exactText ?? courier.text : courier.text) : FAMILY_LABEL.courier };
+  }
+
+  // The tinycloud.site publishing delegation on the signer's own publisher
+  // prefix (see tinycloud-site.ts). Another account's prefix, another path or
+  // another verb stays unknown.
+  if (isSitePublishingEntry(entry)) {
+    return { family: "site-publishing", displayLabel: siteStatementText(new Set(entry.actions.map(verbOf))) };
   }
 
   if (spaceName === "agents" && (BOOTSTRAP_KV_SERVICES.has(service) || service === "tinycloud.hooks") && !path.startsWith("vault/secrets/") && !path.startsWith("secrets/")) {
@@ -742,6 +750,11 @@ export function classifySeverityFromActions(
     case "space-read":
     case "duckdb-data":
       return "standard";
+    case "site-publishing":
+      // Claiming names for, publishing and deleting the signer's own sites
+      // on tinycloud.site: the tier of publishing public data. It reaches no
+      // secrets, keys or private data.
+      return "attention";
     case "unknown":
       if (scope && /(?:^|:)agents(?:[/:]|$)/.test(scope.space)) return "sensitive";
     default:

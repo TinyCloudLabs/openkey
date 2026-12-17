@@ -6,6 +6,7 @@
   import Button from '$lib/components/ui/button.svelte';
   import AppsAndAccess from './AppsAndAccess.svelte';
   import DeleteAccountEntry from './DeleteAccountEntry.svelte';
+  import BiometricsSettingsEntry from './BiometricsSettingsEntry.svelte';
   import { tinyCloudDisconnectCopy } from '$lib/connected-tinycloud-apps';
   import { renewalLeaseCopy, type RenewalLease } from '$lib/renewal-leases';
   import Card from '$lib/components/ui/card.svelte';
@@ -888,5 +889,6 @@
     </div>
   {/if}
 
+  <BiometricsSettingsEntry />
   <DeleteAccountEntry />
 </div>

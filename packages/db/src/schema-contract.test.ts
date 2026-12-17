@@ -94,3 +94,15 @@ test('pins the SHA-256 of each committed migration file', async () => {
     expect({ name, checksum: createHash('sha256').update(sql).digest('hex') }).toEqual({ name, checksum });
   }
 });
+
+test('requires the append-only biometric consent ledger migration (TC-4605)', async () => {
+  const ledger = '20261206_0004_biometric_consent_record';
+  expect(requiredRuntimeMigrationChecksums.has(ledger)).toBe(true);
+  expect(await checkRuntimeSchemaContract(database(validRows.filter(row => row.migration_name !== ledger)))).toEqual({
+    ready: false,
+    reason: 'migration-missing',
+  });
+  const sql = await readFile(join(import.meta.dir, '../prisma/migrations', ledger, 'migration.sql'), 'utf8');
+  expect(sql).toContain('BEFORE UPDATE OR DELETE ON "biometric_consent_record"');
+  expect(sql).toContain('ON DELETE CASCADE');
+});

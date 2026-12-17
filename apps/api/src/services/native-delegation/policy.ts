@@ -15,7 +15,8 @@ const APP_ID = /^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$/;
 const DNS_NAME = /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 const MAX_LIST_ENTRIES = 32;
 export const DEFAULT_MAX_DELEGATION_TTL_SECONDS = 3600;
-export const DEFAULT_GRANT_LIFETIME_SECONDS = 30 * 24 * 60 * 60;
+/** TC-4599: a native (iOS and Android) grant lasts up to 90 days by default and at most; standing renewal keeps it fresh. */
+export const DEFAULT_GRANT_LIFETIME_SECONDS = 90 * 24 * 60 * 60;
 
 export const STEP_UP_SPACES = ['public', 'account', 'agents', 'applications'] as const;
 const STEP_UP_KV_ACTIONS = new Set(['get', 'list', 'metadata']);

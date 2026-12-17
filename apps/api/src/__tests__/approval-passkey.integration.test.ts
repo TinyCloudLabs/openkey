@@ -111,12 +111,16 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_TEST_CHILD !== '1') {
     body: body === undefined ? undefined : JSON.stringify(body),
   }));
 
-  async function signedIn() {
+  // New accounts start at NEVER (the column default). Most tests here exercise SENSITIVE, so they start there
+  // explicitly; `keepDefault` leaves the stored default alone.
+  async function signedIn({ keepDefault = false }: { keepDefault?: boolean } = {}) {
     const n = ++counter;
     const userId = `approval-user-${n}-${randomUUID()}`;
     const sessionId = `approval-session-${n}`;
     const token = randomUUID();
-    await prisma.user.create({ data: { id: userId, email: `${userId}@example.test`, name: userId, emailVerified: true } });
+    await prisma.user.create({
+      data: { id: userId, email: `${userId}@example.test`, name: userId, emailVerified: true, ...(keepDefault ? {} : { passkeyApprovalMode: 'SENSITIVE' }) },
+    });
     await prisma.session.create({ data: { id: sessionId, userId, token, expiresAt: new Date(Date.now() + 86_400_000) } });
     const cookie = (await serializeSignedCookie(cookieName, token, secret)).split(';')[0]!;
     return { userId, sessionId, cookie };
@@ -129,10 +133,10 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_TEST_CHILD !== '1') {
   }
 
   describe('the setting', () => {
-    test('without a passkey that counts it is SENSITIVE stored, NEVER in force, and cannot be changed', async () => {
-      const { cookie } = await signedIn();
+    test('a new account stores NEVER; without a passkey that counts NEVER is in force and the mode cannot be changed', async () => {
+      const { cookie } = await signedIn({ keepDefault: true });
       expect(await (await call('GET', '/api/account/passkey-approval', cookie)).json())
-        .toEqual({ mode: 'SENSITIVE', effectiveMode: 'NEVER', stepUpPasskeys: 0 });
+        .toEqual({ mode: 'NEVER', effectiveMode: 'NEVER', stepUpPasskeys: 0 });
       const response = await call('PATCH', '/api/account/passkey-approval', cookie, { mode: 'ALWAYS' });
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ code: 'passkey_approval_needs_passkey' });

@@ -4,13 +4,40 @@ import { passkeyClient } from '@better-auth/passkey/client';
 import { emailOTPClient } from 'better-auth/client/plugins';
 import { oauthProviderClient } from '@better-auth/oauth-provider/client';
 import { SIGN_UP_EMAIL_OTP_PATH } from './email-signup';
+import { consumeInitialBootstrapSession } from './account-bootstrap';
+import { isEmbedContext } from './embed-passkey';
+import { termsGate } from './terms-gate';
 
 export const API_BASE = import.meta.env.VITE_API_URL || '';
+
+const bootstrapFetchImpl: typeof fetch = async (input, init) => {
+  const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+  if (typeof window !== 'undefined' && method === 'GET' && !isEmbedContext()) {
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const url = new URL(rawUrl, window.location.origin);
+    if (url.pathname === '/api/auth/get-session' && !url.search) {
+      const bootstrapped = await consumeInitialBootstrapSession((subject, terms) => {
+        termsGate.seedFromBootstrap?.(subject, terms);
+      });
+      if (init?.signal?.aborted) {
+        throw init.signal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
+      if (bootstrapped.hit) {
+        return new Response(JSON.stringify(bootstrapped.session), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+  }
+  return globalThis.fetch(input, init);
+};
 
 export const authClient = createAuthClient({
   baseURL: API_BASE,
   fetchOptions: {
     credentials: 'include',
+    customFetchImpl: bootstrapFetchImpl,
   },
   plugins: [
     passkeyClient(),

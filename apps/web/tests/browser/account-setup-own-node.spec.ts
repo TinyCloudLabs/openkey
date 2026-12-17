@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { HOST, ORIGIN } from './e2e-port';
 import { TERMS_ACCEPTED } from './terms-fixtures';
 
-// TC-4436: the owner's own node, chosen under "Advanced options" on OpenKey's account setup page. The default path
+// TC-4436: the owner's own node, chosen under "More options" on OpenKey's account setup page. The default path
 // stays one screen (the field isn't on the page until the owner opens the section); the address comes only from the
 // page's field; the page checks the format on blur and on submit; every server refusal reads alike under the field,
 // which keeps the address; the confirm screen names the host and goes Back to the address as typed.
@@ -129,10 +129,10 @@ for (const [name, viewport] of Object.entries(VIEWPORTS)) {
     const { popup, received } = await openSetup(page, viewport);
 
     // Collapsed: one tap to TinyCloud hosting, and no node field on the page.
-    await expect(popup.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
+    await expect(popup.getByRole('heading', { name: 'Register where your TinyCloud lives' })).toBeVisible();
     await expect(popup.getByTestId('account-setup-requester')).toContainText(`Requested by ${HOST}`);
-    await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Set up with your passkey');
-    const advanced = popup.getByRole('button', { name: 'Advanced options' });
+    await expect(popup.getByTestId('account-setup-set-up')).toHaveText('Approve');
+    const advanced = popup.getByRole('button', { name: 'More options' });
     await expect(advanced).toHaveAttribute('aria-expanded', 'false');
     await expect(advanced).toHaveAttribute('aria-controls', 'account-setup-advanced');
     await expect(popup.locator('#account-setup-node')).toHaveCount(0);

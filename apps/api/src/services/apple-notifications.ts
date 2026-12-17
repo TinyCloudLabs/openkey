@@ -165,6 +165,11 @@ export async function appleRelayEmailUndeliverable(
   })) > 0;
 }
 
+/** Cancels the user's active key export because email alerts can no longer reach them (TC-1441). */
+async function cancelExportsForUndeliverableEmail(tx: Transaction, userId: string): Promise<void> {
+  await tx.$executeRaw`SELECT key_export_cancel_active(${userId}::text, NULL::text, 'email_became_undeliverable', 'apple_s2s')`;
+}
+
 type LockedAccount = EmailState & { id: string; userId: string; appleRestoredAt: Date | null };
 
 async function applyEvent(tx: Transaction, event: AppleNotification, now: Date, revoked: (userId: string) => void): Promise<AppleNotificationOutcome> {
@@ -188,6 +193,8 @@ async function applyEvent(tx: Transaction, event: AppleNotification, now: Date, 
     const next = appleEmailTransition(account, event.type === 'email-disabled', event.eventTimeMs);
     if (!next) return 'email_ignored';
     await tx.account.update({ where: { id: account.id }, data: next });
+    // TC-1441: export alerts would stop reaching the user, so an active key export is cancelled, in this transaction.
+    if (next.appleEmailUndeliverable) await cancelExportsForUndeliverableEmail(tx, account.userId);
     return 'email_updated';
   }
 
@@ -203,6 +210,7 @@ async function applyEvent(tx: Transaction, event: AppleNotification, now: Date, 
       ...(email ?? {}),
     },
   });
+  if (email?.appleEmailUndeliverable) await cancelExportsForUndeliverableEmail(tx, account.userId);
   await revokeUserAccess(tx, account.userId, event.type === 'account-deleted' ? 'apple_account_deleted' : 'apple_consent_revoked', now);
   revoked(account.userId);
   return 'revoked';

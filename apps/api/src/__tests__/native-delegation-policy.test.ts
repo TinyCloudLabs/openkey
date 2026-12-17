@@ -11,6 +11,7 @@ import {
   TINYCLOUD_SESSION_SCOPE,
 } from '../oauth-config';
 import {
+  DEFAULT_GRANT_LIFETIME_SECONDS,
   NativeDelegationPolicyError,
   enabledNativeDelegation,
   isNativeDelegationClient,
@@ -66,8 +67,16 @@ describe('native delegation ceiling validation', () => {
       kv: { paths: ['xyz.tinycloud.tinychat/threads/'], actions: ['get', 'put'] },
       sql: null,
       maxDelegationTtlSeconds: 3600,
-      grantLifetimeSeconds: 2_592_000,
+      grantLifetimeSeconds: 7_776_000,
     });
+  });
+
+  test('TC-4599: a native grant defaults to and may last up to 90 days; an explicit 30 days still validates', () => {
+    expect(DEFAULT_GRANT_LIFETIME_SECONDS).toBe(90 * 86_400);
+    for (const grantLifetimeSeconds of [2_592_000, 2_592_001, 7_776_000]) {
+      expect(validateNativeDelegationConfig({ ...ceiling, grantLifetimeSeconds }, nativeClient, policyOptions).grantLifetimeSeconds)
+        .toBe(grantLifetimeSeconds);
+    }
   });
 
   test('refuses spa, web, confidential and secret-authenticated clients', () => {
@@ -125,7 +134,8 @@ describe('native delegation ceiling validation', () => {
     refused({ ...ceiling, tinycloudHost: 'http://localhost:8000' });
     refused({ ...ceiling, maxDelegationTtlSeconds: 299 });
     refused({ ...ceiling, maxDelegationTtlSeconds: 86_401 });
-    refused({ ...ceiling, grantLifetimeSeconds: 2_592_001 });
+    refused({ ...ceiling, grantLifetimeSeconds: 7_776_001 });
+    refused({ ...ceiling, grantLifetimeSeconds: 299 });
     refused({ ...ceiling, siweDomain: 'openkey.so/path' });
     expect(validateNativeDelegationConfig(
       { ...ceiling, tinycloudHost: 'http://localhost:8000' }, nativeClient, { ...policyOptions, allowLocalHosts: true },

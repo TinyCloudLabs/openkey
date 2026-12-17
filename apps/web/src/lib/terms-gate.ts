@@ -1,5 +1,5 @@
 import { writable } from 'svelte/store';
-import { checkTerms, type TermsStatus } from './terms';
+import { checkTerms, type TermsCheck, type TermsStatus } from './terms';
 import { termsCheckedFirst } from './terms-release';
 
 /**
@@ -37,10 +37,10 @@ export function createTermsGate(check: typeof checkTerms = checkTerms, checkedFi
     state.set(next);
   };
 
-  async function read(): Promise<void> {
+  async function read(reader: () => Promise<TermsCheck> = check): Promise<void> {
     const current = ++run;
     set({ phase: 'checking', status: null });
-    const result = await check();
+    const result = await reader();
     if (current !== run) return;
     switch (result.state) {
       case 'accepted':
@@ -64,9 +64,10 @@ export function createTermsGate(check: typeof checkTerms = checkTerms, checkedFi
     /**
      * The signed-in subject (an account id, or the frame's session token): check it, unless it is the subject already
      * being checked or found to have agreed. `null` resets the gate (signed out). `signedOut` runs when the check finds
-     * the credential no longer signs anyone in.
+     * the credential no longer signs anyone in. `firstCheck` reads a new subject in place of the Terms read (the
+     * embedded frame's bootstrap, which also reads its keys); a later `recheck()` reads the Terms.
      */
-    follow(next: string | null, signedOut?: () => void): void {
+    follow(next: string | null, signedOut?: () => void, firstCheck?: () => Promise<TermsCheck>): void {
       onSignedOut = signedOut ?? null;
       if (next === subject && phase !== 'idle') return;
       subject = next;
@@ -80,7 +81,26 @@ export function createTermsGate(check: typeof checkTerms = checkTerms, checkedFi
         set({ phase: 'open', status: null });
         return;
       }
-      void read();
+      void read(firstCheck);
+    },
+    /** Applies an already-resolved bootstrap Terms status without a second Terms request. */
+    seedFromBootstrap(nextSubject: string | null, status: TermsStatus | null): void {
+      if (nextSubject === null) {
+        run++;
+        subject = null;
+        set({ phase: 'idle', status: null });
+        return;
+      }
+      if (!status || typeof status !== 'object' || typeof status.requiresAcceptance !== 'boolean') {
+        return;
+      }
+      run++;
+      subject = nextSubject;
+      if (status.requiresAcceptance) {
+        set({ phase: 'required', status });
+      } else {
+        set({ phase: 'open', status: null });
+      }
     },
     /** Reads the status again for the current subject. */
     recheck(): void {
@@ -90,6 +110,17 @@ export function createTermsGate(check: typeof checkTerms = checkTerms, checkedFi
     agreed(): void {
       run++;
       set({ phase: 'open', status: null });
+    },
+    /** Populate the gate directly from a preloaded `/load` response without an extra terms round-trip. */
+    seed(next: string, status: TermsStatus): void {
+      if (next === subject && (phase === 'open' || phase === 'required')) return;
+      subject = next;
+      run++;
+      if (!checkedFirst()) {
+        set({ phase: 'open', status: null });
+        return;
+      }
+      set(status.requiresAcceptance ? { phase: 'required', status } : { phase: 'open', status: null });
     },
   };
 }

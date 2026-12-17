@@ -238,6 +238,87 @@ if (process.env.OPENKEY_ACCOUNT_SETUP_ROUTES_CHILD !== '1') {
     });
   });
 
+  describe('OpenKey\'s default for an account with Auto-Sign on (TC-4593)', () => {
+    async function withDefaultPublisher<T>(run: () => Promise<T>): Promise<T> {
+      const registry = await import('../services/tinycloud-bootstrap-registry');
+      registry.setTinyCloudBootstrapRegistryPublisherForTests(registry.ensureAutoBootstrapLocationRecord);
+      try {
+        return await run();
+      } finally {
+        registry.setTinyCloudBootstrapRegistryPublisherForTests();
+        registry.resetDefaultTinyCloudAccountCacheForTests();
+      }
+    }
+
+    test('prepare sets the account up and publishes its record with no screen, no row and no step-up', async () => {
+      const owner = await account();
+      await withDefaultPublisher(async () => {
+        expect(await prepare(owner, { requestOrigin: 'https://lightning-node-1.example' })).toEqual({ state: 'published' });
+      });
+      expect(bootstrapRuns).toBe(1);
+      expect(await prisma.tinyCloudBootstrapState.findFirstOrThrow({ where: { keyId: owner.keyId } }))
+        .toMatchObject({ status: 'complete', authority: 'openkey-account', chainId: 1, tinycloudHost: node });
+      expect(await prisma.accountSetupRequest.count({ where: { userId: owner.userId } })).toBe(0);
+      expect(puts).toHaveLength(1);
+      const { signature, ...published } = puts[0]!;
+      expect(await sdk.verifyLocationRecordV2({ ...published, signature } as never)).toBe(true);
+      const owned = sdk.validateLocationRecordV2Payload(published as never);
+      expect(owned.subject).toBe(`did:pkh:eip155:1:${owner.address}`);
+      expect(owned.spaces.map((space) => space.space).sort()).toEqual(
+        SPACES.map((name) => `tinycloud:pkh:eip155:1:${owner.address}:${name}`).sort(),
+      );
+      // The record is there now: the next prepare answers present.
+      expect(await prepare(owner)).toEqual({ state: 'present' });
+      records.delete(owner.address);
+    });
+
+    test('Auto-Sign off: the owner confirms (or skips) on the page, nothing is set up first', async () => {
+      const owner = await account();
+      await prisma.user.update({ where: { id: owner.userId }, data: { autoSignEnabled: false } });
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      await withDefaultPublisher(async () => {
+        expect(await prepare(owner)).toMatchObject({ state: 'ready', stepUp: 'passkey' });
+      });
+      expect(bootstrapRuns).toBe(0);
+      expect(puts).toHaveLength(0);
+      expect(await prisma.tinyCloudBootstrapState.count({ where: { keyId: owner.keyId } })).toBe(0);
+    });
+
+    test('a secondary managed key that is not the canonical TinyCloud key is never set up by default', async () => {
+      const owner = await account();
+      await createSoftPasskey(prisma, owner.userId, true, web);
+      const privateKey = tee.generatePrivateKey();
+      const address = tee.getAddressFromPrivateKey(privateKey);
+      const sealingContext = randomBytes(32).toString('base64url');
+      const sealingKey = await tee.createTeeClient().deriveKey(`openkey/key/${sealingContext}`);
+      const secondary = await prisma.ethereumKey.create({ data: {
+        userId: owner.userId, address, publicKey: '0x1', sealedBlob: await tee.seal(privateKey, sealingKey), sealingContext,
+        keyType: 'MANAGED', isCanonicalTinyCloud: false, keyIndex: 1,
+      } });
+      await withDefaultPublisher(async () => {
+        expect(await prepare({ cookie: owner.cookie, keyId: secondary.id })).toMatchObject({ state: 'ready', stepUp: 'passkey' });
+      });
+      expect(bootstrapRuns).toBe(0);
+      expect(puts).toHaveLength(0);
+      expect(await prisma.tinyCloudBootstrapState.count({ where: { userId: owner.userId } })).toBe(0);
+    });
+
+    test('a record the default run finds already there answers present, not published', async () => {
+      const owner = await account();
+      const registry = await import('../services/tinycloud-bootstrap-registry');
+      registry.setTinyCloudBootstrapRegistryPublisherForTests(async () => ({ status: 'present' }));
+      try {
+        expect(await prepare(owner)).toEqual({ state: 'present' });
+      } finally {
+        registry.setTinyCloudBootstrapRegistryPublisherForTests();
+        registry.resetDefaultTinyCloudAccountCacheForTests();
+      }
+      expect(bootstrapRuns).toBe(1);
+      expect(puts).toHaveLength(0);
+      expect(await prisma.accountSetupRequest.count({ where: { userId: owner.userId } })).toBe(0);
+    });
+  });
+
   describe('the record', () => {
     test('is the server\'s: chain 1, the six account spaces on the TinyCloud node, whatever the request says', async () => {
       const owner = await account();

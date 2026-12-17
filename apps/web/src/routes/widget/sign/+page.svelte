@@ -24,10 +24,10 @@
   import PopupSigningAdapter from '$lib/components/signing/popup-signing-adapter.svelte';
   import { claimedPresentation, claimedPresentationView } from '$lib/claimed-presentation';
   import { originAuthority, requesterDisplayName } from '$lib/requester-display';
-  import { requestedActionIds, selectionFromPreview } from '$lib/widget-selection';
+  import { requestedActionIds, selectedGrantsOf, selectionFromPreview } from '$lib/widget-selection';
   import { serverActionId } from '$lib/delegate-review-selection';
   import { expiryAt, renewalWindowExpiryAt } from '$lib/approval-expiry';
-  import { MAX_LEASE_MS, defaultLeaseMs } from '$lib/approval-expiry';
+  import { MAX_LEASE_MS, SENSITIVE_RENEWAL_WINDOW_MS, defaultLeaseMs, leaseCapMs, requestedExpiryMs, sensitiveRenewalWindowMs } from '$lib/approval-expiry';
   import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from '$lib/renewal-default';
   import { PREVIEW_EXPIRED_MESSAGE, signingPreviewDeadline, type SigningPreview } from '$lib/signing-preview';
   import {
@@ -48,7 +48,7 @@
   import RegistryRecordRefusal from '$lib/components/signing/registry-record-refusal.svelte';
   import ServerReplyRefusal from '$lib/components/signing/server-reply-refusal.svelte';
   import AccountSetupCard from '$lib/components/signing/account-setup-card.svelte';
-  import { ACCOUNT_SETUP_COMPLETED, hostSigningRefusal } from '$lib/account-setup';
+  import { ACCOUNT_SETUP_COMPLETED, ACCOUNT_SETUP_SKIPPED, hostSigningRefusal } from '$lib/account-setup';
   import { hasSignResult, hasText, readReply, ServerRefusalError, ServerReplyError, SERVER_REPLY_ERROR, terminalRefusal } from '$lib/server-reply';
   import {
     createWidgetTransport,
@@ -56,6 +56,8 @@
     type WidgetTransport,
   } from '$lib/widget-transport';
   import type { WidgetRenewalAsk } from '$lib/widget-transport';
+  import BiometricSessionGrantScreen from '$lib/components/biometrics/BiometricSessionGrantScreen.svelte';
+  import { readBiometricsAsk, requestBiometricsGrant, type BiometricsAnswer, type BiometricsAsk, type BiometricsCopy } from '$lib/biometrics-session-grant';
 
   const session = authClient.useSession();
 
@@ -134,6 +136,11 @@
   // TC-2933: the app's renewal ask (only ever with expiryChangeable), sent at prepare. The box shows only where the
   // prepare answer offers it (`renewalMaxLeaseMs`); `renewalLeaseMs` is the owner's lease, null while unticked.
   let renewalAsk: WidgetRenewalAsk | null = null;
+  // The site's voiceprint ask, shown as a second screen once the sign-in is signed. `biometricsHeld` is the signed
+  // sign-in reply, held until the person agrees or declines; it is then sent with the `biometrics` answer.
+  let biometricsAsk = $state.raw<BiometricsAsk | null>(null);
+  let biometricsHeld = $state.raw<Record<string, unknown> | null>(null);
+  let biometricsBusy = $state(false);
   let renewalOnlyResources: string[] | undefined;
   let renewalTurnedOff = $state(false);
   let renewalMaxLeaseMs = $state<number | null>(null);
@@ -145,7 +152,8 @@
   function renewalChoiceBody() {
     if (renewalMaxLeaseMs === null) return null;
     if (renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
+    const leaseMs = Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs ?? renewalLeaseMs);
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(leaseMs / 1000) };
   }
   // Adopt the prepare answer's offer. The first offer sets the default tick (spec D11/D12, never the Once tier).
   function adoptRenewalOffer(offer: unknown) {
@@ -160,16 +168,29 @@
     }
     const maxLeaseMs = Math.min(seconds * 1000, MAX_LEASE_MS);
     renewalMaxLeaseMs = maxLeaseMs;
-    if (renewalLeaseMs !== null) renewalLeaseMs = Math.min(renewalLeaseMs, maxLeaseMs);
-    if (renewalDefaulted) return;
-    renewalDefaulted = true;
-    if (reviewModel && renewalStartsTicked(renewalAsk?.purpose, reviewModel.permissions)) renewalLeaseMs = defaultLeaseMs(maxLeaseMs);
+    if (renewalLeaseMs !== null) renewalLeaseMs = Math.min(renewalLeaseMs, leaseCapMs(maxLeaseMs, renewalSensitive));
+    applyRenewalDefault();
   }
+  // The default tick, once there is both an offer and a review model to judge it by (the prepare answer can arrive
+  // before the model is built). TC-4627: a default lease is never over the cap of the selected grants.
+  function applyRenewalDefault() {
+    if (renewalDefaulted || renewalMaxLeaseMs === null || reviewModel === null) return;
+    renewalDefaulted = true;
+    if (renewalStartsTicked(renewalAsk?.purpose, reviewModel.permissions)) {
+      renewalLeaseMs = defaultLeaseMs(leaseCapMs(renewalMaxLeaseMs, renewalSensitive));
+    }
+  }
+  $effect(() => {
+    if (renewalMaxLeaseMs !== null && reviewModel !== null && !renewalDefaulted) applyRenewalDefault();
+  });
   // A changed lease (and, for sensitive grants, the 7-day window) is a new preview carrying both.
   function changeRenewal(leaseMs: number | null, windowMs?: number | null) {
     renewalTurnedOff = leaseMs === null;
-    renewalLeaseMs = leaseMs;
-    if (windowMs !== undefined) expiryChoiceMs = windowMs;
+    // TC-4627: never past the caps of the selected grants (30 days of lease, 30 days each renewal on a sensitive grant).
+    renewalLeaseMs = leaseMs === null || effectiveRenewalMaxLeaseMs === null ? leaseMs : Math.min(leaseMs, effectiveRenewalMaxLeaseMs);
+    if (windowMs !== undefined) {
+      expiryChoiceMs = renewalSensitive && windowMs !== null && windowMs > SENSITIVE_RENEWAL_WINDOW_MS ? SENSITIVE_RENEWAL_WINDOW_MS : windowMs;
+    }
     invalidatePreviewForSelectionEdit();
   }
 
@@ -186,6 +207,22 @@
   // hour when the owner picks nothing.
   const onceTierRequest = $derived(reviewModel !== null && isOnceTier(reviewModel.permissions));
   let reviewSelection = $state(new Set<string>());
+  // TC-4627: the selected grants decide the renewal caps: on access to secrets or encrypted data the lease lasts at
+  // most 30 days, and so does each renewal.
+  const selectedReviewGrants = $derived(selectedGrantsOf(reviewModel, reviewSelection));
+  const renewalSensitive = $derived(renewalNeedsSensitiveConfirm(selectedReviewGrants));
+  const effectiveRenewalMaxLeaseMs = $derived(renewalMaxLeaseMs === null ? null : leaseCapMs(renewalMaxLeaseMs, renewalSensitive));
+  // An edit that adds access to secrets or encrypted data while renewal is on brings the lease, and a window longer
+  // than each renewal may last, within the caps before the next preview.
+  function capRenewalForSelection(next: ReadonlySet<string>) {
+    if (renewalLeaseMs === null || !renewalNeedsSensitiveConfirm(selectedGrantsOf(reviewModel, next))) return;
+    renewalLeaseMs = Math.min(renewalLeaseMs, leaseCapMs(renewalMaxLeaseMs ?? renewalLeaseMs, true));
+    const windowMs = sensitiveRenewalWindowMs(
+      expiryChoiceMs,
+      requestedExpiryMs(reviewModel?.immutable?.issuedAt, reviewModel?.immutable?.expirationTime),
+    );
+    if (windowMs !== null) expiryChoiceMs = windowMs;
+  }
   let reviewEditing = $state(false);
   // Presentation envelope forwarded by the SDK. Display-only. The widget
   // NEVER treats it as verified — trust is decided by the server prepare
@@ -354,6 +391,7 @@
     // approval shows no expiry control and the app's own expiry is signed.
     expiryChangeable = data.expiryChangeable === true;
     renewalAsk = data.renewal && typeof data.renewal === 'object' ? (data.renewal as WidgetRenewalAsk) : null;
+    biometricsAsk = readBiometricsAsk(data.biometrics);
     renewalOnlyResources = Array.isArray(data.renewalOnlyResources) ? data.renewalOnlyResources : undefined;
     renewalTurnedOff = false;
     renewalMaxLeaseMs = null;
@@ -1025,7 +1063,7 @@
       // Resolve the renewal offer before narrowing the selection for this preview.
       const selectedIds = requestedActionIds(reviewModel, reviewSelection, renewalLeaseMs !== null);
       // Sensitive renewals count the 7-day window from the message's own start, as the node renews it.
-      const sensitiveRenewal = reviewModel !== null && renewalNeedsSensitiveConfirm(reviewModel.permissions);
+      const sensitiveRenewal = renewalNeedsSensitiveConfirm(selectedReviewGrants);
       const requestedExpiry = expiryChoiceMs === null
         ? null
         : sensitiveRenewal && renewalLeaseMs !== null ? renewalWindowExpiryAt(expiryChoiceMs, message) : expiryAt(expiryChoiceMs);
@@ -1198,7 +1236,7 @@
             'Server signed bytes differ from the previewed bytes — refusing to accept',
           );
         }
-        sendResponse({
+        const signedReply = {
           type: 'openkey:sign:response',
           success: true,
           signature: authorizeResult.signature,
@@ -1208,7 +1246,17 @@
           permissions: authorizeResult.permissions,
           ...(authorizeResult.renewalChoice === undefined ? {} : { renewalChoice: authorizeResult.renewalChoice }),
           ...(authorizeResult.renewal === undefined ? {} : { renewal: authorizeResult.renewal }),
-        });
+        };
+        if (biometricsAsk) {
+          // Only a verified site origin in a popup gets the voiceprint screen.
+          if (origin !== '*' && currentRequestId && window.opener) {
+            biometricsHeld = signedReply;
+            return;
+          }
+          finishWithBiometrics(signedReply, { status: 'error', code: 'popup_required' });
+          return;
+        }
+        sendResponse(signedReply);
         sendClose();
         return;
       }
@@ -1333,6 +1381,11 @@
   function accountSetupRefusal(failure: unknown): boolean {
     const refusal = hostSigningRefusal(failure, origin);
     if (!refusal) return false;
+    if (accountSetupSkipped) {
+      // Skipped once: the card never comes back for this request; the app already has ACCOUNT_SETUP_SKIPPED.
+      accountSetupNeeded = false;
+      return true;
+    }
     if (accountSetupDone) {
       accountSetupNeeded = false;
       refusalMessage = 'Your TinyCloud account is set up. Return to the app to continue.';
@@ -1348,6 +1401,23 @@
     accountSetupNeeded = true;
     error = '';
     return true;
+  }
+
+  /**
+   * The owner chose Skip on the setup card: no second window, no second sign-in, no setup. The app is told once
+   * (ACCOUNT_SETUP_SKIPPED) and repeats its request without hosting the account's spaces, or goes on without them.
+   */
+  let accountSetupSkipped = false;
+  function skipAccountSetup() {
+    accountSetupNeeded = false;
+    accountSetupSkipped = true;
+    refusalMessage = 'Setup skipped. Return to the app to continue.';
+    refused = true;
+    error = refusalMessage;
+    if (!refusalSent) {
+      refusalSent = true;
+      sendResponse({ type: 'openkey:sign:response', success: false, error: { code: 'UNKNOWN', message: ACCOUNT_SETUP_SKIPPED } });
+    }
   }
 
   function accountSetupFinished() {
@@ -1410,7 +1480,40 @@
     sendClose();
   }
 
+  function finishWithBiometrics(reply: Record<string, unknown>, biometrics: BiometricsAnswer) {
+    const plainReply = $state.snapshot(reply) as Record<string, unknown>;
+    const plainBiometrics = $state.snapshot(biometrics) as BiometricsAnswer;
+    sendResponse({ ...plainReply, biometrics: plainBiometrics });
+    sendClose();
+    biometricsHeld = null;
+  }
+
+  async function agreeBiometrics(copy: BiometricsCopy, storageHost: string | null) {
+    const reply = biometricsHeld;
+    if (!reply || !biometricsAsk || biometricsBusy) return;
+    biometricsBusy = true;
+    const answer = await requestBiometricsGrant({
+      siwe: String(reply.signedMessage),
+      signature: String(reply.signature),
+      requestOrigin: origin,
+      ask: biometricsAsk,
+      copy,
+      storageHost,
+    });
+    biometricsBusy = false;
+    finishWithBiometrics(reply, answer);
+  }
+
+  function declineBiometrics() {
+    if (biometricsHeld && !biometricsBusy) finishWithBiometrics(biometricsHeld, { status: 'declined' });
+  }
+
   function cancel() {
+    // On the voiceprint screen the sign-in is already signed: closing declines the voiceprint only.
+    if (biometricsHeld) {
+      declineBiometrics();
+      return;
+    }
     releaseFlow();
     if (!refusalSent) {
       sendResponse({
@@ -1508,154 +1611,203 @@
     }
   }
 
+  const showingBiometrics = $derived(Boolean(biometricsHeld && biometricsAsk));
+  const showingReview = $derived(
+    !showingBiometrics &&
+    !siweRefusal &&
+    replyFailureStatus === null &&
+    !(accountSetupNeeded && key) &&
+    !!$session.data &&
+    !loading &&
+    !!key &&
+    !!reviewModel
+  );
+
 </script>
 
-<div class="flex-1 flex flex-col">
-  <header class="flex justify-between items-center mb-6">
-    <h1 class="text-xl font-semibold text-surface-900">Sign Message</h1>
-    <button
-      class="bg-transparent border-none text-surface-600 text-2xl cursor-pointer p-0 leading-none hover:text-surface-900 transition-colors"
-      onclick={cancel}
-    >
-      &times;
-    </button>
-  </header>
+<div class="min-h-screen bg-[#fafafa] flex flex-col items-center justify-center px-3 py-2.5">
+  <div class="w-full max-w-sm flex flex-col items-center gap-2">
+    <header class="w-full flex justify-between items-center px-1">
+      <div class="flex items-center gap-2">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-surface-800 to-surface-900 flex items-center justify-center shadow-sm shrink-0">
+          <svg class="w-4 h-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" />
+          </svg>
+        </div>
+        <h1 class="text-base font-semibold text-surface-900">
+          {showingBiometrics ? 'Voiceprint access' : 'Sign Message'}
+        </h1>
+      </div>
+      <button
+        class="bg-transparent border-none text-surface-400 text-xl cursor-pointer p-1 leading-none hover:text-surface-600 transition-colors rounded-lg hover:bg-surface-100"
+        onclick={cancel}
+        title="Close"
+      >
+        &times;
+      </button>
+    </header>
 
-  {#if siweRefusal}
-    {#if siweRefusal.registry}
-      <RegistryRecordRefusal variant="popup" onclose={closeRefused} />
-    {:else}
-      <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
-    {/if}
-  {:else if replyFailureStatus !== null}
-    <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
-  {:else if accountSetupNeeded && key}
-    <AccountSetupCard
-      {key}
-      requestOrigin={origin}
-      {passkeysSupported}
-      allowPopupFallback={false}
-      ondone={accountSetupFinished}
-      oncancel={cancel}
-    />
-  {:else if !$session.data}
-    <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
-      <p class="mb-4">Sign in to sign messages</p>
-      <Button
-        href={withPasskeysFlag(`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`, passkeysSupported)}
-        onclick={() => carryPopupSignFlow(webFlowId)}
-      >Sign In</Button>
-    </div>
-  {:else if loading}
-    <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
-      Loading...
-    </div>
-  {:else if !key && keyChoices.length > 1}
-    <KeyPicker
-      keys={keyChoices}
-      {expectedAddress}
-      onselect={chooseSigningKey}
-      listHeading="Select a key to sign:"
-      primaryHeading="Sign with your primary key:"
-    />
-    <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
-  {:else if !key && error}
-    <SigningKeyRefusal
-      message={error}
-      {requester}
-      onreconnect={reconnect}
-      onsignout={keyProblem === 'missing' ? signOutForKey : undefined}
-      onretry={keyProblem === 'transient' ? retryKey : undefined}
-    />
-  {:else if !key}
-    <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400" data-testid="signing-key-loading">
-      <p>Loading...</p>
-      <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
-    </div>
-  {:else if reviewModel}
-    <!--
-      Every parsed protocol renders through the shared approval content.
-      Editable TinyCloud ReCap requests use the server-preview step; plain
-      SIWE and legacy exact-byte requests approve directly, while malformed
-      ReCaps remain disabled by the shared component.
-    -->
-    <!--
-      PopupSigningAdapter is a substantive adapter that owns the review
-      selection/editing state, the approve decision (preview vs
-      exact-byte), the cancel wiring, and the invalidate-preview-on-edit
-      glue. The route only builds the model and hands the adapter a
-      widget-specific transport. The exact adapter used in production is
-      the exact adapter the parity test mounts — including the preview
-      routing decision and the invalidation-on-selection-change.
-    -->
-    <PopupSigningAdapter
-      model={reviewModel}
-      initialSelection={reviewSelection}
-      transport={{
-        approving: signing,
-        approveVisibility: coverOffered ? approveVisibility : undefined,
-        passkeyPending: exactByteGate.action === 'wait',
-        passkeyRequired: currentPreview()?.passkey?.required === true
-          || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
-        host: messageHost,
-        error: error || offerFailure,
-        approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
-          ? RENEWAL_ONLY_COPY.previewRequired(originAuthority(origin) ?? RENEWAL_ONLY_COPY.appFallback)
-          : null),
-        refused,
-        canUseAuthorizeSign: canUseAuthorizeSignFn(),
-        previewReady: currentPreview() !== null,
-        retryPreview: canUseAuthorizeSignFn() && error && !refused && !signing && !previewing && !heldPreview ? retryPreview : undefined,
-        approveAndSign,
-        cancel,
-        onSelectionEdited: (next) => {
-          // Route-side state mirror kept in sync so downstream fetches
-          // (e.g. sendResponse) still see the up-to-date selection.
-          reviewSelection = next;
-        },
-        expiry: canUseAuthorizeSignFn() && (expiryChangeable || onceTierRequest)
-          ? {
-              chosenMs: expiryChoiceMs,
-              onceDefault: true,
-              oncePickCapped: true,
-              onChange: (ms) => {
-                expiryChoiceMs = ms;
+    <div class={showingReview ? 'w-full' : 'w-full rounded-2xl border border-surface-200 bg-white p-4 shadow-none flex flex-col'}>
+      {#if showingBiometrics && biometricsAsk}
+        <BiometricSessionGrantScreen
+          ask={biometricsAsk}
+          requesterHost={originAuthority(origin) ?? origin}
+          busy={biometricsBusy}
+          showTitle={false}
+          onagree={agreeBiometrics}
+          ondecline={declineBiometrics}
+        />
+      {:else if siweRefusal}
+        {#if siweRefusal.registry}
+          <RegistryRecordRefusal variant="popup" onclose={closeRefused} />
+        {:else}
+          <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
+        {/if}
+      {:else if replyFailureStatus !== null}
+        <ServerReplyRefusal status={replyFailureStatus} onclose={closeRefused} />
+      {:else if accountSetupNeeded && key}
+        <AccountSetupCard
+          {key}
+          requestOrigin={origin}
+          {passkeysSupported}
+          allowPopupFallback={false}
+          ondone={accountSetupFinished}
+          oncancel={cancel}
+          onskip={skipAccountSetup}
+        />
+      {:else if !$session.data}
+        <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
+          <p class="mb-4">Sign in to sign messages</p>
+          <Button
+            href={withPasskeysFlag(`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`, passkeysSupported)}
+            onclick={() => carryPopupSignFlow(webFlowId)}
+          >Sign In</Button>
+        </div>
+      {:else if loading}
+        <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
+          Loading...
+        </div>
+      {:else if !key && keyChoices.length > 1}
+        <KeyPicker
+          keys={keyChoices}
+          {expectedAddress}
+          onselect={chooseSigningKey}
+          listHeading="Select a key to sign:"
+          primaryHeading="Sign with your primary key:"
+        />
+        <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
+      {:else if !key && error}
+        <SigningKeyRefusal
+          message={error}
+          {requester}
+          onreconnect={reconnect}
+          onsignout={keyProblem === 'missing' ? signOutForKey : undefined}
+          onretry={keyProblem === 'transient' ? retryKey : undefined}
+        />
+      {:else if !key}
+        <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400" data-testid="signing-key-loading">
+          <p>Loading...</p>
+          <Button variant="secondary" class="mt-4" onclick={cancel}>Cancel</Button>
+        </div>
+      {:else if reviewModel}
+        <!--
+          Every parsed protocol renders through the shared approval content.
+          Editable TinyCloud ReCap requests use the server-preview step; plain
+          SIWE and legacy exact-byte requests approve directly, while malformed
+          ReCaps remain disabled by the shared component.
+        -->
+        <!--
+          PopupSigningAdapter is a substantive adapter that owns the review
+          selection/editing state, the approve decision (preview vs
+          exact-byte), the cancel wiring, and the invalidate-preview-on-edit
+          glue. The route only builds the model and hands the adapter a
+          widget-specific transport. The exact adapter used in production is
+          the exact adapter the parity test mounts — including the preview
+          routing decision and the invalidation-on-selection-change.
+        -->
+        <PopupSigningAdapter
+          model={reviewModel}
+          initialSelection={reviewSelection}
+          transport={{
+            approving: signing,
+            approveVisibility: coverOffered ? approveVisibility : undefined,
+            passkeyPending: exactByteGate.action === 'wait',
+            passkeyRequired: currentPreview()?.passkey?.required === true
+              || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
+            host: messageHost,
+            error: error || offerFailure,
+            approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
+              ? RENEWAL_ONLY_COPY.previewRequired(originAuthority(origin) ?? RENEWAL_ONLY_COPY.appFallback)
+              : null),
+            refused,
+            canUseAuthorizeSign: canUseAuthorizeSignFn(),
+            previewReady: currentPreview() !== null,
+            retryPreview: canUseAuthorizeSignFn() && error && !refused && !signing && !previewing && !heldPreview ? retryPreview : undefined,
+            approveAndSign,
+            cancel,
+            onSelectionEdited: (next) => {
+              // Route-side state mirror kept in sync so downstream fetches
+              // (e.g. sendResponse) still see the up-to-date selection.
+              reviewSelection = next;
+              capRenewalForSelection(next);
+            },
+            expiry: canUseAuthorizeSignFn() && (expiryChangeable || onceTierRequest)
+              ? {
+                  chosenMs: expiryChoiceMs,
+                  onceDefault: true,
+                  oncePickCapped: true,
+                  onChange: (ms) => {
+                    expiryChoiceMs = ms;
+                    invalidatePreviewForSelectionEdit();
+                  },
+                }
+              : undefined,
+            renewal: canUseAuthorizeSignFn() && renewalMaxLeaseMs !== null
+              ? {
+                  leaseMs: renewalLeaseMs === null || effectiveRenewalMaxLeaseMs === null ? renewalLeaseMs : Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs),
+                  maxLeaseMs: effectiveRenewalMaxLeaseMs ?? renewalMaxLeaseMs,
+                  turnedOff: renewalTurnedOff,
+                  onChange: changeRenewal,
+                }
+              : undefined,
+            renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
+            // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
+            // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
+            // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.
+            elevated: {
+              splittable: canUseAuthorizeSignFn(),
+              onDecide: (allowed) => {
+                elevatedAllowed = allowed.map(serverActionId).sort();
                 invalidatePreviewForSelectionEdit();
               },
-            }
-          : undefined,
-        renewal: canUseAuthorizeSignFn() && renewalMaxLeaseMs !== null
-          ? { leaseMs: renewalLeaseMs, maxLeaseMs: renewalMaxLeaseMs, turnedOff: renewalTurnedOff, onChange: changeRenewal }
-          : undefined,
-        renewalPending: renewalAnswerPending && !refused && !siweRefusal && !error,
-        // TC-2927: the warning screen for extra permissions. On the server-authoritative path the owner can reject one
-        // and approve the rest; the exact-byte path cannot be narrowed, so it is all or nothing. The allowed ids go into the
-        // next preview (or the exact-byte sign) and the server refuses to sign an extra permission that is not among them.
-        elevated: {
-          splittable: canUseAuthorizeSignFn(),
-          onDecide: (allowed) => {
-            elevatedAllowed = allowed.map(serverActionId).sort();
-            invalidatePreviewForSelectionEdit();
-          },
-        },
-        invalidatePreview: invalidatePreviewForSelectionEdit,
-        claimedPresentation: claimedView,
-      }}
-    />
-  {:else}
-    <!--
-      Parser failure is fail-closed. `parseCapabilityReview` normally returns
-      a model even for arbitrary legacy text, so reaching this branch means
-      OpenKey cannot safely construct the shared approval content.
-    -->
-    <div class="flex flex-col gap-4 flex-1">
-      <Card class="bg-red-500/10 border-red-500 text-red-500 p-4" role="alert">
-        OpenKey could not build a signing review for this message, so it will not be signed.
-      </Card>
+            },
+            invalidatePreview: invalidatePreviewForSelectionEdit,
+            claimedPresentation: claimedView,
+          }}
+        />
+      {:else}
+        <!--
+          Parser failure is fail-closed. `parseCapabilityReview` normally returns
+          a model even for arbitrary legacy text, so reaching this branch means
+          OpenKey cannot safely construct the shared approval content.
+        -->
+        <div class="flex flex-col gap-4 flex-1">
+          <Card class="bg-red-500/10 border-red-500 text-red-500 p-4" role="alert">
+            OpenKey could not build a signing review for this message, so it will not be signed.
+          </Card>
 
-      <div class="flex gap-3 mt-auto">
-        <Button variant="secondary" class="flex-1" onclick={cancel}>Cancel</Button>
-      </div>
+          <div class="flex gap-3 mt-auto">
+            <Button variant="secondary" class="flex-1" onclick={cancel}>Cancel</Button>
+          </div>
+        </div>
+      {/if}
     </div>
-  {/if}
+
+    <div class="flex items-center gap-1.5 text-surface-400">
+      <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" />
+      </svg>
+      <span class="text-xs">Protected by TEE hardware security</span>
+    </div>
+  </div>
 </div>

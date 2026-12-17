@@ -10,7 +10,6 @@ const stored = [...ordinary];
 
 class FakeTinyCloudNode {
   vault = {
-    unlock: async () => ({ ok: true, data: undefined }),
     list: async () => {
       vaultCalls.push('list');
       return { ok: true, data: [...stored] };

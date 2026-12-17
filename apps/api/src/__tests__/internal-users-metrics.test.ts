@@ -49,13 +49,15 @@ function fakeDatabase(
       findMany: async () => accounts.filter((a) => a.key || a.addresses?.length).map((a) => ({ userId: a.id })),
     },
     oauthAccessToken: {
-      // Distinct (clientId, userId) pairs with a token created since `where.createdAt.gte`.
-      findMany: async ({ where }: { where: { createdAt: { gte: Date } } }) => {
-        const seen = new Map<string, { clientId: string; userId: string }>();
+      // groupBy (userId, clientId) with the latest token's createdAt (TC-4561).
+      groupBy: async () => {
+        const latest = new Map<string, { clientId: string; userId: string; _max: { createdAt: Date } }>();
         for (const t of tokens) {
-          if (t.at >= where.createdAt.gte) seen.set(`${t.clientId}|${t.userId}`, { clientId: t.clientId, userId: t.userId });
+          const key = `${t.clientId}|${t.userId}`;
+          const seen = latest.get(key);
+          if (!seen || t.at > seen._max.createdAt) latest.set(key, { clientId: t.clientId, userId: t.userId, _max: { createdAt: t.at } });
         }
-        return [...seen.values()];
+        return [...latest.values()];
       },
     },
     oauthClient: { findMany: async () => options.clients ?? [] },
@@ -115,6 +117,7 @@ test('each account lands in exactly one bucket, in precedence order', async () =
     team_by_wallet: 2, // second one also has a team-domain email, wallet wins
     qa_prefix: 3,
     internal_team_domain: 2,
+    reviewer_account: 0,
     disposable_mail_domain: 1,
     internal_agent_or_qa: 2,
     test_or_throwaway_domain: 2,
@@ -776,7 +779,9 @@ test('POST / carries the maintained list behind the same token gate; GET stays b
     expect(body.users.buckets.disposable_mail_domain).toBe(5);
     expect(body.users.real).toBe(7);
     expect(JSON.stringify(body)).not.toContain('rotated.mailco.io'); // the list is never echoed
-    expect(body.accounts).toEqual(plain.accounts);
+    // accounts.real/excluded follow the users block (TC-4561); the rest of accounts is unchanged.
+    expect(body.accounts).toEqual({ ...plain.accounts, real: 7, excluded: 5 });
+    expect(plain.accounts).toMatchObject({ real: plain.users.real, excluded: plain.users.total - plain.users.real });
 
     // Empty body behaves like GET; the list is not remembered between requests.
     const empty = await (await post(undefined)).json();
@@ -835,7 +840,8 @@ test('GET / keeps its token gate and adds the users block next to the existing c
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.accounts).toEqual({
-      total: accounts.length, new24h: accounts.length, real: accounts.length, excluded: 0, excludedDomainOnly: 0,
+      // The same classification as users (TC-4561): real 2, everything else excluded.
+      total: accounts.length, new24h: accounts.length, real: 2, excluded: accounts.length - 2, excludedDomainOnly: 0,
       exclusionCriteria: 'Excludes team, QA, agent/service and throwaway-mailbox accounts on the shared test-identity list (v1). Entries marked unsure are kept.',
     });
     expect(body.keys).toBeDefined();
@@ -869,6 +875,8 @@ test('a failing users query returns users: null and leaves the existing counts i
     const body = await response.json();
     expect(body.users).toBeNull();
     expect(body.accounts.total).toBe(accounts.length);
+    // Fail closed: no real/excluded figure that disagrees with the (missing) users block.
+    expect(body.accounts).toMatchObject({ real: null, excluded: null });
   } finally {
     if (savedToken === undefined) delete process.env.INTERNAL_METRICS_TOKEN;
     else process.env.INTERNAL_METRICS_TOKEN = savedToken;

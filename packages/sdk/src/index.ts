@@ -125,11 +125,23 @@ export interface AuthResult {
 
 /**
  * What {@link OpenKey.setupAccount} resolves with. `published`: OpenKey set the account up on TinyCloud hosting and
- * published its location record. `present`: the account has a location record; nothing was written.
- * Neither carries the account's address or node: the app reads the registry itself.
+ * published its location record. `present`: the account has a location record; nothing was written. `skipped`: the
+ * owner chose Skip and went on without setting the account up; nothing was written, and the app continues without it.
+ * None carries the account's address or node: the app reads the registry itself.
  */
 export interface AccountSetupResult {
-  outcome: 'published' | 'present';
+  outcome: 'published' | 'present' | 'skipped';
+}
+
+export type SpaceRegistrationOutcome = 'published' | 'present' | 'skipped';
+
+export interface SpaceRegistrationRequestOptions {
+  spaceName: string;
+  keyId?: string;
+}
+
+export interface SpaceRegistrationResult {
+  outcome: SpaceRegistrationOutcome;
 }
 
 /**
@@ -152,23 +164,27 @@ export interface SignOutAcknowledgement {
  * `APP_KEY_GRANT_REFUSED`: the request asks for an encryption key this website may not be granted.
  * `ACCOUNT_SETUP_COMPLETED`: the owner set the account up from the sign widget and the request is refused a second
  * time: setup created the account's spaces, so the app asks without hosting them.
+ * `ACCOUNT_SETUP_SKIPPED`: the owner chose Skip on the sign widget's setup step: the account is not set up, so the app
+ * asks without hosting the account's spaces (or continues without them).
  */
-export type OpenKeyRefusalCode = 'APP_KEY_GRANT_REFUSED' | 'KEY_DELETE_NOT_GRANTABLE' | 'INVALID_SIWE_RECAP' | 'ACCOUNT_SETUP_COMPLETED';
+export type OpenKeyRefusalCode =
+  | 'APP_KEY_GRANT_REFUSED' | 'KEY_DELETE_NOT_GRANTABLE' | 'INVALID_SIWE_RECAP' | 'ACCOUNT_SETUP_COMPLETED' | 'ACCOUNT_SETUP_SKIPPED';
 
 export interface OpenKeyError {
   code:
     | 'USER_CANCELLED' | 'POPUP_BLOCKED' | 'TIMEOUT' | 'NO_KEY' | 'UNAUTHORIZED' | 'UNKNOWN' | 'STATE_MISMATCH'
-    | 'ACCOUNT_SETUP_FAILED' | 'ACCOUNT_SETUP_UNAVAILABLE' | OpenKeyRefusalCode;
+    | 'ACCOUNT_SETUP_FAILED' | 'ACCOUNT_SETUP_UNAVAILABLE'
+    | 'SPACE_REGISTRATION_FAILED' | 'SPACE_REGISTRATION_UNAVAILABLE' | OpenKeyRefusalCode;
   message: string;
   /** On `POPUP_BLOCKED`: `'embedded-webview'` when the page runs in an app WebView that cannot open popups. */
   reason?: 'embedded-webview';
-  /** On `ACCOUNT_SETUP_UNAVAILABLE`: where the owner finishes setup (TinyCloud One). */
+  /** On `ACCOUNT_SETUP_UNAVAILABLE` or `SPACE_REGISTRATION_UNAVAILABLE`: where the owner finishes setup (TinyCloud One). */
   setupUrl?: string;
 }
 
 /** The widget reports a definite refusal as `{ code: 'UNKNOWN', message: <refusal code> }`. */
 const REFUSAL_CODES: ReadonlySet<string> = new Set<OpenKeyRefusalCode>([
-  'APP_KEY_GRANT_REFUSED', 'KEY_DELETE_NOT_GRANTABLE', 'INVALID_SIWE_RECAP', 'ACCOUNT_SETUP_COMPLETED',
+  'APP_KEY_GRANT_REFUSED', 'KEY_DELETE_NOT_GRANTABLE', 'INVALID_SIWE_RECAP', 'ACCOUNT_SETUP_COMPLETED', 'ACCOUNT_SETUP_SKIPPED',
 ]);
 
 // ======= OAuth 2.1 Types =======
@@ -214,6 +230,46 @@ export interface OAuthTokenResponse {
 // the caller's original request. See `NodeUserAuthorization` in the
 // js-sdk for the consumer side of this contract.
 
+/** The key the person chose in the first step of {@link OpenKey.beginTinyCloudSignIn}. */
+export interface TinyCloudSignInIdentity {
+  readonly address: string;
+  readonly chainId: number;
+  readonly keyId: string;
+  readonly keyType: 'MANAGED' | 'EXTERNAL';
+  /** Fresh for each sign-in. */
+  readonly requestId: string;
+}
+
+/** A sign-in started by {@link OpenKey.beginTinyCloudSignIn}. */
+export interface TinyCloudSignInContinuation {
+  /**
+   * Runs the sign-in in the window opened at the start: the person picks a key, `prepare` builds the request for that
+   * key, and the same window shows the approval. Resolves only after the `verify` given at the start accepted the
+   * result. Can be called once.
+   */
+  authorize(prepare: (identity: TinyCloudSignInIdentity) => Promise<TinyCloudAuthorizationRequestV1>): Promise<TinyCloudAuthorizationResultV1>;
+  /** Closes the window if the sign-in has not finished with it. Safe to call at any time, more than once. */
+  cancel(): void;
+}
+
+/** The options of {@link OpenKey.beginTinyCloudSignIn}. */
+export interface BeginTinyCloudSignInOptions {
+  /** The chain of the signing key, or a function that resolves it once the key is known. */
+  chainId: number | (() => Promise<number>);
+  /** UI mode: defaults to the OpenKey instance's resolved mode ('iframe' by default). */
+  mode?: OpenKeyMode;
+  /**
+   * Checks the signed result before `authorize` resolves. Return true to accept it; returning false or throwing
+   * rejects the sign-in.
+   */
+  verify(input: {
+    result: TinyCloudAuthorizationResultV1;
+    identity: TinyCloudSignInIdentity;
+    request: TinyCloudAuthorizationRequestV1;
+    origin: string;
+  }): Promise<boolean>;
+}
+
 export interface TinyCloudAuthorizationRequestV1 {
   protocolVersion: 1;
   /** Suggested SIWE (may be edited server-side before signing). */
@@ -253,7 +309,46 @@ export interface TinyCloudAuthorizationRequestV1 {
    * and `renewal` from the result.
    */
   renewal?: TinyCloudRenewalRequestV1;
+  /**
+   * Also asks for voiceprint access to the owner's Biometrics space, on a second screen of the same approval window.
+   * The grant is signed to the session key in `siwe`.
+   */
+  biometrics?: TinyCloudBiometricsRequestV1;
 }
+
+/** The voiceprint ask. The voiceprint is never exported and no audio is stored; both are stated, not optional. */
+export interface TinyCloudBiometricsRequestV1 {
+  modality: 'voiceprint';
+  /** `match` checks a voice against the saved voiceprint; `enroll` saves (replaces) it. */
+  actions: Array<'match' | 'enroll'>;
+  /** Shown to the owner. Up to 280 characters each. */
+  purpose: string;
+  retention: string;
+  exported: false;
+  audioStored: false;
+  /** How long the grant lasts: 60 seconds to one year; 30 days when unset. */
+  durationSeconds?: number;
+  legalEntity?: string;
+}
+
+/** The owner's answer to the voiceprint ask. */
+export type TinyCloudBiometricsResultV1 =
+  | {
+      status: 'granted';
+      delegationCid: string;
+      /** base64url JSON `{siwe, signature}`. */
+      delegation: string;
+      ownerDid: string;
+      spaceId: string;
+      expiresAt: string;
+      actions: Array<'match' | 'enroll'>;
+      /** Base URL of `/match`, `/enroll`, `/status` and `/revoke`, called with session-key invocations. */
+      invokeUrl: string;
+      /** Host of the node that keeps the Biometrics space; null when OpenKey has none configured. */
+      storageHost: string | null;
+    }
+  | { status: 'declined' }
+  | { status: 'error'; code: string };
 
 export interface TinyCloudRenewalRequestV1 {
   version: 1;
@@ -309,9 +404,51 @@ export interface TinyCloudAuthorizationResultV1 {
    */
   renewalChoice?: 'finite' | 'leased';
   renewal?: TinyCloudSignedRenewalLeaseV1;
+  /** Set when the request asked for `biometrics`. Declining it does not fail the sign-in. */
+  biometrics?: TinyCloudBiometricsResultV1;
 }
 
 const MAX_RENEWAL_LEASE_SECONDS = 365 * 86_400;
+
+const BIOMETRICS_FIELDS = new Set(['modality', 'actions', 'purpose', 'retention', 'exported', 'audioStored', 'durationSeconds', 'legalEntity']);
+
+/** The widget's copy of `request.biometrics`, checked so a malformed ask fails in the app. OpenKey checks it again. */
+export function biometricsRequestField(request: Pick<TinyCloudAuthorizationRequestV1, 'biometrics'>): { biometrics?: TinyCloudBiometricsRequestV1 } {
+  const value = request.biometrics as unknown;
+  if (value === undefined) return {};
+  const bad = (what: string): never => { throw new Error(`authorizeTinyCloud: biometrics.${what}`); };
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return bad('must be an object');
+  const ask = value as Record<string, unknown>;
+  for (const key of Object.keys(ask)) if (!BIOMETRICS_FIELDS.has(key)) bad(`${key} is not a known field`);
+  if (ask.modality !== 'voiceprint') bad("modality must be 'voiceprint'");
+  const actions = ask.actions;
+  if (!Array.isArray(actions) || actions.length === 0 || new Set(actions).size !== actions.length
+    || !actions.every((action) => action === 'match' || action === 'enroll')) bad("actions must be 'match' and/or 'enroll'");
+  if (ask.exported !== false) bad('exported must be false');
+  if (ask.audioStored !== false) bad('audioStored must be false');
+  const text = (field: string, max: number) => {
+    const v = ask[field];
+    if (typeof v !== 'string' || v.trim() === '' || v.length > max) bad(`${field} must be 1-${max} characters`);
+    if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(v as string)) bad(`${field} must not contain control or format characters`);
+  };
+  text('purpose', 280);
+  text('retention', 280);
+  if (ask.legalEntity !== undefined) text('legalEntity', 200);
+  const seconds = ask.durationSeconds;
+  if (seconds !== undefined && (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds < 60 || seconds > MAX_RENEWAL_LEASE_SECONDS)) {
+    bad('durationSeconds must be 60 seconds to one year');
+  }
+  return { biometrics: value as TinyCloudBiometricsRequestV1 };
+}
+
+/** The biometrics part of an authorization result. A widget that did not answer the ask is an `unsupported` error. */
+function biometricsResult(asked: boolean, raw: { biometrics?: unknown }): Pick<TinyCloudAuthorizationResultV1, 'biometrics'> {
+  if (!asked) return {};
+  const answer = raw.biometrics as { status?: unknown; code?: unknown } | undefined;
+  if (answer?.status === 'granted' || answer?.status === 'declined') return { biometrics: answer as TinyCloudBiometricsResultV1 };
+  if (answer?.status === 'error' && typeof answer.code === 'string') return { biometrics: { status: 'error', code: answer.code } };
+  return { biometrics: { status: 'error', code: 'unsupported' } };
+}
 
 /**
  * The widget's copy of `request.renewal`, checked here so a malformed ask fails in the app, not in the window.
@@ -381,7 +518,7 @@ type MessageType =
   | { type: 'openkey:auth:request'; appName: string; requestId?: string; protocolVersion?: number }
   | { type: 'openkey:auth:response'; success: true; address: string; keyId: string; keyType?: 'MANAGED' | 'EXTERNAL'; requestId?: string; protocolVersion?: number }
   | { type: 'openkey:auth:response'; success: false; error: OpenKeyError; requestId?: string; protocolVersion?: number }
-  | { type: 'openkey:sign:request'; message: string; keyId?: string; presentation?: SignMessagePresentationV1; requestId?: string; protocolVersion?: number; authorizationProtocolVersion?: 1; expiryChangeable?: true; renewal?: TinyCloudRenewalRequestV1 }
+  | { type: 'openkey:sign:request'; message: string; keyId?: string; presentation?: SignMessagePresentationV1; requestId?: string; protocolVersion?: number; authorizationProtocolVersion?: 1; expiryChangeable?: true; renewal?: TinyCloudRenewalRequestV1; biometrics?: TinyCloudBiometricsRequestV1 }
   | { type: 'openkey:sign:response'; success: true; signature: string; address: string; requestId?: string; protocolVersion?: number }
   | {
       type: 'openkey:sign:response';
@@ -442,9 +579,12 @@ type MessageType =
   | { type: 'openkey:sign-out:response'; success: true; requestId: string; protocolVersion: 1; revoked: boolean }
   | { type: 'openkey:sign-out:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
   | { type: 'openkey:account-setup:request'; requestId: string; protocolVersion: 1; keyId?: string }
-  | { type: 'openkey:account-setup:response'; success: true; requestId: string; protocolVersion: 1; outcome: 'published' | 'present' }
+  | { type: 'openkey:account-setup:response'; success: true; requestId: string; protocolVersion: 1; outcome: 'published' | 'present' | 'skipped' }
   | { type: 'openkey:account-setup:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
-  | { type: 'openkey:resize'; height: number; requestId?: string; protocolVersion?: number; layoutId?: number }
+  | { type: 'openkey:space-register:request'; requestId: string; protocolVersion: 1; spaceName: string; keyId?: string }
+  | { type: 'openkey:space-register:response'; success: true; requestId: string; protocolVersion: 1; outcome: SpaceRegistrationOutcome }
+  | { type: 'openkey:space-register:response'; success: false; requestId: string; protocolVersion: 1; error: OpenKeyError }
+  | { type: 'openkey:resize'; height: number; requestId?: string; protocolVersion?: number; layoutId?: number; step?: 'biometrics' }
   | { type: 'openkey:layout-applied'; height: number; requestId: string; protocolVersion: 2; layoutId: number }
   | { type: 'openkey:layout-ready'; requestId: string; protocolVersion: 2; layoutId: number }
   | { type: 'openkey:layout-invalidated'; requestId: string; protocolVersion: 2; layoutId: number }
@@ -461,6 +601,8 @@ interface ReservedPopup {
   window: Window;
   /** Set once `openPopup` took the window over. */
   used: boolean;
+  /** Leave the window open after a successful response, for the next step of the same sign-in to use. */
+  keepOpen?: boolean;
 }
 
 const POPUP_WIDTH = 400;
@@ -814,8 +956,10 @@ class IframeModal {
         }
         // Once Approve has been enabled, keep the visible surface fixed.
         // Later review revisions may invalidate consent, but must scroll
-        // inside this frame rather than move the host card.
-        if (!this.phaseV2 || !this.hasDisplayedLayout) {
+        // inside this frame rather than move the host card. The biometrics
+        // consent screen appears after Approve is already signed, so it may
+        // resize cleanly to fit its controls.
+        if (!this.phaseV2 || !this.hasDisplayedLayout || data.step === 'biometrics') {
           this.iframe.style.height = `${h}px`;
           if (this.phaseV2) this.displayedHeight = h;
         }
@@ -1055,6 +1199,9 @@ class ExternalWalletError extends Error {
   }
 }
 
+/** What the continuation provider signs or connects for; anything else is refused before a window opens. */
+const CONTINUATION_PROVIDER_METHODS = new Set(['eth_requestAccounts', 'personal_sign', 'eth_signTypedData_v4']);
+
 export class OpenKey {
   private host: string;
   private oauthHost: string;
@@ -1279,7 +1426,7 @@ export class OpenKey {
    * one approval. Call it from a user gesture: it opens a popup. When the popup is blocked, an embedded card opens and
    * its button opens the same page.
    *
-   * Resolves with the outcome only. Rejects with `USER_CANCELLED`, `POPUP_BLOCKED` (an app WebView that cannot open
+   * Resolves with the outcome only (`skipped` when the owner chose Skip). Rejects with `USER_CANCELLED`, `POPUP_BLOCKED` (an app WebView that cannot open
    * popups), `ACCOUNT_SETUP_FAILED` or `ACCOUNT_SETUP_UNAVAILABLE` (with `setupUrl`, where the owner finishes setup).
    */
   async setupAccount(opts?: { keyId?: string }): Promise<AccountSetupResult> {
@@ -1298,8 +1445,47 @@ export class OpenKey {
       if (failure?.code !== 'POPUP_BLOCKED' || failure.reason === 'embedded-webview') throw error;
       result = await this.openFlow<AccountSetupResult>('account-setup', message, 'iframe');
     }
-    if (result.outcome !== 'published' && result.outcome !== 'present') {
+    if (result.outcome !== 'published' && result.outcome !== 'present' && result.outcome !== 'skipped') {
       throw { code: 'ACCOUNT_SETUP_FAILED', message: 'OpenKey answered account setup with an unknown outcome.' } satisfies OpenKeyError;
+    }
+    return { outcome: result.outcome };
+  }
+
+  /**
+   * Register a named TinyCloud space in the owner's v2 location record via OpenKey's self-correcting popup.
+   */
+  async registerSpace(opts: SpaceRegistrationRequestOptions): Promise<SpaceRegistrationResult> {
+    if (!opts || typeof opts.spaceName !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,62}$/.test(opts.spaceName)) {
+      throw {
+        code: 'SPACE_REGISTRATION_FAILED',
+        message: 'Invalid TinyCloud space name.',
+      } satisfies OpenKeyError;
+    }
+    const keyId = opts.keyId ?? (this.lastAuth?.keyType === 'MANAGED' ? this.lastAuth.keyId : undefined);
+    if (keyId?.startsWith('external:') || (opts.keyId === undefined && this.lastAuth?.keyType === 'EXTERNAL')) {
+      throw {
+        code: 'SPACE_REGISTRATION_UNAVAILABLE',
+        message: "OpenKey can't register a space for a wallet key. Finish registration in TinyCloud One.",
+        setupUrl: 'https://tinycloud.one/?finish-setup=registry',
+      } satisfies OpenKeyError;
+    }
+    const message = {
+      type: 'openkey:space-register:request',
+      requestId: crypto.randomUUID(),
+      protocolVersion: 1 as const,
+      spaceName: opts.spaceName,
+      ...(keyId ? { keyId } : {}),
+    };
+    let result: SpaceRegistrationResult;
+    try {
+      result = await this.openFlow<SpaceRegistrationResult>('space-register', message, 'popup');
+    } catch (error) {
+      const failure = error as OpenKeyError;
+      if (failure?.code !== 'POPUP_BLOCKED' || failure.reason === 'embedded-webview') throw error;
+      result = await this.openFlow<SpaceRegistrationResult>('space-register', message, 'iframe');
+    }
+    if (result.outcome !== 'published' && result.outcome !== 'present' && result.outcome !== 'skipped') {
+      throw { code: 'SPACE_REGISTRATION_FAILED', message: 'OpenKey answered space registration with an unknown outcome.' } satisfies OpenKeyError;
     }
     return { outcome: result.outcome };
   }
@@ -1355,10 +1541,152 @@ export class OpenKey {
     }
   }
 
+  /**
+   * Whether {@link beginTinyCloudSignIn} can run here. Embedded ('iframe') mode works in any browser; popup mode
+   * requires a non-embedded-webview environment where popups can open.
+   */
+  async supportsTinyCloudSignIn(opts?: { mode?: OpenKeyMode }): Promise<boolean> {
+    if (typeof window === 'undefined') return false;
+    const mode = this.resolveMode(opts?.mode);
+    if (mode === 'iframe') return true;
+    if (mode === 'redirect') return false;
+    return !isEmbeddedAppWebView();
+  }
+
+  /**
+   * An EIP-1193 provider for an app that signs in with {@link beginTinyCloudSignIn}. It opens nothing by itself to
+   * answer `eth_accounts` or `eth_chainId`: before a key is chosen `eth_accounts` is empty. Signing requests use the
+   * chosen key, as {@link OpenKeyProvider} does; `eth_requestAccounts` connects when no key is chosen yet. Other
+   * methods are refused without opening anything.
+   */
+  getContinuationProvider(): EIP1193Provider {
+    return {
+      request: async ({ method, params }: { method: string; params?: any[] }) => {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_accounts') return this.lastAuth ? [this.lastAuth.address] : [];
+        if (!CONTINUATION_PROVIDER_METHODS.has(method)) throw new Error(`Unsupported method: ${method}`);
+        const auth = this.lastAuth ?? await this.connect();
+        return new OpenKeyProvider(this, auth).request({ method, ...(params === undefined ? {} : { params }) });
+      },
+    };
+  }
+
+  /**
+   * Signs in to TinyCloud through OpenKey. Uses embedded ('iframe') mode by default, or opens one popup window in the
+   * click handler when configured with `mode: 'popup'`. The person signs in to OpenKey and picks a key; `authorize(prepare)`
+   * then builds the request for that key and shows its approval (in the embedded modal or the same popup window). A
+   * request with `biometrics` shows the voiceprint screen there too.
+   *
+   * When a popup is needed and cannot open (a blocked popup or an embedded webview), `authorize` rejects with `POPUP_BLOCKED`.
+   */
+  beginTinyCloudSignIn(options: BeginTinyCloudSignInOptions): TinyCloudSignInContinuation {
+    if (typeof options?.verify !== 'function') throw new Error('beginTinyCloudSignIn requires verify');
+    const mode = this.resolveMode(options.mode);
+    if (mode === 'redirect') throw new Error('beginTinyCloudSignIn does not support redirect mode');
+    const isPopup = mode === 'popup';
+    const embedded = isPopup ? isEmbeddedAppWebView() : false;
+    const reserved = isPopup && !embedded ? this.reservePopup('connect') : null;
+    let started = false;
+    let cancelled = false;
+    let cancelStep: (() => void) | null = null;
+    const cancelledError = (): OpenKeyError => ({ code: 'USER_CANCELLED', message: 'Sign-in was cancelled' });
+    const close = () => {
+      if (!reserved) return;
+      try { if (!reserved.window.closed) reserved.window.close(); } catch { /* the window is already gone */ }
+    };
+    // disconnect() and sign-out close the window or embedded modal too, including while the app prepares its request.
+    const cancelFlow = () => {
+      cancelled = true;
+      const cancelCurrent = cancelStep;
+      cancelStep = null;
+      cancelCurrent?.();
+      close();
+    };
+    const registerStepCancel = (fn: () => void) => {
+      cancelStep = fn;
+      if (cancelled) {
+        cancelStep = null;
+        fn();
+      }
+    };
+    const run = async (prepare: (identity: TinyCloudSignInIdentity) => Promise<TinyCloudAuthorizationRequestV1>) => {
+      if (isPopup && (!reserved || reserved.window.closed)) {
+        if (!embedded && !reserved) showToast('Popup was blocked. Please allow popups for this site.', 'error');
+        throw popupUnavailableError(embedded);
+      }
+      // Step 1: the person signs in and picks a key. Popup mode keeps the window open for step 2; iframe mode runs embedded.
+      if (reserved) reserved.keepOpen = true;
+      const auth = await this.openFlow<AuthResult>(
+        'connect',
+        { type: 'openkey:auth:request', appName: this.appName },
+        mode,
+        reserved,
+        registerStepCancel,
+      );
+      cancelStep = null;
+      this.lastAuth = auth;
+      if (cancelled) throw cancelledError();
+      const chainId = typeof options.chainId === 'function' ? await options.chainId() : options.chainId;
+      if (cancelled) throw cancelledError();
+      const identity: TinyCloudSignInIdentity = Object.freeze({
+        address: auth.address,
+        chainId,
+        keyId: auth.keyId,
+        keyType: auth.keyType,
+        requestId: `ok-signin-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+      });
+      const request = await prepare(identity);
+      if (cancelled) throw cancelledError();
+      if (request?.keyId !== undefined && request.keyId !== identity.keyId) {
+        throw new Error('beginTinyCloudSignIn: the prepared request names a different key');
+      }
+      // The person closed the popup while the app prepared its request.
+      if (reserved?.window.closed) throw cancelledError();
+      // Step 2: the approval (in the embedded modal or the same popup; an external key signs in the person's wallet instead).
+      this.lastAuth = auth;
+      const step2Mode = this.resolveMode(mode);
+      const next: ReservedPopup | null = reserved ? { window: reserved.window, used: false } : null;
+      let result: TinyCloudAuthorizationResultV1;
+      try {
+        result = await this.authorizeTinyCloudFlow(
+          { ...request, keyId: identity.keyId },
+          { mode: step2Mode },
+          next,
+          registerStepCancel,
+        );
+      } finally {
+        cancelStep = null;
+        if (next && !next.used) close();
+      }
+      if (cancelled) throw cancelledError();
+      const accepted = await options.verify({ result, identity, request, origin: window.location.origin });
+      if (accepted !== true) throw new Error('beginTinyCloudSignIn: the sign-in result was not accepted');
+      if (cancelled) throw cancelledError();
+      return result;
+    };
+    return {
+      authorize: async (prepare) => {
+        if (started) throw new Error('beginTinyCloudSignIn: authorize can be called once');
+        started = true;
+        this.activeFlowCancellations.add(cancelFlow);
+        try {
+          return await run(prepare);
+        } catch (error) {
+          close();
+          throw error;
+        } finally {
+          this.activeFlowCancellations.delete(cancelFlow);
+        }
+      },
+      cancel: cancelFlow,
+    };
+  }
+
   private async authorizeTinyCloudFlow(
     request: TinyCloudAuthorizationRequestV1,
     opts: { mode?: OpenKeyMode } | undefined,
     reserved: ReservedPopup | null,
+    registerCancel?: (cancel: () => void) => void,
   ): Promise<TinyCloudAuthorizationResultV1> {
     if (request.protocolVersion !== 1) {
       throw new Error(
@@ -1422,7 +1750,7 @@ export class OpenKey {
         : new Error('authorizeTinyCloud: failed to resolve target key type');
     }
     if (routing.route === 'external') {
-      return this.authorizeTinyCloudExternal(request, opts);
+      return this.authorizeTinyCloudExternal(request, opts, registerCancel);
     }
     // Sol CRITICAL-1: Send a DISTINCT versioned sign request so the widget
     // knows to route through the server-authoritative /authorize-sign
@@ -1445,6 +1773,7 @@ export class OpenKey {
       permissions?: TinyCloudAuthorizationResultV1['permissions'];
       renewalChoice?: TinyCloudAuthorizationResultV1['renewalChoice'];
       renewal?: TinyCloudSignedRenewalLeaseV1;
+      biometrics?: unknown;
     }>(
       'sign',
       {
@@ -1469,9 +1798,11 @@ export class OpenKey {
         // TC-2272: only an SDK that accepts a different signed expiry opts in; OpenKey then lets the user change it.
         ...(request.expiryChangeable === true ? { expiryChangeable: true as const } : {}),
         ...renewalRequestField(request),
+        ...biometricsRequestField(request),
       },
       opts?.mode,
       reserved,
+      registerCancel,
     );
     // Sol CRITICAL-1: NO silent fallback to `request.siwe`. If the widget
     // returned an authorization response without `signedMessage`, that is
@@ -1501,6 +1832,7 @@ export class OpenKey {
       selectedActionKeys: raw.selectedActionKeys,
       permissions: raw.permissions,
       ...signInRenewalResult(raw),
+      ...biometricsResult(request.biometrics !== undefined, raw),
     };
   }
 
@@ -1527,6 +1859,7 @@ export class OpenKey {
   private async authorizeTinyCloudExternal(
     request: TinyCloudAuthorizationRequestV1,
     opts?: { mode?: OpenKeyMode },
+    registerCancel?: (cancel: () => void) => void,
   ): Promise<TinyCloudAuthorizationResultV1> {
     const keyId = request.keyId ?? this.lastAuth?.keyId;
     if (!keyId) {
@@ -1575,6 +1908,8 @@ export class OpenKey {
         externalSign: true,
       } as unknown as MessageType,
       opts?.mode,
+      undefined,
+      registerCancel,
     );
     if (!approval?.previewApprovalToken || !approval?.signedMessage) {
       throw new Error(
@@ -1635,6 +1970,8 @@ export class OpenKey {
       selectedActionKeys: finalize.selectedActionKeys ?? [],
       permissions: finalize.permissions ?? [],
       ...renewal,
+      // Voiceprint grants are signed by an OpenKey-held key; a wallet sign-in gets none.
+      ...(request.biometrics !== undefined ? { biometrics: { status: 'error' as const, code: 'external_key' } } : {}),
     };
   }
 
@@ -2053,17 +2390,25 @@ export class OpenKey {
     return false;
   }
 
-  private async openFlow<T>(action: string, message: object, modeOverride?: OpenKeyMode, reserved?: ReservedPopup | null): Promise<T> {
+  private async openFlow<T>(
+    action: string,
+    message: object,
+    modeOverride?: OpenKeyMode,
+    reserved?: ReservedPopup | null,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<T> {
     // Account setup is OpenKey's own page, a popup by design with an embedded card only when the popup is blocked: it
     // neither switches the instance to popups nor follows that switch.
-    const mode = action === 'account-setup' ? modeOverride ?? this.mode : this.resolveMode(modeOverride);
+    const mode = (action === 'account-setup' || action === 'space-register')
+      ? modeOverride ?? this.mode
+      : this.resolveMode(modeOverride);
     const origin = encodeURIComponent(window.location.origin);
     const eoaFlag = action === 'connect' && this.hasDetectedEoa() ? '&hasEoa=true' : '';
     const passkeysFlag = passkeysQueryFlag(this.passkeysSupported);
 
     if (mode === 'popup') {
       const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}${passkeysFlag}`;
-      return new Promise((resolve, reject) => this.openPopup(action, url, message, resolve, reject, reserved ?? null));
+      return new Promise((resolve, reject) => this.openPopup(action, url, message, resolve, reject, reserved ?? null, registerCancel));
     }
 
     if (mode === 'redirect') {
@@ -2082,7 +2427,7 @@ export class OpenKey {
     const keyId = action === 'sign' && 'keyId' in message && typeof message.keyId === 'string'
       ? `&keyId=${encodeURIComponent(message.keyId)}` : '';
     const url = `${this.host}/widget/embed/${action}?origin=${origin}${eoaFlag}${passkeysFlag}${phase ? `&requestId=${encodeURIComponent(phase.requestId)}&protocolVersion=2${keyId}` : ''}`;
-    return this.openIframeModal<T>(url, action, message, origin, phase);
+    return this.openIframeModal<T>(url, action, message, origin, phase, registerCancel);
   }
 
   private openIframeModal<T>(
@@ -2091,6 +2436,7 @@ export class OpenKey {
     message: object,
     origin: string,
     phase: { requestId: string; protocolVersion: 2 } | null = null,
+    registerCancel?: (cancel: () => void) => void,
   ): Promise<T> {
     const outgoingRequestId = (message as { requestId?: unknown }).requestId;
     const outgoingProtocolVersion = (message as { protocolVersion?: unknown }).protocolVersion;
@@ -2220,6 +2566,8 @@ export class OpenKey {
                   resolve({ address: data.address, keyId: data.keyId } as T);
                 } else if (data.type === 'openkey:account-setup:response') {
                   resolve({ outcome: data.outcome } as T);
+                } else if (data.type === 'openkey:space-register:response') {
+                  resolve({ outcome: data.outcome } as T);
                 } else if (data.type === 'openkey:sign-out:response') {
                   resolve({ requestId: data.requestId, revoked: data.revoked === true } as T);
                 } else if (data.type === 'openkey:externalSign:approve') {
@@ -2239,6 +2587,7 @@ export class OpenKey {
                     permissions: (data as any).permissions,
                     renewalChoice: (data as any).renewalChoice,
                     renewal: (data as any).renewal,
+                    biometrics: (data as any).biometrics,
                   } as T);
                 }
               } else {
@@ -2264,7 +2613,7 @@ export class OpenKey {
       const popupUrl = `${this.host}/widget/${action}?origin=${origin}${passkeysQueryFlag(this.passkeysSupported)}`;
       const openInPopup = () => {
         cleanup();
-        this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)));
+        this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)), null, registerCancel);
       };
 
       // The only automatic popup: the page reported that its CSP blocked the frame, so nothing will ever load in it.
@@ -2316,6 +2665,7 @@ export class OpenKey {
         });
       };
       this.activeFlowCancellations.add(cancel);
+      registerCancel?.(cancel);
     });
   }
 
@@ -2327,6 +2677,7 @@ export class OpenKey {
     if (action === 'link-wallet') return type === 'openkey:link-wallet:response';
     if (action === 'sign-out') return type === 'openkey:sign-out:response';
     if (action === 'account-setup') return type === 'openkey:account-setup:response';
+    if (action === 'space-register') return type === 'openkey:space-register:response';
     return false;
   }
 
@@ -2427,6 +2778,7 @@ export class OpenKey {
     resolve: (value: T) => void,
     reject: (error: OpenKeyError) => void,
     reserved: ReservedPopup | null = null,
+    registerCancel?: (cancel: () => void) => void,
   ) {
     // Calculate popup position
     const left = window.screenX + (window.outerWidth - POPUP_WIDTH) / 2;
@@ -2460,7 +2812,7 @@ export class OpenKey {
       return;
     }
     this.popup = popup;
-    if (action !== 'account-setup') this.popupFlowSeen = true;
+    if (action !== 'account-setup' && action !== 'space-register') this.popupFlowSeen = true;
 
     let settled = false;
     let cancel: () => void;
@@ -2568,13 +2920,16 @@ export class OpenKey {
           if (respVersion !== outgoingProtocolVersion) return;
         }
         settle(() => {
-          popup.close();
+          // A sign-in that continues in this window keeps it after the connect step; it is closed otherwise.
+          if (!(data.success && reserved?.keepOpen === true && reserved.window === popup)) popup.close();
           if (data.success) {
           if (data.type === 'openkey:auth:response') {
             resolve({ address: data.address, keyId: data.keyId, keyType: data.keyType || 'MANAGED' } as T);
           } else if (data.type === 'openkey:link-wallet:response') {
             resolve({ address: data.address, keyId: data.keyId } as T);
           } else if (data.type === 'openkey:account-setup:response') {
+            resolve({ outcome: data.outcome } as T);
+          } else if (data.type === 'openkey:space-register:response') {
             resolve({ outcome: data.outcome } as T);
           } else if (data.type === 'openkey:sign-out:response') {
             resolve({ requestId: data.requestId, revoked: data.revoked === true } as T);
@@ -2597,6 +2952,7 @@ export class OpenKey {
               permissions: (data as any).permissions,
               renewalChoice: (data as any).renewalChoice,
               renewal: (data as any).renewal,
+              biometrics: (data as any).biometrics,
             } as T);
           }
           } else {
@@ -2614,6 +2970,7 @@ export class OpenKey {
       });
     };
     this.activeFlowCancellations.add(cancel);
+    registerCancel?.(cancel);
   }
 
   private handleWidgetError(error: OpenKeyError): OpenKeyError {
@@ -2647,6 +3004,7 @@ export class OpenKey {
  */
 
 export class OpenKeyProvider implements EIP1193Provider {
+  readonly isOpenKeyProvider = true;
   private openkey: OpenKey;
   private address: string;
   private keyId: string;
@@ -2657,6 +3015,36 @@ export class OpenKeyProvider implements EIP1193Provider {
     this.address = authResult.address;
     this.keyId = authResult.keyId;
     this.keyType = authResult.keyType;
+  }
+
+  getOpenKeyClient(): OpenKey {
+    return this.openkey;
+  }
+
+  getAuth(): { address: string; keyId: string; keyType: 'MANAGED' | 'EXTERNAL' } {
+    return { address: this.address, keyId: this.keyId, keyType: this.keyType };
+  }
+
+  async registerSpace(opts: { spaceName: string }): Promise<SpaceRegistrationResult> {
+    if (this.keyType === 'EXTERNAL' || this.keyId.startsWith('external:')) {
+      throw {
+        code: 'SPACE_REGISTRATION_UNAVAILABLE',
+        message: "OpenKey can't register a space for a wallet key. Finish registration in TinyCloud One.",
+        setupUrl: 'https://tinycloud.one/?finish-setup=registry',
+      } satisfies OpenKeyError;
+    }
+    return this.openkey.registerSpace({ spaceName: opts.spaceName, keyId: this.keyId });
+  }
+
+  async setupAccount(): Promise<AccountSetupResult> {
+    if (this.keyType === 'EXTERNAL' || this.keyId.startsWith('external:')) {
+      throw {
+        code: 'ACCOUNT_SETUP_UNAVAILABLE',
+        message: "OpenKey can't set this up for a wallet key. Finish setup in TinyCloud One.",
+        setupUrl: 'https://tinycloud.one/?finish-setup=registry',
+      } satisfies OpenKeyError;
+    }
+    return this.openkey.setupAccount({ keyId: this.keyId });
   }
 
   async request({ method, params }: { method: string; params?: any[] }): Promise<any> {

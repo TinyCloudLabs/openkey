@@ -75,6 +75,19 @@ describe('setupAccount', () => {
     }
   });
 
+  test('an owner who chose Skip resolves with skipped, never a rejection that traps the app', async () => {
+    const { client, posted, send } = harness();
+    const result = client.setupAccount();
+    try {
+      send({ type: 'openkey:ready' });
+      const { requestId } = posted();
+      send({ type: 'openkey:account-setup:response', requestId, protocolVersion: 1, success: true, outcome: 'skipped' });
+      expect(await result).toEqual({ outcome: 'skipped' });
+    } finally {
+      (client as any).cancelActiveFlows();
+    }
+  });
+
   test('an unavailable setup rejects with its code and where the owner finishes setup', async () => {
     const { client, posted, send } = harness();
     const result = client.setupAccount();
@@ -116,5 +129,13 @@ describe('a sign request refused after the owner set the account up', () => {
     const openkey = Object.create(OpenKey.prototype) as unknown as { handleWidgetError(error: unknown): unknown };
     expect(openkey.handleWidgetError({ code: 'UNKNOWN', message: 'ACCOUNT_SETUP_COMPLETED' }))
       .toEqual({ code: 'ACCOUNT_SETUP_COMPLETED', message: 'ACCOUNT_SETUP_COMPLETED' });
+  });
+});
+
+describe('a sign request whose setup step the owner skipped', () => {
+  test('reaches the app as ACCOUNT_SETUP_SKIPPED', () => {
+    const openkey = Object.create(OpenKey.prototype) as unknown as { handleWidgetError(error: unknown): unknown };
+    expect(openkey.handleWidgetError({ code: 'UNKNOWN', message: 'ACCOUNT_SETUP_SKIPPED' }))
+      .toEqual({ code: 'ACCOUNT_SETUP_SKIPPED', message: 'ACCOUNT_SETUP_SKIPPED' });
   });
 });

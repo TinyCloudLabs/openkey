@@ -56,9 +56,13 @@ const UNAVAILABLE: McpRefreshRefusal = {
  * present none. When the provider would refuse, nothing is extended and the
  * refusal is left to it.
  */
-function clientAuthenticates(client: { public: boolean | null; clientSecret: string | null }, presented: string | null): boolean {
+function clientAuthenticates(
+  client: { public: boolean | null; tokenEndpointAuthMethod?: string | null; clientSecret: string | null },
+  presented: string | null,
+): boolean {
+  const isPublic = client.public === true || client.tokenEndpointAuthMethod === 'none';
   const secret = presented || null;
-  if (!client.public && !secret) return false;
+  if (!isPublic && !secret) return false;
   if (secret && !client.clientSecret) return false;
   if (secret && !clientSecretMatches(secret, client.clientSecret)) return false;
   return true;
@@ -165,7 +169,7 @@ export async function mcpRefreshRefusal(
 
     const client = await database.oauthClient.findUnique({
       where: { clientId: row.clientId },
-      select: { public: true, clientSecret: true },
+      select: { public: true, tokenEndpointAuthMethod: true, clientSecret: true },
     });
     if (!client || !clientAuthenticates(client, extension.presentedSecret)) return null;
     const extended = await extendSession(database, { userId: row.userId, clientId: row.clientId, sessionId: row.sessionId }, stored, now);

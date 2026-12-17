@@ -177,13 +177,14 @@ export function isPasskeyApprovalRefusal(error: unknown): boolean {
   return typeof code === 'string' && PASSKEY_REFUSAL_CODES[code] === true;
 }
 
-// TC-3442 texts. Any wording change goes back to product sign-off.
+// TC-3442 texts. Any wording change goes back to product sign-off. "(recommended)" was dropped from SENSITIVE when
+// NEVER became the default for new accounts (pending Sam's sign-off on the draft PR).
 export const passkeyApprovalCopy = {
   title: 'Passkey for approvals',
   help: 'When OpenKey asks for your passkey as you tap Approve. Revoking access never asks.',
   choices: [
     { mode: 'ALWAYS', label: 'Every approval' },
-    { mode: 'SENSITIVE', label: 'Only for sensitive access (recommended)' },
+    { mode: 'SENSITIVE', label: 'Only for sensitive access' },
     { mode: 'NEVER', label: 'Never' },
   ] as const satisfies readonly { mode: PasskeyApprovalMode; label: string }[],
   neverWarning: 'Anyone signed in as you can approve without your passkey.',

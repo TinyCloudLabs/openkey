@@ -22,11 +22,41 @@ export interface DelegateFailureTextOptions {
 
 const SERVER_MESSAGE_MAX = 300;
 
-/** The server's words for a failed reply: its `message`, or for a renewal refusal (TC-3821) its `error`, the owner's copy. */
+/** The server's words for a failed reply: its `message`, or for a renewal refusal (TC-3821) or a biometric guard
+ * refusal (TC-4606, which answers `{ error, code }` with no `message`) its `error`, the owner's copy. */
 export function delegateServerMessage(body: unknown): string | undefined {
   const reply = body as { message?: unknown; error?: unknown; code?: unknown } | null;
-  const message = reply?.code === 'renewal_refused' ? reply.error : reply?.message;
+  const usesError = reply?.code === 'renewal_refused' ||
+    (isBiometricRefusalCode(reply?.code) && !(typeof reply?.message === 'string' && reply.message.trim()));
+  const message = usesError ? reply?.error : reply?.message;
   return typeof message === 'string' && message.trim() ? message.slice(0, SERVER_MESSAGE_MAX) : undefined;
+}
+
+// TC-4607: the API's biometric guard refusals (403, `{ error, code: 'biometric_*' }`). They are not a crash: the
+// biometric screen shows them inline, and a missing release links to the release page.
+export const BIOMETRIC_RELEASE_PATH = '/biometrics/release';
+const BIOMETRIC_REFUSAL_MESSAGES: Record<string, string> = {
+  biometric_release_required: 'Biometric access needs an active biometric release on your account.',
+  biometric_explicit_consent_required: 'Biometric access always needs your explicit approval. Auto-Sign never approves it.',
+  biometric_unbundled_consent_required: 'Biometric access must be requested on its own, not together with other permissions.',
+  biometric_expiry_exceeds_limit: 'Biometric access lasts at most 12 months and is never renewed automatically.',
+  biometric_raw_template_export_forbidden: 'Apps may only ask to match against your biometric data, never to read, change or decrypt it.',
+};
+const BIOMETRIC_REFUSAL_FALLBACK = "OpenKey can't allow this biometric access request. Nothing was approved.";
+
+export function isBiometricRefusalCode(code: unknown): code is string {
+  return typeof code === 'string' && code.startsWith('biometric_') && SAFE_CODE.test(code);
+}
+
+/** The words for a biometric guard refusal: the server's own when it sent some, else the known sentence. */
+export function biometricRefusalText(code: string, serverMessage?: string | null): string {
+  const server = delegateServerMessage({ message: serverMessage ?? undefined });
+  return server ?? BIOMETRIC_REFUSAL_MESSAGES[code] ?? BIOMETRIC_REFUSAL_FALLBACK;
+}
+
+/** Where the release-required refusal sends the owner: the release page, with a way back when `returnTo` is given. */
+export function biometricReleaseHref(returnTo?: string | null): string {
+  return returnTo ? `${BIOMETRIC_RELEASE_PATH}?returnTo=${encodeURIComponent(returnTo)}` : BIOMETRIC_RELEASE_PATH;
 }
 
 export function delegateFailureDetail(status: number, code: unknown, serverMessage: unknown): string | null {
@@ -90,6 +120,7 @@ const CODE_MESSAGES: Record<string, MappedMessage> = {
   rate_limited: RATE_LIMITED_MESSAGE,
   key_not_found: "This key isn't available on your account. Choose a key you own and try again.",
   key_state_invalid: "This key isn't available on your account. Choose a key you own and try again.",
+  ...BIOMETRIC_REFUSAL_MESSAGES,
 };
 
 function safeCode(code: unknown): string | null {
@@ -167,7 +198,7 @@ export function delegateResponseFailureText(
   if (status === 429) return RATE_LIMITED_MESSAGE;
 
   const serverMessage = delegateServerMessage({ message: options.serverMessage });
-  if (serverMessage && codeText === 'app_key_grant_refused') return serverMessage;
+  if (serverMessage && (codeText === 'app_key_grant_refused' || isBiometricRefusalCode(codeText))) return serverMessage;
   const mappedMessage = codeText ? CODE_MESSAGES[codeText] : undefined;
   if (typeof mappedMessage === 'function') return mappedMessage(options);
   if (mappedMessage) return mappedMessage;

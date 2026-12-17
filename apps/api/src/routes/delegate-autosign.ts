@@ -6,6 +6,7 @@ import {
   type BootstrapAllowlistKind,
   type BootstrapSpaceName,
 } from '@tinycloud/bootstrap';
+import { classifyBiometricCapabilities } from '@openkey/capability-review';
 
 export interface RecapEntry {
   service: string;
@@ -17,7 +18,8 @@ export interface RecapEntry {
 export type AutoSignPolicyCode =
   | 'auto_sign_disabled'
   | 'outside_bootstrap_allowlist'
-  | 'owner_only_path';
+  | 'owner_only_path'
+  | 'biometric_explicit_consent_required';
 
 export type AutoSignPolicyDecision =
   | { allowed: true }
@@ -122,6 +124,25 @@ function pathReachesOwnerOnly(path: string): boolean {
   ));
 }
 
+/**
+ * Auto-Sign never signs a request that touches biometric data: the `biometrics` space, an encryption key under
+ * `biometrics/`, or a `biometrics.*` ability. Such a request always goes to the approval screen. Details: TC-4606.
+ */
+export function evaluateBiometricAutoSign(entries: readonly RecapEntry[]): AutoSignPolicyDecision {
+  if (!classifyBiometricCapabilities(entries).hasBiometric) return { allowed: true };
+  return {
+    allowed: false,
+    code: 'biometric_explicit_consent_required',
+    reason: 'Biometric access always needs an explicit approval, never Auto-Sign',
+  };
+}
+
+/** The checks every Auto-Sign scope runs before its allowlist: biometric data, then owner-only paths. */
+function evaluateAutoSignRefusals(entries: RecapEntry[]): AutoSignPolicyDecision {
+  const biometric = evaluateBiometricAutoSign(entries);
+  return biometric.allowed ? evaluateOwnerOnlyPaths(entries) : biometric;
+}
+
 function evaluateOwnerOnlyPaths(entries: RecapEntry[]): AutoSignPolicyDecision {
   for (const entry of entries) {
     if (
@@ -164,7 +185,7 @@ function bootstrapSpaceForRequest({ address, chainId, spaceId }: ScopeEvaluation
 }
 
 export function evaluateBootstrapSessionScope(input: ScopeEvaluationInput): AutoSignPolicyDecision {
-  const ownerOnly = evaluateOwnerOnlyPaths(input.entries);
+  const ownerOnly = evaluateAutoSignRefusals(input.entries);
   if (!ownerOnly.allowed) {
     return ownerOnly;
   }
@@ -225,7 +246,7 @@ export function evaluateBootstrapSigningScope(
   input: SigningScopeEvaluationInput,
   allowlist: readonly BootstrapAllowlistEntry[] = BOOTSTRAP_ALLOWLIST,
 ): AutoSignPolicyDecision {
-  const ownerOnly = evaluateOwnerOnlyPaths(input.entries);
+  const ownerOnly = evaluateAutoSignRefusals(input.entries);
   if (!ownerOnly.allowed) {
     return ownerOnly;
   }
@@ -338,6 +359,11 @@ function evaluateBootstrapSessionCandidates(
 }
 
 export function evaluateBootstrapHostScope(input: ScopeEvaluationInput): AutoSignPolicyDecision {
+  const biometric = evaluateBiometricAutoSign(input.entries);
+  if (!biometric.allowed) {
+    return biometric;
+  }
+
   const bootstrapSpace = bootstrapSpaceForRequest(input);
   if ('allowed' in bootstrapSpace) {
     return bootstrapSpace;
@@ -373,6 +399,10 @@ export function evaluateAutoSignPolicy(
   autoSignEnabled: boolean,
   scopeDecision: AutoSignPolicyDecision,
 ): AutoSignPolicyDecision {
+  // A biometric refusal stands whatever the account's Auto-Sign setting (TC-4606).
+  if (!scopeDecision.allowed && scopeDecision.code === 'biometric_explicit_consent_required') {
+    return scopeDecision;
+  }
   if (!autoSignEnabled) {
     return {
       allowed: false,

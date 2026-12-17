@@ -150,7 +150,7 @@ if (process.env.OPENKEY_CHATGPT_AUDIENCE_TEST_CHILD !== '1') {
         response_types: ['code'],
       }),
     });
-    expect(response.status, await response.clone().text()).toBe(200);
+    expect(response.status, await response.clone().text()).toBe(201);
     return stringField(await response.json(), 'client_id');
   }
 
@@ -222,7 +222,7 @@ if (process.env.OPENKEY_CHATGPT_AUDIENCE_TEST_CHILD !== '1') {
     ]) {
       test(`${near} is refused and no token is issued`, async () => {
         const outcome = await issue(near);
-        expect(outcome).toMatchObject({ stage: 'token', error: expect.stringContaining('requested resource invalid') });
+        expect(outcome).toMatchObject({ stage: 'authorize', error: expect.stringContaining('invalid_target') });
       });
     }
   });

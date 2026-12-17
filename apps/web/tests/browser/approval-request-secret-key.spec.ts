@@ -1,6 +1,6 @@
-// A signed approval request for one secret's own key (`default/secrets/<name>`) starts at what the app
-// suggested and may be lengthened up to what it signed, never past 7 days; a whole-network decrypt starts at one hour
-// and shows the all-secrets card. Every API call is answered by `page.route`; no API server runs.
+// A signed approval request for one secret's own key (`default/secrets/<name>`) starts at 1 hour when the app
+// asked for longer (and may be lengthened up to 7 days); a whole-network decrypt starts at one hour and shows the
+// all-secrets card. Every API call is answered by `page.route`; no API server runs.
 
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { makeRecapResource } from '../../../../packages/capability-review/test/fixtures/index';
@@ -141,11 +141,16 @@ test('one secret\'s key starts at the suggested hour and may be lengthened up to
   expect(expiries.at(-1)).toBe(`${3 * DAY}s`);
 });
 
-test('a request that starts at its 7-day maximum says so, and still offers shorter', async ({ page }) => {
+test('a request that asks for 7 days starts at 1 hour, and lets the owner pick what the app asked and still shorter', async ({ page }) => {
   const expiries = await openReview(page, { grants: [secret, keyDecrypt], grantLifetimeSeconds: 7 * DAY, suggestedLifetimeSeconds: 7 * DAY });
   await expect(approve(page)).toBeEnabled();
-  await expect(page.getByRole('radio', { name: '7 days, as the app asked', exact: true })).toBeChecked();
+  await expect(page.getByRole('radio', { name: '1 hour', exact: true })).toBeChecked();
+  await expect(page.getByRole('radio', { name: '7 days, as the app asked', exact: true })).not.toBeChecked();
   await expect(lengthNote(page)).toHaveCount(0);
+  expect(expiries.at(-1)).toBe(`${HOUR}s`);
+
+  await page.getByRole('radio', { name: '7 days, as the app asked', exact: true }).check();
+  await expect(page.getByRole('radio', { name: '7 days, as the app asked', exact: true })).toBeChecked();
   expect(expiries.at(-1)).toBe(`${7 * DAY}s`);
 
   const fold = await openFold(page);
@@ -155,11 +160,16 @@ test('a request that starts at its 7-day maximum says so, and still offers short
   expect(expiries.at(-1)).toBe(`${DAY}s`);
 });
 
-test('an app that signs 30 days for a secret gets 7 days at most', async ({ page }) => {
+test('an app that signs 30 days for a secret starts at 1 hour and gets 7 days at most', async ({ page }) => {
   const expiries = await openReview(page, { grants: [secret, keyDecrypt], grantLifetimeSeconds: 30 * DAY });
   await expect(approve(page)).toBeEnabled();
-  await expect(page.getByRole('radio', { name: '7 days', exact: true })).toBeChecked();
+  await expect(page.getByRole('radio', { name: '1 hour', exact: true })).toBeChecked();
+  await expect(page.getByRole('radio', { name: '7 days', exact: true })).not.toBeChecked();
   await expect(lengthNote(page)).toHaveCount(0);
+  expect(expiries.at(-1)).toBe(`${HOUR}s`);
+
+  await page.getByRole('radio', { name: '7 days', exact: true }).check();
+  await expect(page.getByRole('radio', { name: '7 days', exact: true })).toBeChecked();
   expect(expiries.at(-1)).toBe(`${7 * DAY}s`);
 
   const fold = await openFold(page);

@@ -164,7 +164,7 @@ describe('ticking renewal on sensitive grants turns it on immediately with the 7
     const { target, changes, cleanup } = render(true, null);
     toggle(target);
     expect(target.querySelector('[role="alertdialog"]')).toBeNull();
-    expect(changes).toEqual([{ leaseMs: 90 * D, windowMs: 7 * D }]);
+    expect(changes).toEqual([{ leaseMs: 30 * D, windowMs: 7 * D }]);
     cleanup();
   });
 
@@ -206,7 +206,7 @@ describe('sensitive renewal grants start unticked and enable directly with the 7
       expect(box(target).checked).toBe(false);
       toggle(target);
       expect(target.querySelector('[role="alertdialog"]')).toBeNull();
-      expect(changes).toEqual([{ leaseMs: 90 * D, windowMs: undefined }]);
+      expect(changes).toEqual([{ leaseMs: 30 * D, windowMs: undefined }]);
       cleanup();
     });
   }

@@ -13,6 +13,7 @@
   import Button from '$lib/components/ui/button.svelte';
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import { activeKeys } from '$lib/delegate-key-selection';
+  import { clearEmbedBootstrap, embedBootstrapCheck, takeEmbedBootstrapKeys } from '$lib/embed-connect-bootstrap';
 
   const session = authClient.useSession();
   const inIframe = typeof window !== 'undefined' && isEmbedContext();
@@ -36,11 +37,15 @@
   // holds its pages the same way).
   const isAuthenticated = $derived(signedIn && (!inIframe || $termsGate.phase === 'open'));
 
+  // A new session token reads the Terms and, for an account that owes nothing, its keys in one bootstrap request.
   $effect(() => {
-    if (inIframe) termsGate.follow(embedAuthenticated ? getSessionToken() : null, () => signedOut(false));
+    if (!inIframe) return;
+    const token = embedAuthenticated ? getSessionToken() : null;
+    termsGate.follow(token, () => signedOut(false), token ? embedBootstrapCheck(token) : undefined);
   });
 
   function signedOut(again: boolean) {
+    clearEmbedBootstrap();
     clearSessionToken();
     embedAuthenticated = false;
     keysLoaded = false;
@@ -100,6 +105,8 @@
     }
     if (event.data?.type === 'openkey:link-wallet:result') {
       if (event.data.success) {
+        // The key list changed: list it from the API, never from a bootstrap read before the link.
+        clearEmbedBootstrap();
         keysLoaded = false;
         loadKeys().then(() => { keysLoaded = true; });
       }
@@ -109,13 +116,19 @@
   async function loadKeys() {
     loading = true;
     try {
-      const result = await api.listKeys();
-      keys = activeKeys(result.keys);
+      // The frame's bootstrap keys, only if read for this same session token; otherwise (a refused call's recheck,
+      // after agreeing to the Terms, a linked wallet) the API lists them.
+      const preloaded = inIframe ? takeEmbedBootstrapKeys(embedAuthenticated ? getSessionToken() : null) : null;
+      keys = activeKeys(preloaded ?? (await api.listKeys()).keys);
       if (keys.length === 1) {
         selectKey(keys[0]);
         return;
       }
     } catch (e: any) {
+      if (inIframe && e?.status === 401) {
+        signedOut(false);
+        return;
+      }
       error = e.message;
     } finally {
       loading = false;
@@ -129,6 +142,10 @@
       const { key } = await api.generateKey();
       selectKey(key);
     } catch (e: any) {
+      if (inIframe && e?.status === 401) {
+        signedOut(false);
+        return;
+      }
       error = e.message;
       loading = false;
     }

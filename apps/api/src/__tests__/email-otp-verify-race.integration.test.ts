@@ -204,15 +204,15 @@ if (!backend) {
     });
   });
 
-  // A resend adds a row instead of replacing one, so the account can hold an older code that is still
-  // unexpired. Spending the newest must take the older ones with it, or the next request is graded
-  // against a superseded code with a fresh set of attempts.
+  // Better Auth >=1.7 deletes prior verification rows on resend (`issueOTP`), while `gradeEmailCode`
+  // still deletes every non-handoff row for the identifier on spend in case concurrent resends ever
+  // leave an older row behind. Either way, an older code cannot be revived once the newest is spent.
   describe('a superseded code after a resend', () => {
     test('cannot be revived once the newest code is exhausted', async () => {
       const first = await issueCode();
       const second = await issueCode();
       expect(second).not.toBe(first);
-      expect(await storedCode()).toEqual({ rows: 2, attempts: 0 });
+      expect(await storedCode()).toEqual({ rows: 1, attempts: 0 });
 
       const wrong = wrongCode(second);
       for (let attempt = 0; attempt < EMAIL_CODE_ALLOWED_ATTEMPTS; attempt += 1) {

@@ -108,7 +108,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
         grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
       }),
     });
-    expect(registered.status, await registered.clone().text()).toBe(200);
+    expect(registered.status, await registered.clone().text()).toBe(201);
     const clientId = (await registered.json() as { client_id: string }).client_id;
     const query = new URLSearchParams({
       client_id: clientId, response_type: 'code', redirect_uri: callback, scope: requestedScope, resource,
@@ -160,10 +160,10 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       expect(denied.status).toBe(400);
       expect((await denied.json() as { error: string }).error).toBe('invalid_grant');
     }
-    // The provider answers 400 invalid_request ("Invalid access token") for a token whose row is gone.
+    // The provider answers 401 Unauthorized (RFC 6750 §3.1) for a token whose row is gone.
     const gone = await userinfo(live.access_token);
-    expect(gone.status).toBe(400);
-    expect(await gone.json()).toEqual({ error: 'invalid_request', error_description: 'Invalid access token' });
+    expect(gone.status).toBe(401);
+    expect(await gone.json()).toEqual({ error: 'invalid_token', error_description: 'The access token is not active' });
 
     expect(await rows('bystander', clientId)).toEqual({ consent: 0, refresh: 1, access: 1 });
     expect(await rows('mcp-owner', 'other-client')).toEqual({ consent: 0, refresh: 1, access: 1 });

@@ -269,12 +269,14 @@ describe('embedded Connect and Sign phases', () => {
       h.send(frame, { type: 'openkey:layout-ready', layoutId: 2, ...phase });
       h.send(frame, { type: 'openkey:resize', height: 300, layoutId: 3, ...phase });
       expect(frame.style.height).toBe('740px');
+      h.send(frame, { type: 'openkey:resize', height: 520, layoutId: 4, step: 'biometrics', ...phase });
+      expect(frame.style.height).toBe('520px');
       h.send(frame, { type: 'openkey:layout-invalidated', layoutId: 2, ...phase });
-      h.send(frame, { type: 'openkey:resize', height: 620, layoutId: 4, ...phase });
-      expect(frame.style.height).toBe('740px');
-      expect(frame.posts.at(-1)).toMatchObject({ type: 'openkey:layout-applied', height: 740, layoutId: 4, ...phase });
-      h.send(frame, { type: 'openkey:layout-ready', layoutId: 4, ...phase });
-      h.send(frame, { type: 'openkey:layout-invalidated', layoutId: 4, ...phase });
+      h.send(frame, { type: 'openkey:resize', height: 620, layoutId: 5, ...phase });
+      expect(frame.style.height).toBe('520px');
+      expect(frame.posts.at(-1)).toMatchObject({ type: 'openkey:layout-applied', height: 520, layoutId: 5, ...phase });
+      h.send(frame, { type: 'openkey:layout-ready', layoutId: 5, ...phase });
+      h.send(frame, { type: 'openkey:layout-invalidated', layoutId: 5, ...phase });
       h.send(frame, { type: 'openkey:sign:response', success: true, signature: 'ok', address: '0xfirst', ...phase });
       await signing;
     } finally { h.restore(); }

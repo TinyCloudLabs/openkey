@@ -1,5 +1,6 @@
 // TC-3232: the required Terms acceptance. The API is the gate and the only source of the release
 // (version, effective date, what changed); the web bundle holds nothing but the two document links.
+import { BIOMETRICS_SETTINGS_PATH } from './biometrics-settings';
 import { DELETE_ACCOUNT_PATH } from './account-deletion';
 import { API_BASE } from './auth-client';
 import { getSessionToken, isEmbedContext } from './embed-passkey';
@@ -129,12 +130,19 @@ export function isTermsRequired(status: number, body: unknown): boolean {
   return status === 403 && typeof body === 'object' && body !== null && (body as { error?: unknown }).error === 'terms_required';
 }
 
+/** The page behind a key export alert's cancel link (TC-1441). */
+export const EXPORT_CANCEL_PATH = '/export/cancel';
+
 /**
- * Pages an account uses before it accepts: sign-in, the Terms and their ways out, and deleting the account.
+ * Pages an account uses before it accepts: sign-in, the Terms and their ways out, deleting the account, and
+ * managing biometric consent.
  * A refused call made on one (the header's, say) never sends it to the Terms.
  */
 export function isPreTermsPage(pathname: string): boolean {
-  return pathname.startsWith('/auth/') || pathname === DELETE_ACCOUNT_PATH;
+  // TC-1441: the email link that cancels a key export (or freezes the account) is a way out.
+  // TC-4608: Settings -> Biometrics, where biometric consent is seen, revoked and the voiceprint deleted.
+  return pathname.startsWith('/auth/') || pathname === DELETE_ACCOUNT_PATH || pathname === EXPORT_CANCEL_PATH
+    || pathname === BIOMETRICS_SETTINGS_PATH;
 }
 
 /** The provider-signed authorize query on this page (everything up to and including `sig`), if any. */

@@ -55,6 +55,7 @@ const publicProtocolCors = cors({
   // Not CORS-safelisted: without this, WebView JavaScript reads null for it on
   // 429 renewal_too_soon and 503 temporarily_unavailable.
   exposeHeaders: ['Retry-After'],
+  maxAge: 86400,
 });
 
 /**

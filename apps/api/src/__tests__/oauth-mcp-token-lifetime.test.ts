@@ -104,7 +104,7 @@ if (process.env.OPENKEY_MCP_LIFETIME_TEST_CHILD !== '1') {
         grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
       }),
     });
-    expect(response.status, await response.clone().text()).toBe(200);
+    expect(response.status, await response.clone().text()).toBe(201);
     return (await response.json() as { client_id: string }).client_id;
   }
 
@@ -194,9 +194,24 @@ if (process.env.OPENKEY_MCP_LIFETIME_TEST_CHILD !== '1') {
 
     test('an MCP token is not extended by asking for another audience on refresh, nor a default one by asking for MCP', async () => {
       const mcp = await issue('openid email offline_access tinycloud:mcp', MCP_RESOURCES[0]);
-      // The lifetime follows the audience of THIS request, so a refresh that names the OpenKey audience is short.
-      expect((await refresh(mcp.clientId, mcp.tokens.refresh_token!, OPENKEY_AUDIENCE)).expires_in).toBe(FIVE_MINUTES);
+      // RFC 8707 refresh-token resource binding: cross-audience refresh is refused outright.
+      const crossToOpenKey = await call('/oauth2/token', {
+        method: 'POST', headers: form,
+        body: new URLSearchParams({
+          client_id: mcp.clientId, grant_type: 'refresh_token', refresh_token: mcp.tokens.refresh_token!, resource: OPENKEY_AUDIENCE,
+        }),
+      });
+      expect(crossToOpenKey.status, await crossToOpenKey.clone().text()).toBe(400);
+      expect(await crossToOpenKey.json()).toMatchObject({ error: 'invalid_target' });
       const plain = await issue('openid email offline_access', OPENKEY_AUDIENCE);
+      const crossToMcp = await call('/oauth2/token', {
+        method: 'POST', headers: form,
+        body: new URLSearchParams({
+          client_id: plain.clientId, grant_type: 'refresh_token', refresh_token: plain.tokens.refresh_token!, resource: MCP_RESOURCES[0],
+        }),
+      });
+      expect(crossToMcp.status, await crossToMcp.clone().text()).toBe(400);
+      expect(await crossToMcp.json()).toMatchObject({ error: 'invalid_target' });
       expect((await refresh(plain.clientId, plain.tokens.refresh_token!, undefined)).expires_in).toBe(FIVE_MINUTES);
     });
   });

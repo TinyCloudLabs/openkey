@@ -34,6 +34,8 @@ const tx = {
   },
   user: { delete: async ({ where }: { where: { id: string } }) => { deletedUsers.push(where.id); return {}; } },
   renewalLease: { findMany: async () => [], count: async () => 0 },
+  // No biometric enrollment: deletion skips the template purge (TC-4609).
+  biometricConsentRecord: { findMany: async () => [] },
 };
 
 const prisma = {
@@ -66,6 +68,8 @@ const prisma = {
     update: async ({ data }: { data: { autoSignEnabled: boolean } }) => ({ autoSignEnabled: data.autoSignEnabled }),
   },
   renewalLease: { findMany: async () => [], count: async () => 0 },
+  // No biometric enrollment: deletion skips the template purge (TC-4609).
+  biometricConsentRecord: { findMany: async () => [] },
 };
 
 // Stands in for Better Auth: every request resolves to user_1's session.

@@ -95,12 +95,17 @@ test('sensitive renewal starts unticked and enables or updates duration directly
   await expect(page.getByRole('alertdialog')).toHaveCount(0);
   await expect(box).toBeChecked();
   await page.getByText('Renewal duration', { exact: true }).click();
-  await page.getByRole('button', { name: '6 months', exact: true }).click();
+  await expect(page.getByRole('button', { name: '30 days', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '6 months', exact: true })).toHaveCount(0);
+  await page.getByLabel('Or type a time').fill('14d');
+  await page.getByRole('button', { name: 'Set', exact: true }).click();
   await expect(page.getByRole('alertdialog')).toHaveCount(0);
   await page.getByRole('button', { name: 'Allow', exact: true }).click();
   await page.waitForURL('https://example.test/callback?code=ok');
   expect(requests.prepares.map(body => body.renewal)).toEqual([
-    undefined, leased, { choice: 'leased', leaseLifetimeSeconds: 182 * day },
+    undefined,
+    { choice: 'leased', leaseLifetimeSeconds: 30 * day },
+    { choice: 'leased', leaseLifetimeSeconds: 14 * day },
   ]);
   expect(requests.approvals[0]).toMatchObject({ revision: 3, digest: 'digest-3', renewal: requests.prepares[2]!.renewal });
 });

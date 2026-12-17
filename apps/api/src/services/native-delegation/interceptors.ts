@@ -9,6 +9,7 @@ import { mcpAuthorizeNeedsFreshSignIn, withLoginPrompt } from '../mcp-authorize-
 import { storedOpaqueAccessToken, storedRefreshToken, storedToken, type ProviderTokenOptions } from './provider-tokens';
 import { authoritativeQuery, matchesAuthoritativeQuery } from './par';
 import { nativeUserRetryAfter } from './user-rate-limit';
+import { noRepeatsOutsideSignedNames } from '../oauth-signed-query';
 
 /**
  * Fail-closed guards in front of better-auth's OAuth provider (spec:
@@ -44,7 +45,7 @@ const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9
 
 export type ProviderInterceptorDatabase = Pick<PrismaClient, 'oauthClient' | 'oauthRefreshToken' | 'oauthAccessToken' | 'oauthConsent' | 'tinyCloudNativeGrant' | 'tinyCloudNativeRequest' | 'session' | '$queryRaw' | '$executeRaw' | 'reviewerAccount' | 'user' | 'termsAcceptance'>;
 
-type Refusal = { status: 400 | 401 | 429 | 503; error: string; description: string; retryAfter?: number };
+type Refusal = { status: 400 | 401 | 405 | 429 | 503; error: string; description: string; retryAfter?: number };
 /**
  * Send this request to the provider instead, then answer RFC 7009's 200 if
  * it reports the token unknown.
@@ -300,9 +301,9 @@ export function createProviderInterceptors({ database, tokens, provider, getSess
 
   async function guardAuthorize(c: Context): Promise<Decision> {
     const params = new URL(c.req.url).searchParams;
-    const duplicate = duplicateKey(params);
     const invalid = (): Decision => ({ redirect: `${AUTH_BASE_PATH}/error?error=invalid_request` });
-    if (duplicate) return invalid();
+    // A signed continuation repeats only `ba_param`, the provider's list of signed names.
+    if (!noRepeatsOutsideSignedNames(params)) return invalid();
     const requestId = params.get('tinycloud_request');
     if (params.has('tinycloud_request')) {
       if (params.has('request_uri')) return invalid();
@@ -557,7 +558,7 @@ export function createProviderInterceptors({ database, tokens, provider, getSess
     if (typeof query !== 'string') return invalid;
     const params = new URLSearchParams(query);
     const clientId = params.get('client_id');
-    if (duplicateKey(params) || params.has('tinycloud_request') || params.has('request_uri') ||
+    if (!noRepeatsOutsideSignedNames(params) || params.has('tinycloud_request') || params.has('request_uri') ||
       scopeList(params.get('scope')).includes(TINYCLOUD_DELEGATION_SCOPE) ||
       (!params.has('scope') && clientId && await anyDelegationClient([clientId]))) {
       return invalid;
@@ -642,6 +643,12 @@ export function createProviderInterceptors({ database, tokens, provider, getSess
     const path = providerPath(c.req.url);
     const post = c.req.method === 'POST';
     if (post && path === '/oauth2/consent') return keepConsentForStepUp(c, next);
+    // The provider (>= 1.7) reads the parameters of a POST authorize request from its form body, while every guard
+    // below and the reviewer hook read the URL query. OpenKey's clients authorize with GET, so a POST is refused
+    // instead of being guarded twice. The provider's own continue and consent steps do not pass through here.
+    if (post && path === '/oauth2/authorize') {
+      return Promise.resolve(refuse(c, { status: 405, error: 'invalid_request', description: 'authorize requests use GET' }));
+    }
     const guard: ((c: Context) => Promise<Decision>) | null = path === '/oauth2/authorize' ? guardAuthorize
       : post && path === '/sign-in/social' ? guardSocialSignIn
       : post && path === '/oauth2/token' ? guardToken

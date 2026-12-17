@@ -117,7 +117,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
         grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], scope,
       }),
     });
-    expect(registered.status, await registered.clone().text()).toBe(200);
+    expect(registered.status, await registered.clone().text()).toBe(201);
     return (await registered.json() as { client_id: string }).client_id;
   }
 
@@ -263,6 +263,24 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       });
     });
 
+    test('a POST authorize request is refused before the provider reads its form body, so no code is issued on an old sign-in', async () => {
+      const { cookie, userId } = await signedIn(24 * DAY);
+      const clientId = await register(MCP_SCOPES);
+      await prisma.oauthConsent.create({ data: { id: `post-authorize-consent-${userId}`, userId, clientId, scopes: MCP_SCOPES.split(' '), resources: [resource] } });
+      const before = await codes();
+      const response = await call('/oauth2/authorize', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId, response_type: 'code', redirect_uri: callback, scope: MCP_SCOPES, resource,
+          state: 'state', code_challenge: await generateCodeChallenge(verifier), code_challenge_method: 'S256',
+        }),
+      }, cookie);
+      expect(response.status).toBe(405);
+      expect(response.headers.get('location')).toBeNull();
+      expect(await codes()).toBe(before);
+    });
+
     describe('the other ways a request is resumed on the sign-in the browser holds', () => {
       const exchange = (clientId: string, code: string, audience: string | null = resource) => form('/oauth2/token', {
         client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: verifier,
@@ -271,7 +289,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       const codeIn = (url: string) => new URL(url, issuer).searchParams.get('code');
       const issuedTokens = async () => (await prisma.oauthAccessToken.count()) + (await prisma.oauthRefreshToken.count());
       /** The user approved this client earlier, so a resumed request goes straight to a code. */
-      const consented = (userId: string, clientId: string) => prisma.oauthConsent.create({ data: { id: `consent-${userId}-${clientId}`, userId, clientId, scopes: MCP_SCOPES.split(' ') } });
+      const consented = (userId: string, clientId: string) => prisma.oauthConsent.create({ data: { id: `consent-${userId}-${clientId}`, userId, clientId, scopes: MCP_SCOPES.split(' '), resources: [resource] } });
 
       test('prompt=create on an old sign-in goes to the login page as login, and no code is issued', async () => {
         const { cookie } = await signedIn(24 * DAY);
@@ -343,7 +361,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
             grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], scope: MCP_SCOPES,
           }),
         });
-        expect(registered.status, await registered.clone().text()).toBe(200);
+        expect(registered.status, await registered.clone().text()).toBe(201);
         const { client_id: clientId, client_secret: clientSecret } = await registered.json() as { client_id: string; client_secret: string };
         await consented(userId, clientId);
         const baseline = await codes();

@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test';
 import { parseCapabilityReview, type CapabilityReviewModel } from '../../../../packages/capability-review/src/index';
 import { FIXTURE_META, makeRecapResource, siweWithResources } from '../../../../packages/capability-review/test/fixtures/index';
-import { isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from './renewal-default';
+import { initialApprovalRenewalStartsTicked, isOnceTier, renewalNeedsSensitiveConfirm, renewalStartsTicked } from './renewal-default';
 
 const OWNER = `did:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}`;
 
@@ -89,5 +89,36 @@ describe('renewalNeedsSensitiveConfirm (broad: drives renewal opt-in and the D7 
     expect(renewalNeedsSensitiveConfirm(secret)).toBe(true);
     expect(renewalNeedsSensitiveConfirm(wholeNetworkDecrypt)).toBe(true);
     expect(renewalNeedsSensitiveConfirm(wholeVault)).toBe(true);
+  });
+});
+
+describe('initialApprovalRenewalStartsTicked (pre-SIWE default)', () => {
+  const space = FIXTURE_META.ownSpace;
+
+  test('ticks standing ordinary scoped KV requests upfront', () => {
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      { service: 'tinycloud.kv', space, path: 'notes/', actions: ['tinycloud.kv/get', 'tinycloud.kv/put'] },
+    ])).toBe(true);
+  });
+
+  test('stays unticked for tasks, missing purpose, secrets, encryption, decrypt, host, or root scope', () => {
+    expect(initialApprovalRenewalStartsTicked('task', [
+      { service: 'tinycloud.kv', space, path: 'notes/', actions: ['tinycloud.kv/get'] },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked(undefined, [
+      { service: 'tinycloud.kv', space, path: 'notes/', actions: ['tinycloud.kv/get'] },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      { service: 'tinycloud.kv', space, path: 'vault/secrets/DEPLOY_KEY', actions: ['tinycloud.kv/get'] },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      { service: 'tinycloud.encryption', space, path: 'apps/xyz/', actions: ['tinycloud.encryption/decrypt'] },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      { service: 'tinycloud.kv', space, path: '', actions: ['tinycloud.kv/get'] },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      { service: 'tinycloud.space', space, path: 'notes/', actions: ['tinycloud.space/host'] },
+    ])).toBe(false);
   });
 });

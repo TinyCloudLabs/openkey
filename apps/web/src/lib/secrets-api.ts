@@ -1,5 +1,5 @@
 // API client for secrets and variables management
-import { getSessionToken } from '$lib/embed-passkey';
+import { getSessionToken, isEmbedContext } from '$lib/embed-passkey';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
@@ -9,7 +9,7 @@ async function fetchAPI<T>(path: string, options: RequestInit = {}): Promise<T> 
     ...(options.headers as Record<string, string>),
   };
 
-  const sessionToken = getSessionToken();
+  const sessionToken = isEmbedContext() ? getSessionToken() : null;
   if (sessionToken) {
     headers['Authorization'] = `Bearer ${sessionToken}`;
   }

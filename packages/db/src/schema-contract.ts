@@ -76,6 +76,18 @@ export const requiredRuntimeMigrationChecksums = new Map<string, string>([
   ['20261125_0002_bootstrap_authority_account_setup', '585f1528893926937e54c73055d96cff060b6e9e82bbb3a67c6066403e7c76a8'],
   ['20261129_0001_account_setup_custom_placement', 'ed6e011290d985352b93275603727ae377fae551f9a81e2a4e770181ad58afd2'],
   ['20261130_0001_native_approval_passkey_unsupported_runtime', '310f3a60cd292dbb037ac074134b44c2893868b23e36aa381cb02f3c44cc07e3'],
+  ['20261204_0001_passkey_approval_default_never', 'f8fd5bd541a4a727e8d502609f8920cc9663f845b2072fb905a098b6b3f8356e'],
+  ['20261206_0001_better_auth_1_7_oauth_schema', 'f9795f8363adf2ed7e8f576a973dc4de0093ea790532397433a484be111cd46d'],
+  ['20261206_0002_key_export_timelock_2fa', '70aa305da002823b595138d1dcc8096843ec3a96e1d5c9ebc0c1df5668c0f0bb'],
+  ['20261206_0003_bootstrap_authority_openkey_account', 'be0a4bfb71c4beda0a44b156ef14983913ccc6de525ebda9c62b031102d216b4'],
+  ['20261206_0004_biometric_consent_record', 'daefb8b6081cc4893b5bf0e61d4d3e3cbbdf7b47c8bc2928cb4fe539d809de07'],
+  ['20261209_0001_biometric_requester_principal', '9e71053c63a3e0a1503bfa483e0b6d8cca9d07edd72d14fbd8176486c0aa166f'],
+  ['20261210_0001_biometric_storage_host', 'ce962ff6d1d708ec948f086d01a0c332ce7d4960cdc9afdca6dc7ce57a4749fd'],
+  ['20261210_0002_biometric_session_grant', '00091c854e4177b00c55e7ef32b9aa1ce0be5cd15824702925e3ac4afad2c179'],
+  ['20261210_0003_biometric_template_store_failed', 'e2dacfc8bb69244cc8ccbd8419413e9039361c2667dccb4bf8d45772d6a82472'],
+  ['20261212_0001_sweep_lease', 'b7e0d4879e059faf98015a7b6d2172b99292189215a4792c7722fb2f86ced227'],
+  ['20261214_0001_space_registration_request', 'eb897bd4c1d7ad744fc48e09f66b969e00f5df34b7863780e97c4e4e2b9c9599'],
+  ['20261215_0001_biometric_family_consent', '8cd9e1aaed661721ba8fa01b733b4736a700061037c5b2e1529993820a74aa8a'],
 ]);
 
 export type SchemaContractDatabase = {

@@ -59,6 +59,7 @@ const db: any = {
   passkey: { count: async () => 1, findFirst: async ({ where }: { where: { id: string; userId: string; countsForStepUp: boolean } }) => where.id === 'passkey_1' && where.userId === 'user_1' && where.countsForStepUp === true ? { id: 'passkey_1' } : null, deleteMany: async () => ({ count: 0 }) },
   account: { findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
   verification: { deleteMany: async () => ({ count: 0 }) },
+  biometricConsentRecord: { findMany: async () => [] },
   user: {
     delete: async ({ where }: { where: { id: string } }) => {
       if (state.grants.some((grant) => grant.granteeUserId === where.id)) {

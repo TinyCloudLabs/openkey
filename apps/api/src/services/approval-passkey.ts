@@ -425,9 +425,10 @@ export async function releaseFlowPasskey(
 /**
  * `checkApprovalPasskey` for a request whose sign-in was started from it (`flowId`): a passkey sign-in made for this
  * request counts as the approval's passkey. Says which gate let it through, so the approval can record it. Only
- * such routes call this. The approvals that always ask (lowering the setting, manage-key mode, enabling an app,
- * account deletion, passkey enrolment, key export or recovery) call `checkApprovalPasskey` and never see a
- * sign-in's passkey.
+ * such routes call this. Manage-key mode and enabling an app call `checkApprovalPasskey` ('sensitive') and never
+ * see a sign-in's passkey: they ask under ALWAYS and SENSITIVE, not under NEVER. Lowering the setting
+ * (`verifyApprovalPasskey`), account deletion (`requireFreshPasskey`) and passkey enrolment or removal
+ * (PASSKEY_STEP_UP_REQUIRED) ask in every mode, through their own gates.
  */
 export async function checkApprovalPasskeyInFlow(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,

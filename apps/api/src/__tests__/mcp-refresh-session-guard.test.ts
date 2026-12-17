@@ -113,7 +113,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
         grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], scope,
       }),
     });
-    expect(registered.status, await registered.clone().text()).toBe(200);
+    expect(registered.status, await registered.clone().text()).toBe(201);
     const clientId = (await registered.json() as { client_id: string }).client_id;
     const query = new URLSearchParams({
       client_id: clientId, response_type: 'code', redirect_uri: callback, scope, ...(withResource ? { resource } : {}),
@@ -212,7 +212,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       await prisma.session.delete({ where: { id: mine.sessionId } });
       const response = await refresh(otherClient, tokens.refresh_token);
       expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({ error: 'invalid_client' });
+      expect(await response.json()).toMatchObject({ error: 'invalid_grant', error_description: 'invalid refresh token' });
     });
 
     test('a session that belongs to another user does not count', async () => {
@@ -286,7 +286,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       expect(await asOwner.json()).toMatchObject({ error: 'invalid_grant', error_description: expect.stringContaining('connection') });
       // Basic names another client: the guard stays out and the provider answers for the mismatch.
       const asOther = await request(basic(appB), appA);
-      expect(asOther.status).toBe(400);
+      expect(asOther.status).toBe(401);
       expect(await asOther.json()).toMatchObject({ error: 'invalid_client' });
       expect(await refreshRows(appA)).toEqual([{ revoked: null }]);
     });
@@ -297,7 +297,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       for (const token of ['', 'not-a-token', 'a'.repeat(5000), 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJmb28ifQ.invalid']) {
         const response = await refresh(clientId, token);
         expect(response.status, token.slice(0, 20)).toBe(400);
-        expect(await response.json()).toMatchObject({ error: 'invalid_grant' });
+        expect(await response.json()).toMatchObject({ error: token === '' ? 'invalid_request' : 'invalid_grant' });
       }
     });
 

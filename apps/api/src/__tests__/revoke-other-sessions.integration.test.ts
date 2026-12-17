@@ -369,7 +369,7 @@ if (process.env.OPENKEY_REVOKE_TEST_CHILD !== '1') {
     const personalCreated = await call('/oauth2/create-client', 'POST', removedToken, {
       redirect_uris: ['https://example.test/personal'], client_name: 'Personal client',
     });
-    expect(personalCreated.status, await personalCreated.clone().text()).toBe(200);
+    expect(personalCreated.status, await personalCreated.clone().text()).toBe(201);
     const personalClient = await personalCreated.json() as { client_id: string };
     expect((await call(`/oauth2/get-client?client_id=${personalClient.client_id}`, 'GET', removedToken)).status).toBe(200);
     expect((await call('/oauth2/update-client', 'POST', removedToken, {

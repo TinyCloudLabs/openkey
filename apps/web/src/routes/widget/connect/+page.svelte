@@ -9,6 +9,7 @@
   import { isFromWidgetCounterparty, resolveWidgetOrigin } from '$lib/widget-transport';
   import { connectAuthResponse } from '$lib/connect-widget';
   import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { clearBootstrapKeys, takeBootstrapKeys } from '$lib/account-bootstrap';
   import { termsGate } from '$lib/terms-gate';
 
   const session = authClient.useSession();
@@ -53,6 +54,7 @@
   $effect(() => {
     if (!$session.data || $termsGate.phase !== 'open') {
       keysLoaded = false;
+      if (!$session.data) clearBootstrapKeys();
       return;
     }
     if (!keysLoaded) {
@@ -71,7 +73,9 @@
   async function loadKeys() {
     loading = true;
     try {
-      const result = await api.listKeys();
+      const userId = $session.data?.user.id;
+      const preloaded = userId ? takeBootstrapKeys(userId) : null;
+      const result = preloaded !== null ? { keys: preloaded } : await api.listKeys();
       keys = activeKeys(result.keys);
       if (keys.length === 1) {
         selectKey(keys[0]);

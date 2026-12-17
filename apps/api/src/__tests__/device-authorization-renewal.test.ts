@@ -278,21 +278,23 @@ test('requires finite consent for wallets and after the feature is disabled', as
 
 
 test.each([
-  { name: 'signs a sensitive device grant with a seven-day window without extra confirmation', expiry: '7d', confirmed: false, status: 200 },
-  { name: 'refuses a sensitive device grant with an eight-day window', expiry: '8d', confirmed: false, status: 400 },
-  { name: 'refuses a legacy-confirmed sensitive device grant with an eight-day window', expiry: '8d', confirmed: true, status: 400 },
-  { name: 'signs a legacy-confirmed sensitive device grant with a seven-day window', expiry: '7d', confirmed: true, status: 200 },
-])('$name', async ({ expiry, confirmed, status }) => {
+  { name: 'signs a sensitive device grant with a seven-day window and a 30-day lease without extra confirmation', expiry: '7d', lease: 30, confirmed: false, status: 200 },
+  { name: 'signs a sensitive device grant with a 30-day window (TC-4599: was 7 days at most)', expiry: '30d', lease: 30, confirmed: false, status: 200 },
+  { name: 'refuses a sensitive device grant with a 31-day lease (TC-4599: 30 days at most)', expiry: '7d', lease: 31, confirmed: false, status: 400 },
+  { name: 'refuses a legacy-confirmed sensitive device grant with a 90-day lease', expiry: '7d', lease: 90, confirmed: true, status: 400 },
+  { name: 'signs a legacy-confirmed sensitive device grant with a seven-day window', expiry: '7d', lease: 30, confirmed: true, status: 200 },
+])('$name', async ({ expiry, lease, confirmed, status }) => {
   // The current device allowlist excludes sensitive grants. Inject one sensitivity verdict while exercising D7
   // against the actual prepared SIWE, with the real device scope checks, window calculation and managed signing.
+  // A device window is at most 30 days (`DEVICE_AUTH_MAX_DELEGATION_TTL_MS`), so the 30-day lease cap is what refuses.
   const classify = capabilityReview.renewalEntryVerdict;
   const sensitivity = spyOn(capabilityReview, 'renewalEntryVerdict').mockImplementation((entry) =>
     entry.actions.includes('tinycloud.kv/get') ? 'confirm' : classify(entry));
   try {
-    const { transactionId } = await start({ delegationTtlSeconds: 8 * 86_400 });
+    const { transactionId } = await start({ delegationTtlSeconds: 30 * 86_400, renewal: { version: 1, leaseLifetimeSeconds: 90 * 86_400 } });
     const preview = await post('/prepare', {
       keyId: key.id, jwk, host, permissions, expiry, deviceTransactionId: transactionId,
-      renewal: { ...leased, ...(confirmed ? { sensitiveConfirmed: true } : {}) },
+      renewal: { choice: 'leased', leaseLifetimeSeconds: lease * 86_400, ...(confirmed ? { sensitiveConfirmed: true } : {}) },
     });
     expect(preview.status).toBe(status);
     if (status === 400) {

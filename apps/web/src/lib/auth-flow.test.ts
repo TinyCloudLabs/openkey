@@ -45,6 +45,23 @@ describe('approval request auth return URLs', () => {
 });
 
 describe('normalizeAuthReturnTo', () => {
+  test('returns to the biometric release page after sign-in (TC-4607)', () => {
+    expect(normalizeAuthReturnTo('/biometrics/release', 'https://openkey.test')).toBe('/biometrics/release');
+    expect(normalizeAuthReturnTo('/biometrics/release?returnTo=%2Fdelegate', 'https://openkey.test'))
+      .toBe('/biometrics/release?returnTo=%2Fdelegate');
+    expect(normalizeAuthReturnTo('https://openkey.test/biometrics/release', 'https://openkey.test'))
+      .toBe('/biometrics/release');
+    // The bare segment and lookalikes are not under the /biometrics/ prefix.
+    expect(normalizeAuthReturnTo('/biometrics', 'https://openkey.test')).toBeNull();
+    expect(normalizeAuthReturnTo('/biometrics-evil/release', 'https://openkey.test')).toBeNull();
+    // Cross-origin, protocol-relative and credentialed targets stay refused.
+    expect(normalizeAuthReturnTo('https://evil.example/biometrics/release', 'https://openkey.test')).toBeNull();
+    expect(normalizeAuthReturnTo('//evil.example/biometrics/release', 'https://openkey.test')).toBeNull();
+    expect(normalizeAuthReturnTo('https://user:pw@openkey.test/biometrics/release', 'https://openkey.test')).toBeNull();
+    // Path traversal resolves before the prefix check.
+    expect(normalizeAuthReturnTo('/biometrics/../admin', 'https://openkey.test')).toBeNull();
+  });
+
   test('keeps an approved console-host return URL for the account sign-in handoff', () => {
     expect(normalizeAuthReturnTo(
       'https://console.openkey.so/console/org_123/apps?tab=active#new-app',
@@ -74,8 +91,12 @@ describe('normalizeAuthReturnTo', () => {
 });
 
 test('native login re-entry keeps tinycloud_request and the signed provider envelope', () => {
-  const source = new URLSearchParams({ client_id: 'native', tinycloud_request: 'request-1', prompt: 'consent', login_hint: 'user@example.test', login_method: 'email',
-    exp: '123', ba_iat: '100', ba_pl: 'session', sig: 'signature', ignored: 'value' });
+  const source = new URLSearchParams([
+    ['client_id', 'native'], ['tinycloud_request', 'request-1'], ['prompt', 'consent'],
+    ['login_hint', 'user@example.test'], ['login_method', 'email'],
+    ['exp', '123'], ['ba_iat', '100'], ['ba_pl', 'session'],
+    ['ba_param', 'ba_iat'], ['ba_param', 'client_id'], ['sig', 'signature'], ['ignored', 'value'],
+  ]);
   const query = new URLSearchParams(safeOAuthAuthorizeQuery(source));
   expect(query.get('tinycloud_request')).toBe('request-1');
   expect(query.get('prompt')).toBe('consent');
@@ -85,5 +106,6 @@ test('native login re-entry keeps tinycloud_request and the signed provider enve
   expect(query.get('exp')).toBe('123');
   expect(query.get('ba_iat')).toBe('100');
   expect(query.get('ba_pl')).toBe('session');
+  expect(query.getAll('ba_param')).toEqual(['ba_iat', 'client_id']);
   expect(query.has('ignored')).toBe(false);
 });

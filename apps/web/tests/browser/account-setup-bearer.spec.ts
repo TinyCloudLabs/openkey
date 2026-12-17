@@ -63,7 +63,7 @@ test.describe('account setup window opened by an embed with its session token', 
   test('signs in by the token: bearer and no cookie on the key list and on prepare, and nothing stored', async ({ page }) => {
     const seen = await mockApi(page, { accept: true });
     const popup = await openFromEmbed(page, TOKEN);
-    await expect(popup.getByRole('heading', { name: 'Set up your TinyCloud account' })).toBeVisible();
+    await expect(popup.getByRole('heading', { name: 'Register where your TinyCloud lives' })).toBeVisible();
     await expect(popup.getByTestId('account-setup-account')).toHaveText(`Account: ${address}`);
     await expect(popup.getByTestId('account-setup-send-code')).toBeVisible();
 
@@ -112,7 +112,7 @@ test.describe('account setup window opened by an embed with its session token', 
     const popup = await openFromEmbed(page, TOKEN);
     await popup.getByTestId('account-setup-send-code').click();
     await popup.getByLabel('Code').fill('123456');
-    await popup.getByRole('button', { name: 'Set up your account', exact: true }).click();
+    await popup.getByRole('button', { name: 'Approve', exact: true }).click();
     await expect(popup.getByRole('alert')).toHaveText(message);
     await expect(popup.getByTestId('account-setup-card')).toHaveAttribute('data-phase', 'confirm');
     await expect(popup.getByText('Too many requests')).toHaveCount(0);

@@ -126,7 +126,7 @@ if (process.env.OPENKEY_RESOURCE_INTROSPECT_TEST_CHILD !== '1') {
         grant_types: ['authorization_code'], response_types: ['code'],
       }),
     });
-    expect(response.status, await response.clone().text()).toBe(200);
+    expect(response.status, await response.clone().text()).toBe(201);
     return ((await response.json()) as { client_id: string }).client_id;
   }
 
