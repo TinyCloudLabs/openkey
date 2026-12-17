@@ -100,6 +100,14 @@
     registryRecordSpacesSummary,
     registryRecordStepLabel,
     registryRecordWarnings,
+    parseCredentialSigningMessage,
+    CREDENTIAL_SIGNING_COPY,
+    credentialSigningHeadline,
+    credentialSigningProfileLabel,
+    credentialSigningIssuerLabel,
+    credentialSigningDurationLabel,
+    credentialPresentationValidForLabel,
+    credentialSigningWarnings,
   } from "@openkey/capability-review";
   import { OWN_PAGE_APPROVAL, RECIPIENT_KEY, REQUESTER_KEY } from "@openkey/sdk/approval-copy";
   import { shortRecipientKey } from "$lib/recipient-key";
@@ -441,8 +449,27 @@
   const registryRecordCopy = $derived(registryRecord ? registryRecordHeadline(registryRecord) : null);
   const registryRecordSpaces = $derived(registryRecord ? registryRecordSpacesSummary(registryRecord) : null);
   const registryRecordAlerts = $derived(registryRecord ? registryRecordWarnings(registryRecord, model.signer.address) : []);
+  // An OpenCredentials account-binding or held-presentation message (TC-4750): explained in plain words directly
+  // from the signed bytes. Fails closed to null so unknown or malformed payloads keep the exact-byte / plain SIWE view.
+  const credentialSigning = $derived(
+    registryRecord === null && (model.protocol === "legacy-message" || model.protocol === "siwe-plain")
+      ? parseCredentialSigningMessage(model.rawMessage)
+      : null,
+  );
+  const credentialSigningCopy = $derived(credentialSigning ? credentialSigningHeadline(credentialSigning) : null);
+  const credentialSigningAlerts = $derived(
+    credentialSigning
+      ? credentialSigningWarnings(credentialSigning, model.signer.address, model.requester.verifiedOrigin)
+      : [],
+  );
   const hint = $derived(
-    registryRecordCopy ? registryRecordCopy.hint : oneSecretShown ? oneSecret!.hint : PROTOCOL_HINT[model.protocol],
+    registryRecordCopy
+      ? registryRecordCopy.hint
+      : credentialSigningCopy
+        ? credentialSigningCopy.hint
+        : oneSecretShown
+          ? oneSecret!.hint
+          : PROTOCOL_HINT[model.protocol],
   );
 
   // A signed request that can open all secrets or all encrypted data starts as a whole at one hour or less.
@@ -615,9 +642,11 @@
       ? spaceHost.headline
       : registryRecordCopy
         ? registryRecordCopy.headline
-        : oneSecretShown
-          ? oneSecret!.headline
-          : protocolHeadline(model.protocol, headingApp),
+        : credentialSigningCopy
+          ? credentialSigningCopy.headline
+          : oneSecretShown
+            ? oneSecret!.headline
+            : protocolHeadline(model.protocol, headingApp),
   );
   // The id on a matched manifest comes from that manifest; an id the app sent beside a matched manifest that names
   // none is the app's own word, which the manifest neither confirms nor contradicts.
@@ -1104,7 +1133,7 @@
   </header>
 
   <!-- The app's own words about a plain sign request, under the verified origin and marked as unchecked. -->
-  {#if claimed}
+  {#if claimed && !credentialSigning}
     <ClaimedPresentation view={claimed} />
   {/if}
 
@@ -1178,7 +1207,14 @@
     </li>
   {/snippet}
 
-  <section class="summary" aria-label={registryRecord ? REGISTRY_RECORD_COPY.sectionLabel : "Requested access"}>
+  <section
+    class="summary"
+    aria-label={registryRecord
+      ? REGISTRY_RECORD_COPY.sectionLabel
+      : credentialSigning
+        ? CREDENTIAL_SIGNING_COPY.sectionLabel
+        : "Requested access"}
+  >
     {#if identity && effectiveStatements.length > 0}
       <p class="summary-lead">{appRequestingLine(identity.name)}</p>
     {/if}
@@ -1291,6 +1327,76 @@
         </dl>
         <p class="summary-note" data-testid="registry-record-public-note">
           <strong>{REGISTRY_RECORD_COPY.labels.publicRecord}:</strong> {REGISTRY_RECORD_COPY.publicRecordNote}
+        </p>
+      </div>
+    {:else if credentialSigning}
+      <div class="credential-signing-review" data-testid="credential-signing-review">
+        <div class="credential-badge-row">
+          <span class="credential-badge" data-testid="credential-signing-badge">
+            <svg class="credential-badge-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 2.5L4 5v4.5c0 4 2.55 6.85 6 8 3.45-1.15 6-4 6-8V5l-6-2.5z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+              <path d="M7.5 10.1l1.7 1.7 3.4-3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>{CREDENTIAL_SIGNING_COPY.badge}</span>
+          </span>
+        </div>
+        {#if credentialSigningAlerts.length > 0}
+          <div class="registry-record-warning" role="alert" data-testid="credential-signing-warning">
+            <p class="registry-record-warning-heading">{CREDENTIAL_SIGNING_COPY.warningHeading}</p>
+            <ul class="summary-statements summary-not-granted">
+              {#each credentialSigningAlerts as warning (warning)}
+                <li class="summary-statement" data-severity="sensitive">
+                  <span class="statement-line"><span class="statement-primary">{warning}</span></span>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+        <dl class="host-facts">
+          {#if credentialSigning.kind === "account-binding"}
+            <div class="host-fact" data-testid="credential-signing-profile">
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.credential}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name">{credentialSigningProfileLabel(credentialSigning)}</span>
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="credential-signing-issuer">
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.issuedBy}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name" title={credentialSigning.issuer}>{credentialSigningIssuerLabel(credentialSigning)}</span>
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="credential-signing-valid-for">
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.validFor}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name">{credentialSigningDurationLabel(credentialSigning.credentialLifetimeSeconds)}</span>
+              </dd>
+            </div>
+          {:else}
+            <div class="host-fact" data-testid="credential-signing-audience">
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.proofFor}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name mono">{credentialSigning.audience}</span>
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="credential-signing-proof-type">
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.proofType}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name">{CREDENTIAL_SIGNING_COPY.heldPresentation.proofType}</span>
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="credential-signing-valid-for">
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.validFor}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name">{credentialPresentationValidForLabel(credentialSigning)}</span>
+              </dd>
+            </div>
+          {/if}
+        </dl>
+        <p class="summary-note" data-testid="credential-signing-scope-note">
+          <strong>{credentialSigning.kind === "account-binding" ? CREDENTIAL_SIGNING_COPY.accountBinding.scopeLabel : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeLabel}:</strong>
+          {" "}
+          {credentialSigning.kind === "account-binding" ? CREDENTIAL_SIGNING_COPY.accountBinding.scopeNote : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeNote}
         </p>
       </div>
     {:else if !isMalformedRecap && effectiveStatements.length === 0}
@@ -2184,6 +2290,37 @@
   .registry-record-warning-heading {
     margin: 0 0 0.25rem;
     font-weight: 600;
+  }
+
+  .credential-signing-review {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .credential-badge-row {
+    display: flex;
+    align-items: center;
+  }
+
+  .credential-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.25rem 0.625rem;
+    border-radius: 999px;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: #1d4ed8;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+
+  .credential-badge-icon {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
   }
 
   .summary-note {
