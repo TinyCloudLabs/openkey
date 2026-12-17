@@ -1,0 +1,333 @@
+// Mounted UI parity tests (CLI, popup, iframe) for Compute over Data (`tinycloud.compute/*`),
+// node-resident signing keys (`tinycloud.signing/*`), and `tinycloud.credentials/account-binding/v1`.
+// @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
+import { afterAll, describe, expect, test } from 'bun:test';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { Window } from 'happy-dom';
+import { compile } from 'svelte/compiler';
+import {
+  ACCOUNT_BINDING_DOMAIN,
+  CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
+  CREDENTIAL_ACQUISITION_PROTOCOL,
+  CREDENTIAL_SIGNING_COPY,
+  EMAIL_KEY_HELD_PROFILE,
+  KEY_BINDING_DOMAIN,
+  SIGNING_PRIVACY_FRAMING,
+  abbreviateCid,
+  defaultSelection,
+  parseCapabilityReview,
+  type CapabilityReviewModel,
+} from '../../../../packages/capability-review/src/index';
+import {
+  FIXTURE_META,
+  makeRecapResource,
+  siweWithResources,
+} from '../../../../packages/capability-review/test/fixtures/index';
+
+const win = new Window({ url: 'http://openkey.test/' });
+Object.assign(globalThis, {
+  window: win,
+  document: win.document,
+  HTMLElement: win.HTMLElement,
+  Element: win.Element,
+  Node: win.Node,
+  HTMLMediaElement: win.HTMLMediaElement,
+  HTMLInputElement: win.HTMLInputElement,
+  HTMLSelectElement: win.HTMLSelectElement,
+  HTMLTextAreaElement: win.HTMLTextAreaElement,
+  HTMLFormElement: win.HTMLFormElement,
+  Text: win.Text,
+  Comment: win.Comment,
+  navigator: win.navigator,
+  CustomEvent: win.CustomEvent,
+  Event: win.Event,
+  KeyboardEvent: win.KeyboardEvent,
+  MouseEvent: win.MouseEvent,
+  getComputedStyle: win.getComputedStyle.bind(win),
+  requestAnimationFrame: win.requestAnimationFrame.bind(win),
+  cancelAnimationFrame: win.cancelAnimationFrame.bind(win),
+});
+
+const here = dirname(fileURLToPath(import.meta.url));
+const WEB_ROOT = join(here, '..', '..');
+mkdirSync(join(WEB_ROOT, '.svelte-kit'), { recursive: true });
+const OUT_DIR = mkdtempSync(join(WEB_ROOT, '.svelte-kit', 'codreview.'));
+afterAll(() => {
+  rmSync(OUT_DIR, { recursive: true, force: true });
+});
+
+const require = createRequire(import.meta.url);
+interface SvelteClient {
+  mount: (component: unknown, options: { target: HTMLElement; props: Record<string, unknown> }) => unknown;
+  unmount: (app: unknown) => void;
+  flushSync: () => void;
+}
+const { mount, unmount, flushSync } = (await import(
+  pathToFileURL(join(dirname(require.resolve('svelte/package.json')), 'src/index-client.js')).href
+)) as SvelteClient;
+
+const compiled = new Map<string, string>();
+async function compileSvelte(libRel: string): Promise<string> {
+  const cached = compiled.get(libRel);
+  if (cached) return cached;
+  const result = compile(readFileSync(join(WEB_ROOT, 'src/lib', libRel), 'utf8'), {
+    generate: 'client',
+    dev: false,
+    name: libRel.replace(/[^A-Za-z0-9]/g, '_'),
+    filename: `src/lib/${libRel}`,
+  });
+  let code = '';
+  let cursor = 0;
+  const importRe = /from\s+['"]([^'"]+)['"]/g;
+  for (let match = importRe.exec(result.js.code); match; match = importRe.exec(result.js.code)) {
+    code += result.js.code.slice(cursor, match.index);
+    const spec = match[1]!;
+    let target = spec;
+    if (spec === '@openkey/capability-review') {
+      target = pathToFileURL(join(WEB_ROOT, '..', '..', 'packages', 'capability-review', 'src', 'index.ts')).href;
+    } else if (spec.startsWith('$lib/')) {
+      const rel = spec.slice('$lib/'.length);
+      target = rel.endsWith('.svelte') ? await compileSvelte(rel) : pathToFileURL(join(WEB_ROOT, 'src/lib', rel)).href;
+    } else if (spec.startsWith('.')) {
+      const abs = join(dirname(join(WEB_ROOT, 'src/lib', libRel)), spec);
+      target = abs.endsWith('.svelte')
+        ? await compileSvelte(abs.slice(join(WEB_ROOT, 'src/lib').length + 1))
+        : pathToFileURL(abs).href;
+    }
+    code += `from '${target}'`;
+    cursor = match.index + match[0].length;
+  }
+  code += result.js.code.slice(cursor);
+  const out = join(OUT_DIR, `${libRel.replace(/[/\\]/g, '__')}.mjs`);
+  writeFileSync(out, code);
+  const url = pathToFileURL(out).href;
+  compiled.set(libRel, url);
+  return url;
+}
+
+const ADAPTERS = [
+  { name: 'Cli', file: 'components/signing/cli-signing-adapter.svelte', kind: 'cli' },
+  { name: 'Popup', file: 'components/signing/popup-signing-adapter.svelte', kind: 'widget' },
+  { name: 'Iframe', file: 'components/signing/iframe-signing-adapter.svelte', kind: 'widget' },
+] as const;
+const components = new Map<string, unknown>();
+for (const adapter of ADAPTERS) {
+  components.set(adapter.name, (await import(await compileSvelte(adapter.file))).default);
+}
+
+const SIGNER = FIXTURE_META.address;
+const CHAIN = FIXTURE_META.chainId;
+const PERSONAL_SPACE = `tinycloud:pkh:eip155:${CHAIN}:${SIGNER}:personal`;
+const CREDENTIALS_SPACE = `tinycloud:pkh:eip155:${CHAIN}:${SIGNER}:credentials`;
+const SIGNING_URN = `urn:tinycloud:signing:did:pkh:eip155:${CHAIN}:${SIGNER}:credentials/email-forum`;
+const FUNCTION_CID = 'bafkreigw2eyevaox3iiymlamg3uwmm7ipldvfytdmncmaomvk4y5x6nip4';
+const NODE_KEY_DID = 'did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH';
+
+function recapModel(att: Record<string, Record<string, unknown[]>>): CapabilityReviewModel {
+  return parseCapabilityReview({
+    message: siweWithResources([makeRecapResource(att)]),
+    signer: { label: 'Managed key', address: SIGNER, chainId: CHAIN, provenance: 'managed' },
+    editable: true,
+    metadataTrust: { status: 'unsigned', reason: 'no manifest' },
+    reason: { text: '', source: 'none' },
+    requester: {
+      displayName: 'cod-gmail-proof.tinycloud.site',
+      verifiedOrigin: 'https://cod-gmail-proof.tinycloud.site',
+      appId: null,
+      manifestName: null,
+      manifestNameProvenance: 'none',
+      manifestId: null,
+      manifestIdProvenance: 'none',
+      manifestDigest: null,
+      domainWarning: false,
+      originWarning: false,
+    },
+    requesterAddress: null,
+    requesterVerified: false,
+  });
+}
+
+function legacyModel(message: string): CapabilityReviewModel {
+  return parseCapabilityReview({
+    message,
+    postMessageOrigin: 'https://cod-gmail-proof.tinycloud.site',
+    signer: { label: 'Managed key', address: SIGNER, chainId: CHAIN, provenance: 'managed' },
+    editable: false,
+    metadataTrust: { status: 'unsigned', reason: 'no manifest' },
+    reason: { text: '', source: 'none' },
+    requester: {
+      displayName: 'cod-gmail-proof.tinycloud.site',
+      verifiedOrigin: 'https://cod-gmail-proof.tinycloud.site',
+      appId: null,
+      manifestName: null,
+      manifestNameProvenance: 'none',
+      manifestId: null,
+      manifestIdProvenance: 'none',
+      manifestDigest: null,
+      domainWarning: false,
+      originWarning: false,
+    },
+    requesterAddress: null,
+    requesterVerified: false,
+  });
+}
+
+function transportFor(kind: 'cli' | 'widget') {
+  const noop = () => {};
+  return kind === 'cli'
+    ? { approving: false, error: null, approveDelegate: noop, goBack: noop, updateSelection: noop }
+    : {
+        canUseAuthorizeSign: false,
+        previewReady: true,
+        approving: false,
+        error: null,
+        approveAndSign: noop,
+        cancel: noop,
+        invalidatePreview: noop,
+        onSelectionEdited: noop,
+      };
+}
+
+function renderAll(model: CapabilityReviewModel) {
+  return ADAPTERS.map((adapter) => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const app = mount(components.get(adapter.name), {
+      target,
+      props: {
+        model,
+        initialSelection: defaultSelection(model),
+        transport: transportFor(adapter.kind),
+      },
+    });
+    flushSync();
+    try {
+      return {
+        html: target.querySelector('.signing-approval')?.innerHTML ?? '',
+        text: (target.textContent ?? '').replace(/\s+/g, ' ').trim(),
+        summaryRows: [...target.querySelectorAll('.summary-statement .statement-primary')].map((el) =>
+          (el.textContent ?? '').trim(),
+        ),
+        details: [...target.querySelectorAll('.summary-statement .statement-detail')].map((el) =>
+          (el.textContent ?? '').trim(),
+        ),
+        scopeNote:
+          target.querySelector('[data-testid="credential-signing-scope-note"]')?.textContent?.replace(/\s+/g, ' ').trim() ??
+          '',
+      };
+    } finally {
+      unmount(app);
+      target.remove();
+    }
+  });
+}
+
+describe('SigningApproval: Compute, Signing, and Account Binding (CLI, popup, iframe)', () => {
+  test('renders 1-click plain-English Compute over Data review across all surfaces', () => {
+    const model = recapModel({
+      [`${PERSONAL_SPACE}/compute/artifacts/${FUNCTION_CID}`]: {
+        'tinycloud.compute/deploy': [{}],
+      },
+      [`${PERSONAL_SPACE}/compute/bindings/am-i-in-region`]: {
+        'tinycloud.compute/bind': [
+          {
+            functionCid: FUNCTION_CID,
+            provenance: { kind: 'custom' },
+            outputSchema: {
+              type: 'object',
+              properties: { present: { type: 'boolean' } },
+              additionalProperties: false,
+            },
+          },
+        ],
+        'tinycloud.compute/execute': [
+          { quota: { maxInvocations: 6, window: 'P1D', scope: 'per-principal' } },
+        ],
+      },
+    });
+
+    const views = renderAll(model);
+    for (const view of views.slice(1)) expect(view.html).toBe(views[0]!.html);
+    const view = views[0]!;
+    expect(view.summaryRows).toEqual([
+      'Upload your compute function',
+      'Connect and run your function am-i-in-region',
+    ]);
+    expect(view.text).toContain('1 permission is marked Sensitive');
+    expect(view.text).toContain(`Custom function ${abbreviateCid(FUNCTION_CID)}`);
+    expect(view.text).toContain('Returns only present (yes or no)');
+    expect(view.text).toContain('Apps receive only the fact you approve.');
+    expect(view.text).toContain('Compute');
+  });
+
+  test('renders plain-English tinycloud.signing/* statements and refused key.delete row across all surfaces', () => {
+    const model = recapModel({
+      [SIGNING_URN]: {
+        'tinycloud.signing/key.create': [{}],
+        'tinycloud.signing/sign.kb-jwt': [
+          {
+            credentialType: 'tinycloud.email-key-held/v1',
+            allowedDisclosures: ['/emailDomain'],
+            allowedAudiences: ['https://forum.example.com'],
+          },
+        ],
+        'tinycloud.signing/key.delete': [{}],
+      },
+    });
+
+    const views = renderAll(model);
+    for (const view of views.slice(1)) expect(view.html).toBe(views[0]!.html);
+    const view = views[0]!;
+    expect(view.summaryRows).toEqual([
+      'Create a credential signing key',
+      'Prove your email domain to forum.example.com',
+      'Refused: only you can delete key email-forum',
+    ]);
+    expect(view.text).toContain(SIGNING_PRIVACY_FRAMING);
+    expect(view.text).not.toMatch(/did:pkh|did:key/i);
+    expect(view.text).toContain('Signing');
+  });
+
+  test('renders ReCap tinycloud.credentials/account-binding/v1 and node-key key-binding/v1 cleanly', () => {
+    const recap = recapModel({
+      [`${CREDENTIALS_SPACE}/credentials/account-binding/v1`]: {
+        'tinycloud.credentials/account-binding/v1': [{}],
+      },
+    });
+    const recapViews = renderAll(recap);
+    for (const view of recapViews.slice(1)) expect(view.html).toBe(recapViews[0]!.html);
+    expect(recapViews[0]!.summaryRows).toEqual([CREDENTIALS_ACCOUNT_BINDING_STATEMENT]);
+
+    const keyBindingRaw = `${KEY_BINDING_DOMAIN}\0${JSON.stringify({
+      audience: 'tinycloud://credentials',
+      challengeNonce: 'n'.repeat(32),
+      completionContext: 'sdk-acquisition',
+      completionOrigin: 'https://cod-gmail-proof.tinycloud.site',
+      credentialLifetimeSeconds: 31_536_000,
+      descriptorDigest: 'dc3_DuvzipXwYkTfjKqTaK1c3VS0YSPnaBsYSQriC0w',
+      expiresAt: '2026-12-17T17:15:00Z',
+      holderDid: NODE_KEY_DID,
+      ownerDid: `did:pkh:eip155:1:${SIGNER}`,
+      issuedAt: '2026-12-17T17:05:00Z',
+      issuer: 'did:web:issuer.credentials.org',
+      issuerKid: 'did:web:issuer.credentials.org#controller',
+      jti: 'urn:uuid:00000000-0000-4000-8000-000000000001',
+      normalizedClaimsDigest: 'b'.repeat(43),
+      openerOrigin: 'https://cod-gmail-proof.tinycloud.site',
+      profile: EMAIL_KEY_HELD_PROFILE,
+      profileVersion: 1,
+      protocol: CREDENTIAL_ACQUISITION_PROTOCOL,
+      requestId: 'r'.repeat(32),
+      requirementDigest: 'd'.repeat(43),
+      type: KEY_BINDING_DOMAIN,
+    })}`;
+    const bindingViews = renderAll(legacyModel(keyBindingRaw));
+    for (const view of bindingViews.slice(1)) expect(view.html).toBe(bindingViews[0]!.html);
+    expect(bindingViews[0]!.text).toContain('Save verified email credential');
+    expect(bindingViews[0]!.scopeNote).toContain(CREDENTIAL_SIGNING_COPY.keyBinding.scopeNote);
+    expect(bindingViews[0]!.text).not.toContain(ACCOUNT_BINDING_DOMAIN);
+  });
+});

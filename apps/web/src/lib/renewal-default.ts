@@ -76,11 +76,19 @@ export function initialApprovalRenewalStartsTicked(
     const service = entry.service.trim().toLowerCase();
     const path = entry.path.trim().toLowerCase();
     if (service === 'tinycloud.encryption' || service === 'encryption') return false;
+    if (service === 'tinycloud.signing' || service === 'signing') return false;
     if (service === 'tinycloud.secrets' || service === 'secrets') return false;
     if (path === '' || path === '/') return false;
     if (entry.actions.some((action) => {
       const lower = action.toLowerCase();
-      return lower.includes('*') || lower.includes('decrypt') || lower.includes('secret') || lower.includes('host');
+      return (
+        lower.includes('*') ||
+        lower.includes('decrypt') ||
+        lower.includes('secret') ||
+        lower.includes('host') ||
+        lower === 'bind' ||
+        lower.endsWith('/bind')
+      );
     })) {
       return false;
     }

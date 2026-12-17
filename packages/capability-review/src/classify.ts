@@ -24,10 +24,29 @@
 
 import { courierEntry } from "./courier.js";
 import {
+  CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
   credentialsStatementText,
   credentialsVerbsHaveMutation,
+  isCredentialsAccountBindingEntry,
+  isCredentialsAccountBindingService,
   isCredentialsSpaceEntry,
 } from "./credentials-space.js";
+import {
+  COMPUTE_SERVICES,
+  computeDisplayLabel,
+  computeVerbsSeverity,
+  extractComputeVerbs,
+  parseComputeResource,
+} from "./compute.js";
+import {
+  extractSigningVerbs,
+  isSigningService,
+  parseSigningResource,
+  signingDisplayLabel,
+  signingOwnerMatchesSigner,
+  signingResourceOfEntry,
+  signingSeverityFromActions,
+} from "./signing-keys.js";
 import { isSitePublishingEntry, siteStatementText } from "./tinycloud-site.js";
 import type { CapabilityFamily, PermissionSeverity } from "./model.js";
 import { isSecretsSpace } from "./app-scope.js";
@@ -638,6 +657,48 @@ export function classifyRecapEntry(entry: RecapEntryLike): {
     };
   }
 
+  if (COMPUTE_SERVICES.has(service)) {
+    if (entry.serviceMismatch === true) {
+      return unknownActionLabel(service);
+    }
+    const parsed = parseComputeResource(space, path);
+    const verbs = extractComputeVerbs(entry.actions);
+    if (parsed === null || verbs === null) {
+      return unknownActionLabel(service);
+    }
+    return {
+      family: "compute",
+      displayLabel: computeDisplayLabel(verbs, parsed, isOtherUser),
+    };
+  }
+
+  if (isSigningService(service)) {
+    if (entry.serviceMismatch === true) {
+      return unknownActionLabel(service);
+    }
+    const resource = signingResourceOfEntry(entry);
+    const parsed = resource === null ? null : parseSigningResource(resource);
+    const isOwnSigner =
+      parsed !== null &&
+      (entry.signerAddress
+        ? signingOwnerMatchesSigner(parsed, entry.signerAddress, entry.signerChainId) === true
+        : !isOtherUser);
+    return {
+      family: "signing-key",
+      displayLabel: signingDisplayLabel(entry.actions, parsed, isOwnSigner),
+    };
+  }
+
+  if (isCredentialsAccountBindingService(service)) {
+    if (!isCredentialsAccountBindingEntry(entry)) {
+      return unknownActionLabel(service);
+    }
+    return {
+      family: "credentials",
+      displayLabel: CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
+    };
+  }
+
   if (isCoreOperationService(service)) {
     return classifyCoreOperation(entry, {
       isOtherUser,
@@ -739,7 +800,7 @@ function describeName(path: string): string {
 export function classifySeverityFromActions(
   family: CapabilityFamily,
   actions: string[],
-  scope?: { service: string; space: string; path: string },
+  scope?: { service: string; space: string; path: string; ownedBySelf?: boolean | null },
 ): PermissionSeverity {
   const verbs = actions.map(verbOf);
   const hasMutation = verbs.some((v) => MUTATION_VERBS.has(v));
@@ -791,12 +852,30 @@ export function classifySeverityFromActions(
       // secrets, keys or private data.
       return "attention";
     case "credentials":
-      // Reading saved credentials reveals verified identity claims (attention);
-      // writing or deleting (`put`, `del`) mutates the cross-app credentials
-      // space and stays Sensitive.
+      // Reading saved credentials or linking via account-binding/v1 stays at
+      // attention; writing or deleting (`put`, `del`) stays Sensitive.
       return credentialsVerbsHaveMutation(new Set(verbs)) ? "sensitive" : "attention";
+    case "compute": {
+      const computeVerbs = extractComputeVerbs(actions);
+      if (computeVerbs === null) {
+        return hasMutation || hasDecrypt ? "sensitive" : "attention";
+      }
+      return computeVerbsSeverity(computeVerbs, scope?.ownedBySelf === false);
+    }
+    case "signing-key": {
+      if (!scope || scope.ownedBySelf === false) return "sensitive";
+      const resource = signingResourceOfEntry(scope);
+      const parsed = resource === null ? null : parseSigningResource(resource);
+      return signingSeverityFromActions(actions, parsed, true);
+    }
     case "unknown":
-      if (scope && /(?:^|:)agents(?:[/:]|$)/.test(scope.space)) return "sensitive";
+      if (
+        scope &&
+        (/(?:^|:)agents(?:[/:]|$)/.test(scope.space) ||
+          (COMPUTE_SERVICES.has(scope.service) && isSecretsSpace(scope.space)))
+      ) {
+        return "sensitive";
+      }
     default:
       // Fail-closed: an unknown service could be doing anything. Always
       // elevate at least to "attention"; if it also carries a mutation verb

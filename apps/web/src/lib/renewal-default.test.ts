@@ -40,6 +40,16 @@ const wholeNetworkDecrypt = grants({
 });
 // Whole-vault KV read (empty name tail): broad-once.
 const wholeVault = grants({ [`${FIXTURE_META.ownSpace}/kv/vault/secrets/`]: { 'tinycloud.kv/get': [{}] } });
+const signingKeyCreate = grants({
+  [`urn:tinycloud:signing:${OWNER}:credentials/email-forum`]: { 'tinycloud.signing/key.create': [{}] },
+});
+const signingKbJwt = grants({
+  [`urn:tinycloud:signing:${OWNER}:credentials/email-forum`]: {
+    'tinycloud.signing/sign.kb-jwt': [
+      { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://forum.example.com'] },
+    ],
+  },
+});
 
 describe('the renewal box starts ticked', () => {
   test('only for a signed standing purpose', () => {
@@ -54,6 +64,8 @@ describe('the renewal box starts ticked', () => {
     expect(renewalStartsTicked('standing', secret)).toBe(false);
     expect(renewalStartsTicked('standing', wholeNetworkDecrypt)).toBe(false);
     expect(renewalStartsTicked('standing', wholeVault)).toBe(false);
+    expect(renewalStartsTicked('standing', signingKeyCreate)).toBe(false);
+    expect(renewalStartsTicked('standing', signingKbJwt)).toBe(false);
   });
 });
 
@@ -89,6 +101,8 @@ describe('renewalNeedsSensitiveConfirm (broad: drives renewal opt-in and the D7 
     expect(renewalNeedsSensitiveConfirm(secret)).toBe(true);
     expect(renewalNeedsSensitiveConfirm(wholeNetworkDecrypt)).toBe(true);
     expect(renewalNeedsSensitiveConfirm(wholeVault)).toBe(true);
+    expect(renewalNeedsSensitiveConfirm(signingKeyCreate)).toBe(true);
+    expect(renewalNeedsSensitiveConfirm(signingKbJwt)).toBe(true);
   });
 });
 
@@ -119,6 +133,17 @@ describe('initialApprovalRenewalStartsTicked (pre-SIWE default)', () => {
     ])).toBe(false);
     expect(initialApprovalRenewalStartsTicked('standing', [
       { service: 'tinycloud.space', space, path: 'notes/', actions: ['tinycloud.space/host'] },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      {
+        service: 'tinycloud.signing',
+        space: `urn:tinycloud:signing:${OWNER}:credentials/email-forum`,
+        path: '',
+        actions: ['tinycloud.signing/key.create'],
+      },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      { service: 'tinycloud.compute', space, path: 'bindings/am-i-in-region', actions: ['tinycloud.compute/bind'] },
     ])).toBe(false);
   });
 });

@@ -1,20 +1,30 @@
 import { describe, expect, test } from "bun:test";
 import {
   ACCOUNT_BINDING_DOMAIN,
+  CREDENTIALS_ACCOUNT_BINDING_DETAIL,
+  CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
   CREDENTIAL_ACQUISITION_PROTOCOL,
   CREDENTIAL_SIGNING_COPY,
   EMAIL_HELD_PROFILE,
+  EMAIL_KEY_HELD_PROFILE,
   HELD_PRESENTATION_STATEMENT,
+  KEY_BINDING_DOMAIN,
   ORG_BINDING_DOMAIN,
   SD_HASH_RESOURCE_PREFIX,
+  buildCredentialSigningStatement,
+  buildStatement,
+  buildSummaryStatements,
   credentialPresentationValidForLabel,
   credentialSigningDurationLabel,
   credentialSigningHeadline,
   credentialSigningIssuerLabel,
   credentialSigningProfileLabel,
+  credentialSigningStatement,
   credentialSigningWarnings,
+  parseCapabilityReview,
   parseCredentialSigningMessage,
 } from "../src/index.js";
+import { makeRecapResource, siweWithResources } from "./fixtures/index.js";
 
 const ADDRESS = "0xD55900000000000000000000000000000000F412";
 const OTHER_ADDRESS = "0x1111111111111111111111111111111111111111";
@@ -217,5 +227,126 @@ describe("parseCredentialSigningMessage: held presentation SIWE", () => {
     expect(
       parseCredentialSigningMessage(heldPresentationSiwe({ resources: ["urn:tinycloud:sd-hash:short"] })),
     ).toBeNull();
+  });
+});
+
+describe("TC-4722: tinycloud.credentials/account-binding/v1 ReCap capability and statement patterns", () => {
+  const OWN_CRED_SPACE = `tinycloud:pkh:eip155:1:${ADDRESS}:credentials`;
+  const OTHER_CRED_SPACE = `tinycloud:pkh:eip155:1:${OTHER_ADDRESS}:credentials`;
+  const NODE_KEY_DID = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+
+  function reviewCredentials(resource: string, abilities: string[], chainId = 1) {
+    return parseCapabilityReview({
+      message: siweWithResources([
+        makeRecapResource({
+          [resource]: Object.fromEntries(abilities.map((a) => [a, [{}]])),
+        }),
+      ]),
+      signer: { label: "Managed key", address: ADDRESS, chainId, provenance: "managed" },
+      editable: true,
+      metadataTrust: { status: "unsigned", reason: "no manifest" },
+      reason: { text: "", source: "none" },
+      requester: {
+        displayName: "cod-gmail-proof.tinycloud.site",
+        verifiedOrigin: "https://cod-gmail-proof.tinycloud.site",
+        appId: null,
+        manifestName: null,
+        manifestNameProvenance: "none",
+        manifestId: null,
+        manifestIdProvenance: "none",
+        manifestDigest: null,
+        domainWarning: false,
+        originWarning: false,
+      },
+      requesterAddress: null,
+      requesterVerified: false,
+    });
+  }
+
+  test("renders plain-English statement for ReCap tinycloud.credentials/account-binding/v1", () => {
+    for (const resource of [
+      OWN_CRED_SPACE,
+      `${OWN_CRED_SPACE}/credentials`,
+      `${OWN_CRED_SPACE}/credentials/account-binding/v1`,
+    ]) {
+      const model = reviewCredentials(resource, ["tinycloud.credentials/account-binding/v1"]);
+      expect(model.permissions).toHaveLength(1);
+      const grant = model.permissions[0]!;
+      expect(grant).toMatchObject({
+        family: "credentials",
+        severity: "attention",
+        ownedBySelf: true,
+        displayLabel: CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
+      });
+      const entry = buildStatement(grant);
+      expect(entry.primaryText).toBe(CREDENTIALS_ACCOUNT_BINDING_STATEMENT);
+      expect(entry.detail).toBe(CREDENTIALS_ACCOUNT_BINDING_DETAIL);
+      expect(entry.severity).toBe("attention");
+      expect(buildSummaryStatements([grant]).map((row) => row.primaryText)).toEqual([
+        CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
+      ]);
+    }
+  });
+
+  test("fails closed for another user's space, wrong chain, unknown path, or extra abilities", () => {
+    const otherOwner = reviewCredentials(OTHER_CRED_SPACE, ["tinycloud.credentials/account-binding/v1"]);
+    expect(otherOwner.permissions[0]!.family).toBe("unknown");
+    const otherStatement = buildStatement(otherOwner.permissions[0]!);
+    expect(otherStatement.literalEscaped).toBe(true);
+    expect(otherStatement.primaryText).toBe("Link credential to another user's account");
+
+    const wrongChain = reviewCredentials(OWN_CRED_SPACE, ["tinycloud.credentials/account-binding/v1"], 8453);
+    expect(wrongChain.permissions[0]!.family).toBe("unknown");
+
+    const badPath = reviewCredentials(`${OWN_CRED_SPACE}/credentials/other`, [
+      "tinycloud.credentials/account-binding/v1",
+    ]);
+    expect(badPath.permissions[0]!.family).toBe("unknown");
+
+    const mixed = reviewCredentials(OWN_CRED_SPACE, [
+      "tinycloud.credentials/account-binding/v1",
+      "tinycloud.credentials/unknown",
+    ]);
+    expect(mixed.permissions[0]!.family).toBe("unknown");
+  });
+
+  test("projects signing messages into deterministic StatementEntry rows and supports node-key bindings", () => {
+    const accountEntry = buildCredentialSigningStatement(accountBindingMessage());
+    expect(accountEntry).toEqual({
+      primaryText: "Save verified email credential",
+      detail: `Issued by OpenCredentials (issuer.credentials.org) for 1 year. ${CREDENTIAL_SIGNING_COPY.accountBinding.scopeNote}`,
+      service: "tinycloud.credentials",
+      resource: ACCOUNT_BINDING_DOMAIN,
+      severity: "attention",
+    });
+
+    const nodeKeyRaw = accountBindingMessage(
+      {
+        profile: EMAIL_KEY_HELD_PROFILE,
+        holderDid: NODE_KEY_DID,
+        ownerDid: `did:pkh:eip155:1:${ADDRESS}`,
+      },
+      KEY_BINDING_DOMAIN,
+    );
+    const parsedNodeKey = parseCredentialSigningMessage(nodeKeyRaw);
+    expect(parsedNodeKey?.kind).toBe("account-binding");
+    if (parsedNodeKey?.kind !== "account-binding") throw new Error("expected account-binding");
+    expect(parsedNodeKey.holderKeyKind).toBe("node-key");
+    expect(parsedNodeKey.profileKind).toBe("email");
+    expect(credentialSigningWarnings(parsedNodeKey, ADDRESS)).toEqual([]);
+    expect(credentialSigningStatement(parsedNodeKey)).toEqual({
+      primaryText: "Save verified email credential",
+      detail: `Issued by OpenCredentials (issuer.credentials.org) for 1 year. ${CREDENTIAL_SIGNING_COPY.keyBinding.scopeNote}`,
+      service: "tinycloud.credentials",
+      resource: KEY_BINDING_DOMAIN,
+      severity: "attention",
+    });
+
+    expect(
+      parseCredentialSigningMessage(
+        accountBindingMessage({ profile: EMAIL_KEY_HELD_PROFILE, holderDid: `did:pkh:eip155:1:${ADDRESS}` }, KEY_BINDING_DOMAIN),
+      ),
+    ).toBeNull();
+    expect(buildCredentialSigningStatement("not a credential payload")).toBeNull();
   });
 });

@@ -4,6 +4,7 @@
 import { elevatedAbilityVerb, encryptionResourceOfEntry, type ElevatedEntryLike } from "./elevated.js";
 import { parseEncryptionResource } from "./encryption-resource.js";
 import type { CapabilityGrant } from "./model.js";
+import { parseSigningResource, signingResourceOfEntry } from "./signing-keys.js";
 import { grantIsBroadOnce, grantIsOwnShareFolder, grantReachesSecretDataOrDecryption } from "./statements.js";
 
 /** The encryption key path under which secrets live. */
@@ -27,6 +28,16 @@ export type RenewalEntryVerdict = "none" | "confirm" | "unreadable";
  * resource does not parse is `unreadable`.
  */
 export function renewalEntryVerdict(entry: RenewalEntryLike): RenewalEntryVerdict {
+  const signingResource = signingResourceOfEntry(entry);
+  const signing =
+    signingResource !== null ||
+    entry.service === "signing" ||
+    entry.service === "tinycloud.signing" ||
+    entry.actions.some((action) => action.toLowerCase().startsWith("tinycloud.signing/"));
+  if (signing) {
+    const parsedSigning = signingResource === null ? null : parseSigningResource(signingResource);
+    return parsedSigning === null ? "unreadable" : "confirm";
+  }
   const resource = encryptionResourceOfEntry(entry);
   const encryption = resource !== null || entry.service === "encryption" || entry.service === "tinycloud.encryption" ||
     entry.actions.some((action) => action.toLowerCase().startsWith("tinycloud.encryption/"));

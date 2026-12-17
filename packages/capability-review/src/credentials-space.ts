@@ -24,6 +24,26 @@ import type { CapabilityGrant } from "./model.js";
 
 const CREDENTIALS_KV_SERVICE = "tinycloud.kv";
 
+export const CREDENTIALS_ACCOUNT_BINDING_SERVICE = "tinycloud.credentials";
+export const CREDENTIALS_ACCOUNT_BINDING_SHORT_SERVICE = "credentials";
+export const CREDENTIALS_ACCOUNT_BINDING_ABILITY =
+  "tinycloud.credentials/account-binding/v1";
+export const CREDENTIALS_ACCOUNT_BINDING_STATEMENT =
+  "Link a verified credential to your account";
+export const CREDENTIALS_ACCOUNT_BINDING_DETAIL =
+  "Links this verified credential to your account so you can reuse it without proving again.";
+
+const CREDENTIALS_ACCOUNT_BINDING_ABILITIES: ReadonlySet<string> = new Set([
+  "tinycloud.credentials/account-binding/v1",
+  "credentials/account-binding/v1",
+]);
+
+const CREDENTIALS_ACCOUNT_BINDING_PATHS: ReadonlySet<string> = new Set([
+  "",
+  "account-binding",
+  "account-binding/v1",
+]);
+
 const CREDENTIALS_KV_VERBS: ReadonlySet<string> = new Set([
   "get",
   "list",
@@ -205,4 +225,79 @@ export function credentialsStatementText(verbs: ReadonlySet<string>): string {
 export function credentialsSpaceStatement(grant: CapabilityGrant): string | null {
   const verbs = credentialsGrantVerbs(grant);
   return verbs ? credentialsStatementText(verbs) : null;
+}
+
+export function isCredentialsAccountBindingService(
+  service: string | undefined,
+): boolean {
+  return (
+    service === CREDENTIALS_ACCOUNT_BINDING_SERVICE ||
+    service === CREDENTIALS_ACCOUNT_BINDING_SHORT_SERVICE
+  );
+}
+
+/**
+ * True when a ReCap entry requests `tinycloud.credentials/account-binding/v1`
+ * on the signer's own canonical `credentials` space (`TC-4722`). Fails closed
+ * on wrong owner, wrong chain, unrecognized path, service mismatch, or any
+ * extra/unknown ability.
+ */
+export function isCredentialsAccountBindingEntry(entry: {
+  service: string;
+  space: string;
+  path: string;
+  actions: readonly string[];
+  signerAddress?: string | null;
+  signerChainId?: number;
+  serviceMismatch?: boolean;
+}): boolean {
+  if (
+    !isCredentialsAccountBindingService(entry.service) ||
+    entry.serviceMismatch === true
+  ) {
+    return false;
+  }
+  const owner = credentialsSpaceOwner(entry.space);
+  if (
+    owner === null ||
+    !entry.signerAddress ||
+    owner.address !== entry.signerAddress.toLowerCase() ||
+    owner.chainId !== String(entry.signerChainId)
+  ) {
+    return false;
+  }
+  if (!CREDENTIALS_ACCOUNT_BINDING_PATHS.has(entry.path)) {
+    return false;
+  }
+  return (
+    entry.actions.length === 1 &&
+    CREDENTIALS_ACCOUNT_BINDING_ABILITIES.has(entry.actions[0]!)
+  );
+}
+
+/**
+ * True when `grant` carries the exact structural proof of a recognized
+ * `tinycloud.credentials/account-binding/v1` grant on the signer's own
+ * canonical `credentials` space (`TC-4722`).
+ */
+export function isCredentialsAccountBindingGrant(
+  grant: CapabilityGrant,
+): boolean {
+  if (
+    grant.family !== "credentials" ||
+    grant.ownedBySelf !== true ||
+    grant.serviceMismatch === true ||
+    grant.appScopeNearMiss === true ||
+    !isCredentialsAccountBindingService(grant.service)
+  ) {
+    return false;
+  }
+  const owner = credentialsSpaceOwner(grant.space);
+  if (owner === null || !CREDENTIALS_ACCOUNT_BINDING_PATHS.has(grant.path)) {
+    return false;
+  }
+  return (
+    grant.actions.length === 1 &&
+    CREDENTIALS_ACCOUNT_BINDING_ABILITIES.has(grant.actions[0]!.ability)
+  );
 }

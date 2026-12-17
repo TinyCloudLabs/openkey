@@ -9,14 +9,17 @@
 
 import { abbreviateDid } from "./host-siwe.js";
 import { parseSiweFields } from "./siwe-fields.js";
+import type { StatementEntry } from "./statements.js";
 
 export const ACCOUNT_BINDING_DOMAIN = "tinycloud.credentials/account-binding/v1";
+export const KEY_BINDING_DOMAIN = "tinycloud.credentials/key-binding/v1";
 export const ORG_BINDING_DOMAIN = "tinycloud.credentials/org-binding/v1";
 export const CREDENTIAL_ACQUISITION_PROTOCOL = "tinycloud.credentials/acquisition/v1";
 export const HELD_PRESENTATION_STATEMENT = "Present a TinyCloud held credential";
 export const SD_HASH_RESOURCE_PREFIX = "urn:tinycloud:sd-hash:";
 
 export const EMAIL_HELD_PROFILE = "tinycloud.email-held/v1";
+export const EMAIL_KEY_HELD_PROFILE = "tinycloud.email-key-held/v1";
 export const ORG_MEMBERSHIP_PROFILES: ReadonlySet<string> = new Set([
   "tinycloud.org-membership/v1",
   "tinycloud.org-membership-free/v1",
@@ -31,16 +34,22 @@ const MAX_JSON_LENGTH = 16_384;
 const HEX_MESSAGE = /^0[xX](?:[0-9a-fA-F]{2})+$/;
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
 const PKH_DID = /^did:pkh:eip155:(\d+):(0x[0-9a-fA-F]{40})$/;
+const KEY_DID = /^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{32,128}$/;
 const DID_WEB_HOST = /^did:web:([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)$/i;
 const SD_HASH_RESOURCE = /^urn:tinycloud:sd-hash:([A-Za-z0-9_-]{43})$/;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export type CredentialProfileKind = "email" | "org-membership" | "other";
+export type CredentialHolderKeyKind = "account" | "node-key";
 
 export interface ParsedCredentialAccountBinding {
   kind: "account-binding";
-  bindingDomain: typeof ACCOUNT_BINDING_DOMAIN | typeof ORG_BINDING_DOMAIN;
+  bindingDomain:
+    | typeof ACCOUNT_BINDING_DOMAIN
+    | typeof ORG_BINDING_DOMAIN
+    | typeof KEY_BINDING_DOMAIN;
+  holderKeyKind: CredentialHolderKeyKind;
   profile: string;
   profileVersion: number;
   profileKind: CredentialProfileKind;
@@ -94,17 +103,23 @@ function hexToStrictUtf8(message: string): string | null {
 }
 
 function classifyProfile(profile: string): CredentialProfileKind {
-  if (profile === EMAIL_HELD_PROFILE) return "email";
+  if (profile === EMAIL_HELD_PROFILE || profile === EMAIL_KEY_HELD_PROFILE) return "email";
   if (ORG_MEMBERSHIP_PROFILES.has(profile)) return "org-membership";
   return "other";
 }
 
 function parseAccountBindingText(text: string): ParsedCredentialAccountBinding | null {
-  let bindingDomain: typeof ACCOUNT_BINDING_DOMAIN | typeof ORG_BINDING_DOMAIN | null = null;
+  let bindingDomain:
+    | typeof ACCOUNT_BINDING_DOMAIN
+    | typeof ORG_BINDING_DOMAIN
+    | typeof KEY_BINDING_DOMAIN
+    | null = null;
   if (text.startsWith(`${ACCOUNT_BINDING_DOMAIN}\0`)) {
     bindingDomain = ACCOUNT_BINDING_DOMAIN;
   } else if (text.startsWith(`${ORG_BINDING_DOMAIN}\0`)) {
     bindingDomain = ORG_BINDING_DOMAIN;
+  } else if (text.startsWith(`${KEY_BINDING_DOMAIN}\0`)) {
+    bindingDomain = KEY_BINDING_DOMAIN;
   } else {
     return null;
   }
@@ -157,12 +172,18 @@ function parseAccountBindingText(text: string): ParsedCredentialAccountBinding |
     if (!cleanString(raw[field])) return null;
   }
 
+  const isNodeKeyBinding = bindingDomain === KEY_BINDING_DOMAIN;
+  if (isNodeKeyBinding && !KEY_DID.test(raw.holderDid)) {
+    return null;
+  }
   const pkh = PKH_DID.exec(raw.holderDid);
+  const ownerPkh = cleanString(raw.ownerDid) ? PKH_DID.exec(raw.ownerDid) : null;
   const issuerHost = DID_WEB_HOST.exec(raw.issuer)?.[1] ?? null;
 
   return {
     kind: "account-binding",
     bindingDomain,
+    holderKeyKind: isNodeKeyBinding ? "node-key" : "account",
     profile: raw.profile,
     profileVersion: raw.profileVersion,
     profileKind: classifyProfile(raw.profile),
@@ -170,7 +191,7 @@ function parseAccountBindingText(text: string): ParsedCredentialAccountBinding |
     issuerHost,
     issuerKid: raw.issuerKid,
     holderDid: raw.holderDid,
-    holderAddress: pkh?.[2] ?? null,
+    holderAddress: isNodeKeyBinding ? (ownerPkh?.[2] ?? null) : (pkh?.[2] ?? null),
     audience: raw.audience,
     credentialLifetimeSeconds: raw.credentialLifetimeSeconds,
     issuedAt: raw.issuedAt,
@@ -261,6 +282,10 @@ export const CREDENTIAL_SIGNING_COPY = {
     hint: "Links this verified credential to your account so you can reuse it without proving again.",
     scopeLabel: "No storage or secret access",
     scopeNote: "Only links this credential to your account. Does not grant access to your data.",
+  },
+  keyBinding: {
+    scopeLabel: "No storage or secret access",
+    scopeNote: "Apps receive only the fact you approve. Signing keys stay in your TinyCloud node.",
   },
   heldPresentation: {
     containerTitle: "Verify Credential",
@@ -384,7 +409,11 @@ export function credentialSigningWarnings(
   }
 
   if (parsed.kind === "account-binding") {
-    if (signer !== null && (parsed.holderAddress === null || parsed.holderAddress.toLowerCase() !== signer)) {
+    if (parsed.holderKeyKind === "node-key") {
+      if (signer !== null && parsed.holderAddress !== null && parsed.holderAddress.toLowerCase() !== signer) {
+        warnings.push(CREDENTIAL_SIGNING_COPY.warnings.accountMismatchBinding);
+      }
+    } else if (signer !== null && (parsed.holderAddress === null || parsed.holderAddress.toLowerCase() !== signer)) {
       warnings.push(CREDENTIAL_SIGNING_COPY.warnings.accountMismatchBinding);
     }
     if (parsed.audience !== EXPECTED_BINDING_AUDIENCE) {
@@ -410,4 +439,45 @@ export function credentialSigningWarnings(
     warnings.push(CREDENTIAL_SIGNING_COPY.warnings.missingExpiry);
   }
   return warnings;
+}
+
+/**
+ * Deterministic `StatementEntry` projection for parsed OpenCredentials signing
+ * messages (`account-binding/v1`, `org-binding/v1`, `key-binding/v1`, and
+ * held-presentation SIWE), matching the `statements.ts` row shape.
+ */
+export function credentialSigningStatement(parsed: ParsedCredentialSigning): StatementEntry {
+  if (parsed.kind === "held-presentation") {
+    const validFor = credentialPresentationValidForLabel(parsed);
+    return {
+      primaryText: `Confirm your credential for ${parsed.audience}`,
+      detail: `${CREDENTIAL_SIGNING_COPY.heldPresentation.proofSummary} (${validFor}). ${CREDENTIAL_SIGNING_COPY.heldPresentation.scopeNote}`,
+      service: "tinycloud.credentials",
+      resource: parsed.audience,
+      severity: "attention",
+    };
+  }
+  const headline = credentialSigningHeadline(parsed).headline;
+  const issuer = credentialSigningIssuerLabel(parsed);
+  const validFor = credentialSigningDurationLabel(parsed.credentialLifetimeSeconds);
+  const scopeNote =
+    parsed.holderKeyKind === "node-key"
+      ? CREDENTIAL_SIGNING_COPY.keyBinding.scopeNote
+      : CREDENTIAL_SIGNING_COPY.accountBinding.scopeNote;
+  return {
+    primaryText: headline,
+    detail: `Issued by ${issuer} for ${validFor}. ${scopeNote}`,
+    service: "tinycloud.credentials",
+    resource: parsed.bindingDomain,
+    severity: "attention",
+  };
+}
+
+/**
+ * Parse an OpenCredentials signing payload directly into a `StatementEntry`,
+ * failing closed to `null` on unknown or malformed messages.
+ */
+export function buildCredentialSigningStatement(message: string): StatementEntry | null {
+  const parsed = parseCredentialSigningMessage(message);
+  return parsed ? credentialSigningStatement(parsed) : null;
 }

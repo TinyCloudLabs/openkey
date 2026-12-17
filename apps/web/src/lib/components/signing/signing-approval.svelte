@@ -55,6 +55,7 @@
     appRequestingLine,
     FAMILY_LABEL,
     appKeyNotGrantableStatements,
+    signingKeyNotGrantableStatements,
     buildRenderPlan,
     buildSummaryStatements,
     type SummaryStatement,
@@ -661,7 +662,10 @@
     !renewal && selectedGrants.some(grantIsAppKeyDecrypt) ? appKeyAccessStatement(model.expiry, formatLocalAccessEnd) : null,
   );
   const notGrantableStatements = $derived.by(() => {
-    const rows = model.permissions.flatMap(appKeyNotGrantableStatements);
+    const rows = [
+      ...model.permissions.flatMap(appKeyNotGrantableStatements),
+      ...model.permissions.flatMap(signingKeyNotGrantableStatements),
+    ];
     return rows.filter((row, index) => rows.findIndex((other) => other.primaryText === row.primaryText) === index);
   });
 
@@ -741,6 +745,12 @@
     encryption: "Encryption",
     "tinycloud.secrets": "Secrets",
     secrets: "Secrets",
+    "tinycloud.compute": "Compute",
+    compute: "Compute",
+    "tinycloud.signing": "Signing",
+    signing: "Signing",
+    "tinycloud.credentials": "Credentials",
+    credentials: "Credentials",
   };
 
   function compactService(service: string): string {
@@ -764,7 +774,12 @@
     const encryptionSpace = space.match(
       /^urn:tinycloud:encryption:did:pkh:eip155:\d+:0x[a-fA-F0-9]{40}:(.+)$/,
     );
-    return encryptionSpace?.[1] ?? space;
+    if (encryptionSpace?.[1]) return encryptionSpace[1];
+
+    const signingSpace = space.match(
+      /^urn:tinycloud:signing:(?:did:pkh:eip155:\d+:0x[a-fA-F0-9]{40}|did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{32,128}):(.+)$/,
+    );
+    return signingSpace?.[1] ?? space;
   }
 
   function compactGrantTarget(grant: CapabilityGrant): string {
@@ -1399,9 +1414,9 @@
           {/if}
         </dl>
         <p class="summary-note" data-testid="credential-signing-scope-note">
-          <strong>{credentialSigning.kind === "account-binding" ? CREDENTIAL_SIGNING_COPY.accountBinding.scopeLabel : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeLabel}:</strong>
+          <strong>{credentialSigning.kind === "account-binding" ? (credentialSigning.holderKeyKind === "node-key" ? CREDENTIAL_SIGNING_COPY.keyBinding.scopeLabel : CREDENTIAL_SIGNING_COPY.accountBinding.scopeLabel) : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeLabel}:</strong>
           {" "}
-          {credentialSigning.kind === "account-binding" ? CREDENTIAL_SIGNING_COPY.accountBinding.scopeNote : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeNote}
+          {credentialSigning.kind === "account-binding" ? (credentialSigning.holderKeyKind === "node-key" ? CREDENTIAL_SIGNING_COPY.keyBinding.scopeNote : CREDENTIAL_SIGNING_COPY.accountBinding.scopeNote) : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeNote}
         </p>
       </div>
     {:else if !isMalformedRecap && effectiveStatements.length === 0}
