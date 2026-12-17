@@ -47,6 +47,7 @@ export const FAMILY_LABEL: Record<CapabilityFamily, string> = {
   "database-admin": "Database administration",
   "file-data": "Files",
   "site-publishing": "Your sites on tinycloud.site",
+  credentials: "Your credentials",
   unknown: "Unknown capability",
 };
 

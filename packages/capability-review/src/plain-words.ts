@@ -7,6 +7,7 @@
 // title name the same consequences.
 
 import { isSecretsSpace } from "./app-scope.js";
+import { isCredentialsSpace } from "./credentials-space.js";
 import { LITERAL_TRUNCATE_CHARS, renderLiteral } from "./copy.js";
 
 /**
@@ -116,7 +117,11 @@ export function plainWords(
   owner: string,
   rawOnly: boolean,
 ): { parts: string[]; raw: string[] } {
-  const data = isSecretsSpace(space) ? "secrets" : "data";
+  const data = isSecretsSpace(space)
+    ? "secrets"
+    : isCredentialsSpace(space)
+      ? "credentials"
+      : "data";
   const sentences = new Set<string>();
   const kindsByNoun = new Map<string, Set<string>>();
   const raw: string[] = [];
