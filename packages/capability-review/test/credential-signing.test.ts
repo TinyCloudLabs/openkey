@@ -168,14 +168,14 @@ describe("parseCredentialSigningMessage: held presentation SIWE", () => {
     expect(parsed.sdHash).toBe(VALID_SD_HASH);
     expect(credentialSigningHeadline(parsed)).toEqual({
       containerTitle: "Verify Credential",
-      headline: "Prove a saved credential",
+      headline: "Confirm your credential",
       hint: CREDENTIAL_SIGNING_COPY.heldPresentation.hint,
     });
     expect(credentialPresentationValidForLabel(parsed)).toBe("3 minutes");
     expect(credentialSigningWarnings(parsed, ADDRESS, "https://artful-reed-0f25be.tinycloud.site")).toEqual([]);
   });
 
-  test("warns on audience/origin mismatch, signer mismatch, and missing expiration time", () => {
+  test("warns on audience/origin mismatch, unverified origin, signer mismatch, and missing expiration time", () => {
     const raw = heldPresentationSiwe({
       address: OTHER_ADDRESS,
       expirationTime: null,
@@ -187,6 +187,9 @@ describe("parseCredentialSigningMessage: held presentation SIWE", () => {
       CREDENTIAL_SIGNING_COPY.warnings.originMismatch("artful-reed-0f25be.tinycloud.site", "other.tinycloud.site"),
     );
     expect(warnings).toContain(CREDENTIAL_SIGNING_COPY.warnings.missingExpiry);
+
+    const unverifiedWarnings = credentialSigningWarnings(parsed, ADDRESS, null, true);
+    expect(unverifiedWarnings).toContain(CREDENTIAL_SIGNING_COPY.warnings.unverifiedOrigin);
   });
 
   test("fails closed if SIWE includes extra resources, ReCap URIs, wrong statement, or mismatched URI", () => {
@@ -206,6 +209,11 @@ describe("parseCredentialSigningMessage: held presentation SIWE", () => {
     expect(
       parseCredentialSigningMessage(heldPresentationSiwe({ uri: "http://artful-reed-0f25be.tinycloud.site" })),
     ).toBeNull();
+    expect(
+      parseCredentialSigningMessage(
+        heldPresentationSiwe({ domain: "127.0.0.1:4173", uri: "http://127.0.0.1:4173" }),
+      )?.audience,
+    ).toBe("127.0.0.1:4173");
     expect(
       parseCredentialSigningMessage(heldPresentationSiwe({ resources: ["urn:tinycloud:sd-hash:short"] })),
     ).toBeNull();
