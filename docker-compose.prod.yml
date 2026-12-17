@@ -10,7 +10,9 @@ services:
       - DATABASE_URL=${DATABASE_URL}
       - WEBAUTHN_RP_ID=${WEBAUTHN_RP_ID}
       - WEBAUTHN_ORIGIN=${WEBAUTHN_ORIGIN}
-      - ORG_KEY_CUSTODY_ENABLED=${ORG_KEY_CUSTODY_ENABLED:-false}
+      # Organization key custody (TC-1518): public setting, written here rather than sealed,
+      # so turning it on or off is a reviewed compose change and never touches the sealed environment.
+      - ORG_KEY_CUSTODY_ENABLED=true
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
       # Apple web sign-in is on (TC-1188); offered only when the Apple
