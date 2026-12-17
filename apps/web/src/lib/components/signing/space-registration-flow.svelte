@@ -1,7 +1,8 @@
 <script lang="ts">
   // Self-correcting space registration flow (/widget/space-register).
-  // When the registry already shows the named space on a usable read-write node, prepare() answers `present`
-  // and this component calls `ondone('present')` before rendering any confirmation heading (zero screen flash).
+  // When the registry already shows the named space on a usable read-write node, prepare() answers `present`;
+  // when Auto-Sign is enabled on TinyCloud's trusted node (node.tinycloud.xyz), prepare() hosts and publishes it
+  // immediately and answers `published`. Both call `ondone(...)` before rendering any confirmation heading (zero screen flash).
   // Otherwise it renders either a single-action default screen ("Set up your <spaceName> space") or a
   // multi-host / custom-host radio chooser ("Set up your <spaceName> space") without raw JSON.
   import { untrack } from 'svelte';
@@ -73,9 +74,12 @@
   let checked = $state(false);
   let isDefaultOnly = $state(true);
   let prepared = $state<ReadyPrepared | null>(null);
+  let retryId = $state<string | null>(null);
   let hosts = $state<SpaceRegistrationHostOption[]>([]);
   let selectedNodeDid = $state<string | null>(null);
-  let chooseStepUp = $state<'passkey' | 'email' | null>(null);
+  let chooseStepUp = $state<'passkey' | 'email' | 'none' | null>(null);
+  let chooseAutoSignTinyCloud = $state(false);
+  let autoCompleted = $state(false);
   let offer = $state<Extract<Awaited<ReturnType<typeof api.spaceRegistration.stepUp>>, { stepUp: 'passkey' }> | null>(null);
   let email = $state<string | null>(null);
   let codeSent = $state(false);
@@ -93,7 +97,15 @@
   let slowTimer: ReturnType<typeof setTimeout> | null = null;
 
   const requesterHost = $derived(requestOrigin ? hostOfUrl(requestOrigin) : null);
-  const effectiveStepUp = $derived(prepared?.stepUp ?? chooseStepUp);
+  const selectedHost = $derived(hosts.find((host) => host.nodeDid === selectedNodeDid) ?? null);
+  const selectedHostAutoSigns = $derived(
+    !isDefaultOnly && chooseAutoSignTinyCloud && selectedHost?.placement === 'tinycloud',
+  );
+  const effectiveStepUp = $derived(
+    selectedHostAutoSigns
+      ? null
+      : (prepared?.stepUp ?? (chooseStepUp === 'none' ? null : chooseStepUp)),
+  );
   const popupFallbackRequired = $derived.by(() => {
     if (!allowPopupFallback || !passkeysSupported || effectiveStepUp !== 'passkey') return false;
     const context = readPasskeyTopLevelContext();
@@ -174,9 +186,12 @@
     phase = 'checking';
     checked = false;
     prepared = null;
+    retryId = null;
     hosts = [];
     selectedNodeDid = null;
     chooseStepUp = null;
+    chooseAutoSignTinyCloud = false;
+    autoCompleted = false;
     unavailableMessage = null;
     prepareFailed = false;
     slowPrepare = false;
@@ -190,15 +205,34 @@
       const result = await api.spaceRegistration.prepare(key.id, spaceName, requestOrigin);
       if (destroyed) return;
       clearTimers();
-      if (result.state === 'present') {
+      if (result.state === 'present' || result.state === 'published') {
         checked = false;
-        doneOutcome = 'present';
+        autoCompleted = true;
+        doneOutcome = result.state;
         phase = 'done';
-        ondone('present');
+        ondone(result.state);
+        return;
+      }
+      if (result.state === 'working') {
+        retryId = result.id;
+        checked = false;
+        phase = 'checking';
+        pollTimer = setTimeout(() => {
+          if (!destroyed) void pollFinish(result.id);
+        }, FINISH_POLL_MS);
+        return;
+      }
+      if (result.state === 'failed') {
+        retryId = result.id ?? null;
+        notice = result.error;
+        checked = true;
+        phase = result.retry ? 'retry' : 'start-over';
         return;
       }
       if (result.state === 'choose_host') {
-        if (result.stepUp === 'passkey' && !passkeysSupported) {
+        const canAutoSignTinyCloud =
+          result.autoSignTinyCloud === true && result.hosts.some((host) => host.placement === 'tinycloud');
+        if (result.stepUp === 'passkey' && !passkeysSupported && !canAutoSignTinyCloud) {
           unavailableMessage = "Passkeys aren't available in this browser. Finish registration in a browser that supports passkeys.";
           checked = true;
           phase = 'unavailable';
@@ -207,6 +241,7 @@
         isDefaultOnly = false;
         hosts = result.hosts;
         chooseStepUp = result.stepUp;
+        chooseAutoSignTinyCloud = result.autoSignTinyCloud === true;
         selectedNodeDid = result.hosts.find((host) => host.isDefault)?.nodeDid ?? result.hosts[0]?.nodeDid ?? null;
         checked = true;
         phase = 'confirm';
@@ -247,7 +282,7 @@
 
   async function sendCode(targetId?: string) {
     const id = targetId ?? prepared?.id;
-    if (!id || phase === 'approving' || popupOpen) return;
+    if (!id || (!targetId && phase === 'approving') || popupOpen) return;
     notice = null;
     try {
       const res = await api.spaceRegistration.sendEmailCode(id);
@@ -277,10 +312,20 @@
     if (!selectedNodeDid) return null;
     const result = await api.spaceRegistration.prepare(key.id, spaceName, requestOrigin, selectedNodeDid);
     if (destroyed) return null;
-    if (result.state === 'present') {
-      doneOutcome = 'present';
+    if (result.state === 'present' || result.state === 'published') {
+      doneOutcome = result.state;
       phase = 'done';
-      ondone('present');
+      ondone(result.state);
+      return null;
+    }
+    if (result.state === 'working') {
+      retryId = result.id;
+      applyState({ state: 'working' }, result.id);
+      return null;
+    }
+    if (result.state === 'failed') {
+      retryId = result.id ?? null;
+      applyState({ state: 'failed', code: result.code, error: result.error, retry: result.retry }, result.id ?? '');
       return null;
     }
     if (result.state !== 'ready') {
@@ -307,8 +352,29 @@
     if (phase !== 'confirm' || popupOpen) return;
     notice = null;
 
+    if (selectedHostAutoSigns || effectiveStepUp === null) {
+      phase = 'approving';
+      try {
+        const ready = await ensurePreparedForSelectedHost();
+        if (!ready || destroyed) return;
+        // Server fell back to step-up (e.g. Auto-Sign was turned off): continue below with `ready`.
+        chooseAutoSignTinyCloud = false;
+      } catch (error) {
+        if (destroyed || handleApiError(error)) return;
+        const errCode = errorCode(error);
+        if (errCode === 'SPACE_REGISTRATION_UNAVAILABLE' || errCode === 'space_registration_unavailable') {
+          unavailableMessage = errorMessage(error);
+          phase = 'unavailable';
+          return;
+        }
+        notice = errorMessage(error);
+        phase = 'confirm';
+        return;
+      }
+    }
+
     const currentPrepared = prepared;
-    const stepUpMode = currentPrepared?.stepUp ?? chooseStepUp;
+    const stepUpMode = currentPrepared?.stepUp ?? (chooseStepUp === 'none' ? null : chooseStepUp);
 
     // Email verification without a sent code yet: prepare (if needed) and mail the code first.
     if (stepUpMode === 'email' && !codeSent) {
@@ -319,6 +385,12 @@
         await sendCode(ready.id);
       } catch (error) {
         if (destroyed || handleApiError(error)) return;
+        const errCode = errorCode(error);
+        if (errCode === 'SPACE_REGISTRATION_UNAVAILABLE' || errCode === 'space_registration_unavailable') {
+          unavailableMessage = errorMessage(error);
+          phase = 'unavailable';
+          return;
+        }
         notice = errorMessage(error);
         phase = 'confirm';
       }
@@ -390,6 +462,12 @@
       await approveWithProof({ passkeyAssertion: assertion }, ready.id);
     } catch (error) {
       if (destroyed || handleApiError(error)) return;
+      const errCode = errorCode(error);
+      if (errCode === 'SPACE_REGISTRATION_UNAVAILABLE' || errCode === 'space_registration_unavailable') {
+        unavailableMessage = errorMessage(error);
+        phase = 'unavailable';
+        return;
+      }
       notice = errorMessage(error);
       phase = 'confirm';
     }
@@ -441,26 +519,28 @@
 
   function applyState(next: SpaceRegistrationState, id: string) {
     if (next.state === 'published' || next.state === 'present') {
+      if (!checked) autoCompleted = true;
       doneOutcome = next.state;
       phase = 'done';
       ondone(next.state);
       return;
     }
     if (next.state === 'working') {
-      phase = 'approving';
+      phase = checked ? 'approving' : 'checking';
       pollTimer = setTimeout(() => {
         if (!destroyed) void pollFinish(id);
       }, FINISH_POLL_MS);
       return;
     }
     if (next.state === 'failed') {
+      checked = true;
       notice = next.error;
       phase = next.retry ? 'retry' : 'start-over';
     }
   }
 
   async function pollFinish(id?: string) {
-    const targetId = id ?? prepared?.id;
+    const targetId = id ?? prepared?.id ?? retryId;
     if (!targetId) return;
     try {
       const next = await api.spaceRegistration.finish(targetId);
@@ -468,6 +548,7 @@
       applyState(next, targetId);
     } catch (error) {
       if (destroyed || handleApiError(error)) return;
+      checked = true;
       if (errorCode(error) === 'space_registration_not_found') {
         notice = errorMessage(error);
         phase = 'start-over';
@@ -479,12 +560,13 @@
   }
 
   function retry() {
+    const activeId = prepared?.id ?? retryId;
     if (prepareFailed) {
       void prepareInitial();
-    } else if (prepared) {
+    } else if (activeId) {
       phase = 'approving';
       notice = null;
-      void pollFinish(prepared.id);
+      void pollFinish(activeId);
     } else {
       void prepareInitial();
     }
@@ -703,13 +785,15 @@
   </div>
 {/snippet}
 
-{#if phase === 'checking' && !checked}
+{#if (phase === 'checking' && !checked) || (phase === 'approving' && !prepared && hosts.length === 0)}
   <div class="flex flex-col items-center justify-center gap-3 py-6 text-center">
     <svg class="h-5 w-5 animate-spin text-surface-400 dark:text-neutral-400" fill="none" viewBox="0 0 24 24" aria-hidden="true">
       <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
       <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
     </svg>
-    <p class="text-sm text-surface-500 dark:text-neutral-400" data-testid="space-register-checking">Checking space status…</p>
+    <p class="text-sm text-surface-500 dark:text-neutral-400" data-testid="space-register-checking">
+      {phase === 'approving' ? 'Registering…' : 'Checking space status…'}
+    </p>
   </div>
   {#if slowPrepare}
     <div class="mt-4 flex flex-col gap-2.5">{@render cancelAction()}</div>
@@ -816,7 +900,7 @@
     </Button>
     {@render cancelAction()}
   </div>
-{:else if phase === 'done' && (doneOutcome === 'published' || (standalone && doneOutcome === 'present'))}
+{:else if phase === 'done' && (standalone || (!autoCompleted && doneOutcome === 'published'))}
   <div class="flex flex-col items-center py-2 text-center">
     <div class="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400">
       <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">

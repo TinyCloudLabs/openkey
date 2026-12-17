@@ -52,12 +52,21 @@ async function addPasskey(page: Page) {
   });
 }
 
-type MockMode = 'default-only' | 'multi-host' | 'present';
+type MockMode =
+  | 'default-only'
+  | 'multi-host'
+  | 'multi-host-auto'
+  | 'present'
+  | 'auto-published'
+  | 'auto-working'
+  | 'auto-retry';
 
 async function mockSpaceRegistrationApi(page: Page, mode: MockMode) {
   const calls = {
     prepare: [] as Record<string, unknown>[],
+    passkey: [] as string[],
     approve: [] as Record<string, unknown>[],
+    finish: [] as string[],
   };
   await page.context().addCookies([{ name: 'better-auth.session_token', value: 'cookie-session', url: ORIGIN }]);
   await page.context().route('**/api/**', async (route) => {
@@ -76,7 +85,22 @@ async function mockSpaceRegistrationApi(page: Page, mode: MockMode) {
       if (mode === 'present') {
         return json(route, { state: 'present' });
       }
-      if (mode === 'multi-host' && !body.nodeDid) {
+      if (mode === 'auto-published') {
+        return json(route, { state: 'published' });
+      }
+      if (mode === 'auto-working') {
+        return json(route, { state: 'working', id: 'sr-auto' });
+      }
+      if (mode === 'auto-retry') {
+        return json(route, {
+          state: 'failed',
+          id: 'sr-autoretry',
+          code: 'space_registration_node_unavailable',
+          error: "Your TinyCloud server isn't answering.",
+          retry: true,
+        });
+      }
+      if ((mode === 'multi-host' || mode === 'multi-host-auto') && !body.nodeDid) {
         return json(route, {
           state: 'choose_host',
           defaultOnly: false,
@@ -87,7 +111,11 @@ async function mockSpaceRegistrationApi(page: Page, mode: MockMode) {
             { nodeDid: OWN_DID, nodeUrl: OWN_NODE, hostname: 'storage.myserver.example', placement: 'custom', isDefault: false },
           ],
           stepUp: 'passkey',
+          ...(mode === 'multi-host-auto' ? { autoSignTinyCloud: true } : {}),
         });
+      }
+      if (mode === 'multi-host-auto' && body.nodeDid === TINYCLOUD_DID) {
+        return json(route, { state: 'published' });
       }
       const chosenOwn = body.nodeDid === OWN_DID;
       return json(route, {
@@ -108,6 +136,7 @@ async function mockSpaceRegistrationApi(page: Page, mode: MockMode) {
     if (step) {
       const [, id, action] = step;
       if (action === 'passkey') {
+        calls.passkey.push(id);
         return json(route, {
           stepUp: 'passkey',
           challengeToken: `token-${id}`,
@@ -125,6 +154,7 @@ async function mockSpaceRegistrationApi(page: Page, mode: MockMode) {
         return json(route, { state: 'working' });
       }
       if (action === 'finish') {
+        calls.finish.push(id);
         return json(route, { state: 'published' });
       }
     }
@@ -282,6 +312,64 @@ test('present response closes popup immediately with zero heading flash', async 
   await expect.poll(received).toEqual([
     { type: 'openkey:space-register:response', requestId: 'sr-req-1', protocolVersion: 1, success: true, outcome: 'present' },
   ]);
+});
+
+test('auto-signed TinyCloud space closes popup immediately with zero heading flash and zero signature request', async ({ page }) => {
+  const calls = await mockSpaceRegistrationApi(page, 'auto-published');
+
+  const { popup, received } = await openSpaceRegisterPopup(page, 'credentials', { width: 390, height: 844 }, 'light');
+  if (!popup.isClosed()) await popup.waitForEvent('close');
+  expect(calls.prepare).toHaveLength(1);
+  expect(calls.passkey).toHaveLength(0);
+  expect(calls.approve).toHaveLength(0);
+  await expect.poll(received).toEqual([
+    { type: 'openkey:space-register:response', requestId: 'sr-req-1', protocolVersion: 1, success: true, outcome: 'published' },
+  ]);
+});
+
+test('auto-signed TinyCloud space polls finish on working without flashing confirm screen or prompting passkey', async ({ page }) => {
+  const calls = await mockSpaceRegistrationApi(page, 'auto-working');
+
+  const { popup, received } = await openSpaceRegisterPopup(page, 'credentials', { width: 390, height: 844 }, 'light');
+  if (!popup.isClosed()) await popup.waitForEvent('close');
+  expect(calls.prepare).toHaveLength(1);
+  expect(calls.finish).toEqual(['sr-auto']);
+  expect(calls.passkey).toHaveLength(0);
+  expect(calls.approve).toHaveLength(0);
+  await expect.poll(received).toEqual([
+    { type: 'openkey:space-register:response', requestId: 'sr-req-1', protocolVersion: 1, success: true, outcome: 'published' },
+  ]);
+});
+
+test('auto-signed transient failure retries cleanly via Try again without passkey prompt', async ({ page }) => {
+  const calls = await mockSpaceRegistrationApi(page, 'auto-retry');
+
+  const { popup, answers } = await openSpaceRegisterPopup(page, 'credentials', { width: 390, height: 844 }, 'light');
+  await expect(popup.getByRole('heading', { name: 'Space setup paused' })).toBeVisible();
+  await popup.getByTestId('space-register-retry').click();
+
+  await expect.poll(answers).toEqual([
+    { type: 'openkey:space-register:response', requestId: 'sr-req-1', protocolVersion: 1, success: true, outcome: 'published' },
+  ]);
+  expect(calls.finish).toEqual(['sr-autoretry']);
+  expect(calls.passkey).toHaveLength(0);
+  expect(calls.approve).toHaveLength(0);
+});
+
+test('multi-host choosing node.tinycloud.xyz auto-signs with zero passkey prompt', async ({ page }) => {
+  const calls = await mockSpaceRegistrationApi(page, 'multi-host-auto');
+
+  const { popup, answers } = await openSpaceRegisterPopup(page, 'notes', { width: 390, height: 844 }, 'light');
+  await expect(popup.getByRole('heading', { name: 'Set up your notes space' })).toBeVisible();
+  // Default option (node.tinycloud.xyz) is already selected; clicking Approve publishes directly with no passkey
+  await popup.getByTestId('space-register-approve').click();
+
+  await expect.poll(answers).toEqual([
+    { type: 'openkey:space-register:response', requestId: 'sr-req-1', protocolVersion: 1, success: true, outcome: 'published' },
+  ]);
+  expect(calls.prepare[1]).toMatchObject({ spaceName: 'notes', nodeDid: TINYCLOUD_DID });
+  expect(calls.passkey).toHaveLength(0);
+  expect(calls.approve).toHaveLength(0);
 });
 
 test('/widget/embed/space-register hands off to /widget/space-register?via=embed, reports correlated resize, and relays outcome', async ({ page }) => {

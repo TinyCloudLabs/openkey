@@ -233,7 +233,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
     privateKey: `0x${string}`;
   };
 
-  async function createAccount(opts: { emailVerified?: boolean; keyType?: 'MANAGED' | 'EXTERNAL' } = {}): Promise<Account> {
+  async function createAccount(opts: { emailVerified?: boolean; keyType?: 'MANAGED' | 'EXTERNAL'; autoSignEnabled?: boolean } = {}): Promise<Account> {
     const userId = randomUUID();
     await prisma.user.create({
       data: {
@@ -241,6 +241,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
         email: `${userId}@example.test`,
         name: userId,
         emailVerified: opts.emailVerified ?? true,
+        autoSignEnabled: opts.autoSignEnabled ?? true,
       },
     });
     const sessionId = randomUUID();
@@ -352,7 +353,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
     });
 
     test('refuses foreign origins, bad bearers overriding cookies, wallet keys, and missing step-up', async () => {
-      const account = await createAccount({ emailVerified: false });
+      const account = await createAccount({ emailVerified: false, autoSignEnabled: false });
       const foreign = await post(
         '/api/space-registration/prepare',
         account.cookie,
@@ -375,6 +376,24 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
       );
       expect(noStepUp.reason).toBe('no_step_up');
 
+      // Even with auto-sign enabled, custom own-nodes still require step-up
+      const autoCustom = await createAccount({ emailVerified: false, autoSignEnabled: true });
+      await seedV2Record(autoCustom, {
+        nodes: [{ did: OWNER_DID, url: OWN_NODE }],
+        spaces: [{ spaceName: 'default', nodes: [{ did: OWNER_DID, mode: 'read-write' }] }],
+        encryptionNode: OWNER_DID,
+        sequence: 1,
+      });
+      const customNoStepUp = await json(
+        await post('/api/space-registration/prepare', autoCustom.cookie, {
+          keyId: autoCustom.keyId,
+          spaceName: 'notes',
+          nodeDid: OWNER_DID,
+        }),
+        403,
+      );
+      expect(customNoStepUp.reason).toBe('no_step_up');
+
       const wallet = await createAccount({ keyType: 'EXTERNAL' });
       const walletRes = await json(
         await post('/api/space-registration/prepare', wallet.cookie, { keyId: wallet.keyId, spaceName: 'notes' }),
@@ -384,9 +403,185 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
     });
   });
 
-  describe('default-only and bootstrap flows', () => {
-    test('no record (404): prepares targetSequence 0 with bootstrap spaces + requested space and publishes', async () => {
-      const account = await createAccount();
+  describe('auto-sign on node.tinycloud.xyz (default autoSignEnabled: true)', () => {
+    test('no record (404): auto-signs, bootstraps, hosts requested space, and publishes without step-up', async () => {
+      // No passkey and unverified email: TinyCloud default node still auto-signs cleanly
+      const account = await createAccount({ emailVerified: false, autoSignEnabled: true });
+
+      const result = await json(
+        await post('/api/space-registration/prepare', account.cookie, {
+          keyId: account.keyId,
+          spaceName: 'credentials',
+          requestOrigin: 'https://artful-reed-0f25be.tinycloud.site',
+        }),
+        200,
+      );
+      expect(result).toEqual({ state: 'published' });
+      expect(bootstrapRuns).toBe(1);
+      expect(tinycloudDelegateCalls.length).toBe(1);
+      expect(puts.length).toBe(1);
+
+      const published = sdk.validateLocationRecordV2(puts[0]);
+      expect(published.sequence).toBe(0);
+      expect(published.encryptionNode).toBe(TINYCLOUD_PRODUCTION_DID);
+      expect(published.spaces.some((s) => s.space.endsWith(':credentials'))).toBe(true);
+      expect(published.spaces.some((s) => s.space.endsWith(':default'))).toBe(true);
+
+      // Next call sees it already present
+      const again = await json(
+        await post('/api/space-registration/prepare', account.cookie, {
+          keyId: account.keyId,
+          spaceName: 'credentials',
+        }),
+        200,
+      );
+      expect(again).toEqual({ state: 'present' });
+    });
+
+    test('existing TinyCloud-only record: auto-signs and publishes space immediately without signature request', async () => {
+      const account = await createAccount({ emailVerified: false, autoSignEnabled: true });
+      await seedV2Record(account, {
+        nodes: [{ did: TINYCLOUD_PRODUCTION_DID, url: tinycloudNode }],
+        spaces: [{ spaceName: 'default', nodes: [{ did: TINYCLOUD_PRODUCTION_DID, mode: 'read-write' }] }],
+        encryptionNode: null,
+        sequence: 3,
+      });
+
+      const result = await json(
+        await post('/api/space-registration/prepare', account.cookie, {
+          keyId: account.keyId,
+          spaceName: 'credentials',
+          requestOrigin: 'https://artful-reed-0f25be.tinycloud.site',
+        }),
+        200,
+      );
+      expect(result).toEqual({ state: 'published' });
+      expect(bootstrapRuns).toBe(0);
+      expect(tinycloudDelegateCalls.length).toBe(1);
+      expect(puts.length).toBe(1);
+
+      const published = sdk.validateLocationRecordV2(puts[0]);
+      expect(published.sequence).toBe(4);
+      expect(published.encryptionNode).toBeNull();
+      expect(published.spaces.map((s) => s.space.split(':').at(-1))).toEqual(['default', 'credentials']);
+    });
+
+    test('auto-sign works over bearer token and retries transient node failure via /:id/finish without step-up', async () => {
+      const account = await createAccount({ emailVerified: false, autoSignEnabled: true });
+      await seedV2Record(account, {
+        nodes: [{ did: TINYCLOUD_PRODUCTION_DID, url: tinycloudNode }],
+        spaces: [{ spaceName: 'default', nodes: [{ did: TINYCLOUD_PRODUCTION_DID, mode: 'read-write' }] }],
+        encryptionNode: TINYCLOUD_PRODUCTION_DID,
+        sequence: 1,
+      });
+
+      const bearerPost = (path: string, body: unknown = {}) =>
+        app.fetch(
+          new Request(`${api}${path}`, {
+            method: 'POST',
+            headers: {
+              origin: web,
+              'content-type': 'application/json',
+              authorization: `Bearer ${account.bearer}`,
+            },
+            body: JSON.stringify(body),
+          }),
+        );
+
+      tinycloudNodeDown = true;
+      const failed = await json(
+        await bearerPost('/api/space-registration/prepare', { keyId: account.keyId, spaceName: 'credentials' }),
+        200,
+      );
+      expect(failed).toMatchObject({
+        state: 'failed',
+        code: 'space_registration_node_unavailable',
+        retry: true,
+      });
+      expect(typeof failed.id).toBe('string');
+
+      tinycloudNodeDown = false;
+      const finished = await json(await bearerPost(`/api/space-registration/${failed.id}/finish`), 200);
+      expect(finished).toEqual({ state: 'published' });
+      expect(puts.length).toBe(1);
+    });
+
+    test('multi-host account: choosing node.tinycloud.xyz auto-signs without passkey while custom host requires step-up', async () => {
+      const account = await createAccount({ emailVerified: false, autoSignEnabled: true });
+      await seedV2Record(account, {
+        nodes: [
+          { did: TINYCLOUD_PRODUCTION_DID, url: tinycloudNode },
+          { did: OWNER_DID, url: OWN_NODE },
+        ],
+        spaces: [{ spaceName: 'default', nodes: [{ did: TINYCLOUD_PRODUCTION_DID, mode: 'read-write' }] }],
+        encryptionNode: TINYCLOUD_PRODUCTION_DID,
+        sequence: 5,
+      });
+
+      const choose = await json(
+        await post('/api/space-registration/prepare', account.cookie, { keyId: account.keyId, spaceName: 'notes' }),
+        200,
+      );
+      expect(choose).toMatchObject({
+        state: 'choose_host',
+        defaultOnly: false,
+        stepUp: 'none',
+        autoSignTinyCloud: true,
+      });
+
+      // Picking node.tinycloud.xyz publishes immediately with no signature request
+      const publishedRes = await json(
+        await post('/api/space-registration/prepare', account.cookie, {
+          keyId: account.keyId,
+          spaceName: 'notes',
+          nodeDid: TINYCLOUD_PRODUCTION_DID,
+        }),
+        200,
+      );
+      expect(publishedRes).toEqual({ state: 'published' });
+      expect(tinycloudDelegateCalls.length).toBe(1);
+      expect(ownNodeDelegateCalls.length).toBe(0);
+    });
+
+    test('does not auto-sign targetSequence 0 if owner previously chose a custom node on account setup', async () => {
+      const account = await createAccount({ autoSignEnabled: true });
+      await createSoftPasskey(prisma, account.userId, true, web);
+      await prisma.accountSetupRequest.create({
+        data: {
+          id: randomUUID(),
+          userId: account.userId,
+          sessionId: account.sessionId,
+          keyId: account.keyId,
+          chainId: 1,
+          placement: 'custom',
+          nodeUrl: OWN_NODE,
+          nodeDid: OWNER_DID,
+          payload: '{}',
+          payloadDigest: '0'.repeat(64),
+          expiresAt: new Date(Date.now() + 300_000),
+          consumedAt: new Date(),
+          outcome: 'failed',
+          createdAt: new Date(),
+        },
+      });
+
+      const prepared = await json(
+        await post('/api/space-registration/prepare', account.cookie, { keyId: account.keyId, spaceName: 'credentials' }),
+        200,
+      );
+      expect(prepared).toMatchObject({
+        state: 'ready',
+        defaultOnly: true,
+        placement: 'tinycloud',
+        stepUp: 'passkey',
+      });
+      expect(puts.length).toBe(0);
+    });
+  });
+
+  describe('step-up confirmation flows (autoSignEnabled: false)', () => {
+    test('no record (404): prepares targetSequence 0 with bootstrap spaces + requested space and publishes after passkey', async () => {
+      const account = await createAccount({ autoSignEnabled: false });
       const passkey = await createSoftPasskey(prisma, account.userId, true, web);
 
       const prepared = await json(
@@ -423,7 +618,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
       expect(published.encryptionNode).toBe(TINYCLOUD_PRODUCTION_DID);
       expect(published.spaces.some((s) => s.space.endsWith(':credentials'))).toBe(true);
       expect(published.spaces.some((s) => s.space.endsWith(':default'))).toBe(true);
-      expect(await prisma.accountSetupRequest.count()).toBe(0);
+      expect(await prisma.accountSetupRequest.count({ where: { keyId: account.keyId } })).toBe(0);
     });
 
     test('existing space returns present immediately with zero DB row created', async () => {
@@ -445,7 +640,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
     });
 
     test('default-only existing record preserves nodes, spaces, encryptionNode and refuses passkeyUnsupported', async () => {
-      const account = await createAccount();
+      const account = await createAccount({ autoSignEnabled: false });
       const passkey = await createSoftPasskey(prisma, account.userId, true, web);
       await seedV2Record(account, {
         nodes: [{ did: TINYCLOUD_PRODUCTION_DID, url: tinycloudNode }],
@@ -493,7 +688,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
     });
 
     test('verified email-only account cannot bypass with passkeyUnsupported and confirms with 6-digit code', async () => {
-      const account = await createAccount({ emailVerified: true });
+      const account = await createAccount({ emailVerified: true, autoSignEnabled: false });
       await seedV2Record(account, {
         nodes: [{ did: TINYCLOUD_PRODUCTION_DID, url: tinycloudNode }],
         spaces: [{ spaceName: 'default', nodes: [{ did: TINYCLOUD_PRODUCTION_DID, mode: 'read-write' }] }],
@@ -614,8 +809,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
     });
 
     test('credentials restricts hosts to TinyCloud nodes and offers default host on custom-only accounts', async () => {
-      const account = await createAccount();
-      const passkey = await createSoftPasskey(prisma, account.userId, true, web);
+      const account = await createAccount({ autoSignEnabled: true });
       await seedV2Record(account, {
         nodes: [{ did: OWNER_DID, url: OWN_NODE }],
         spaces: [{ spaceName: 'default', nodes: [{ did: OWNER_DID, mode: 'read-write' }] }],
@@ -627,7 +821,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
         await post('/api/space-registration/prepare', account.cookie, { keyId: account.keyId, spaceName: 'credentials' }),
         200,
       );
-      expect(choose).toMatchObject({ state: 'choose_host', defaultOnly: false });
+      expect(choose).toMatchObject({ state: 'choose_host', defaultOnly: false, autoSignTinyCloud: true });
       expect(choose.hosts).toHaveLength(1);
       expect(choose.hosts[0]).toMatchObject({ placement: 'tinycloud', nodeUrl: tinycloudNode, isDefault: true });
 
@@ -641,17 +835,13 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
       );
       expect(forbiddenCustom.code).toBe('space_registration_invalid_host');
 
-      const ready = await json(
+      // Confirming node.tinycloud.xyz auto-signs without an extra passkey prompt
+      const approved = await json(
         await post('/api/space-registration/prepare', account.cookie, {
           keyId: account.keyId,
           spaceName: 'credentials',
           nodeDid: TINYCLOUD_PRODUCTION_DID,
         }),
-        200,
-      );
-      const proof = await passkeyProof(passkey, account, ready.id);
-      const approved = await json(
-        await post(`/api/space-registration/${ready.id}/approve`, account.cookie, proof),
         200,
       );
       expect(approved).toEqual({ state: 'published' });
@@ -667,7 +857,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
 
   describe('concurrency, replay, and transient retries', () => {
     test('returns present when space was concurrently added before approve', async () => {
-      const account = await createAccount();
+      const account = await createAccount({ autoSignEnabled: false });
       const passkey = await createSoftPasskey(prisma, account.userId, true, web);
       await seedV2Record(account, {
         nodes: [{ did: TINYCLOUD_PRODUCTION_DID, url: tinycloudNode }],
@@ -700,7 +890,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
     });
 
     test('fails non-retryably on concurrent sequence bump without requested space', async () => {
-      const account = await createAccount();
+      const account = await createAccount({ autoSignEnabled: false });
       const passkey = await createSoftPasskey(prisma, account.userId, true, web);
       await seedV2Record(account, {
         nodes: [{ did: TINYCLOUD_PRODUCTION_DID, url: tinycloudNode }],
@@ -736,7 +926,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
     });
 
     test('retries cleanly via /:id/finish after transient node failure and refuses replay', async () => {
-      const account = await createAccount();
+      const account = await createAccount({ autoSignEnabled: false });
       const passkey = await createSoftPasskey(prisma, account.userId, true, web);
       await seedV2Record(account, {
         nodes: [{ did: TINYCLOUD_PRODUCTION_DID, url: tinycloudNode }],
@@ -773,7 +963,7 @@ if (process.env.OPENKEY_SPACE_REGISTRATION_CHILD !== '1') {
     });
 
     test('bearer token works across SPACE_REGISTRATION_BEARER_ROUTES and enforces rate limit budget', async () => {
-      const account = await createAccount({ emailVerified: true });
+      const account = await createAccount({ emailVerified: true, autoSignEnabled: false });
       await seedV2Record(account, {
         nodes: [{ did: TINYCLOUD_PRODUCTION_DID, url: tinycloudNode }],
         spaces: [{ spaceName: 'default', nodes: [{ did: TINYCLOUD_PRODUCTION_DID, mode: 'read-write' }] }],

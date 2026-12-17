@@ -190,13 +190,17 @@ export interface SpaceRegistrationHostOption {
 
 export type SpaceRegistrationPrepared =
   | { state: 'present' }
+  | { state: 'published' }
+  | { state: 'working'; id: string }
+  | { state: 'failed'; id?: string; code: string; error: string; retry: boolean }
   | {
     state: 'choose_host';
     defaultOnly: false;
     spaceName: string;
     targetSequence: number;
     hosts: SpaceRegistrationHostOption[];
-    stepUp: 'passkey' | 'email';
+    stepUp: 'passkey' | 'email' | 'none';
+    autoSignTinyCloud?: boolean;
   }
   | {
     state: 'ready';

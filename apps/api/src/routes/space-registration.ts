@@ -8,6 +8,7 @@ import { requireSession, type SessionContext } from '../middleware/session';
 import {
   ACCOUNT_SETUP_APPROVING_LEASE_MS,
   ACCOUNT_SETUP_CUSTOM_PLACEMENT,
+  ACCOUNT_SETUP_PLACEMENT,
   ACCOUNT_SETUP_PUBLISHING_LEASE_MS,
   ACCOUNT_SETUP_RECORD_WINDOW_MS,
   ACCOUNT_SETUP_TTL_MS,
@@ -26,6 +27,7 @@ import {
 } from '../services/approval-passkey';
 import { takeOwnNodeAttempt } from '../services/own-node-egress';
 import { personalKeyWhere } from '../services/primary-key';
+import { OWN_PAGE_APPROVAL_ENABLED } from '../services/provision-authority';
 import {
   isValidSpaceName,
   resolveSpaceRegistrationPlan,
@@ -35,6 +37,7 @@ import {
   type SpaceRegistrationRunResult,
   spaceRegistrationPayload,
 } from '../services/space-registration';
+import { ownerChoseOwnNode } from '../services/tinycloud-bootstrap';
 
 const OWN_NODE_REFUSAL_MIN_MS = 1_000;
 
@@ -147,6 +150,18 @@ async function emailVerified(userId: string, email: string | undefined): Promise
   return user?.emailVerified === true;
 }
 
+async function isAutoSignEnabled(userId: string): Promise<boolean> {
+  const user = await db().user.findUnique({ where: { id: userId }, select: { autoSignEnabled: true } });
+  return user?.autoSignEnabled === true;
+}
+
+function spaceRegistrationAutoSignAllowed(): boolean {
+  if (process.env.TINYCLOUD_BOOTSTRAP_AUTO_REGISTRY === 'off' || process.env.TINYCLOUD_BOOTSTRAP_ON_SIGN === 'off') {
+    return false;
+  }
+  return OWN_PAGE_APPROVAL_ENABLED['openkey-account'] === true;
+}
+
 function liveRow(c: Context<SessionContext>, now: Date) {
   return db().spaceRegistrationRequest.findFirst({
     where: {
@@ -216,33 +231,32 @@ spaceRegistrationRouter.post('/prepare', async (c) => {
     return c.json({ state: 'present' });
   }
 
-  const stepUp = (await hasStepUpPasskey(user.id))
-    ? 'passkey'
-    : (await emailVerified(user.id, user.email))
-      ? 'email'
-      : null;
-  if (stepUp === null) return c.json(NO_STEP_UP, 403);
+  const autoSignAllowed = spaceRegistrationAutoSignAllowed() && (await isAutoSignEnabled(user.id));
 
   if (plan.state === 'choose_host') {
+    const stepUp = (await hasStepUpPasskey(user.id))
+      ? 'passkey'
+      : (await emailVerified(user.id, user.email))
+        ? 'email'
+        : null;
+    const canAutoSignTinyCloud =
+      autoSignAllowed && plan.hosts.some((host) => host.placement === ACCOUNT_SETUP_PLACEMENT);
+    if (stepUp === null && !canAutoSignTinyCloud) return c.json(NO_STEP_UP, 403);
     return c.json({
       state: 'choose_host',
       defaultOnly: false,
       spaceName: plan.spaceName,
       targetSequence: plan.targetSequence,
       hosts: plan.hosts,
-      stepUp,
+      stepUp: stepUp ?? 'none',
+      autoSignTinyCloud: canAutoSignTinyCloud,
     });
   }
 
-  if (plan.host.placement === ACCOUNT_SETUP_CUSTOM_PLACEMENT) {
-    if (!takeOwnNodeAttempt(user.id)) return await refuseOwnNode();
-    try {
-      const liveDid = await prepareOwnNode(plan.host.nodeUrl);
-      if (liveDid !== plan.host.nodeDid) return await refuseOwnNode();
-    } catch {
-      return await refuseOwnNode();
-    }
-  }
+  const canAutoSign =
+    autoSignAllowed
+    && plan.host.placement === ACCOUNT_SETUP_PLACEMENT
+    && (plan.targetSequence > 0 || !(await ownerChoseOwnNode(db(), key.id)));
 
   const now = new Date();
   const leaseStart = new Date(now.getTime() - ACCOUNT_SETUP_APPROVING_LEASE_MS);
@@ -253,6 +267,113 @@ spaceRegistrationRouter.post('/prepare', async (c) => {
   const spaceName = plan.spaceName;
   const targetSequence = plan.targetSequence;
   const current = plan.current;
+
+  // Auto-sign on TinyCloud's trusted node (node.tinycloud.xyz / tee.node.tinycloud.xyz):
+  // host the space and publish the v2 location record right away with no confirmation screen
+  // and no passkey/email signature request (mirrors TC-4593 account setup auto-sign).
+  if (canAutoSign) {
+    const windowStart = new Date(now.getTime() - ACCOUNT_SETUP_RECORD_WINDOW_MS);
+    const row = await db().$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "ethereum_keys" WHERE id = ${key.id} FOR UPDATE`;
+      const pending = await tx.spaceRegistrationRequest.findFirst({
+        where: {
+          keyId: key.id,
+          userId: user.id,
+          sessionId: session.id,
+          spaceName,
+          placement,
+          nodeUrl,
+          nodeDid,
+          targetSequence,
+          consumedAt: { not: null },
+          outcome: 'pending',
+          createdAt: { gt: windowStart },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (pending) return pending;
+
+      await tx.spaceRegistrationRequest.deleteMany({
+        where: {
+          keyId: key.id,
+          consumedAt: null,
+          OR: [{ supersededAt: { not: null } }, { expiresAt: { lte: now } }],
+          AND: [{ OR: [{ approvingAt: null }, { approvingAt: { lt: leaseStart } }] }],
+        },
+      });
+      await tx.spaceRegistrationRequest.updateMany({
+        where: {
+          keyId: key.id,
+          consumedAt: null,
+          supersededAt: null,
+          OR: [{ approvingAt: null }, { approvingAt: { lt: leaseStart } }],
+        },
+        data: { supersededAt: now },
+      });
+
+      const built = spaceRegistrationPayload({
+        current,
+        address: key.address,
+        spaceName,
+        nodeUrl,
+        nodeDid,
+        at: now,
+      });
+      return tx.spaceRegistrationRequest.create({
+        data: {
+          id: randomUUID(),
+          userId: user.id,
+          sessionId: session.id,
+          keyId: key.id,
+          spaceName,
+          chainId: SPACE_REGISTRATION_CHAIN_ID,
+          requestOrigin,
+          placement,
+          nodeUrl,
+          nodeDid,
+          targetSequence: built.targetSequence,
+          payload: built.payload,
+          payloadDigest: built.payloadDigest,
+          expiresAt: new Date(now.getTime() + ACCOUNT_SETUP_TTL_MS),
+          consumedAt: now,
+          outcome: 'pending',
+          createdAt: now,
+        },
+      });
+    });
+
+    const outcome = await advance(row.id, user.id, session.id, 'openkey-account');
+    if (outcome.state === 'failed') {
+      return c.json({
+        state: 'failed',
+        id: row.id,
+        code: outcome.code,
+        error: outcome.error,
+        retry: outcome.retry,
+      });
+    }
+    if (outcome.state === 'working') {
+      return c.json({ state: 'working', id: row.id });
+    }
+    return c.json({ state: outcome.state });
+  }
+
+  const stepUp = (await hasStepUpPasskey(user.id))
+    ? 'passkey'
+    : (await emailVerified(user.id, user.email))
+      ? 'email'
+      : null;
+  if (stepUp === null) return c.json(NO_STEP_UP, 403);
+
+  if (plan.host.placement === ACCOUNT_SETUP_CUSTOM_PLACEMENT) {
+    if (!takeOwnNodeAttempt(user.id)) return await refuseOwnNode();
+    try {
+      const liveDid = await prepareOwnNode(plan.host.nodeUrl);
+      if (liveDid !== plan.host.nodeDid) return await refuseOwnNode();
+    } catch {
+      return await refuseOwnNode();
+    }
+  }
 
   const row = await db().$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "ethereum_keys" WHERE id = ${key.id} FOR UPDATE`;
@@ -484,7 +605,12 @@ function failureMessage(code: string | null): string {
   }
 }
 
-async function advance(id: string, userId: string, sessionId: string): Promise<SpaceRegistrationRunOutput> {
+async function advance(
+  id: string,
+  userId: string,
+  sessionId: string,
+  bootstrapAuthority: 'account-setup' | 'openkey-account' = 'account-setup',
+): Promise<SpaceRegistrationRunOutput> {
   const now = new Date();
   const row = await db().spaceRegistrationRequest.findFirstOrThrow({ where: { id, userId, sessionId } });
   if (row.outcome === 'published' || row.outcome === 'present') return { state: row.outcome };
@@ -521,7 +647,7 @@ async function advance(id: string, userId: string, sessionId: string): Promise<S
       select: REGISTRATION_KEY_SELECT,
     });
     const result: SpaceRegistrationRunResult = key
-      ? await runSpaceRegistration(db(), row, key)
+      ? await runSpaceRegistration(db(), row, key, undefined, bootstrapAuthority)
       : { state: 'failed', code: 'space_registration_key_not_found', message: KEY_NOT_FOUND.error, retry: false };
 
     if (result.state === 'published' || result.state === 'present') {
