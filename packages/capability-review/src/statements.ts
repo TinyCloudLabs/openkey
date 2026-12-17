@@ -19,10 +19,24 @@
 
 import { courierTexts } from "./courier.js";
 import {
+  CREDENTIALS_ACCOUNT_BINDING_DETAIL,
+  CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
   credentialsGrantVerbs,
   credentialsStatementText,
   credentialsVerbsHaveMutation,
+  isCredentialsAccountBindingGrant,
 } from "./credentials-space.js";
+import { COMPUTE_SERVICES, buildComputeStatements } from "./compute.js";
+import {
+  buildSigningRefusalStatement,
+  buildSigningStatements,
+  canonicalSigningUrn,
+  hasFailingSigningUrn,
+  isSigningServiceName,
+  signingActionRefusal,
+  signingResourceOfEntry,
+  type SigningActionRefusalReason,
+} from "./signing-keys.js";
 import type { CapabilityAction, CapabilityGrant, CapabilityReviewModel, PermissionSeverity } from "./model.js";
 import { appDisplayName } from "./app-identity.js";
 import {
@@ -292,7 +306,7 @@ function hasFailingEncryptionUrn(grant: CapabilityGrant): boolean {
  * `showsRawText` when any part is raw.
  */
 function fallbackStatement(grant: CapabilityGrant): StatementEntry {
-  const failing = hasFailingEncryptionUrn(grant);
+  const failing = hasFailingEncryptionUrn(grant) || hasFailingSigningUrn(grant);
   const service = failing
     ? renderLiteral(grant.service, LITERAL_TRUNCATE_CHARS)
     : grant.service;
@@ -1177,6 +1191,15 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
   const site = sitePublishingStatement(input);
   if (site !== null) return [{ primaryText: site, service: input.service, resource: resourceOf(input) }];
   if (input.family === "credentials") {
+    if (isCredentialsAccountBindingGrant(input)) {
+      return [{
+        primaryText: CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
+        detail: CREDENTIALS_ACCOUNT_BINDING_DETAIL,
+        service: input.service,
+        resource: resourceOf(input),
+        severity: "attention",
+      }];
+    }
     const credVerbs = credentialsGrantVerbs(input);
     if (credVerbs === null) return [fallbackStatement(input)];
     return [{
@@ -1185,6 +1208,31 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
       resource: resourceOf(input),
       severity: credentialsVerbsHaveMutation(credVerbs) ? "sensitive" : "attention",
     }];
+  }
+  if (input.family === "compute") {
+    return buildComputeStatements(input) ?? [fallbackStatement(input)];
+  }
+  if (isSigningServiceName(input.service) || signingResourceOfEntry(input) !== null) {
+    const signingView = canonicalSigningUrn(input);
+    const resource = signingView.kind !== "none" ? signingView.resource : resourceOf(input);
+    const refused: Array<{ action: CapabilityAction; reason: SigningActionRefusalReason }> = [];
+    const allowed: CapabilityAction[] = [];
+    for (const action of input.actions) {
+      const reason = signingActionRefusal(resource, action.ability, action.caveats);
+      if (reason !== null) refused.push({ action, reason });
+      else allowed.push(action);
+    }
+    if (refused.length > 0) {
+      return [
+        ...(allowed.length > 0 ? buildStatements({ ...input, actions: allowed }) : []),
+        ...refused.map(({ action, reason }) =>
+          buildSigningRefusalStatement({ ...input, actions: [action] }, signingView, reason),
+        ),
+      ];
+    }
+    const signingRows = buildSigningStatements(input);
+    if (signingRows) return signingRows;
+    return [fallbackStatement(input)];
   }
   const appKeyRows = appKeyStatements(input);
   if (appKeyRows) return appKeyRows;
@@ -1306,6 +1354,15 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
   const site = sitePublishingStatement(input);
   if (site !== null) return { primaryText: site, service: input.service, resource: resourceOf(input) };
   if (input.family === "credentials") {
+    if (isCredentialsAccountBindingGrant(input)) {
+      return {
+        primaryText: CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
+        detail: CREDENTIALS_ACCOUNT_BINDING_DETAIL,
+        service: input.service,
+        resource: resourceOf(input),
+        severity: "attention",
+      };
+    }
     const credVerbs = credentialsGrantVerbs(input);
     if (credVerbs === null) return fallbackStatement(input);
     return {
@@ -1314,6 +1371,35 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
       resource: resourceOf(input),
       severity: credentialsVerbsHaveMutation(credVerbs) ? "sensitive" : "attention",
     };
+  }
+  if (input.family === "compute") {
+    const computeRows = buildComputeStatements(input);
+    return computeRows ? computeRows[0]! : fallbackStatement(input);
+  }
+  if (isSigningServiceName(input.service) || signingResourceOfEntry(input) !== null) {
+    const signingView = canonicalSigningUrn(input);
+    const resource = signingView.kind !== "none" ? signingView.resource : resourceOf(input);
+    const refused = input.actions
+      .map((action) => ({ action, reason: signingActionRefusal(resource, action.ability, action.caveats) }))
+      .filter((item): item is { action: CapabilityAction; reason: SigningActionRefusalReason } => item.reason !== null);
+    if (refused.length > 0) {
+      return input.actions.length === 1
+        ? buildSigningRefusalStatement(input, signingView, refused[0]!.reason)
+        : { ...fallbackStatement(input), neverApprovable: true };
+    }
+    const signingRows = buildSigningStatements(input);
+    if (signingRows && signingRows.length > 0) {
+      return signingRows.length === 1
+        ? signingRows[0]!
+        : {
+            ...signingRows[0]!,
+            primaryText: signingRows.map((row) => row.primaryText).join("; "),
+            ...(signingRows.some((row) => row.severity === "sensitive")
+              ? { severity: "sensitive" as const }
+              : {}),
+          };
+    }
+    return fallbackStatement(input);
   }
   const appKeyRows = appKeyStatements(input);
   if (appKeyRows) return appKeyRows[0]!;
@@ -2422,11 +2508,17 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
     }
     for (const statement of statements) {
       const primaryText = statement.primaryText === READ_SECRETS_ROW && namedRead !== null ? secretReadText(namedRead) : statement.primaryText;
-      // A scoped secret's row groups by its full key path, so the same name in two scopes stays two rows; every
-      // other row groups by its sentence.
+      const isComputeOrSigning =
+        grant.family === "signing-key" ||
+        grant.family === "compute" ||
+        isSigningServiceName(grant.service) ||
+        COMPUTE_SERVICES.has(grant.service.trim().toLowerCase());
+      // A scoped secret's row groups by its full key path, and signing/compute rows keep distinct targets and details.
       const groupKey = statement.classification === BIOMETRIC_CLASSIFICATION
         ? `${BIOMETRIC_CLASSIFICATION}\0${primaryText}`
-        : statement.secret?.scope !== undefined ? `${primaryText}\0${statement.secret.keyPath}` : primaryText;
+        : isComputeOrSigning
+          ? `${grant.family}\0${primaryText}\0${statement.detail ?? ""}\0${statement.resource}`
+          : statement.secret?.scope !== undefined ? `${primaryText}\0${statement.secret.keyPath}` : primaryText;
       const existing = grouped.get(groupKey);
       const rowSeverity = statement.severity ?? grant.severity;
       if (existing) {

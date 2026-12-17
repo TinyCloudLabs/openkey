@@ -55,7 +55,9 @@
     appRequestingLine,
     FAMILY_LABEL,
     appKeyNotGrantableStatements,
+    signingKeyNotGrantableStatements,
     buildRenderPlan,
+    buildStatements,
     buildSummaryStatements,
     type SummaryStatement,
     RENEWAL_ONLY_COPY,
@@ -661,9 +663,25 @@
     !renewal && selectedGrants.some(grantIsAppKeyDecrypt) ? appKeyAccessStatement(model.expiry, formatLocalAccessEnd) : null,
   );
   const notGrantableStatements = $derived.by(() => {
-    const rows = model.permissions.flatMap(appKeyNotGrantableStatements);
-    return rows.filter((row, index) => rows.findIndex((other) => other.primaryText === row.primaryText) === index);
+    const rows = [
+      ...model.permissions.flatMap(appKeyNotGrantableStatements),
+      ...model.permissions.flatMap(signingKeyNotGrantableStatements),
+    ];
+    return rows.filter(
+      (row, index) =>
+        rows.findIndex(
+          (other) =>
+            other.primaryText === row.primaryText &&
+            (other.detail ?? "") === (row.detail ?? ""),
+        ) === index,
+    );
   });
+  const hasNeverApprovable = $derived(
+    notGrantableStatements.length > 0 ||
+      model.permissions.some((grant) =>
+        buildStatements(grant).some((row) => row.neverApprovable === true),
+      ),
+  );
 
   function isSelected(grant: CapabilityGrant, action: CapabilityAction): boolean {
     return (!grant.renewalOnly || renewalOn) && selection.has(action.id);
@@ -741,6 +759,12 @@
     encryption: "Encryption",
     "tinycloud.secrets": "Secrets",
     secrets: "Secrets",
+    "tinycloud.compute": "Compute",
+    compute: "Compute",
+    "tinycloud.signing": "Signing",
+    signing: "Signing",
+    "tinycloud.credentials": "Credentials",
+    credentials: "Credentials",
   };
 
   function compactService(service: string): string {
@@ -764,7 +788,12 @@
     const encryptionSpace = space.match(
       /^urn:tinycloud:encryption:did:pkh:eip155:\d+:0x[a-fA-F0-9]{40}:(.+)$/,
     );
-    return encryptionSpace?.[1] ?? space;
+    if (encryptionSpace?.[1]) return encryptionSpace[1];
+
+    const signingSpace = space.match(
+      /^urn:tinycloud:signing:(?:did:pkh:eip155:\d+:0x[a-fA-F0-9]{40}|did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}):(.+)$/,
+    );
+    return signingSpace?.[1] ?? space;
   }
 
   function compactGrantTarget(grant: CapabilityGrant): string {
@@ -1050,7 +1079,7 @@
   const nodeChecking = $derived(peerRecognition?.state === "checking");
   const approveDisabled = $derived(approving || isMalformedRecap);
   const approveButtonDisabled = $derived(
-    previewPending || onceDefaultPending || layoutBlocked || refused || approveDisabled || Boolean(approveBlockedReason) || approveBlockedByFailure || nodeChecking || declining,
+    previewPending || onceDefaultPending || layoutBlocked || refused || approveDisabled || hasNeverApprovable || Boolean(approveBlockedReason) || approveBlockedByFailure || nodeChecking || declining,
   );
 
   // A page that offers the one-passkey cover watches its Approve button: the cover counts only while the button is in
@@ -1066,7 +1095,7 @@
     if (!approveButtonDisabled) approveVisibility?.restart();
   });
   const approveLabel = $derived(
-    isMalformedRecap
+    isMalformedRecap || hasNeverApprovable
       ? "Cannot approve"
       : approving
         ? "Signing…"
@@ -1377,6 +1406,27 @@
                 <span class="host-fact-name">{credentialSigningDurationLabel(credentialSigning.credentialLifetimeSeconds)}</span>
               </dd>
             </div>
+          {:else if credentialSigning.kind === "rebind-owner-approval"}
+            <div class="host-fact" data-testid="credential-signing-targets">
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.approvedTargets}</dt>
+              <dd class="host-fact-value">
+                {#each credentialSigning.allowedTargetDids as targetDid (targetDid)}
+                  <code class="mono" title={targetDid}>{abbreviateDid(targetDid)}</code>
+                {/each}
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="credential-signing-audience">
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.verifier}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name mono">{credentialSigning.audienceHost}</span>
+              </dd>
+            </div>
+            <div class="host-fact" data-testid="credential-signing-valid-for">
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.expiresIn}</dt>
+              <dd class="host-fact-value">
+                <span class="host-fact-name">{credentialSigningDurationLabel(credentialSigning.approvalLifetimeSeconds)}</span>
+              </dd>
+            </div>
           {:else}
             <div class="host-fact" data-testid="credential-signing-audience">
               <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.sharedWith}</dt>
@@ -1399,12 +1449,12 @@
           {/if}
         </dl>
         <p class="summary-note" data-testid="credential-signing-scope-note">
-          <strong>{credentialSigning.kind === "account-binding" ? CREDENTIAL_SIGNING_COPY.accountBinding.scopeLabel : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeLabel}:</strong>
+          <strong>{credentialSigning.kind === "account-binding" ? (credentialSigning.holderKeyKind === "node-key" ? CREDENTIAL_SIGNING_COPY.keyBinding.scopeLabel : CREDENTIAL_SIGNING_COPY.accountBinding.scopeLabel) : credentialSigning.kind === "rebind-owner-approval" ? CREDENTIAL_SIGNING_COPY.rebindApproval.scopeLabel : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeLabel}:</strong>
           {" "}
-          {credentialSigning.kind === "account-binding" ? CREDENTIAL_SIGNING_COPY.accountBinding.scopeNote : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeNote}
+          {credentialSigning.kind === "account-binding" ? (credentialSigning.holderKeyKind === "node-key" ? CREDENTIAL_SIGNING_COPY.keyBinding.scopeNote : CREDENTIAL_SIGNING_COPY.accountBinding.scopeNote) : credentialSigning.kind === "rebind-owner-approval" ? CREDENTIAL_SIGNING_COPY.rebindApproval.scopeNote : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeNote}
         </p>
       </div>
-    {:else if !isMalformedRecap && effectiveStatements.length === 0}
+    {:else if !isMalformedRecap && !hasNeverApprovable && effectiveStatements.length === 0}
       <p class="summary-empty">
         {model.permissions.length > 0
           ? "No optional access selected."
@@ -1429,34 +1479,39 @@
     {/if}
     {#if notGrantableStatements.length > 0}
       <ul class="summary-statements summary-not-granted">
-        {#each notGrantableStatements as statement (statement.primaryText)}
+        {#each notGrantableStatements as statement (`${statement.primaryText}\0${statement.detail ?? ""}`)}
           <li class="summary-statement" data-severity="sensitive">
             <span class="statement-line">
               <span class="statement-primary">{@render statementText(statement.primaryText, statement.codeSpans === true)}</span>
             </span>
+            {#if statement.detail}
+              <span class="statement-detail">{statement.detail}</span>
+            {/if}
           </li>
         {/each}
       </ul>
     {/if}
 
-    {#if onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending}
-      <ApprovalExpiryControl
-        requestedMs={requestedExpiry}
-        chosenMs={expiryMs}
-        maxMs={unsignedMaxMs}
-        disabled={approving}
-        onChange={chooseExpiry}
-        {onceChoice}
-        compact={compactChoice}
-        lengthNote={signedLengthNote}
-        explicitAsked={onceDefaultMs !== null}
-        renewal={expiryRenewal}
-        {renewalPending}
-        sensitive={renewalSensitive}
-        chooser={false}
-      />
-    {:else if !onExpiryChange && signedAsWrittenMs !== null}
-      <p class="summary-note" data-testid="approval-access-line">{spaceHost ? spaceHost.lastsLine(signedAsWrittenMs) : accessLastsLine("app", signedAsWrittenMs)}</p>
+    {#if !hasNeverApprovable}
+      {#if onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending}
+        <ApprovalExpiryControl
+          requestedMs={requestedExpiry}
+          chosenMs={expiryMs}
+          maxMs={unsignedMaxMs}
+          disabled={approving}
+          onChange={chooseExpiry}
+          {onceChoice}
+          compact={compactChoice}
+          lengthNote={signedLengthNote}
+          explicitAsked={onceDefaultMs !== null}
+          renewal={expiryRenewal}
+          {renewalPending}
+          sensitive={renewalSensitive}
+          chooser={false}
+        />
+      {:else if !onExpiryChange && signedAsWrittenMs !== null}
+        <p class="summary-note" data-testid="approval-access-line">{spaceHost ? spaceHost.lastsLine(signedAsWrittenMs) : accessLastsLine("app", signedAsWrittenMs)}</p>
+      {/if}
     {/if}
 
     {#if hostFacts}
@@ -1664,7 +1719,7 @@
       </section>
     </details>
 
-    {#if onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending && (expiryMs ?? requestedExpiry) !== null}
+    {#if !hasNeverApprovable && onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending && (expiryMs ?? requestedExpiry) !== null}
       <details class="request-details expiry-fold">
         <summary class="request-details-summary"><span>How long it lasts</span> <span class="fold-current" data-testid="approval-expiry-fold-current">{formatDuration(expiryFoldShownMs!)}</span></summary>
         <ApprovalExpiryChooser
@@ -1685,7 +1740,7 @@
       <section class="permissions" aria-label="Exact grants">
         <div class="permissions-header">
           <h3 class="permissions-heading">Exact grants</h3>
-          {#if isEditable}
+          {#if isEditable && !hasNeverApprovable}
             <div class="permissions-actions">
               <button
                 type="button"

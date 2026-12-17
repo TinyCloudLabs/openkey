@@ -48,6 +48,8 @@ export const FAMILY_LABEL: Record<CapabilityFamily, string> = {
   "file-data": "Files",
   "site-publishing": "Your sites on tinycloud.site",
   credentials: "Your credentials",
+  compute: "Compute functions",
+  "signing-key": "Credential signing keys",
   unknown: "Unknown capability",
 };
 

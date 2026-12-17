@@ -81,14 +81,36 @@ const PLAIN_ACTIONS: Record<
     "key.block": ["Block {owner}keys", ["block"], "keys"],
     "key.unblock": ["Unblock {owner}keys", ["unblock"], "keys"],
   },
+  compute: {
+    deploy: ["Upload compute functions on {owner}{data}", ["upload"], "compute functions on {data}"],
+    bind: ["Connect compute functions to {owner}{data}", ["connect"], "compute functions on {data}"],
+    execute: ["Run compute functions on {owner}{data}", ["run"], "compute functions on {data}"],
+    list: ["List compute functions on {owner}{data}", ["list"], "compute functions on {data}"],
+    "*": ["Manage compute functions on {owner}{data}", ["manage"], "compute functions on {data}"],
+  },
+  signing: {
+    "key.create": ["Create {owner}signing keys", ["create"], "signing keys"],
+    "sign.kb-jwt": ["Sign {owner}credential proofs", ["sign"], "credential proofs"],
+    "key.block": ["Block {owner}signing keys", ["block"], "signing keys"],
+    "key.unblock": ["Unblock {owner}signing keys", ["unblock"], "signing keys"],
+  },
+  credentials: {
+    "account-binding/v1": ["Link credential to {owner}account", ["link"], "account credentials"],
+  },
 };
 
 /** Reading order of the kinds. "manage" covers "change"; "all" covers every kind. */
 const KIND_ORDER = [
   "decrypt",
   "read",
+  "list",
   "set up",
   "create",
+  "upload",
+  "connect",
+  "run",
+  "sign",
+  "link",
   "change",
   "manage",
   "block",

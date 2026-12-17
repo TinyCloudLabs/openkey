@@ -49,6 +49,8 @@ export type CapabilityFamily =
   | "file-data"
   | "site-publishing"
   | "credentials"
+  | "compute"
+  | "signing-key"
   | "unknown";
 
 /**

@@ -32,3 +32,5 @@ export * from "./credential-signing.js";
 export * from "./credentials-space.js";
 export * from "./renewal-sensitive.js";
 export * from "./biometrics.js";
+export * from "./compute.js";
+export * from "./signing-keys.js";

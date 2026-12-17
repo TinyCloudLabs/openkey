@@ -17,6 +17,12 @@ import { isKeyDeleteAbility } from "./key-resource.js";
 import { parseEncryptionResource } from "./encryption-resource.js";
 import { parseSiweFields, siweExpirationTime } from "./siwe-fields.js";
 import { PROTOCOL_HINT } from "./copy.js";
+import {
+  SIGNING_URN_PREFIX,
+  parseSigningResource,
+  signingActionRefusal,
+  signingOwnerMatchesSigner,
+} from "./signing-keys.js";
 import { SITE_RESOURCE_PREFIX, siteSpaceOwner } from "./tinycloud-site.js";
 import type {
   CapabilityAction,
@@ -623,16 +629,27 @@ function buildActions(
           typeof c === "object" &&
           Object.keys(c as Record<string, unknown>).length > 0,
       );
-    // `key.delete` can never be granted to an app: it is listed, never
-    // selected and never toggled.
-    const isKeyDelete = isKeyDeleteAbility(ability);
+    const resource =
+      entry.space === "signing" &&
+      !entry.resourceService &&
+      entry.path.slice(0, SIGNING_URN_PREFIX.length).toLowerCase() ===
+        SIGNING_URN_PREFIX
+        ? entry.path
+        : entry.resourceService
+          ? (entry.path ? `${entry.space}/${entry.resourceService}/${entry.path}` : `${entry.space}/${entry.resourceService}`)
+          : (entry.path ? `${entry.space}/${entry.path}` : entry.space);
+    // `key.delete` and refused signing scopes can never be granted to an app:
+    // they stay listed, never selected, and never editable.
+    const isNeverApprovable =
+      isKeyDeleteAbility(ability) ||
+      signingActionRefusal(resource, ability, caveats) !== null;
     return {
       id,
       ability,
       verb,
-      required: isRequired,
-      selected: isSelected && !isKeyDelete,
-      editable: ctx.editable && !isRequired && !hasMeaningfulCaveats && !isKeyDelete,
+      required: isRequired && !isNeverApprovable,
+      selected: isSelected && !isNeverApprovable,
+      editable: ctx.editable && !isRequired && !hasMeaningfulCaveats && !isNeverApprovable,
       caveats,
     };
   });
@@ -666,6 +683,19 @@ function buildGrants(
     // Resource ownership is relative to the signer. Application identity is
     // a separate manifest concern and must never be inferred from an EVM
     // resource owner.
+    const ownership = ownerFromSpace(entry.space);
+    // The URI of a top-level ReCap encryption or signing resource is kept in space.
+    const encryption = parseEncryptionResource(entry.space);
+    const signing = parseSigningResource(entry.space);
+    const signerDid = `did:pkh:eip155:${signer.chainId}:${signer.address}`.toLowerCase();
+    // Top-level encryption and signing resources use an owner DID rather than a
+    // tinycloud: space. Check the chain as well as the address before saying
+    // the named keys belong to the signer.
+    const ownedBySelf = encryption
+      ? encryption.ownerDid.toLowerCase() === signerDid
+      : signing
+        ? signingOwnerMatchesSigner(signing, signer.address, signer.chainId)
+        : ownership.owner === null ? null : ownership.owner === signerAddress && ownership.chainId === String(signer.chainId);
     const { family, displayLabel } = classifyRecapEntry({
       ...entry,
       signerAddress,
@@ -675,17 +705,9 @@ function buildGrants(
       service: entry.service,
       space: entry.space,
       path: entry.path,
+      ownedBySelf,
     });
     const actions = buildActions(entry, ctx);
-    const ownership = ownerFromSpace(entry.space);
-    // The URI of a top-level ReCap encryption resource is kept in space.
-    const encryption = parseEncryptionResource(entry.space);
-    // Top-level encryption resources use an owner DID rather than a
-    // tinycloud: space. Check the chain as well as the address before saying
-    // the named keys belong to the signer.
-    const ownedBySelf = encryption
-      ? encryption.ownerDid.toLowerCase() === `did:pkh:eip155:${signer.chainId}:${signer.address}`.toLowerCase()
-      : ownership.owner === null ? null : ownership.owner === signerAddress && ownership.chainId === String(signer.chainId);
     // Blocker 4 follow-up (Defect 2): grant ID service segment is the
     // resource-derived service (canonicalized to `tinycloud.<short>`)
     // when the wire carried one; falls back to the ability-derived

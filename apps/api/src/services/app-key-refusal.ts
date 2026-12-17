@@ -6,12 +6,19 @@
 // does not depend on how the wasm parser presents a resource. A message whose
 // ReCap cannot be read exactly is refused.
 
-import { elevatedKindOf } from '@openkey/capability-review';
+import {
+  elevatedKindOf,
+  signingActionRefusal,
+  type SigningActionRefusalReason,
+} from '@openkey/capability-review';
 import { isAppsKeyResource, isEncryptionResource, isKeyDeleteAbility, keyPathOfAnyResource, parseKeyResource } from './key-resource';
 import { decodeHexUtf8, isSiweShaped } from './siwe-origin';
 
 export type AppKeyRefusalReason =
   | 'key_delete'
+  | 'signing_witness_audience'
+  | 'signing_unscoped'
+  | 'signing_wildcard'
   /** An `apps/` grant with no admission: the site does not list it, or the request is not one a site can make. */
   | 'apps_key'
   | 'apps_key_unparsed'
@@ -65,6 +72,12 @@ const GROUP_PARTIAL_MESSAGE =
   "App keys can only be approved together, so OpenKey didn't approve this request.";
 const KEY_DELETE_MESSAGE =
   "Apps can't be given permission to delete keys, so OpenKey didn't approve this request.";
+const SIGNING_WITNESS_MESSAGE =
+  "Proof signing cannot target a credential issuer or witness, so OpenKey didn't approve this request.";
+const SIGNING_UNSCOPED_MESSAGE =
+  "Proof signing must list the exact approved facts and sites, so OpenKey didn't approve this request.";
+const SIGNING_WILDCARD_MESSAGE =
+  "Apps must ask for specific signing permissions, not wildcard signing access, so OpenKey didn't approve this request.";
 const NON_BROWSER_MESSAGE =
   "App keys can only be requested through a website's sign-in, not from the command line or a device sign-in, so OpenKey didn't approve this request.";
 // The wording the delegate routes already use for a recap they cannot read.
@@ -115,11 +128,11 @@ function hasDuplicateJsonKeys(json: string): boolean {
 }
 
 /**
- * The `att` block of one `urn:recap:` payload as `resource -> ability names`,
+ * The `att` block of one `urn:recap:` payload as `resource -> ability -> rawCaveats`,
  * or `null` when the payload is not canonical base64url, not JSON, repeats a
  * key, or has no `att` object of ability objects.
  */
-function recapAbilities(token: string): Record<string, string[]> | null {
+function recapAbilityMap(token: string): Record<string, Record<string, unknown>> | null {
   if (!BASE64URL.test(token)) return null;
   const unpadded = token.replace(/=+$/, '');
   const bytes = Buffer.from(unpadded, 'base64url');
@@ -134,9 +147,19 @@ function recapAbilities(token: string): Record<string, string[]> | null {
   }
   const att = (parsed as { att?: unknown } | null)?.att;
   if (!att || typeof att !== 'object' || Array.isArray(att)) return null;
-  const abilities: Record<string, string[]> = Object.create(null);
+  const abilities: Record<string, Record<string, unknown>> = Object.create(null);
   for (const [resource, abilityMap] of Object.entries(att)) {
     if (!abilityMap || typeof abilityMap !== 'object' || Array.isArray(abilityMap)) return null;
+    abilities[resource] = abilityMap as Record<string, unknown>;
+  }
+  return abilities;
+}
+
+function recapAbilities(token: string): Record<string, string[]> | null {
+  const map = recapAbilityMap(token);
+  if (!map) return null;
+  const abilities: Record<string, string[]> = Object.create(null);
+  for (const [resource, abilityMap] of Object.entries(map)) {
     abilities[resource] = Object.keys(abilityMap);
   }
   return abilities;
@@ -157,18 +180,86 @@ function isAdmitted(
   return grant !== undefined && abilities.every((ability) => grant.abilities.includes(ability));
 }
 
-function refusalForResources(
-  resources: Iterable<[string, readonly string[]]>,
+const SIGNING_REFUSAL_RANK: Record<SigningActionRefusalReason, number> = {
+  key_delete: 4,
+  signing_witness_audience: 3,
+  signing_wildcard: 2,
+  signing_unscoped: 1,
+};
+
+function recapResourceAbilityCaveats(siwe: string): Array<[string, Record<string, unknown>]> | null {
+  const resources: Array<[string, Record<string, unknown>]> = [];
+  if (!isSiweShaped(siwe)) return resources;
+  for (const match of siwe.matchAll(RECAP_RESOURCE)) {
+    const abilityMap = recapAbilityMap(match[1]!);
+    if (!abilityMap) return null;
+    resources.push(...Object.entries(abilityMap));
+  }
+  return resources;
+}
+
+function refusalForResourcesAndCaveats(
+  rawResources: Iterable<[string, Record<string, unknown>]>,
+  entryResources: Iterable<[string, readonly string[]]>,
+  signingEntryResources: Iterable<[string, readonly string[]]>,
   admitted?: readonly AdmittedAppKey[],
 ): AppKeyRefusal | null {
+  let signingRefusal: SigningActionRefusalReason | null = null;
   let appsKey: AppKeyRefusalReason | null = null;
-  for (const [resource, abilities] of resources) {
+
+  const recordSigning = (reason: SigningActionRefusalReason | null) => {
+    if (reason === null) return;
+    if (signingRefusal === null || SIGNING_REFUSAL_RANK[reason] > SIGNING_REFUSAL_RANK[signingRefusal]) {
+      signingRefusal = reason;
+    }
+  };
+
+  for (const [resource, abilityMap] of rawResources) {
+    const abilities = Object.keys(abilityMap);
+    if (abilities.some(isKeyDeleteAbility)) return { reason: 'key_delete' };
+    for (const [ability, rawCaveats] of Object.entries(abilityMap)) {
+      const caveats = Array.isArray(rawCaveats) ? rawCaveats : [];
+      recordSigning(signingActionRefusal(resource, ability, caveats));
+    }
+    if (isAppsKeyResource(resource) && !isAdmitted(resource, abilities, admitted)) {
+      appsKey = parseKeyResource(resource) ? 'apps_key' : 'apps_key_unparsed';
+    }
+  }
+
+  for (const [resource, abilities] of signingEntryResources) {
+    if (abilities.some(isKeyDeleteAbility)) return { reason: 'key_delete' };
+    for (const ability of abilities) {
+      recordSigning(signingActionRefusal(resource, ability));
+    }
+  }
+
+  for (const [resource, abilities] of entryResources) {
     if (abilities.some(isKeyDeleteAbility)) return { reason: 'key_delete' };
     if (isAppsKeyResource(resource) && !isAdmitted(resource, abilities, admitted)) {
       appsKey = parseKeyResource(resource) ? 'apps_key' : 'apps_key_unparsed';
     }
   }
+
+  if (signingRefusal !== null) return { reason: signingRefusal };
   return appsKey ? { reason: appsKey } : null;
+}
+
+function resolveSigningEntryResource(entry: RecapEntryLike): string {
+  const spaceLower = entry.space.toLowerCase();
+  const pathLower = entry.path.toLowerCase();
+  if (entry.path === '' && spaceLower.startsWith('urn:tinycloud:signing:')) {
+    return entry.space;
+  }
+  if (entry.space === 'signing' && pathLower.startsWith('urn:tinycloud:signing:')) {
+    return entry.path;
+  }
+  if (spaceLower.startsWith('urn:tinycloud:signing:') && entry.path !== '') {
+    return 'urn:tinycloud:signing:invalid';
+  }
+  if (entry.service !== undefined) {
+    return entry.path ? `${entry.space}/${entry.service}/${entry.path}` : `${entry.space}/${entry.service}`;
+  }
+  return entry.path ? `${entry.space}/${entry.path}` : entry.space;
 }
 
 /** Every resource of every `urn:recap:` resource of a SIWE message with its ability names, or `null` when a ReCap cannot be read exactly. */
@@ -304,15 +395,18 @@ export function appKeyRefusalForSiwe(
   entries?: readonly RecapEntryLike[],
   admitted?: readonly AdmittedAppKey[],
 ): AppKeyRefusal | null {
-  const resources = recapResources(siwe);
-  if (resources === null) return { reason: 'recap_unreadable' };
+  const rawResources = recapResourceAbilityCaveats(siwe);
+  if (rawResources === null) return { reason: 'recap_unreadable' };
+  const entryResources: Array<[string, string[]]> = [];
+  const signingEntryResources: Array<[string, string[]]> = [];
   for (const entry of entries ?? []) {
-    resources.push([entry.space, [...entry.actions]], [entry.path, [...entry.actions]]);
+    entryResources.push([entry.space, [...entry.actions]], [entry.path, [...entry.actions]]);
     // The same entry as the resource string the text scan reads, so a space-path
     // resource is classified identically from both views.
-    if (entry.service !== undefined) resources.push([`${entry.space}/${entry.service}/${entry.path}`, [...entry.actions]]);
+    if (entry.service !== undefined) entryResources.push([`${entry.space}/${entry.service}/${entry.path}`, [...entry.actions]]);
+    signingEntryResources.push([resolveSigningEntryResource(entry), [...entry.actions]]);
   }
-  return refusalForResources(resources, admitted);
+  return refusalForResourcesAndCaveats(rawResources, entryResources, signingEntryResources, admitted);
 }
 
 /** Same check for a message as the signer will cover it: as written, and as UTF-8 when it is `0x` hex. */
@@ -334,6 +428,9 @@ export function appKeyRefusalStatus(refusal: AppKeyRefusal): 400 | 403 {
 
 export function appKeyRefusalMessage(refusal: AppKeyRefusal, source: AppKeyRequestSource): string {
   if (refusal.reason === 'key_delete') return KEY_DELETE_MESSAGE;
+  if (refusal.reason === 'signing_witness_audience') return SIGNING_WITNESS_MESSAGE;
+  if (refusal.reason === 'signing_unscoped') return SIGNING_UNSCOPED_MESSAGE;
+  if (refusal.reason === 'signing_wildcard') return SIGNING_WILDCARD_MESSAGE;
   if (refusal.reason === 'recap_unreadable') return UNREADABLE_RECAP_MESSAGE;
   if (refusal.reason === 'share_key_not_minted') return SHARE_KEY_NOT_MINTED_MESSAGE;
   if (source === 'browser' && refusal.reason === 'apps_key_origin') return ORIGIN_MESSAGE;
