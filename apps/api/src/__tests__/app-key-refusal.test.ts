@@ -296,7 +296,10 @@ describe('signing key refusals (tinycloud.signing/*)', () => {
     ['exact issuer URL', 'https://issuer.credentials.org'],
     ['wildcard witness URL', 'https://witness.credentials.org/*'],
     ['trailing-dot witness host', 'https://witness.credentials.org.'],
+    ['witness subdomain URL', 'https://api.credentials.org'],
+    ['nested witness subdomain URL', 'https://sub.api.credentials.org'],
     ['witness DID URL fragment', 'did:web:issuer.credentials.org#controller'],
+    ['witness zone DID', 'did:web:api.credentials.org'],
   ])('refuses witness-targeted sign.kb-jwt (%s)', (_label, audience) => {
     const msg = withRecapJson(
       base,
@@ -373,6 +376,29 @@ describe('signing key refusals (tinycloud.signing/*)', () => {
     expect(appKeyRefusalForSiwe(mixed)).toEqual({ reason: 'key_delete' });
   });
 
+  test.each([
+    ['scope-only signing URN', `urn:tinycloud:signing:${OWNER}:credentials`],
+    ['wildcard signing URN', `urn:tinycloud:signing:${OWNER}:credentials/*`],
+  ])('refuses sign.kb-jwt on non-key signing URN (%s) even with valid caveats', (_label, urn) => {
+    const msg = withRecapJson(
+      base,
+      attCaveats(urn, {
+        'tinycloud.signing/sign.kb-jwt': [
+          { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://forum.example.com'] },
+        ],
+      }),
+    );
+    const refusal = appKeyRefusalForSiwe(msg);
+    expect(refusal).toEqual({ reason: 'signing_unscoped' });
+    expect(appKeyRefusalStatus(refusal!)).toBe(403);
+    expect(appKeyRefusalCode(refusal!)).toBe('app_key_grant_refused');
+    expect(
+      appKeyRefusalForSiwe('plain non-recap', [
+        { service: 'tinycloud.signing', space: urn, path: '', actions: ['tinycloud.signing/sign.kb-jwt'] },
+      ]),
+    ).toEqual({ reason: 'signing_unscoped' });
+  });
+
   test('passes valid scoped sign.kb-jwt and key.create (text, hex, and entries)', () => {
     const valid = withRecapJson(
       base,
@@ -399,6 +425,28 @@ describe('signing key refusals (tinycloud.signing/*)', () => {
         },
       ]),
     ).toBeNull();
+
+    const prefixUrn = `urn:tinycloud:signing:${OWNER}:credentials/apps/`;
+    const validPrefix = withRecapJson(
+      base,
+      attCaveats(prefixUrn, {
+        'tinycloud.signing/sign.kb-jwt': [
+          { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://mycredentials.org'] },
+        ],
+      }),
+    );
+    expect(appKeyRefusalForSiwe(validPrefix)).toBeNull();
+    expect(
+      appKeyRefusalForSiwe(validPrefix, [
+        {
+          service: 'tinycloud.signing',
+          space: prefixUrn,
+          path: '',
+          actions: ['tinycloud.signing/sign.kb-jwt'],
+        },
+      ]),
+    ).toBeNull();
+
     expect(appKeyRefusalForMessage(valid)).toBeNull();
     expect(appKeyRefusalForMessage(validHex)).toBeNull();
 

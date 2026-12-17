@@ -577,7 +577,7 @@ describe("custom-code CID, output-schema, quota, and batch renewal helpers", () 
     const conflictConfirm = extractComputeBindConfirmation(conflictingCidBind)!;
     expect(conflictConfirm.functionCid).toBeNull();
     expect(conflictConfirm.warnings).toContain(
-      "Caveats contain conflicting function or schema limits.",
+      "This request has conflicting function or output limits.",
     );
 
     const conflictingQuotaExec = grantFor(`${PERSONAL_SPACE}/compute/bindings/conflict-quota`, {
@@ -663,5 +663,134 @@ describe("custom-code CID, output-schema, quota, and batch renewal helpers", () 
     const details = summary.map((row) => row.detail);
     expect(details.some((d) => d?.includes(abbreviateCid(VALID_CID)))).toBe(true);
     expect(details.some((d) => d?.includes(abbreviateCid(secondCid)))).toBe(true);
+  });
+
+  it("enforces strict output-schema leaf and budget clamping on numbers, strings, arrays, and nested objects", () => {
+    // Unbounded integers and any non-enumerated floating-point numbers are unclamped
+    expect(describeComputeOutputSchema({ type: "integer" })?.clamped).toBe(false);
+    expect(describeComputeOutputSchema({ type: "integer", minimum: 0 })?.clamped).toBe(false);
+    expect(describeComputeOutputSchema({ type: "integer", maximum: 100 })?.clamped).toBe(false);
+    expect(describeComputeOutputSchema({ type: "integer", minimum: 0, maximum: 100 })?.clamped).toBe(true);
+
+    expect(describeComputeOutputSchema({ type: "number" })?.clamped).toBe(false);
+    expect(describeComputeOutputSchema({ type: "number", minimum: 0, maximum: 1 })?.clamped).toBe(false);
+    expect(describeComputeOutputSchema({ type: "number", enum: [0.5, 1.5] })?.clamped).toBe(true);
+    expect(describeComputeOutputSchema({ type: "number", const: 1.5 })?.clamped).toBe(true);
+
+    // Bounded short strings clamp only up to 64 chars
+    expect(describeComputeOutputSchema({ type: "string", maxLength: 32 })?.clamped).toBe(true);
+    expect(describeComputeOutputSchema({ type: "string", maxLength: 65 })?.clamped).toBe(false);
+    expect(describeComputeOutputSchema({ type: "string", const: "x".repeat(65) })?.clamped).toBe(false);
+
+    // Array maxItems and nested total leaf/byte budgets block large allocations
+    expect(
+      describeComputeOutputSchema({
+        type: "array",
+        maxItems: 1_000_000,
+        items: { type: "number" },
+      })?.clamped,
+    ).toBe(false);
+    expect(
+      describeComputeOutputSchema({
+        type: "array",
+        maxItems: 1_000_000,
+        items: { type: "boolean" },
+      })?.clamped,
+    ).toBe(false);
+    expect(
+      describeComputeOutputSchema({
+        type: "array",
+        maxItems: 17,
+        items: { type: "boolean" },
+      })?.clamped,
+    ).toBe(false);
+    expect(
+      describeComputeOutputSchema({
+        type: "array",
+        maxItems: 16,
+        items: { type: "boolean" },
+      })?.clamped,
+    ).toBe(true);
+
+    // Nested arrays / object-in-array exceeding 32 leaves or 1024 bytes are unclamped
+    expect(
+      describeComputeOutputSchema({
+        type: "array",
+        maxItems: 16,
+        items: {
+          type: "array",
+          maxItems: 16,
+          items: { type: "boolean" },
+        },
+      })?.clamped,
+    ).toBe(false);
+    expect(
+      describeComputeOutputSchema({
+        type: "array",
+        maxItems: 16,
+        items: {
+          type: "object",
+          properties: {
+            a: { type: "integer", minimum: 0, maximum: 10 },
+            b: { type: "integer", minimum: 0, maximum: 10 },
+            c: { type: "integer", minimum: 0, maximum: 10 },
+          },
+          additionalProperties: false,
+        },
+      })?.clamped,
+    ).toBe(false);
+    expect(
+      describeComputeOutputSchema({
+        type: "array",
+        maxItems: 16,
+        items: { type: "string", maxLength: 64 },
+      })?.clamped,
+    ).toBe(false);
+
+    const tooManyProps: Record<string, unknown> = {};
+    for (let i = 0; i < 17; i += 1) {
+      tooManyProps[`k${i}`] = { type: "boolean" };
+    }
+    expect(
+      describeComputeOutputSchema({
+        type: "object",
+        properties: tooManyProps,
+        additionalProperties: false,
+      })?.clamped,
+    ).toBe(false);
+
+    // Unclamped schemas never render COMPUTE_APPROVED_FACT_NOTE
+    for (const outputSchema of [
+      { type: "number", minimum: 0, maximum: 1 },
+      { type: "integer", minimum: 0 },
+      { type: "array", maxItems: 1_000_000, items: { type: "number" } },
+      {
+        type: "array",
+        maxItems: 16,
+        items: { type: "array", maxItems: 16, items: { type: "boolean" } },
+      },
+    ]) {
+      const grant = grantFor(`${PERSONAL_SPACE}/compute/bindings/unbounded`, {
+        "tinycloud.compute/bind": [
+          {
+            functionCid: VALID_CID,
+            outputSchema,
+          },
+        ],
+      });
+      expect(extractComputeBindConfirmation(grant)?.outputClamped).toBe(false);
+      expect(buildStatement(grant).detail).not.toContain(COMPUTE_APPROVED_FACT_NOTE);
+    }
+
+    const boundedIntGrant = grantFor(`${PERSONAL_SPACE}/compute/bindings/bounded-int`, {
+      "tinycloud.compute/bind": [
+        {
+          functionCid: VALID_CID,
+          outputSchema: { type: "integer", minimum: 1, maximum: 5 },
+        },
+      ],
+    });
+    expect(extractComputeBindConfirmation(boundedIntGrant)?.outputClamped).toBe(true);
+    expect(buildStatement(boundedIntGrant).detail).toContain(COMPUTE_APPROVED_FACT_NOTE);
   });
 });

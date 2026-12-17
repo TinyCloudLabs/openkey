@@ -164,16 +164,21 @@ describe("parseSigningCaveats", () => {
     ).toBe(false);
   });
 
-  it("refuses credential issuer and witness audiences", () => {
+  it("refuses credential issuer and witness zone audiences without false-matching unrelated domains", () => {
     for (const aud of [
       "https://issuer.credentials.org",
       "https://issuer.credentials.org/*",
       "https://witness.credentials.org/v1/rebind",
       "https://witness.credentials.org/*",
       "https://witness.credentials.org.",
+      "https://credentials.org",
+      "https://api.credentials.org",
+      "https://sub.api.credentials.org",
       "did:web:issuer.credentials.org",
       "did:web:issuer.credentials.org#controller",
       "did:web:witness.credentials.org",
+      "did:web:api.credentials.org",
+      "did:web:api.credentials.org%3A8443",
     ]) {
       const parsed = parseSigningCaveats([
         { allowedDisclosures: ["/emailDomain"], allowedAudiences: [aud] },
@@ -186,6 +191,13 @@ describe("parseSigningCaveats", () => {
         ]),
       ).toBe("signing_witness_audience");
     }
+
+    const unrelated = parseSigningCaveats([
+      { allowedDisclosures: ["/emailDomain"], allowedAudiences: ["https://mycredentials.org"] },
+    ]);
+    expect(unrelated.targetsWitnessAudience).toBe(false);
+    expect(unrelated.hasValidScope).toBe(true);
+    expect(unrelated.audienceHosts).toEqual(["mycredentials.org"]);
   });
 });
 
@@ -233,7 +245,7 @@ describe("tinycloud.signing/* classification, statements, and refusals", () => {
     });
     expect(blockGrant.severity).toBe("attention");
     const blockRow = buildStatement(blockGrant);
-    expect(blockRow.primaryText).toBe("Block credential signing keys under prefix");
+    expect(blockRow.primaryText).toBe("Block multiple credential signing keys");
     expect(blockRow.detail).toContain("apps/");
 
     const unblockGrant = grantFor(KEY_URN, {
@@ -323,7 +335,7 @@ describe("tinycloud.signing/* classification, statements, and refusals", () => {
     const row = buildStatement(uncaveated);
     expect(row.severity).toBe("sensitive");
     expect(row.neverApprovable).toBe(true);
-    expect(row.primaryText).toBe("Refused: proof signing scope is not narrowed");
+    expect(row.primaryText).toBe("Refused: proof signing must name exact facts and sites");
     expect(row.detail).toContain(SIGNING_KEY_CUSTODY_NOTE);
     expect(signingKeyNotGrantableStatements(uncaveated)).toHaveLength(1);
   });
@@ -477,7 +489,7 @@ describe("tinycloud.signing/* classification, statements, and refusals", () => {
     expect(partialLimits.maxTtlSeconds).toBeNull();
     expect(partialLimits.maxInvocations).toBeNull();
 
-    const uniformLimits = parseSigningCaveats([
+    const divergingInvocations = parseSigningCaveats([
       {
         credentialType: "opencredentials.email/v1",
         credentialProfile: "tinycloud.email-key-held/v1",
@@ -495,11 +507,35 @@ describe("tinycloud.signing/* classification, statements, and refusals", () => {
         allowedAudiences: ["https://chat.example.com"],
       },
     ]);
+    expect(divergingInvocations.hasValidScope).toBe(true);
+    expect(divergingInvocations.credentialType).toBe("opencredentials.email/v1");
+    expect(divergingInvocations.credentialProfile).toBe("tinycloud.email-key-held/v1");
+    expect(divergingInvocations.maxTtlSeconds).toBe(600);
+    expect(divergingInvocations.maxInvocations).toBeNull();
+
+    const uniformLimits = parseSigningCaveats([
+      {
+        credentialType: "opencredentials.email/v1",
+        credentialProfile: "tinycloud.email-key-held/v1",
+        maxTtlSeconds: 300,
+        maxInvocations: 3,
+        allowedDisclosures: ["/emailDomain"],
+        allowedAudiences: ["https://forum.example.com"],
+      },
+      {
+        credentialType: "opencredentials.email/v1",
+        credentialProfile: "tinycloud.email-key-held/v1",
+        maxTtlSeconds: 600,
+        maxInvocations: 3,
+        allowedDisclosures: ["/orgName"],
+        allowedAudiences: ["https://chat.example.com"],
+      },
+    ]);
     expect(uniformLimits.hasValidScope).toBe(true);
     expect(uniformLimits.credentialType).toBe("opencredentials.email/v1");
     expect(uniformLimits.credentialProfile).toBe("tinycloud.email-key-held/v1");
     expect(uniformLimits.maxTtlSeconds).toBe(600);
-    expect(uniformLimits.maxInvocations).toBe(5);
+    expect(uniformLimits.maxInvocations).toBe(3);
   });
 
   it("refuses case-insensitive KEY.DELETE and wildcard signing grants in model and selection", () => {
@@ -576,10 +612,10 @@ describe("tinycloud.signing/* classification, statements, and refusals", () => {
       ],
     });
     const prefixRows = buildStatements(prefixSign);
-    expect(prefixRows[0]!.primaryText).toBe("Create credential signing keys under prefix");
+    expect(prefixRows[0]!.primaryText).toBe("Create multiple credential signing keys");
     expect(prefixRows[0]!.detail).toContain("apps/");
-    expect(prefixRows[1]!.primaryText).toBe("Unblock credential signing keys under prefix");
-    expect(prefixRows[2]!.primaryText).toBe("Prove your email domain to forum.example.com across key prefix");
+    expect(prefixRows[1]!.primaryText).toBe("Unblock multiple credential signing keys");
+    expect(prefixRows[2]!.primaryText).toBe("Prove your email domain to forum.example.com with multiple signing keys");
 
     // Two >26-char hosts share primaryText ("Prove your email domain to this site") but keep distinct summary rows
     const longHostModel = modelFor({
@@ -631,5 +667,44 @@ describe("tinycloud.signing/* classification, statements, and refusals", () => {
         actions: ["tinycloud.signing/key.create"],
       }),
     ).toBe("unreadable");
+  });
+
+  it("refuses sign.kb-jwt on scope-only and wildcard signing URNs even with valid caveats", () => {
+    const validCaveats = [
+      {
+        allowedDisclosures: ["/emailDomain"],
+        allowedAudiences: ["https://forum.example.com"],
+      },
+    ];
+    for (const badUrn of [
+      SCOPE_URN,
+      `urn:tinycloud:signing:${OWN_OWNER_DID}:credentials/*`,
+      "urn:tinycloud:signing:invalid",
+    ]) {
+      expect(
+        signingActionRefusal(badUrn, "tinycloud.signing/sign.kb-jwt", validCaveats),
+      ).toBe("signing_unscoped");
+      expect(
+        signingActionRefusal(badUrn, "tinycloud.signing/sign.kb-jwt"),
+      ).toBe("signing_unscoped");
+
+      const model = modelFor({
+        [badUrn]: {
+          "tinycloud.signing/sign.kb-jwt": validCaveats,
+        },
+      });
+      const grant = model.permissions[0]!;
+      const action = grant.actions[0]!;
+      expect(action.selected).toBe(false);
+      expect(action.editable).toBe(false);
+      expect(defaultSelection(model).has(action.id)).toBe(false);
+      expect(signingKeyNotGrantableStatements(grant)).toHaveLength(1);
+      const rows = buildStatements(grant);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.neverApprovable).toBe(true);
+      expect(rows[0]!.primaryText).toBe(
+        "Refused: proof signing must name exact facts and sites",
+      );
+    }
   });
 });

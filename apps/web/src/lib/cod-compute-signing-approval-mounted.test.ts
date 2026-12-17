@@ -19,6 +19,7 @@ import {
   REBIND_OWNER_APPROVAL_DOMAIN,
   SIGNING_PRIVACY_FRAMING,
   abbreviateCid,
+  abbreviateDid,
   defaultSelection,
   parseCapabilityReview,
   type CapabilityReviewModel,
@@ -177,11 +178,16 @@ function legacyModel(message: string): CapabilityReviewModel {
   });
 }
 
-function transportFor(kind: 'cli' | 'widget', onApproveSpy?: () => void) {
+function transportFor(
+  kind: 'cli' | 'widget',
+  onApproveSpy?: () => void,
+  withExpiry = false,
+) {
   const noop = () => {};
   const approve = onApproveSpy ?? noop;
+  const expiry = withExpiry ? { chosenMs: 3_600_000, onChange: noop } : undefined;
   return kind === 'cli'
-    ? { approving: false, error: null, approveDelegate: approve, goBack: noop, updateSelection: noop }
+    ? { approving: false, error: null, approveDelegate: approve, goBack: noop, updateSelection: noop, expiry }
     : {
         canUseAuthorizeSign: false,
         previewReady: true,
@@ -191,10 +197,11 @@ function transportFor(kind: 'cli' | 'widget', onApproveSpy?: () => void) {
         cancel: noop,
         invalidatePreview: noop,
         onSelectionEdited: noop,
+        expiry,
       };
 }
 
-function renderAll(model: CapabilityReviewModel) {
+function renderAll(model: CapabilityReviewModel, options: { withExpiry?: boolean } = {}) {
   return ADAPTERS.map((adapter) => {
     let approvedCount = 0;
     const target = document.createElement('div');
@@ -204,9 +211,13 @@ function renderAll(model: CapabilityReviewModel) {
       props: {
         model,
         initialSelection: defaultSelection(model),
-        transport: transportFor(adapter.kind, () => {
-          approvedCount += 1;
-        }),
+        transport: transportFor(
+          adapter.kind,
+          () => {
+            approvedCount += 1;
+          },
+          Boolean(options.withExpiry),
+        ),
       },
     });
     flushSync();
@@ -226,6 +237,17 @@ function renderAll(model: CapabilityReviewModel) {
       const targetsText =
         target.querySelector('[data-testid="credential-signing-targets"]')?.textContent?.replace(/\s+/g, ' ').trim() ??
         '';
+      const targetCodes = [...target.querySelectorAll('[data-testid="credential-signing-targets"] code')].map((el) =>
+        (el.textContent ?? '').trim(),
+      );
+      const targetTitles = [...target.querySelectorAll('[data-testid="credential-signing-targets"] code')].map((el) =>
+        el.getAttribute('title') ?? '',
+      );
+      const rawBytesText = target.querySelector('.raw-bytes')?.textContent ?? '';
+      const hasExpiryControl = target.querySelector('.expiry[aria-label="Access length"]') !== null;
+      const hasAccessLine = target.querySelector('[data-testid="approval-access-line"]') !== null;
+      const hasExpiryFold = target.querySelector('details.expiry-fold') !== null;
+      const hasPermissionsActions = target.querySelector('.permissions-actions') !== null;
       const audienceText =
         target.querySelector('[data-testid="credential-signing-audience"]')?.textContent?.replace(/\s+/g, ' ').trim() ??
         '';
@@ -250,6 +272,13 @@ function renderAll(model: CapabilityReviewModel) {
         details,
         scopeNote,
         targetsText,
+        targetCodes,
+        targetTitles,
+        rawBytesText,
+        hasExpiryControl,
+        hasAccessLine,
+        hasExpiryFold,
+        hasPermissionsActions,
         audienceText,
         validForText,
         approveDisabled,
@@ -333,50 +362,101 @@ describe('SigningApproval: Compute, Signing, and Account Binding (CLI, popup, if
   });
 
   test('disables Approve and blocks firing across CLI, popup, and iframe on refused signing grants', () => {
-    const cases: Array<{ label: string; abilities: Record<string, unknown[]>; expectedRow: string }> = [
+    const scopeUrn = `urn:tinycloud:signing:did:pkh:eip155:${CHAIN}:${SIGNER}:credentials`;
+    const wildcardUrn = `urn:tinycloud:signing:did:pkh:eip155:${CHAIN}:${SIGNER}:credentials/*`;
+    const cases: Array<{ label: string; att: Record<string, Record<string, unknown[]>>; expectedRow: string }> = [
       {
         label: 'key.delete',
-        abilities: { 'tinycloud.signing/key.create': [{}], 'tinycloud.signing/key.delete': [{}] },
+        att: { [SIGNING_URN]: { 'tinycloud.signing/key.create': [{}], 'tinycloud.signing/key.delete': [{}] } },
         expectedRow: 'Refused: only you can delete key email-forum',
       },
       {
         label: 'KEY.DELETE',
-        abilities: { 'tinycloud.signing/KEY.DELETE': [{}] },
+        att: { [SIGNING_URN]: { 'tinycloud.signing/KEY.DELETE': [{}] } },
         expectedRow: 'Refused: only you can delete key email-forum',
       },
       {
         label: 'witness sign.kb-jwt',
-        abilities: {
-          'tinycloud.signing/sign.kb-jwt': [
-            { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://witness.credentials.org'] },
-          ],
+        att: {
+          [SIGNING_URN]: {
+            'tinycloud.signing/sign.kb-jwt': [
+              { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://witness.credentials.org'] },
+            ],
+          },
         },
         expectedRow: 'Refused: proof signing cannot target issuer',
       },
       {
         label: 'unscoped sign.kb-jwt',
-        abilities: { 'tinycloud.signing/sign.kb-jwt': [{}] },
-        expectedRow: 'Refused: proof signing scope is not narrowed',
+        att: { [SIGNING_URN]: { 'tinycloud.signing/sign.kb-jwt': [{}] } },
+        expectedRow: 'Refused: proof signing must name exact facts and sites',
+      },
+      {
+        label: 'scope-only sign.kb-jwt',
+        att: {
+          [scopeUrn]: {
+            'tinycloud.signing/sign.kb-jwt': [
+              { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://forum.example.com'] },
+            ],
+          },
+        },
+        expectedRow: 'Refused: proof signing must name exact facts and sites',
+      },
+      {
+        label: 'wildcard resource sign.kb-jwt',
+        att: {
+          [wildcardUrn]: {
+            'tinycloud.signing/sign.kb-jwt': [
+              { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://forum.example.com'] },
+            ],
+          },
+        },
+        expectedRow: 'Refused: proof signing must name exact facts and sites',
       },
       {
         label: 'wildcard signing',
-        abilities: { 'tinycloud.signing/*': [{}] },
+        att: { [SIGNING_URN]: { 'tinycloud.signing/*': [{}] } },
         expectedRow: 'Refused: wildcard signing access is not allowed',
+      },
+      {
+        label: 'mixed valid kv + refused sign.kb-jwt',
+        att: {
+          [`${PERSONAL_SPACE}/kv/notes/`]: { 'tinycloud.kv/get': [{}] },
+          [SIGNING_URN]: { 'tinycloud.signing/sign.kb-jwt': [{}] },
+        },
+        expectedRow: 'Refused: proof signing must name exact facts and sites',
       },
     ];
 
     for (const entry of cases) {
-      const model = recapModel({ [SIGNING_URN]: entry.abilities });
-      const views = renderAll(model);
+      const model = recapModel(entry.att);
+      const views = renderAll(model, { withExpiry: true });
       for (const view of views.slice(1)) expect(view.html).toBe(views[0]!.html);
       for (const view of views) {
         expect(view.text).toContain(entry.expectedRow);
+        expect(view.text).not.toContain('No optional access selected.');
+        expect(view.text).not.toContain('How long it lasts');
+        expect(view.hasExpiryControl).toBe(false);
+        expect(view.hasAccessLine).toBe(false);
+        expect(view.hasExpiryFold).toBe(false);
+        expect(view.hasPermissionsActions).toBe(false);
         expect(view.approveDisabled).toBe(true);
         expect(view.approveLabel).toBe('Cannot approve');
         expect(view.approvedAfterClick).toBe(0);
         expect(view.approvedAfterForceClick).toBe(0);
       }
     }
+
+    // Confirm valid editable requests still render expiry and Edit/Reset controls when enabled
+    const validWithExpiry = renderAll(
+      recapModel({
+        [`${PERSONAL_SPACE}/kv/notes/`]: { 'tinycloud.kv/get': [{}] },
+      }),
+      { withExpiry: true },
+    );
+    expect(validWithExpiry[0]!.hasExpiryControl).toBe(true);
+    expect(validWithExpiry[0]!.hasExpiryFold).toBe(true);
+    expect(validWithExpiry[0]!.hasPermissionsActions).toBe(true);
   });
 
   test('renders ReCap tinycloud.credentials/account-binding/v1, key-binding/v1, and rebind-owner-approval/v1 cleanly', () => {
@@ -432,8 +512,13 @@ describe('SigningApproval: Compute, Signing, and Account Binding (CLI, popup, if
     const rebindViews = renderAll(legacyModel(rebindRaw));
     for (const view of rebindViews.slice(1)) expect(view.html).toBe(rebindViews[0]!.html);
     expect(rebindViews[0]!.text).toContain(CREDENTIAL_SIGNING_COPY.rebindApproval.headline);
-    expect(rebindViews[0]!.targetsText).toContain(NODE_KEY_DID);
-    expect(rebindViews[0]!.targetsText).toContain(targetTwo);
+    expect(rebindViews[0]!.targetsText).toContain('Target keys');
+    expect(rebindViews[0]!.targetsText).not.toContain('Target DIDs');
+    expect(rebindViews[0]!.targetsText).not.toContain(NODE_KEY_DID);
+    expect(rebindViews[0]!.targetCodes).toEqual([abbreviateDid(NODE_KEY_DID), abbreviateDid(targetTwo)]);
+    expect(rebindViews[0]!.targetTitles).toEqual([NODE_KEY_DID, targetTwo]);
+    expect(rebindViews[0]!.rawBytesText).toContain(NODE_KEY_DID);
+    expect(rebindViews[0]!.rawBytesText).toContain(targetTwo);
     expect(rebindViews[0]!.audienceText).toContain('witness.credentials.org');
     expect(rebindViews[0]!.validForText).toContain('5 minutes');
     expect(rebindViews[0]!.scopeNote).toContain(CREDENTIAL_SIGNING_COPY.rebindApproval.scopeNote);

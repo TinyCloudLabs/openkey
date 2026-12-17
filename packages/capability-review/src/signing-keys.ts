@@ -78,11 +78,21 @@ const DISCLOSURE_POINTER_RE = /^\/[a-zA-Z0-9_.-]{1,64}$/;
 const PROFILE_OR_VCT_RE = /^[a-z0-9][a-z0-9._/-]{0,127}$/;
 const AUTHORITY_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::([1-9][0-9]{0,4}))?$/;
 const SPACE_SIGNING_RE = /^tinycloud:[^/]*\/(?:tinycloud\.)?signing(?:\/|$)/i;
-const WITNESS_HOSTS: ReadonlySet<string> = new Set([
-  "issuer.credentials.org",
-  "witness.credentials.org",
-  "credentials.org",
-]);
+const WITNESS_ZONE_ROOT = "credentials.org";
+
+function isWitnessHost(rawHost: string): boolean {
+  let decoded = rawHost;
+  try {
+    decoded = decodeURIComponent(rawHost);
+  } catch {
+    decoded = rawHost;
+  }
+  const normalized = decoded.trim().replace(/\.+$/, "").toLowerCase();
+  return (
+    normalized === WITNESS_ZONE_ROOT ||
+    normalized.endsWith(`.${WITNESS_ZONE_ROOT}`)
+  );
+}
 
 const KNOWN_DISCLOSURE_LABELS: Readonly<Record<string, string>> = {
   "/emailDomain": "your email domain",
@@ -343,7 +353,7 @@ function extractUrlHostForWitnessCheck(trimmed: string): string {
   try {
     return new URL(trimmed).hostname;
   } catch {
-    const match = /^https?:\/\/([^/?#:*]+)/i.exec(trimmed);
+    const match = /^https?:\/\/(?:[^/?#@]*@)?([^/?#:*]+)/i.exec(trimmed);
     return match?.[1] ?? "";
   }
 }
@@ -355,22 +365,26 @@ function parseAllowedAudience(raw: string): {
   const trimmed = raw.trim();
   const lowerTrimmed = trimmed.toLowerCase();
 
-  // Check witness hosts and DIDs before wildcard checks so wildcarded or
-  // trailing-dot witness targets are still surfaced as witness refusals.
+  // Check witness zone hosts and DIDs before wildcard checks so non-canonical
+  // witness targets are still surfaced as witness refusals.
   if (lowerTrimmed.startsWith("did:web:")) {
-    const rest = lowerTrimmed.slice("did:web:".length);
+    const rest = trimmed.slice("did:web:".length);
     const sep = rest.search(/[:/?#*]/);
-    const didHost = (sep >= 0 ? rest.slice(0, sep) : rest).replace(/\.+$/, "");
+    const rawMethodId = sep >= 0 ? rest.slice(0, sep) : rest;
+    let decodedId = rawMethodId;
+    try {
+      decodedId = decodeURIComponent(rawMethodId);
+    } catch {
+      decodedId = rawMethodId;
+    }
+    const didHost = decodedId.replace(/:\d+$/, "");
     return {
       host: null,
-      isWitness: WITNESS_HOSTS.has(didHost),
+      isWitness: isWitnessHost(didHost),
     };
   }
 
-  const candidateHost = extractUrlHostForWitnessCheck(trimmed)
-    .replace(/\.+$/, "")
-    .toLowerCase();
-  if (WITNESS_HOSTS.has(candidateHost)) {
+  if (isWitnessHost(extractUrlHostForWitnessCheck(trimmed))) {
     return { host: null, isWitness: true };
   }
 
@@ -429,14 +443,13 @@ export function parseSigningCaveats(
   let uniformCredentialProfile: string | null | undefined = undefined;
   let allHaveMaxTtl = true;
   let maxTtlValue: number | null = null;
-  let allHaveMaxInvocations = true;
-  let maxInvocationsValue: number | null = null;
+  let uniformMaxInvocations: number | null | undefined = undefined;
   let targetsWitnessAudience = false;
   let hasInvalidEntry = !Array.isArray(caveats) || caveats.length === 0;
 
   if (hasInvalidEntry) {
     allHaveMaxTtl = false;
-    allHaveMaxInvocations = false;
+    uniformMaxInvocations = null;
     pushUniqueWarning(warnings, "Missing exact approved disclosures and sites.");
   }
 
@@ -446,7 +459,7 @@ export function parseSigningCaveats(
       uniformCredentialType = null;
       uniformCredentialProfile = null;
       allHaveMaxTtl = false;
-      allHaveMaxInvocations = false;
+      uniformMaxInvocations = null;
       pushUniqueWarning(warnings, "Contains an invalid signing caveat.");
       continue;
     }
@@ -514,17 +527,18 @@ export function parseSigningCaveats(
         Number.isSafeInteger(caveat.maxInvocations) &&
         caveat.maxInvocations >= 1
       ) {
-        maxInvocationsValue =
-          maxInvocationsValue === null
-            ? caveat.maxInvocations
-            : Math.max(maxInvocationsValue, caveat.maxInvocations);
+        if (uniformMaxInvocations === undefined) {
+          uniformMaxInvocations = caveat.maxInvocations;
+        } else if (uniformMaxInvocations !== caveat.maxInvocations) {
+          uniformMaxInvocations = null;
+        }
       } else {
         hasInvalidEntry = true;
-        allHaveMaxInvocations = false;
+        uniformMaxInvocations = null;
         pushUniqueWarning(warnings, "Contains an invalid proof count limit.");
       }
     } else {
-      allHaveMaxInvocations = false;
+      uniformMaxInvocations = null;
     }
 
     if (
@@ -609,7 +623,7 @@ export function parseSigningCaveats(
     credentialType: uniformCredentialType ?? null,
     credentialProfile: uniformCredentialProfile ?? null,
     maxTtlSeconds: allHaveMaxTtl ? maxTtlValue : null,
-    maxInvocations: allHaveMaxInvocations ? maxInvocationsValue : null,
+    maxInvocations: uniformMaxInvocations ?? null,
     hasValidScope,
     targetsWitnessAudience,
     warnings,
@@ -639,10 +653,16 @@ export function signingActionRefusal(
     return "signing_wildcard";
   }
   if (verbOf(ability).toLowerCase() === "sign.kb-jwt") {
-    if (caveats === undefined) return null;
+    const parsedResource = parseSigningResource(resource);
+    const validResourceShape =
+      parsedResource !== null &&
+      (parsedResource.kind === "key" || parsedResource.kind === "prefix");
+    if (caveats === undefined) {
+      return validResourceShape ? null : "signing_unscoped";
+    }
     const parsed = parseSigningCaveats(caveats);
     if (parsed.targetsWitnessAudience) return "signing_witness_audience";
-    if (!parsed.hasValidScope) return "signing_unscoped";
+    if (!validResourceShape || !parsed.hasValidScope) return "signing_unscoped";
   }
   return null;
 }
@@ -672,27 +692,27 @@ export function signingDisplayLabel(
     verbs.has("key.unblock");
   if (hasSign && hasManage) {
     return isPrefix
-      ? "Create and use signing keys under prefix"
+      ? "Create and use multiple signing keys"
       : "Create and use signing key";
   }
   if (hasSign) {
     return isPrefix
-      ? "Sign credential proofs across key prefix"
+      ? "Sign credential proofs with multiple keys"
       : "Sign credential proofs";
   }
   if (verbs.has("key.create") && verbs.size === 1) {
     return isPrefix
-      ? "Create credential signing keys under prefix"
+      ? "Create multiple credential signing keys"
       : "Create credential signing key";
   }
   if (verbs.has("key.block") && verbs.size === 1) {
     return isPrefix
-      ? "Block credential signing keys under prefix"
+      ? "Block multiple credential signing keys"
       : "Block credential signing key";
   }
   if (verbs.has("key.unblock") && verbs.size === 1) {
     return isPrefix
-      ? "Unblock credential signing keys under prefix"
+      ? "Unblock multiple credential signing keys"
       : "Unblock credential signing key";
   }
   return "Manage credential signing keys";
@@ -774,7 +794,7 @@ export function buildSigningRefusalStatement(
       };
     case "signing_unscoped":
       return {
-        primaryText: "Refused: proof signing scope is not narrowed",
+        primaryText: "Refused: proof signing must name exact facts and sites",
         detail: `${SIGNING_KEY_CUSTODY_NOTE} Proof signing must list exact approved facts and sites.`,
         service,
         resource: safeResource,
@@ -837,7 +857,7 @@ function buildSignKbJwtStatement(
 
   const primaryText =
     parsed.kind === "prefix"
-      ? `Prove ${singleFact} to ${sitePhrase} across key prefix`
+      ? `Prove ${singleFact} to ${sitePhrase} with multiple signing keys`
       : `Prove ${singleFact} to ${sitePhrase}`;
   const detailParts: string[] = [];
   if (parsed.kind === "prefix") {
@@ -884,17 +904,17 @@ function buildManagementStatement(
   switch (verb) {
     case "key.create":
       primaryText = plural
-        ? "Create credential signing keys under prefix"
+        ? "Create multiple credential signing keys"
         : "Create a credential signing key";
       break;
     case "key.block":
       primaryText = plural
-        ? "Block credential signing keys under prefix"
+        ? "Block multiple credential signing keys"
         : "Block a credential signing key";
       break;
     case "key.unblock":
       primaryText = plural
-        ? "Unblock credential signing keys under prefix"
+        ? "Unblock multiple credential signing keys"
         : "Unblock a credential signing key";
       break;
     default:

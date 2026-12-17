@@ -201,6 +201,7 @@ function recapResourceAbilityCaveats(siwe: string): Array<[string, Record<string
 function refusalForResourcesAndCaveats(
   rawResources: Iterable<[string, Record<string, unknown>]>,
   entryResources: Iterable<[string, readonly string[]]>,
+  signingEntryResources: Iterable<[string, readonly string[]]>,
   admitted?: readonly AdmittedAppKey[],
 ): AppKeyRefusal | null {
   let signingRefusal: SigningActionRefusalReason | null = null;
@@ -225,11 +226,15 @@ function refusalForResourcesAndCaveats(
     }
   }
 
-  for (const [resource, abilities] of entryResources) {
+  for (const [resource, abilities] of signingEntryResources) {
     if (abilities.some(isKeyDeleteAbility)) return { reason: 'key_delete' };
     for (const ability of abilities) {
       recordSigning(signingActionRefusal(resource, ability));
     }
+  }
+
+  for (const [resource, abilities] of entryResources) {
+    if (abilities.some(isKeyDeleteAbility)) return { reason: 'key_delete' };
     if (isAppsKeyResource(resource) && !isAdmitted(resource, abilities, admitted)) {
       appsKey = parseKeyResource(resource) ? 'apps_key' : 'apps_key_unparsed';
     }
@@ -237,6 +242,24 @@ function refusalForResourcesAndCaveats(
 
   if (signingRefusal !== null) return { reason: signingRefusal };
   return appsKey ? { reason: appsKey } : null;
+}
+
+function resolveSigningEntryResource(entry: RecapEntryLike): string {
+  const spaceLower = entry.space.toLowerCase();
+  const pathLower = entry.path.toLowerCase();
+  if (entry.path === '' && spaceLower.startsWith('urn:tinycloud:signing:')) {
+    return entry.space;
+  }
+  if (entry.space === 'signing' && pathLower.startsWith('urn:tinycloud:signing:')) {
+    return entry.path;
+  }
+  if (spaceLower.startsWith('urn:tinycloud:signing:') && entry.path !== '') {
+    return 'urn:tinycloud:signing:invalid';
+  }
+  if (entry.service !== undefined) {
+    return entry.path ? `${entry.space}/${entry.service}/${entry.path}` : `${entry.space}/${entry.service}`;
+  }
+  return entry.path ? `${entry.space}/${entry.path}` : entry.space;
 }
 
 /** Every resource of every `urn:recap:` resource of a SIWE message with its ability names, or `null` when a ReCap cannot be read exactly. */
@@ -375,13 +398,15 @@ export function appKeyRefusalForSiwe(
   const rawResources = recapResourceAbilityCaveats(siwe);
   if (rawResources === null) return { reason: 'recap_unreadable' };
   const entryResources: Array<[string, string[]]> = [];
+  const signingEntryResources: Array<[string, string[]]> = [];
   for (const entry of entries ?? []) {
     entryResources.push([entry.space, [...entry.actions]], [entry.path, [...entry.actions]]);
     // The same entry as the resource string the text scan reads, so a space-path
     // resource is classified identically from both views.
     if (entry.service !== undefined) entryResources.push([`${entry.space}/${entry.service}/${entry.path}`, [...entry.actions]]);
+    signingEntryResources.push([resolveSigningEntryResource(entry), [...entry.actions]]);
   }
-  return refusalForResourcesAndCaveats(rawResources, entryResources, admitted);
+  return refusalForResourcesAndCaveats(rawResources, entryResources, signingEntryResources, admitted);
 }
 
 /** Same check for a message as the signer will cover it: as written, and as UTF-8 when it is `0x` hex. */

@@ -17,7 +17,12 @@ import { isKeyDeleteAbility } from "./key-resource.js";
 import { parseEncryptionResource } from "./encryption-resource.js";
 import { parseSiweFields, siweExpirationTime } from "./siwe-fields.js";
 import { PROTOCOL_HINT } from "./copy.js";
-import { parseSigningResource, signingActionRefusal, signingOwnerMatchesSigner } from "./signing-keys.js";
+import {
+  SIGNING_URN_PREFIX,
+  parseSigningResource,
+  signingActionRefusal,
+  signingOwnerMatchesSigner,
+} from "./signing-keys.js";
 import { SITE_RESOURCE_PREFIX, siteSpaceOwner } from "./tinycloud-site.js";
 import type {
   CapabilityAction,
@@ -624,9 +629,15 @@ function buildActions(
           typeof c === "object" &&
           Object.keys(c as Record<string, unknown>).length > 0,
       );
-    const resource = entry.resourceService
-      ? (entry.path ? `${entry.space}/${entry.resourceService}/${entry.path}` : `${entry.space}/${entry.resourceService}`)
-      : (entry.path ? `${entry.space}/${entry.path}` : entry.space);
+    const resource =
+      entry.space === "signing" &&
+      !entry.resourceService &&
+      entry.path.slice(0, SIGNING_URN_PREFIX.length).toLowerCase() ===
+        SIGNING_URN_PREFIX
+        ? entry.path
+        : entry.resourceService
+          ? (entry.path ? `${entry.space}/${entry.resourceService}/${entry.path}` : `${entry.space}/${entry.resourceService}`)
+          : (entry.path ? `${entry.space}/${entry.path}` : entry.space);
     // `key.delete` and refused signing scopes can never be granted to an app:
     // they stay listed, never selected, and never editable.
     const isNeverApprovable =

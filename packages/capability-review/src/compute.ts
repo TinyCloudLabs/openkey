@@ -61,6 +61,13 @@ const BINDING_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const TEMPLATE_ID_RE = /^[a-z0-9][a-z0-9._/@-]{0,95}$/i;
 const SAFE_FIELD_NAME_RE = /^[a-zA-Z0-9_.-]{1,40}$/;
 const MAX_SCHEMA_DEPTH = 16;
+const MAX_CLAMPED_STRING_LENGTH = 64;
+const MAX_CLAMPED_ENUM_VALUES = 16;
+const MAX_CLAMPED_ARRAY_ITEMS = 16;
+const MAX_CLAMPED_OBJECT_PROPERTIES = 16;
+const MAX_CLAMPED_TOTAL_BYTES = 1024;
+const MAX_CLAMPED_TOTAL_LEAVES = 32;
+const UTF8_ENCODER = new TextEncoder();
 
 const SCHEMA_ANNOTATIONS: ReadonlySet<string> = new Set([
   "title",
@@ -368,20 +375,44 @@ function hasOnlyAllowedSchemaKeys(
   return true;
 }
 
+function utf8JsonByteLength(value: unknown): number {
+  const encoded = JSON.stringify(value);
+  return encoded === undefined ? Infinity : UTF8_ENCODER.encode(encoded).length;
+}
+
 function describeEnumOrConst(
   schema: Record<string, unknown>,
   matcher: (value: unknown) => boolean,
-): { summary: string; valid: boolean } | null {
-  if (Object.hasOwn(schema, "const")) {
-    if (!matcher(schema.const)) return { summary: "fixed value", valid: false };
-    return { summary: renderLiteral(String(schema.const), 24), valid: true };
+): { summary: string; valid: boolean; maxBytes: number } | null {
+  const hasConst = Object.hasOwn(schema, "const");
+  const hasEnum = Object.hasOwn(schema, "enum");
+  if (hasConst && hasEnum) {
+    return { summary: "value", valid: false, maxBytes: Infinity };
   }
-  if (Object.hasOwn(schema, "enum")) {
-    if (!Array.isArray(schema.enum) || schema.enum.length === 0) {
-      return { summary: "value", valid: false };
+  if (hasConst) {
+    if (!matcher(schema.const)) {
+      return { summary: "fixed value", valid: false, maxBytes: Infinity };
+    }
+    return {
+      summary: renderLiteral(String(schema.const), 24),
+      valid: true,
+      maxBytes: utf8JsonByteLength(schema.const),
+    };
+  }
+  if (hasEnum) {
+    if (
+      !Array.isArray(schema.enum) ||
+      schema.enum.length === 0 ||
+      schema.enum.length > MAX_CLAMPED_ENUM_VALUES
+    ) {
+      return { summary: "value", valid: false, maxBytes: Infinity };
     }
     if (!schema.enum.every(matcher)) {
-      return { summary: "value", valid: false };
+      return { summary: "value", valid: false, maxBytes: Infinity };
+    }
+    let maxBytes = 0;
+    for (const item of schema.enum) {
+      maxBytes = Math.max(maxBytes, utf8JsonByteLength(item));
     }
     const shown = schema.enum
       .slice(0, 4)
@@ -391,84 +422,299 @@ function describeEnumOrConst(
     return {
       summary: extra > 0 ? `${shown}, or ${extra} more` : shown,
       valid: true,
+      maxBytes,
     };
   }
   return null;
 }
 
+interface SchemaNodeDescription {
+  summary: string;
+  clamped: boolean;
+  maxBytes: number;
+  maxLeaves: number;
+}
+
 function describeSchemaNode(
   schema: unknown,
   depth: number,
-): { summary: string; clamped: boolean } | null {
+): SchemaNodeDescription | null {
   if (depth > MAX_SCHEMA_DEPTH || !isPlainObject(schema)) return null;
   if (typeof schema.type !== "string") return null;
 
   switch (schema.type) {
     case "null": {
       if (!hasOnlyAllowedSchemaKeys(schema, BOOLEAN_OR_NULL_SCHEMA_KEYS)) {
-        return { summary: "empty value", clamped: false };
+        return {
+          summary: "empty value",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
       }
-      return { summary: "empty", clamped: true };
+      const bounded = describeEnumOrConst(
+        schema,
+        (value): value is null => value === null,
+      );
+      if (bounded !== null) {
+        return {
+          summary: bounded.summary,
+          clamped: bounded.valid,
+          maxBytes: bounded.valid ? bounded.maxBytes : Infinity,
+          maxLeaves: bounded.valid ? 1 : Infinity,
+        };
+      }
+      return { summary: "empty", clamped: true, maxBytes: 4, maxLeaves: 1 };
     }
     case "boolean": {
       if (!hasOnlyAllowedSchemaKeys(schema, BOOLEAN_OR_NULL_SCHEMA_KEYS)) {
-        return { summary: "yes or no", clamped: false };
+        return {
+          summary: "yes or no",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
       }
       const bounded = describeEnumOrConst(
         schema,
         (value): value is boolean => typeof value === "boolean",
       );
       if (bounded !== null) {
-        return { summary: bounded.summary, clamped: bounded.valid };
+        return {
+          summary: bounded.summary,
+          clamped: bounded.valid,
+          maxBytes: bounded.valid ? bounded.maxBytes : Infinity,
+          maxLeaves: bounded.valid ? 1 : Infinity,
+        };
       }
-      return { summary: "yes or no", clamped: true };
+      return {
+        summary: "yes or no",
+        clamped: true,
+        maxBytes: 5,
+        maxLeaves: 1,
+      };
     }
-    case "integer":
-    case "number": {
+    case "integer": {
       if (!hasOnlyAllowedSchemaKeys(schema, NUMBER_SCHEMA_KEYS)) {
-        return { summary: "number", clamped: false };
+        return {
+          summary: "number",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
       }
-      const isInt = schema.type === "integer";
-      const validNum = (v: unknown) =>
-        typeof v === "number" &&
-        Number.isFinite(v) &&
-        (!isInt || Number.isSafeInteger(v));
-      if (Object.hasOwn(schema, "minimum") && !validNum(schema.minimum)) {
-        return { summary: "number", clamped: false };
+      const validInt = (v: unknown): v is number =>
+        typeof v === "number" && Number.isSafeInteger(v);
+      const hasMin = Object.hasOwn(schema, "minimum");
+      const hasMax = Object.hasOwn(schema, "maximum");
+      if (hasMin && !validInt(schema.minimum)) {
+        return {
+          summary: "number",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
       }
-      if (Object.hasOwn(schema, "maximum") && !validNum(schema.maximum)) {
-        return { summary: "number", clamped: false };
+      if (hasMax && !validInt(schema.maximum)) {
+        return {
+          summary: "number",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
       }
       if (
         typeof schema.minimum === "number" &&
         typeof schema.maximum === "number" &&
         schema.minimum > schema.maximum
       ) {
-        return { summary: "number", clamped: false };
-      }
-      const bounded = describeEnumOrConst(schema, validNum);
-      if (bounded !== null) {
-        return { summary: bounded.summary, clamped: bounded.valid };
-      }
-      return { summary: "number", clamped: true };
-    }
-    case "string": {
-      if (!hasOnlyAllowedSchemaKeys(schema, STRING_SCHEMA_KEYS)) {
-        return { summary: "free text", clamped: false };
+        return {
+          summary: "number",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
       }
       const bounded = describeEnumOrConst(
         schema,
-        (value): value is string => typeof value === "string",
+        (v) =>
+          validInt(v) &&
+          (typeof schema.minimum !== "number" || v >= schema.minimum) &&
+          (typeof schema.maximum !== "number" || v <= schema.maximum),
       );
       if (bounded !== null) {
-        return { summary: bounded.summary, clamped: bounded.valid };
+        return {
+          summary: bounded.summary,
+          clamped: bounded.valid,
+          maxBytes: bounded.valid ? bounded.maxBytes : Infinity,
+          maxLeaves: bounded.valid ? 1 : Infinity,
+        };
       }
-      // Arbitrary strings without an explicit enum/const are treated as open free text.
-      return { summary: "free text", clamped: false };
+      if (!hasMin || !hasMax) {
+        return {
+          summary: "number",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
+      }
+      return {
+        summary: "number",
+        clamped: true,
+        maxBytes: Math.max(
+          String(schema.minimum).length,
+          String(schema.maximum).length,
+        ),
+        maxLeaves: 1,
+      };
+    }
+    case "number": {
+      if (!hasOnlyAllowedSchemaKeys(schema, NUMBER_SCHEMA_KEYS)) {
+        return {
+          summary: "number",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
+      }
+      const validNum = (v: unknown): v is number =>
+        typeof v === "number" && Number.isFinite(v);
+      if (Object.hasOwn(schema, "minimum") && !validNum(schema.minimum)) {
+        return {
+          summary: "number",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
+      }
+      if (Object.hasOwn(schema, "maximum") && !validNum(schema.maximum)) {
+        return {
+          summary: "number",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
+      }
+      if (
+        typeof schema.minimum === "number" &&
+        typeof schema.maximum === "number" &&
+        schema.minimum > schema.maximum
+      ) {
+        return {
+          summary: "number",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
+      }
+      const bounded = describeEnumOrConst(
+        schema,
+        (v) =>
+          validNum(v) &&
+          (typeof schema.minimum !== "number" || v >= schema.minimum) &&
+          (typeof schema.maximum !== "number" || v <= schema.maximum),
+      );
+      if (bounded !== null) {
+        return {
+          summary: bounded.summary,
+          clamped: bounded.valid,
+          maxBytes: bounded.valid ? bounded.maxBytes : Infinity,
+          maxLeaves: bounded.valid ? 1 : Infinity,
+        };
+      }
+      // Unenumerated floating-point numbers remain unclamped even with min/max bounds.
+      return {
+        summary: "number",
+        clamped: false,
+        maxBytes: Infinity,
+        maxLeaves: Infinity,
+      };
+    }
+    case "string": {
+      if (!hasOnlyAllowedSchemaKeys(schema, STRING_SCHEMA_KEYS)) {
+        return {
+          summary: "free text",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
+      }
+      const validLen = (v: unknown): v is number =>
+        typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+      const hasMinLen = Object.hasOwn(schema, "minLength");
+      const hasMaxLen = Object.hasOwn(schema, "maxLength");
+      if (hasMinLen && !validLen(schema.minLength)) {
+        return {
+          summary: "free text",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
+      }
+      if (hasMaxLen && !validLen(schema.maxLength)) {
+        return {
+          summary: "free text",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
+      }
+      if (
+        typeof schema.minLength === "number" &&
+        typeof schema.maxLength === "number" &&
+        schema.minLength > schema.maxLength
+      ) {
+        return {
+          summary: "free text",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
+      }
+      const bounded = describeEnumOrConst(
+        schema,
+        (value): value is string =>
+          typeof value === "string" &&
+          value.length <= MAX_CLAMPED_STRING_LENGTH &&
+          (typeof schema.minLength !== "number" ||
+            value.length >= schema.minLength) &&
+          (typeof schema.maxLength !== "number" ||
+            value.length <= schema.maxLength),
+      );
+      if (bounded !== null) {
+        return {
+          summary: bounded.summary,
+          clamped: bounded.valid,
+          maxBytes: bounded.valid ? bounded.maxBytes : Infinity,
+          maxLeaves: bounded.valid ? 1 : Infinity,
+        };
+      }
+      if (
+        typeof schema.maxLength === "number" &&
+        schema.maxLength <= MAX_CLAMPED_STRING_LENGTH
+      ) {
+        return {
+          summary: schema.maxLength === 0 ? "empty text" : "short text",
+          clamped: true,
+          maxBytes: schema.maxLength * 4 + 2,
+          maxLeaves: 1,
+        };
+      }
+      return {
+        summary: "free text",
+        clamped: false,
+        maxBytes: Infinity,
+        maxLeaves: Infinity,
+      };
     }
     case "array": {
       if (!hasOnlyAllowedSchemaKeys(schema, ARRAY_SCHEMA_KEYS)) {
-        return { summary: "list", clamped: false };
+        return {
+          summary: "list",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
       }
       const maxItems = schema.maxItems;
       const minItems = schema.minItems ?? 0;
@@ -476,36 +722,64 @@ function describeSchemaNode(
         typeof maxItems !== "number" ||
         !Number.isSafeInteger(maxItems) ||
         maxItems < 0 ||
+        maxItems > MAX_CLAMPED_ARRAY_ITEMS ||
         typeof minItems !== "number" ||
         !Number.isSafeInteger(minItems) ||
         minItems < 0 ||
         minItems > maxItems
       ) {
-        return { summary: "list", clamped: false };
+        return {
+          summary: "list",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
       }
       const itemDesc = describeSchemaNode(schema.items, depth + 1);
       if (itemDesc === null || !itemDesc.clamped) {
-        return { summary: "list", clamped: false };
+        return {
+          summary: "list",
+          clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
+        };
       }
-      return { summary: `list of ${itemDesc.summary}`, clamped: true };
+      const maxLeaves = maxItems === 0 ? 1 : maxItems * itemDesc.maxLeaves;
+      const maxBytes =
+        maxItems === 0 ? 2 : 2 + maxItems * itemDesc.maxBytes + (maxItems - 1);
+      const clamped =
+        maxLeaves <= MAX_CLAMPED_TOTAL_LEAVES &&
+        maxBytes <= MAX_CLAMPED_TOTAL_BYTES;
+      return {
+        summary: `list of ${itemDesc.summary}`,
+        clamped,
+        maxBytes: clamped ? maxBytes : Infinity,
+        maxLeaves: clamped ? maxLeaves : Infinity,
+      };
     }
     case "object": {
       if (!hasOnlyAllowedSchemaKeys(schema, OBJECT_SCHEMA_KEYS)) {
         return {
           summary: "an object that may include extra fields",
           clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
         };
       }
       if (schema.additionalProperties !== false) {
         return {
           summary: "an object that may include extra fields",
           clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
         };
       }
       if (Object.hasOwn(schema, "properties") && !isPlainObject(schema.properties)) {
         return {
           summary: "an object that may include extra fields",
           clamped: false,
+          maxBytes: Infinity,
+          maxLeaves: Infinity,
         };
       }
       const entries = isPlainObject(schema.properties)
@@ -524,14 +798,23 @@ function describeSchemaNode(
           return {
             summary: "an object that may include extra fields",
             clamped: false,
+            maxBytes: Infinity,
+            maxLeaves: Infinity,
           };
         }
       }
       if (entries.length === 0) {
-        return { summary: "an empty object", clamped: true };
+        return {
+          summary: "an empty object",
+          clamped: true,
+          maxBytes: 2,
+          maxLeaves: 1,
+        };
       }
 
-      let allClamped = true;
+      let allClamped = entries.length <= MAX_CLAMPED_OBJECT_PROPERTIES;
+      let totalBytes = 2;
+      let totalLeaves = 0;
       const fieldDescriptions: string[] = [];
       for (let i = 0; i < entries.length; i += 1) {
         const [name, propSchema] = entries[i]!;
@@ -542,20 +825,40 @@ function describeSchemaNode(
         const child = describeSchemaNode(propSchema, depth + 1);
         if (child === null || !child.clamped) {
           allClamped = false;
+        } else {
+          totalBytes +=
+            utf8JsonByteLength(name) + 1 + child.maxBytes + (i > 0 ? 1 : 0);
+          totalLeaves += child.maxLeaves;
+          if (
+            totalLeaves > MAX_CLAMPED_TOTAL_LEAVES ||
+            totalBytes > MAX_CLAMPED_TOTAL_BYTES
+          ) {
+            allClamped = false;
+          }
         }
         if (fieldDescriptions.length < 4) {
           const kind = child?.summary ?? "value";
           fieldDescriptions.push(`${name} (${kind})`);
         }
       }
+      const clamped = allClamped;
+      const maxBytes = clamped ? totalBytes : Infinity;
+      const maxLeaves = clamped ? totalLeaves : Infinity;
       if (fieldDescriptions.length === 0) {
-        return { summary: "a fixed set of fields", clamped: allClamped };
+        return {
+          summary: "a fixed set of fields",
+          clamped,
+          maxBytes,
+          maxLeaves,
+        };
       }
       const extraCount = entries.length - fieldDescriptions.length;
       const suffix = extraCount > 0 ? `, plus ${extraCount} more` : "";
       return {
         summary: `${fieldDescriptions.join(", ")}${suffix}`,
-        clamped: allClamped,
+        clamped,
+        maxBytes,
+        maxLeaves,
       };
     }
     default:
@@ -570,7 +873,15 @@ function describeSchemaNode(
 export function describeComputeOutputSchema(
   schema: unknown,
 ): { summary: string; clamped: boolean } | null {
-  return describeSchemaNode(schema, 0);
+  const described = describeSchemaNode(schema, 0);
+  if (described === null) return null;
+  return {
+    summary: described.summary,
+    clamped:
+      described.clamped &&
+      described.maxBytes <= MAX_CLAMPED_TOTAL_BYTES &&
+      described.maxLeaves <= MAX_CLAMPED_TOTAL_LEAVES,
+  };
 }
 
 interface UniformCaveatField {
@@ -836,7 +1147,7 @@ export function extractComputeBindConfirmation(
     warnings.push("Output shape is not restricted to fixed fields.");
   }
   if (bindAnalysis.hasConflict) {
-    warnings.push("Caveats contain conflicting function or schema limits.");
+    warnings.push("This request has conflicting function or output limits.");
   }
 
   const showApprovedFactNote =

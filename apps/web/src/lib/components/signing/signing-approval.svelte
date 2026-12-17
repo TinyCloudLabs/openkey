@@ -1411,7 +1411,7 @@
               <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.approvedTargets}</dt>
               <dd class="host-fact-value">
                 {#each credentialSigning.allowedTargetDids as targetDid (targetDid)}
-                  <span class="host-fact-name mono">{targetDid}</span>
+                  <code class="mono" title={targetDid}>{abbreviateDid(targetDid)}</code>
                 {/each}
               </dd>
             </div>
@@ -1454,7 +1454,7 @@
           {credentialSigning.kind === "account-binding" ? (credentialSigning.holderKeyKind === "node-key" ? CREDENTIAL_SIGNING_COPY.keyBinding.scopeNote : CREDENTIAL_SIGNING_COPY.accountBinding.scopeNote) : credentialSigning.kind === "rebind-owner-approval" ? CREDENTIAL_SIGNING_COPY.rebindApproval.scopeNote : CREDENTIAL_SIGNING_COPY.heldPresentation.scopeNote}
         </p>
       </div>
-    {:else if !isMalformedRecap && effectiveStatements.length === 0}
+    {:else if !isMalformedRecap && !hasNeverApprovable && effectiveStatements.length === 0}
       <p class="summary-empty">
         {model.permissions.length > 0
           ? "No optional access selected."
@@ -1492,24 +1492,26 @@
       </ul>
     {/if}
 
-    {#if onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending}
-      <ApprovalExpiryControl
-        requestedMs={requestedExpiry}
-        chosenMs={expiryMs}
-        maxMs={unsignedMaxMs}
-        disabled={approving}
-        onChange={chooseExpiry}
-        {onceChoice}
-        compact={compactChoice}
-        lengthNote={signedLengthNote}
-        explicitAsked={onceDefaultMs !== null}
-        renewal={expiryRenewal}
-        {renewalPending}
-        sensitive={renewalSensitive}
-        chooser={false}
-      />
-    {:else if !onExpiryChange && signedAsWrittenMs !== null}
-      <p class="summary-note" data-testid="approval-access-line">{spaceHost ? spaceHost.lastsLine(signedAsWrittenMs) : accessLastsLine("app", signedAsWrittenMs)}</p>
+    {#if !hasNeverApprovable}
+      {#if onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending}
+        <ApprovalExpiryControl
+          requestedMs={requestedExpiry}
+          chosenMs={expiryMs}
+          maxMs={unsignedMaxMs}
+          disabled={approving}
+          onChange={chooseExpiry}
+          {onceChoice}
+          compact={compactChoice}
+          lengthNote={signedLengthNote}
+          explicitAsked={onceDefaultMs !== null}
+          renewal={expiryRenewal}
+          {renewalPending}
+          sensitive={renewalSensitive}
+          chooser={false}
+        />
+      {:else if !onExpiryChange && signedAsWrittenMs !== null}
+        <p class="summary-note" data-testid="approval-access-line">{spaceHost ? spaceHost.lastsLine(signedAsWrittenMs) : accessLastsLine("app", signedAsWrittenMs)}</p>
+      {/if}
     {/if}
 
     {#if hostFacts}
@@ -1717,7 +1719,7 @@
       </section>
     </details>
 
-    {#if onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending && (expiryMs ?? requestedExpiry) !== null}
+    {#if !hasNeverApprovable && onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending && (expiryMs ?? requestedExpiry) !== null}
       <details class="request-details expiry-fold">
         <summary class="request-details-summary"><span>How long it lasts</span> <span class="fold-current" data-testid="approval-expiry-fold-current">{formatDuration(expiryFoldShownMs!)}</span></summary>
         <ApprovalExpiryChooser
@@ -1738,7 +1740,7 @@
       <section class="permissions" aria-label="Exact grants">
         <div class="permissions-header">
           <h3 class="permissions-heading">Exact grants</h3>
-          {#if isEditable}
+          {#if isEditable && !hasNeverApprovable}
             <div class="permissions-actions">
               <button
                 type="button"

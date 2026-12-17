@@ -482,7 +482,7 @@ export const CREDENTIAL_SIGNING_COPY = {
     sharedWith: "Shared with",
     sharing: "Sharing",
     expiresIn: "Expires in",
-    approvedTargets: "Target DIDs",
+    approvedTargets: "Target keys",
     verifier: "Verifier",
   },
   profiles: {

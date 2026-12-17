@@ -418,6 +418,7 @@ describe("TC-4722: tinycloud.credentials/account-binding/v1 ReCap capability and
       expect(parsed.audienceHost).toBe("witness.credentials.org");
       expect(parsed.approvalLifetimeSeconds).toBe(300);
       expect(credentialSigningWarnings(parsed, ADDRESS)).toEqual([]);
+      expect(CREDENTIAL_SIGNING_COPY.labels.approvedTargets).toBe("Target keys");
       expect(credentialSigningHeadline(parsed)).toEqual({
         containerTitle: CREDENTIAL_SIGNING_COPY.rebindApproval.containerTitle,
         headline: CREDENTIAL_SIGNING_COPY.rebindApproval.headline,

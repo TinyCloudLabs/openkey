@@ -1213,8 +1213,8 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
     return buildComputeStatements(input) ?? [fallbackStatement(input)];
   }
   if (isSigningServiceName(input.service) || signingResourceOfEntry(input) !== null) {
-    const resource = resourceOf(input);
     const signingView = canonicalSigningUrn(input);
+    const resource = signingView.kind !== "none" ? signingView.resource : resourceOf(input);
     const refused: Array<{ action: CapabilityAction; reason: SigningActionRefusalReason }> = [];
     const allowed: CapabilityAction[] = [];
     for (const action of input.actions) {
@@ -1377,8 +1377,8 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
     return computeRows ? computeRows[0]! : fallbackStatement(input);
   }
   if (isSigningServiceName(input.service) || signingResourceOfEntry(input) !== null) {
-    const resource = resourceOf(input);
     const signingView = canonicalSigningUrn(input);
+    const resource = signingView.kind !== "none" ? signingView.resource : resourceOf(input);
     const refused = input.actions
       .map((action) => ({ action, reason: signingActionRefusal(resource, action.ability, action.caveats) }))
       .filter((item): item is { action: CapabilityAction; reason: SigningActionRefusalReason } => item.reason !== null);
