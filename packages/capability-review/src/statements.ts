@@ -18,6 +18,11 @@
 // than composing the sentence themselves.
 
 import { courierTexts } from "./courier.js";
+import {
+  credentialsGrantVerbs,
+  credentialsStatementText,
+  credentialsVerbsHaveMutation,
+} from "./credentials-space.js";
 import type { CapabilityAction, CapabilityGrant, CapabilityReviewModel, PermissionSeverity } from "./model.js";
 import { appDisplayName } from "./app-identity.js";
 import {
@@ -972,6 +977,7 @@ function otherUserSubject(spaceName: string | null): string {
   const knownSubject: Record<string, string> = {
     account: "account data",
     applications: "application data",
+    credentials: "credentials",
     default: "TinyCloud data",
     public: "public data",
   };
@@ -1170,6 +1176,16 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
   if (courier) return courier.map(primaryText => ({ primaryText, service: input.service, resource: resourceOf(input) }));
   const site = sitePublishingStatement(input);
   if (site !== null) return [{ primaryText: site, service: input.service, resource: resourceOf(input) }];
+  if (input.family === "credentials") {
+    const credVerbs = credentialsGrantVerbs(input);
+    if (credVerbs === null) return [fallbackStatement(input)];
+    return [{
+      primaryText: credentialsStatementText(credVerbs),
+      service: input.service,
+      resource: resourceOf(input),
+      severity: credentialsVerbsHaveMutation(credVerbs) ? "sensitive" : "attention",
+    }];
+  }
   const appKeyRows = appKeyStatements(input);
   if (appKeyRows) return appKeyRows;
   // key.delete is its own never-approvable row beside any other abilities.
@@ -1289,6 +1305,16 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
   // The tinycloud.site publishing delegation (tinycloud-site.ts) reads as one sentence.
   const site = sitePublishingStatement(input);
   if (site !== null) return { primaryText: site, service: input.service, resource: resourceOf(input) };
+  if (input.family === "credentials") {
+    const credVerbs = credentialsGrantVerbs(input);
+    if (credVerbs === null) return fallbackStatement(input);
+    return {
+      primaryText: credentialsStatementText(credVerbs),
+      service: input.service,
+      resource: resourceOf(input),
+      severity: credentialsVerbsHaveMutation(credVerbs) ? "sensitive" : "attention",
+    };
+  }
   const appKeyRows = appKeyStatements(input);
   if (appKeyRows) return appKeyRows[0]!;
   // key.delete fails closed: every delete row is never approvable and renders
@@ -2346,6 +2372,24 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
   // one secret's own key: a wider decrypt (a prefix or the whole network) opens secrets the row would not name.
   const readsAlone = !grants.some((grant) => grant.actions.some((action) => action.ability.endsWith("/decrypt")) && ownSecretKeyPath(grant) === null);
   const rows = grants.map((grant) => ({ grant, statements: (grantIsBiometric(grant) ? null : secretKeyRows(grant, names, decryptKeys, readsAlone)) ?? buildStatements(grant) }));
+  // Combine multiple recognized own-`credentials` KV grants on the same space
+  // into one summary row carrying the union of their selected verbs and
+  // strongest severity, so e.g. `v1/held/<addr>/` (get/list/put) + `v1/records/`
+  // (get/list) reads once as "Read and change your credentials" rather than
+  // repeating "Read your credentials" beneath it. Individual grants keep their
+  // own statements in Advanced details via `buildStatement(grant)`.
+  const combinedCredentialsBySpace = new Map<string, Set<string>>();
+  for (const grant of grants) {
+    const verbs = credentialsGrantVerbs(grant);
+    if (verbs === null) continue;
+    const union = combinedCredentialsBySpace.get(grant.space);
+    if (union) {
+      for (const verb of verbs) union.add(verb);
+    } else {
+      combinedCredentialsBySpace.set(grant.space, new Set(verbs));
+    }
+  }
+  const emittedCredentialsSpaces = new Set<string>();
   // The plural row names its secret when every grant behind it reads that one secret in that one space.
   const reads = rows
     .filter((row) => row.statements.some((statement) => statement.primaryText === READ_SECRETS_ROW))
@@ -2354,6 +2398,28 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
   const namedRead = firstRead && reads.every((read) => read !== null && read.key === firstRead.key) ? firstRead.name : null;
   const grouped = new Map<string, SummaryStatement>();
   for (const { grant, statements } of rows) {
+    if (credentialsGrantVerbs(grant) !== null) {
+      if (emittedCredentialsSpaces.has(grant.space)) continue;
+      emittedCredentialsSpaces.add(grant.space);
+      const unionVerbs = combinedCredentialsBySpace.get(grant.space)!;
+      const primaryText = credentialsStatementText(unionVerbs);
+      const rowSeverity: PermissionSeverity = credentialsVerbsHaveMutation(unionVerbs) ? "sensitive" : "attention";
+      const existing = grouped.get(primaryText);
+      if (existing) {
+        if (SUMMARY_SEVERITY_RANK[rowSeverity] > SUMMARY_SEVERITY_RANK[existing.severity]) {
+          existing.severity = rowSeverity;
+        }
+      } else {
+        grouped.set(primaryText, {
+          key: primaryText,
+          primaryText,
+          severity: rowSeverity,
+          unmapped: false,
+          codeSpans: false,
+        });
+      }
+      continue;
+    }
     for (const statement of statements) {
       const primaryText = statement.primaryText === READ_SECRETS_ROW && namedRead !== null ? secretReadText(namedRead) : statement.primaryText;
       // A scoped secret's row groups by its full key path, so the same name in two scopes stays two rows; every

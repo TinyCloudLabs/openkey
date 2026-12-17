@@ -23,6 +23,11 @@
 // "standard".
 
 import { courierEntry } from "./courier.js";
+import {
+  credentialsStatementText,
+  credentialsVerbsHaveMutation,
+  isCredentialsSpaceEntry,
+} from "./credentials-space.js";
 import { isSitePublishingEntry, siteStatementText } from "./tinycloud-site.js";
 import type { CapabilityFamily, PermissionSeverity } from "./model.js";
 import { isSecretsSpace } from "./app-scope.js";
@@ -399,6 +404,21 @@ export function classifyRecapEntry(entry: RecapEntryLike): {
         family: "unknown",
         displayLabel: FILES_FOR_YOU_STATEMENT,
       };
+    } else if (spaceName === "credentials") {
+      // Canonical OpenCredentials KV space (`v1/held/<signerLower>/`, `v1/held/`,
+      // `v1/records/`, `v1/index/`, `v1/`, or the whole space) on the signer's
+      // own chain and address with recognized KV verbs. Any other owner, chain,
+      // path, service, or verb stays fail-closed as `unknown`.
+      if (!isCredentialsSpaceEntry(entry)) {
+        return {
+          family: "unknown",
+          displayLabel: "Unrecognized credentials data",
+        };
+      }
+      knownTarget = {
+        family: "credentials",
+        displayLabel: credentialsStatementText(new Set(entry.actions.map(verbOf))),
+      };
     } else if (spaceName === "public") {
       knownTarget = { family: "public-data", displayLabel: "Public data" };
     } else if (spaceName === "default") {
@@ -462,6 +482,21 @@ export function classifyRecapEntry(entry: RecapEntryLike): {
       knownTarget = spaceName === "applications" || scoped
         ? { family: "own-app-data", displayLabel: "Application data" }
         : { family: "bootstrap-sql", displayLabel: "TinyCloud data" };
+    } else if (spaceName === "credentials") {
+      // Canonical OpenCredentials KV space (`v1/held/<signerLower>/`, `v1/held/`,
+      // `v1/records/`, `v1/index/`, `v1/`, or the whole space) on the signer's
+      // own chain and address with recognized KV verbs. Any other owner, chain,
+      // path, service, or verb stays fail-closed as `unknown`.
+      if (!isCredentialsSpaceEntry(entry)) {
+        return {
+          family: "unknown",
+          displayLabel: "Unrecognized credentials data",
+        };
+      }
+      knownTarget = {
+        family: "credentials",
+        displayLabel: credentialsStatementText(new Set(entry.actions.map(verbOf))),
+      };
     } else if (spaceName === "public") {
       return {
         family: "unknown",
@@ -755,6 +790,11 @@ export function classifySeverityFromActions(
       // on tinycloud.site: the tier of publishing public data. It reaches no
       // secrets, keys or private data.
       return "attention";
+    case "credentials":
+      // Reading saved credentials reveals verified identity claims (attention);
+      // writing or deleting (`put`, `del`) mutates the cross-app credentials
+      // space and stays Sensitive.
+      return credentialsVerbsHaveMutation(new Set(verbs)) ? "sensitive" : "attention";
     case "unknown":
       if (scope && /(?:^|:)agents(?:[/:]|$)/.test(scope.space)) return "sensitive";
     default:

@@ -48,6 +48,7 @@ export type CapabilityFamily =
   | "database-admin"
   | "file-data"
   | "site-publishing"
+  | "credentials"
   | "unknown";
 
 /**
