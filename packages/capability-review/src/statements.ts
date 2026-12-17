@@ -26,14 +26,16 @@ import {
   credentialsVerbsHaveMutation,
   isCredentialsAccountBindingGrant,
 } from "./credentials-space.js";
-import { buildComputeStatements } from "./compute.js";
+import { COMPUTE_SERVICES, buildComputeStatements } from "./compute.js";
 import {
-  buildSigningKeyDeleteStatement,
+  buildSigningRefusalStatement,
   buildSigningStatements,
   canonicalSigningUrn,
   hasFailingSigningUrn,
-  isSigningKeyDeleteAction,
-  isSigningService,
+  isSigningServiceName,
+  signingActionRefusal,
+  signingResourceOfEntry,
+  type SigningActionRefusalReason,
 } from "./signing-keys.js";
 import type { CapabilityAction, CapabilityGrant, CapabilityReviewModel, PermissionSeverity } from "./model.js";
 import { appDisplayName } from "./app-identity.js";
@@ -1210,15 +1212,21 @@ export function buildStatements(input: CapabilityGrant): StatementEntry[] {
   if (input.family === "compute") {
     return buildComputeStatements(input) ?? [fallbackStatement(input)];
   }
-  if (isSigningService(input.service)) {
-    const signingDeletes = input.actions.filter(isSigningKeyDeleteAction);
-    if (signingDeletes.length > 0) {
-      const others = input.actions.filter((a) => !isSigningKeyDeleteAction(a));
-      const signingView = canonicalSigningUrn(input);
+  if (isSigningServiceName(input.service) || signingResourceOfEntry(input) !== null) {
+    const resource = resourceOf(input);
+    const signingView = canonicalSigningUrn(input);
+    const refused: Array<{ action: CapabilityAction; reason: SigningActionRefusalReason }> = [];
+    const allowed: CapabilityAction[] = [];
+    for (const action of input.actions) {
+      const reason = signingActionRefusal(resource, action.ability, action.caveats);
+      if (reason !== null) refused.push({ action, reason });
+      else allowed.push(action);
+    }
+    if (refused.length > 0) {
       return [
-        ...(others.length > 0 ? buildStatements({ ...input, actions: others }) : []),
-        ...signingDeletes.map((action) =>
-          buildSigningKeyDeleteStatement({ ...input, actions: [action] }, signingView),
+        ...(allowed.length > 0 ? buildStatements({ ...input, actions: allowed }) : []),
+        ...refused.map(({ action, reason }) =>
+          buildSigningRefusalStatement({ ...input, actions: [action] }, signingView, reason),
         ),
       ];
     }
@@ -1368,11 +1376,15 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
     const computeRows = buildComputeStatements(input);
     return computeRows ? computeRows[0]! : fallbackStatement(input);
   }
-  if (isSigningService(input.service)) {
-    if (input.actions.some(isSigningKeyDeleteAction)) {
-      const signingView = canonicalSigningUrn(input);
+  if (isSigningServiceName(input.service) || signingResourceOfEntry(input) !== null) {
+    const resource = resourceOf(input);
+    const signingView = canonicalSigningUrn(input);
+    const refused = input.actions
+      .map((action) => ({ action, reason: signingActionRefusal(resource, action.ability, action.caveats) }))
+      .filter((item): item is { action: CapabilityAction; reason: SigningActionRefusalReason } => item.reason !== null);
+    if (refused.length > 0) {
       return input.actions.length === 1
-        ? buildSigningKeyDeleteStatement(input, signingView)
+        ? buildSigningRefusalStatement(input, signingView, refused[0]!.reason)
         : { ...fallbackStatement(input), neverApprovable: true };
     }
     const signingRows = buildSigningStatements(input);
@@ -2496,11 +2508,17 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
     }
     for (const statement of statements) {
       const primaryText = statement.primaryText === READ_SECRETS_ROW && namedRead !== null ? secretReadText(namedRead) : statement.primaryText;
-      // A scoped secret's row groups by its full key path, so the same name in two scopes stays two rows; every
-      // other row groups by its sentence.
+      const isComputeOrSigning =
+        grant.family === "signing-key" ||
+        grant.family === "compute" ||
+        isSigningServiceName(grant.service) ||
+        COMPUTE_SERVICES.has(grant.service.trim().toLowerCase());
+      // A scoped secret's row groups by its full key path, and signing/compute rows keep distinct targets and details.
       const groupKey = statement.classification === BIOMETRIC_CLASSIFICATION
         ? `${BIOMETRIC_CLASSIFICATION}\0${primaryText}`
-        : statement.secret?.scope !== undefined ? `${primaryText}\0${statement.secret.keyPath}` : primaryText;
+        : isComputeOrSigning
+          ? `${grant.family}\0${primaryText}\0${statement.detail ?? ""}\0${statement.resource}`
+          : statement.secret?.scope !== undefined ? `${primaryText}\0${statement.secret.keyPath}` : primaryText;
       const existing = grouped.get(groupKey);
       const rowSeverity = statement.severity ?? grant.severity;
       if (existing) {

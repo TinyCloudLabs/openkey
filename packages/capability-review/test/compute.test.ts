@@ -8,6 +8,7 @@ import { describe, expect, it } from "bun:test";
 import {
   COMPUTE_APPROVED_FACT_NOTE,
   COMPUTE_BATCH_RENEWAL_COPY,
+  COMPUTE_EXECUTE_NOTE,
   COMPUTE_PRIVACY_FRAMING,
   FAMILY_LABEL,
   abbreviateCid,
@@ -15,6 +16,7 @@ import {
   buildStatement,
   buildStatements,
   buildSummaryStatements,
+  canonicalComputeJson,
   computeBatchRenewalSummary,
   defaultSelection,
   describeComputeOutputSchema,
@@ -23,9 +25,11 @@ import {
   grantReachesSecretDataOrDecryption,
   parseCapabilityReview,
   parseComputeResource,
+  renewalEntryVerdict,
   sensitiveSummaryCount,
   type CapabilityGrant,
   type CapabilityReviewModel,
+  type VerifiedComputeTemplatePin,
 } from "../src/index.js";
 import { FIXTURE_META, makeRecapResource, siweWithResources } from "./fixtures/index.js";
 
@@ -187,7 +191,8 @@ describe("tinycloud.compute/* classification, severity, and statements", () => {
     const executeRow = buildStatement(executeGrant);
     expect(executeRow.primaryText).toBe("Run your function `am-i-in-region`");
     expect(executeRow.detail).toContain("Up to 6 runs per day");
-    expect(executeRow.detail).toContain(COMPUTE_APPROVED_FACT_NOTE);
+    expect(executeRow.detail).toContain(COMPUTE_EXECUTE_NOTE);
+    expect(executeRow.detail).not.toContain(COMPUTE_APPROVED_FACT_NOTE);
 
     const wildcardGrant = grantFor(`${PERSONAL_SPACE}/compute`, {
       "tinycloud.compute/*": [{}],
@@ -280,7 +285,8 @@ describe("tinycloud.compute/* classification, severity, and statements", () => {
     ]);
     expect(sensitiveSummaryCount(summary)).toBe(1);
     const bindSummary = summary[1]!;
-    expect(bindSummary.detail).toContain("Verified template tinycloud.std/geofence-boolean@1.0.0");
+    expect(bindSummary.detail).toContain(`Custom function ${abbreviateCid(VALID_CID)}`);
+    expect(bindSummary.detail).not.toContain("Verified template");
     expect(bindSummary.detail).toContain("Returns only present (yes or no)");
     expect(bindSummary.detail).toContain(COMPUTE_APPROVED_FACT_NOTE);
   });
@@ -290,7 +296,7 @@ describe("tinycloud.compute/* classification, severity, and statements", () => {
       "tinycloud.compute/drop": [{}],
     });
     expect(unknownVerb.family).toBe("unknown");
-    expect(unknownVerb.severity).toBe("attention");
+    expect(unknownVerb.severity).toBe("sensitive");
     expect(buildStatement(unknownVerb).showsRawText).toBe(true);
 
     const secretsCompute = grantFor(`${SECRETS_SPACE}/compute/bindings/am-i-in-region`, {
@@ -388,5 +394,274 @@ describe("custom-code CID, output-schema, quota, and batch renewal helpers", () 
       "tinycloud.kv/get": [{}],
     });
     expect(buildComputeStatements(kvGrant)).toBeNull();
+  });
+
+  it("requires pinned template tuple (templateId, functionCid, canonical schema) before treating template provenance as verified", () => {
+    const schema = {
+      type: "object",
+      properties: { present: { type: "boolean" } },
+      additionalProperties: false,
+    };
+    const templateId = "tinycloud.std/geofence-boolean@1.0.0";
+    const pins = new Map<string, VerifiedComputeTemplatePin>([
+      [
+        templateId,
+        {
+          templateId,
+          functionCid: VALID_CID,
+          canonicalOutputSchema: canonicalComputeJson(schema)!,
+        },
+      ],
+    ]);
+
+    const matchingBind = grantFor(`${PERSONAL_SPACE}/compute/bindings/am-i-in-region`, {
+      "tinycloud.compute/bind": [
+        {
+          functionCid: VALID_CID,
+          provenance: { kind: "template", templateId },
+          outputSchema: schema,
+        },
+      ],
+    });
+    const verified = extractComputeBindConfirmation(matchingBind, pins)!;
+    expect(verified.isCustomCode).toBe(false);
+    expect(verified.templateId).toBe(templateId);
+    expect(verified.headline).toBe("Approve verified compute template");
+    const verifiedRow = buildComputeStatements(matchingBind, pins)![0]!;
+    expect(verifiedRow.detail).toContain(`Verified template ${templateId}`);
+    expect(verifiedRow.detail).toContain(COMPUTE_APPROVED_FACT_NOTE);
+
+    // Altered CID or schema falls back to unverified custom code even with same templateId
+    const secondCid = `bafkrei${"a".repeat(52)}`;
+    const wrongCidBind = grantFor(`${PERSONAL_SPACE}/compute/bindings/am-i-in-region`, {
+      "tinycloud.compute/bind": [
+        {
+          functionCid: secondCid,
+          provenance: { kind: "template", templateId },
+          outputSchema: schema,
+        },
+      ],
+    });
+    const unpinnedCid = extractComputeBindConfirmation(wrongCidBind, pins)!;
+    expect(unpinnedCid.isCustomCode).toBe(true);
+    expect(unpinnedCid.templateId).toBeNull();
+
+    const alteredSchemaBind = grantFor(`${PERSONAL_SPACE}/compute/bindings/am-i-in-region`, {
+      "tinycloud.compute/bind": [
+        {
+          functionCid: VALID_CID,
+          provenance: { kind: "template", templateId },
+          outputSchema: {
+            type: "object",
+            properties: { present: { type: "boolean" }, extra: { type: "boolean" } },
+            additionalProperties: false,
+          },
+        },
+      ],
+    });
+    const unpinnedSchema = extractComputeBindConfirmation(alteredSchemaBind, pins)!;
+    expect(unpinnedSchema.isCustomCode).toBe(true);
+    expect(unpinnedSchema.templateId).toBeNull();
+  });
+
+  it("tightens CID validation, schema clamping, reassurance gating, multi-caveat disjunctions, and combined bind+execute quota", () => {
+    expect(parseComputeResource(PERSONAL_SPACE, "artifacts/QmInvalidLegacyCid000000000000000000000000")).toBeNull();
+    expect(parseComputeResource(PERSONAL_SPACE, "artifacts/BAFKREIGW2EYEVA")).toBeNull();
+    expect(parseComputeResource(PERSONAL_SPACE, `artifacts/b${"a".repeat(31)}`)?.kind).toBe("artifact");
+
+    // Unclamped schemas: patternProperties, unevaluatedProperties, missing additionalProperties, free text, unbounded array, >4th property unclamped
+    expect(
+      describeComputeOutputSchema({
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+        patternProperties: { "^x_": { type: "string" } },
+        additionalProperties: false,
+      })?.clamped,
+    ).toBe(false);
+    expect(
+      describeComputeOutputSchema({
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+        unevaluatedProperties: false,
+        additionalProperties: false,
+      })?.clamped,
+    ).toBe(false);
+    expect(
+      describeComputeOutputSchema({
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+      })?.clamped,
+    ).toBe(false);
+    expect(describeComputeOutputSchema({ type: "string" })?.clamped).toBe(false);
+    expect(
+      describeComputeOutputSchema({
+        type: "array",
+        items: { type: "boolean" },
+      })?.clamped,
+    ).toBe(false);
+    const fifthPropertyOpen = describeComputeOutputSchema({
+      type: "object",
+      properties: {
+        f1: { type: "boolean" },
+        f2: { type: "boolean" },
+        f3: { type: "boolean" },
+        f4: { type: "boolean" },
+        f5: { type: "string" },
+      },
+      additionalProperties: false,
+    });
+    expect(fifthPropertyOpen?.clamped).toBe(false);
+
+    // COMPUTE_APPROVED_FACT_NOTE appears only on closed, pinned, single/combined non-wildcard bindings
+    for (const grant of [
+      grantFor(`${PERSONAL_SPACE}/compute/bindings/custom`, { "tinycloud.compute/bind": [{}] }),
+      grantFor(`${PERSONAL_SPACE}/compute`, {
+        "tinycloud.compute/*": [
+          {
+            functionCid: VALID_CID,
+            outputSchema: {
+              type: "object",
+              properties: { ok: { type: "boolean" } },
+              additionalProperties: false,
+            },
+          },
+        ],
+      }),
+      grantFor(`${PERSONAL_SPACE}/compute/bindings/open`, {
+        "tinycloud.compute/bind": [
+          {
+            functionCid: VALID_CID,
+            outputSchema: {
+              type: "object",
+              properties: { note: { type: "string" } },
+              additionalProperties: false,
+            },
+          },
+        ],
+      }),
+    ]) {
+      expect(buildStatement(grant).detail).not.toContain(COMPUTE_APPROVED_FACT_NOTE);
+    }
+
+    // Multi-caveat disjunctions fail closed on empty {}, non-object, or conflicting CID/schema/quota
+    const mixedEmptyBind = grantFor(`${PERSONAL_SPACE}/compute/bindings/mixed`, {
+      "tinycloud.compute/bind": [
+        {
+          functionCid: VALID_CID,
+          outputSchema: {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            additionalProperties: false,
+          },
+        },
+        {},
+      ],
+    });
+    const mixedConfirm = extractComputeBindConfirmation(mixedEmptyBind)!;
+    expect(mixedConfirm.functionCid).toBeNull();
+    expect(mixedConfirm.outputClamped).toBe(false);
+    expect(buildStatement(mixedEmptyBind).detail).not.toContain(COMPUTE_APPROVED_FACT_NOTE);
+
+    const conflictingCidBind = grantFor(`${PERSONAL_SPACE}/compute/bindings/conflict`, {
+      "tinycloud.compute/bind": [
+        {
+          functionCid: VALID_CID,
+          outputSchema: { type: "boolean" },
+        },
+        {
+          functionCid: `bafkrei${"b".repeat(52)}`,
+          outputSchema: { type: "boolean" },
+        },
+      ],
+    });
+    const conflictConfirm = extractComputeBindConfirmation(conflictingCidBind)!;
+    expect(conflictConfirm.functionCid).toBeNull();
+    expect(conflictConfirm.warnings).toContain(
+      "Caveats contain conflicting function or schema limits.",
+    );
+
+    const conflictingQuotaExec = grantFor(`${PERSONAL_SPACE}/compute/bindings/conflict-quota`, {
+      "tinycloud.compute/execute": [
+        { functionCid: VALID_CID, quota: { maxInvocations: 6, window: "P1D" } },
+        "bad-caveat",
+      ],
+    });
+    expect(buildStatement(conflictingQuotaExec).detail).not.toContain("Up to 6 runs per day");
+
+    // Combined bind + execute keeps execute quota visible
+    const combinedQuota = grantFor(`${PERSONAL_SPACE}/compute/bindings/am-i-in-region`, {
+      "tinycloud.compute/bind": [
+        {
+          functionCid: VALID_CID,
+          outputSchema: {
+            type: "object",
+            properties: { present: { type: "boolean" } },
+            additionalProperties: false,
+          },
+        },
+      ],
+      "tinycloud.compute/execute": [
+        {
+          functionCid: VALID_CID,
+          quota: { maxInvocations: 6, window: "P1D" },
+        },
+      ],
+    });
+    const combinedRow = buildStatement(combinedQuota);
+    expect(combinedRow.detail).toContain("Up to 6 runs per day");
+    expect(combinedRow.detail).toContain(COMPUTE_APPROVED_FACT_NOTE);
+  });
+
+  it("keeps SECRETS, biometrics, and mismatch sensitive with distinct summary rows", () => {
+    const upperSecretsSpace = `tinycloud:pkh:eip155:${CHAIN}:${SIGNER}:SECRETS`;
+    const upperSecrets = grantFor(`${upperSecretsSpace}/compute/bindings/am-i-in-region`, {
+      "tinycloud.compute/execute": [{}],
+    });
+    expect(upperSecrets.severity).toBe("sensitive");
+    expect(buildStatement(upperSecrets).primaryText).toBe(
+      "Run compute functions on your secrets",
+    );
+    expect(
+      renewalEntryVerdict({
+        service: "tinycloud.compute",
+        space: upperSecretsSpace,
+        path: "bindings/am-i-in-region",
+        actions: ["tinycloud.compute/execute"],
+      }),
+    ).toBe("confirm");
+
+    const bio = grantFor(`${BIOMETRICS_SPACE}/compute/bindings/face-check`, {
+      "tinycloud.compute/execute": [{}],
+    });
+    expect(bio.severity).toBe("sensitive");
+    expect(
+      renewalEntryVerdict({
+        service: "tinycloud.compute",
+        space: BIOMETRICS_SPACE,
+        path: "bindings/face-check",
+        actions: ["tinycloud.compute/execute"],
+      }),
+    ).toBe("confirm");
+
+    const mismatch = grantFor(`${PERSONAL_SPACE}/kv/bindings/am-i-in-region`, {
+      "tinycloud.compute/bind": [{}],
+    });
+    expect(mismatch.severity).toBe("sensitive");
+
+    // Two compute binds on different CIDs keep distinct summary rows
+    const secondCid = `bafkrei${"c".repeat(52)}`;
+    const model = modelFor({
+      [`${PERSONAL_SPACE}/compute/artifacts/${VALID_CID}`]: {
+        "tinycloud.compute/deploy": [{}],
+      },
+      [`${PERSONAL_SPACE}/compute/artifacts/${secondCid}`]: {
+        "tinycloud.compute/deploy": [{}],
+      },
+    });
+    const summary = buildSummaryStatements(model.permissions);
+    expect(summary).toHaveLength(2);
+    const details = summary.map((row) => row.detail);
+    expect(details.some((d) => d?.includes(abbreviateCid(VALID_CID)))).toBe(true);
+    expect(details.some((d) => d?.includes(abbreviateCid(secondCid)))).toBe(true);
   });
 });

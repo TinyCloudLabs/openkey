@@ -9,9 +9,14 @@ import {
   grantIsBroadOnce,
   grantReachesSecretDataOrDecryption,
   parseCapabilityReview,
+  renewalEntryVerdict,
   renewalNeedsSensitiveConfirm,
 } from '../../../../packages/capability-review/src/index';
-import { FIXTURE_META } from '../../../../packages/capability-review/test/fixtures/index';
+import {
+  FIXTURE_META,
+  makeRecapResource,
+  siweWithResources,
+} from '../../../../packages/capability-review/test/fixtures/index';
 import { isOnceTier, renewalStartsTicked } from '../../../web/src/lib/renewal-default';
 import { RenewalLeaseError, leaseNeedsSensitiveConfirm } from '../services/renewal-lease';
 
@@ -19,6 +24,11 @@ const jwk = { kty: 'OKP', crv: 'Ed25519', x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 const OWNER = `did:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}`;
 const NETWORK = `urn:tinycloud:encryption:${OWNER}:default`;
 const VAULT = `${FIXTURE_META.ownSpace}/kv/vault/secrets`;
+const SECRETS_COMPUTE_SPACE = `tinycloud:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}:secrets`;
+const UPPER_SECRETS_COMPUTE_SPACE = `tinycloud:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}:SECRETS`;
+const BIOMETRICS_COMPUTE_SPACE = `tinycloud:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}:biometrics`;
+const SIGNING_KEY_URN = `urn:tinycloud:signing:${OWNER}:credentials/email-forum`;
+const SIGNING_SCOPE_URN = `urn:tinycloud:signing:${OWNER}:credentials`;
 
 interface Row {
   name: string;
@@ -43,6 +53,14 @@ const ROWS: readonly Row[] = [
   { name: 'decrypt on a share key', att: { [`${NETWORK}/share/x`]: ['tinycloud.encryption/decrypt'] } },
   { name: 'decrypt on a key outside secrets/', att: { [`${NETWORK}/notes/a`]: ['tinycloud.encryption/decrypt'] } },
   { name: 'decrypt on an unparseable encryption resource', att: { [`urn:tinycloud:encryption:${OWNER}:Default/secrets/a`]: ['tinycloud.encryption/decrypt'] } },
+  { name: 'compute execute on personal space', att: { [`${FIXTURE_META.ownSpace}/compute/bindings/am-i-in-region`]: ['tinycloud.compute/execute'] } },
+  { name: 'compute bind on personal space', att: { [`${FIXTURE_META.ownSpace}/compute/bindings/am-i-in-region`]: ['tinycloud.compute/bind'] } },
+  { name: 'compute deploy on personal space', att: { [`${FIXTURE_META.ownSpace}/compute/artifacts/bafkreigw2eyevaox3iiymlamg3uwmm7ipldvfytdmncmaomvk4y5x6nip4`]: ['tinycloud.compute/deploy'] } },
+  { name: 'compute wildcard on personal space', att: { [`${FIXTURE_META.ownSpace}/compute`]: ['tinycloud.compute/*'] } },
+  { name: 'compute execute on secrets space', att: { [`${SECRETS_COMPUTE_SPACE}/compute/bindings/am-i-in-region`]: ['tinycloud.compute/execute'] } },
+  { name: 'compute execute on uppercase SECRETS space', att: { [`${UPPER_SECRETS_COMPUTE_SPACE}/compute/bindings/am-i-in-region`]: ['tinycloud.compute/execute'] } },
+  { name: 'compute execute on biometrics space', att: { [`${BIOMETRICS_COMPUTE_SPACE}/compute/bindings/face-check`]: ['tinycloud.compute/execute'] } },
+  { name: 'signing key.create on space-path resource', att: { [`${FIXTURE_META.ownSpace}/signing/email-forum`]: ['tinycloud.signing/key.create'] } },
 ];
 
 /** The rows where the screen marks sensitive but the API's `leaseNeedsSensitiveConfirm` does not: none (TC-3821). */
@@ -116,5 +134,63 @@ describe('the renewal confirm is at least the union of the three rules', () => {
     const grants = grantsOf(signed(ROWS[0]!));
     expect(renewalNeedsSensitiveConfirm(grants)).toBe(false);
     expect(renewalStartsTicked('standing', grants)).toBe(true);
+  });
+
+  test('compute execute on personal space starts ticked while bind, deploy, wildcard, secrets, SECRETS, biometrics, and signing require confirm', () => {
+    const execGrants = grantsOf(signed({
+      name: 'compute execute',
+      att: { [`${FIXTURE_META.ownSpace}/compute/bindings/am-i-in-region`]: ['tinycloud.compute/execute'] },
+    }));
+    expect(renewalNeedsSensitiveConfirm(execGrants)).toBe(false);
+    expect(renewalStartsTicked('standing', execGrants)).toBe(true);
+
+    for (const sensitiveRow of ROWS.filter((r) => r.name.startsWith('compute ') && r.name !== 'compute execute on personal space')) {
+      const msg = signed(sensitiveRow);
+      const grants = grantsOf(msg);
+      expect(renewalNeedsSensitiveConfirm(grants)).toBe(true);
+      expect(renewalStartsTicked('standing', grants)).toBe(false);
+      expect(apiRefusesUnconfirmed(msg)).toBe(true);
+    }
+  });
+});
+
+describe('urn:tinycloud:signing:* renewal confirm parity', () => {
+  test('urn:tinycloud:signing:* grants require confirm on screen, refuse on API when unparsed by wasm, and classify renewalEntryVerdict accurately', () => {
+    const message = siweWithResources([
+      makeRecapResource({
+        [SIGNING_KEY_URN]: {
+          'tinycloud.signing/key.create': [{}],
+        },
+      }),
+    ]);
+    const grants = grantsOf(message);
+    expect(renewalNeedsSensitiveConfirm(grants)).toBe(true);
+    expect(renewalStartsTicked('standing', grants)).toBe(false);
+    expect(apiRefusesUnconfirmed(message)).toBe(true);
+
+    expect(
+      renewalEntryVerdict({
+        service: 'tinycloud.signing',
+        space: SIGNING_KEY_URN,
+        path: '',
+        actions: ['tinycloud.signing/key.create'],
+      }),
+    ).toBe('confirm');
+    expect(
+      renewalEntryVerdict({
+        service: 'tinycloud.signing',
+        space: SIGNING_SCOPE_URN,
+        path: '',
+        actions: ['tinycloud.signing/key.create'],
+      }),
+    ).toBe('unreadable');
+    expect(
+      renewalEntryVerdict({
+        service: 'tinycloud.signing',
+        space: 'urn:tinycloud:signing:invalid',
+        path: '',
+        actions: ['tinycloud.signing/key.create'],
+      }),
+    ).toBe('unreadable');
   });
 });

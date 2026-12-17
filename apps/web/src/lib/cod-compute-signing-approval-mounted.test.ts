@@ -14,7 +14,9 @@ import {
   CREDENTIAL_ACQUISITION_PROTOCOL,
   CREDENTIAL_SIGNING_COPY,
   EMAIL_KEY_HELD_PROFILE,
+  EXPECTED_REBIND_AUDIENCE,
   KEY_BINDING_DOMAIN,
+  REBIND_OWNER_APPROVAL_DOMAIN,
   SIGNING_PRIVACY_FRAMING,
   abbreviateCid,
   defaultSelection,
@@ -175,16 +177,17 @@ function legacyModel(message: string): CapabilityReviewModel {
   });
 }
 
-function transportFor(kind: 'cli' | 'widget') {
+function transportFor(kind: 'cli' | 'widget', onApproveSpy?: () => void) {
   const noop = () => {};
+  const approve = onApproveSpy ?? noop;
   return kind === 'cli'
-    ? { approving: false, error: null, approveDelegate: noop, goBack: noop, updateSelection: noop }
+    ? { approving: false, error: null, approveDelegate: approve, goBack: noop, updateSelection: noop }
     : {
         canUseAuthorizeSign: false,
         previewReady: true,
         approving: false,
         error: null,
-        approveAndSign: noop,
+        approveAndSign: approve,
         cancel: noop,
         invalidatePreview: noop,
         onSelectionEdited: noop,
@@ -193,6 +196,7 @@ function transportFor(kind: 'cli' | 'widget') {
 
 function renderAll(model: CapabilityReviewModel) {
   return ADAPTERS.map((adapter) => {
+    let approvedCount = 0;
     const target = document.createElement('div');
     document.body.appendChild(target);
     const app = mount(components.get(adapter.name), {
@@ -200,23 +204,58 @@ function renderAll(model: CapabilityReviewModel) {
       props: {
         model,
         initialSelection: defaultSelection(model),
-        transport: transportFor(adapter.kind),
+        transport: transportFor(adapter.kind, () => {
+          approvedCount += 1;
+        }),
       },
     });
     flushSync();
     try {
+      const approveBtn = target.querySelector('button.approve') as HTMLButtonElement | null;
+      const html = target.querySelector('.signing-approval')?.innerHTML ?? '';
+      const text = (target.textContent ?? '').replace(/\s+/g, ' ').trim();
+      const summaryRows = [...target.querySelectorAll('.summary-statement .statement-primary')].map((el) =>
+        (el.textContent ?? '').trim(),
+      );
+      const details = [...target.querySelectorAll('.summary-statement .statement-detail')].map((el) =>
+        (el.textContent ?? '').trim(),
+      );
+      const scopeNote =
+        target.querySelector('[data-testid="credential-signing-scope-note"]')?.textContent?.replace(/\s+/g, ' ').trim() ??
+        '';
+      const targetsText =
+        target.querySelector('[data-testid="credential-signing-targets"]')?.textContent?.replace(/\s+/g, ' ').trim() ??
+        '';
+      const audienceText =
+        target.querySelector('[data-testid="credential-signing-audience"]')?.textContent?.replace(/\s+/g, ' ').trim() ??
+        '';
+      const validForText =
+        target.querySelector('[data-testid="credential-signing-valid-for"]')?.textContent?.replace(/\s+/g, ' ').trim() ??
+        '';
+      const approveDisabled = Boolean(approveBtn?.disabled);
+      const approveLabel = (approveBtn?.textContent ?? '').replace(/\s+/g, ' ').trim();
+      approveBtn?.click();
+      flushSync();
+      const approvedAfterClick = approvedCount;
+      if (approveDisabled && approveBtn) {
+        approveBtn.disabled = false;
+        approveBtn.click();
+        flushSync();
+      }
+      const approvedAfterForceClick = approvedCount;
       return {
-        html: target.querySelector('.signing-approval')?.innerHTML ?? '',
-        text: (target.textContent ?? '').replace(/\s+/g, ' ').trim(),
-        summaryRows: [...target.querySelectorAll('.summary-statement .statement-primary')].map((el) =>
-          (el.textContent ?? '').trim(),
-        ),
-        details: [...target.querySelectorAll('.summary-statement .statement-detail')].map((el) =>
-          (el.textContent ?? '').trim(),
-        ),
-        scopeNote:
-          target.querySelector('[data-testid="credential-signing-scope-note"]')?.textContent?.replace(/\s+/g, ' ').trim() ??
-          '',
+        html,
+        text,
+        summaryRows,
+        details,
+        scopeNote,
+        targetsText,
+        audienceText,
+        validForText,
+        approveDisabled,
+        approveLabel,
+        approvedAfterClick,
+        approvedAfterForceClick,
       };
     } finally {
       unmount(app);
@@ -259,11 +298,12 @@ describe('SigningApproval: Compute, Signing, and Account Binding (CLI, popup, if
     expect(view.text).toContain('1 permission is marked Sensitive');
     expect(view.text).toContain(`Custom function ${abbreviateCid(FUNCTION_CID)}`);
     expect(view.text).toContain('Returns only present (yes or no)');
+    expect(view.text).toContain('Up to 6 runs per day');
     expect(view.text).toContain('Apps receive only the fact you approve.');
     expect(view.text).toContain('Compute');
   });
 
-  test('renders plain-English tinycloud.signing/* statements and refused key.delete row across all surfaces', () => {
+  test('renders plain-English tinycloud.signing/* statements and approves valid scoped grants across all surfaces', () => {
     const model = recapModel({
       [SIGNING_URN]: {
         'tinycloud.signing/key.create': [{}],
@@ -274,24 +314,72 @@ describe('SigningApproval: Compute, Signing, and Account Binding (CLI, popup, if
             allowedAudiences: ['https://forum.example.com'],
           },
         ],
-        'tinycloud.signing/key.delete': [{}],
       },
     });
 
     const views = renderAll(model);
     for (const view of views.slice(1)) expect(view.html).toBe(views[0]!.html);
-    const view = views[0]!;
-    expect(view.summaryRows).toEqual([
-      'Create a credential signing key',
-      'Prove your email domain to forum.example.com',
-      'Refused: only you can delete key email-forum',
-    ]);
-    expect(view.text).toContain(SIGNING_PRIVACY_FRAMING);
-    expect(view.text).not.toMatch(/did:pkh|did:key/i);
-    expect(view.text).toContain('Signing');
+    for (const view of views) {
+      expect(view.summaryRows).toEqual([
+        'Create a credential signing key',
+        'Prove your email domain to forum.example.com',
+      ]);
+      expect(view.text).toContain(SIGNING_PRIVACY_FRAMING);
+      expect(view.text).not.toMatch(/did:pkh|did:key/i);
+      expect(view.text).toContain('Signing');
+      expect(view.approveDisabled).toBe(false);
+      expect(view.approvedAfterClick).toBe(1);
+    }
   });
 
-  test('renders ReCap tinycloud.credentials/account-binding/v1 and node-key key-binding/v1 cleanly', () => {
+  test('disables Approve and blocks firing across CLI, popup, and iframe on refused signing grants', () => {
+    const cases: Array<{ label: string; abilities: Record<string, unknown[]>; expectedRow: string }> = [
+      {
+        label: 'key.delete',
+        abilities: { 'tinycloud.signing/key.create': [{}], 'tinycloud.signing/key.delete': [{}] },
+        expectedRow: 'Refused: only you can delete key email-forum',
+      },
+      {
+        label: 'KEY.DELETE',
+        abilities: { 'tinycloud.signing/KEY.DELETE': [{}] },
+        expectedRow: 'Refused: only you can delete key email-forum',
+      },
+      {
+        label: 'witness sign.kb-jwt',
+        abilities: {
+          'tinycloud.signing/sign.kb-jwt': [
+            { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://witness.credentials.org'] },
+          ],
+        },
+        expectedRow: 'Refused: proof signing cannot target issuer',
+      },
+      {
+        label: 'unscoped sign.kb-jwt',
+        abilities: { 'tinycloud.signing/sign.kb-jwt': [{}] },
+        expectedRow: 'Refused: proof signing scope is not narrowed',
+      },
+      {
+        label: 'wildcard signing',
+        abilities: { 'tinycloud.signing/*': [{}] },
+        expectedRow: 'Refused: wildcard signing access is not allowed',
+      },
+    ];
+
+    for (const entry of cases) {
+      const model = recapModel({ [SIGNING_URN]: entry.abilities });
+      const views = renderAll(model);
+      for (const view of views.slice(1)) expect(view.html).toBe(views[0]!.html);
+      for (const view of views) {
+        expect(view.text).toContain(entry.expectedRow);
+        expect(view.approveDisabled).toBe(true);
+        expect(view.approveLabel).toBe('Cannot approve');
+        expect(view.approvedAfterClick).toBe(0);
+        expect(view.approvedAfterForceClick).toBe(0);
+      }
+    }
+  });
+
+  test('renders ReCap tinycloud.credentials/account-binding/v1, key-binding/v1, and rebind-owner-approval/v1 cleanly', () => {
     const recap = recapModel({
       [`${CREDENTIALS_SPACE}/credentials/account-binding/v1`]: {
         'tinycloud.credentials/account-binding/v1': [{}],
@@ -329,5 +417,25 @@ describe('SigningApproval: Compute, Signing, and Account Binding (CLI, popup, if
     expect(bindingViews[0]!.text).toContain('Save verified email credential');
     expect(bindingViews[0]!.scopeNote).toContain(CREDENTIAL_SIGNING_COPY.keyBinding.scopeNote);
     expect(bindingViews[0]!.text).not.toContain(ACCOUNT_BINDING_DOMAIN);
+
+    const targetTwo = 'did:key:z6MkrJVnaZkeFzdQyMZu1cgjg7k1pZZ6pvBQ7XJPt4swbTQ2';
+    const rebindRaw = `${REBIND_OWNER_APPROVAL_DOMAIN}\0${JSON.stringify({
+      type: REBIND_OWNER_APPROVAL_DOMAIN,
+      audience: EXPECTED_REBIND_AUDIENCE,
+      ownerRootDid: `did:pkh:eip155:${CHAIN}:${SIGNER}`,
+      sourceDid: `did:pkh:eip155:${CHAIN}:${SIGNER}`,
+      sourceCredentialHash: 'a'.repeat(43),
+      allowedTargetDids: [NODE_KEY_DID, targetTwo],
+      issuedAt: 1_700_000_000,
+      expiresAt: 1_700_000_300,
+    })}`;
+    const rebindViews = renderAll(legacyModel(rebindRaw));
+    for (const view of rebindViews.slice(1)) expect(view.html).toBe(rebindViews[0]!.html);
+    expect(rebindViews[0]!.text).toContain(CREDENTIAL_SIGNING_COPY.rebindApproval.headline);
+    expect(rebindViews[0]!.targetsText).toContain(NODE_KEY_DID);
+    expect(rebindViews[0]!.targetsText).toContain(targetTwo);
+    expect(rebindViews[0]!.audienceText).toContain('witness.credentials.org');
+    expect(rebindViews[0]!.validForText).toContain('5 minutes');
+    expect(rebindViews[0]!.scopeNote).toContain(CREDENTIAL_SIGNING_COPY.rebindApproval.scopeNote);
   });
 });

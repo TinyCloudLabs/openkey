@@ -1,7 +1,10 @@
 // Review of OpenCredentials signing payloads (TC-4750):
-//   1. Account-bound credential issuance (`tinycloud.credentials/account-binding/v1\0{...}`
-//      and `tinycloud.credentials/org-binding/v1\0{...}`), as exact UTF-8 text or `0x` hex.
-//   2. Held credential presentation SIWE (`Present a TinyCloud held credential` with a single
+//   1. Account-bound credential issuance (`tinycloud.credentials/account-binding/v1\0{...}`,
+//      `tinycloud.credentials/org-binding/v1\0{...}`, and
+//      `tinycloud.credentials/key-binding/v1\0{...}`), as exact UTF-8 text or `0x` hex.
+//   2. Owner-root credential re-bind target approval
+//      (`tinycloud.credentials/rebind-owner-approval/v1\0{...}`), as exact UTF-8 text or `0x` hex.
+//   3. Held credential presentation SIWE (`Present a TinyCloud held credential` with a single
 //      `urn:tinycloud:sd-hash:<digest>` resource).
 //
 // Any missing or invalid field fails closed to `null`, keeping the default exact-byte / plain SIWE
@@ -14,6 +17,7 @@ import type { StatementEntry } from "./statements.js";
 export const ACCOUNT_BINDING_DOMAIN = "tinycloud.credentials/account-binding/v1";
 export const KEY_BINDING_DOMAIN = "tinycloud.credentials/key-binding/v1";
 export const ORG_BINDING_DOMAIN = "tinycloud.credentials/org-binding/v1";
+export const REBIND_OWNER_APPROVAL_DOMAIN = "tinycloud.credentials/rebind-owner-approval/v1";
 export const CREDENTIAL_ACQUISITION_PROTOCOL = "tinycloud.credentials/acquisition/v1";
 export const HELD_PRESENTATION_STATEMENT = "Present a TinyCloud held credential";
 export const SD_HASH_RESOURCE_PREFIX = "urn:tinycloud:sd-hash:";
@@ -26,19 +30,34 @@ export const ORG_MEMBERSHIP_PROFILES: ReadonlySet<string> = new Set([
 ]);
 
 const EXPECTED_BINDING_AUDIENCE = "tinycloud://credentials";
+export const EXPECTED_REBIND_AUDIENCE = "https://witness.credentials.org";
 const OPENCREDENTIALS_ISSUER_DID = "did:web:issuer.credentials.org";
 
 const MAX_CREDENTIAL_MESSAGE_LENGTH = 32_768;
 const MAX_JSON_LENGTH = 16_384;
+const MAX_REBIND_OWNER_APPROVAL_TTL_SECONDS = 900;
+const MAX_REBIND_TARGETS_PER_APPROVAL = 32;
 
 const HEX_MESSAGE = /^0[xX](?:[0-9a-fA-F]{2})+$/;
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
 const PKH_DID = /^did:pkh:eip155:(\d+):(0x[0-9a-fA-F]{40})$/;
-const KEY_DID = /^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{32,128}$/;
+const KEY_DID = /^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}$/;
 const DID_WEB_HOST = /^did:web:([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)$/i;
 const SD_HASH_RESOURCE = /^urn:tinycloud:sd-hash:([A-Za-z0-9_-]{43})$/;
+const CREDENTIAL_HASH_RE = /^[A-Za-z0-9_-]{43}$/;
+const AUTHORITY_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::([1-9][0-9]{0,4}))?$/;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const REBIND_OWNER_APPROVAL_KEYS: readonly string[] = [
+  "type",
+  "audience",
+  "ownerRootDid",
+  "sourceDid",
+  "sourceCredentialHash",
+  "allowedTargetDids",
+  "issuedAt",
+  "expiresAt",
+];
 
 export type CredentialProfileKind = "email" | "org-membership" | "other";
 export type CredentialHolderKeyKind = "account" | "node-key";
@@ -65,6 +84,21 @@ export interface ParsedCredentialAccountBinding {
   requestId: string;
 }
 
+export interface ParsedCredentialRebindApproval {
+  kind: "rebind-owner-approval";
+  bindingDomain: typeof REBIND_OWNER_APPROVAL_DOMAIN;
+  ownerRootDid: string;
+  ownerAddress: string;
+  sourceDid: string;
+  sourceCredentialHash: string;
+  allowedTargetDids: string[];
+  audience: string;
+  audienceHost: string;
+  issuedAt: number;
+  expiresAt: number;
+  approvalLifetimeSeconds: number;
+}
+
 export interface ParsedCredentialHeldPresentation {
   kind: "held-presentation";
   audience: string;
@@ -76,16 +110,48 @@ export interface ParsedCredentialHeldPresentation {
 
 export type ParsedCredentialSigning =
   | ParsedCredentialAccountBinding
+  | ParsedCredentialRebindApproval
   | ParsedCredentialHeldPresentation;
 
 const cleanString = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0 && !CONTROL_CHAR.test(value);
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
 
 const isRfc3339 = (value: unknown): value is string =>
   cleanString(value) && RFC3339.test(value) && Number.isFinite(Date.parse(value));
+
+function parseCanonicalHttpsOrigin(origin: unknown): URL | null {
+  if (typeof origin !== "string" || !origin.startsWith("https://")) return null;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.pathname !== "/" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    url.origin !== origin ||
+    url.hostname.endsWith(".")
+  ) {
+    return null;
+  }
+  const authority = origin.slice("https://".length);
+  const match = AUTHORITY_RE.exec(authority);
+  if (!match || (match[1] !== undefined && (Number(match[1]) > 65535 || match[1] === "443"))) {
+    return null;
+  }
+  return url;
+}
 
 function hexToStrictUtf8(message: string): string | null {
   if (!HEX_MESSAGE.test(message)) return null;
@@ -177,7 +243,15 @@ function parseAccountBindingText(text: string): ParsedCredentialAccountBinding |
     return null;
   }
   const pkh = PKH_DID.exec(raw.holderDid);
-  const ownerPkh = cleanString(raw.ownerDid) ? PKH_DID.exec(raw.ownerDid) : null;
+  let ownerPkh: RegExpExecArray | null = null;
+  if (Object.hasOwn(raw, "ownerDid") && raw.ownerDid !== undefined) {
+    if (!cleanString(raw.ownerDid)) return null;
+    ownerPkh = PKH_DID.exec(raw.ownerDid);
+    if (ownerPkh === null) return null;
+  }
+  if (!isNodeKeyBinding && ownerPkh !== null && pkh !== null && ownerPkh[2]!.toLowerCase() !== pkh[2]!.toLowerCase()) {
+    return null;
+  }
   const issuerHost = DID_WEB_HOST.exec(raw.issuer)?.[1] ?? null;
 
   return {
@@ -197,6 +271,98 @@ function parseAccountBindingText(text: string): ParsedCredentialAccountBinding |
     issuedAt: raw.issuedAt,
     expiresAt: raw.expiresAt,
     requestId: raw.requestId as string,
+  };
+}
+
+function parseRebindOwnerApprovalText(text: string): ParsedCredentialRebindApproval | null {
+  if (!text.startsWith(`${REBIND_OWNER_APPROVAL_DOMAIN}\0`)) return null;
+  const jsonBody = text.slice(REBIND_OWNER_APPROVAL_DOMAIN.length + 1);
+  if (jsonBody.length === 0 || jsonBody.length > MAX_JSON_LENGTH || !jsonBody.startsWith("{")) {
+    return null;
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(jsonBody);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(raw)) return null;
+
+  const keys = Object.keys(raw);
+  if (
+    keys.length !== REBIND_OWNER_APPROVAL_KEYS.length ||
+    !REBIND_OWNER_APPROVAL_KEYS.every((key) => Object.hasOwn(raw, key))
+  ) {
+    return null;
+  }
+
+  if (raw.type !== REBIND_OWNER_APPROVAL_DOMAIN) return null;
+  const audienceUrl = parseCanonicalHttpsOrigin(raw.audience);
+  if (audienceUrl === null) return null;
+  if (!cleanString(raw.ownerRootDid)) return null;
+  const ownerPkh = PKH_DID.exec(raw.ownerRootDid);
+  if (ownerPkh === null) return null;
+
+  if (!cleanString(raw.sourceDid) || (!PKH_DID.test(raw.sourceDid) && !KEY_DID.test(raw.sourceDid))) {
+    return null;
+  }
+  if (!cleanString(raw.sourceCredentialHash) || !CREDENTIAL_HASH_RE.test(raw.sourceCredentialHash)) {
+    return null;
+  }
+
+  if (
+    !Array.isArray(raw.allowedTargetDids) ||
+    raw.allowedTargetDids.length === 0 ||
+    raw.allowedTargetDids.length > MAX_REBIND_TARGETS_PER_APPROVAL
+  ) {
+    return null;
+  }
+
+  const seenTargets = new Set<string>();
+  const allowedTargetDids: string[] = [];
+  for (const target of raw.allowedTargetDids) {
+    if (!cleanString(target) || seenTargets.has(target)) return null;
+    const targetPkh = PKH_DID.exec(target);
+    if (targetPkh !== null) {
+      if (targetPkh[1] !== ownerPkh[1] || targetPkh[2]!.toLowerCase() !== ownerPkh[2]!.toLowerCase()) {
+        return null;
+      }
+    } else if (!KEY_DID.test(target)) {
+      return null;
+    }
+    seenTargets.add(target);
+    allowedTargetDids.push(target);
+  }
+
+  if (
+    typeof raw.issuedAt !== "number" ||
+    !Number.isSafeInteger(raw.issuedAt) ||
+    raw.issuedAt <= 0 ||
+    typeof raw.expiresAt !== "number" ||
+    !Number.isSafeInteger(raw.expiresAt) ||
+    raw.expiresAt <= raw.issuedAt
+  ) {
+    return null;
+  }
+  const approvalLifetimeSeconds = raw.expiresAt - raw.issuedAt;
+  if (approvalLifetimeSeconds > MAX_REBIND_OWNER_APPROVAL_TTL_SECONDS) {
+    return null;
+  }
+
+  return {
+    kind: "rebind-owner-approval",
+    bindingDomain: REBIND_OWNER_APPROVAL_DOMAIN,
+    ownerRootDid: raw.ownerRootDid,
+    ownerAddress: ownerPkh[2]!,
+    sourceDid: raw.sourceDid,
+    sourceCredentialHash: raw.sourceCredentialHash,
+    allowedTargetDids,
+    audience: raw.audience as string,
+    audienceHost: audienceUrl.host,
+    issuedAt: raw.issuedAt,
+    expiresAt: raw.expiresAt,
+    approvalLifetimeSeconds,
   };
 }
 
@@ -243,9 +409,10 @@ function parseHeldPresentationText(text: string): ParsedCredentialHeldPresentati
 }
 
 /**
- * Parse a credential-signing message (OpenCredentials account-binding payload or held-credential
- * presentation SIWE). Returns `null` for any other message or any malformed payload so callers
- * fail closed to the default exact-byte / plain SIWE review.
+ * Parse a credential-signing message (OpenCredentials account-binding payload,
+ * re-bind owner approval payload, or held-credential presentation SIWE). Returns
+ * `null` for any other message or any malformed payload so callers fail closed
+ * to the default exact-byte / plain SIWE review.
  */
 export function parseCredentialSigningMessage(message: string): ParsedCredentialSigning | null {
   if (typeof message !== "string" || message.length === 0 || message.length > MAX_CREDENTIAL_MESSAGE_LENGTH) {
@@ -255,11 +422,16 @@ export function parseCredentialSigningMessage(message: string): ParsedCredential
   const directBinding = parseAccountBindingText(message);
   if (directBinding !== null) return directBinding;
 
+  const directRebind = parseRebindOwnerApprovalText(message);
+  if (directRebind !== null) return directRebind;
+
   if (HEX_MESSAGE.test(message)) {
     const decoded = hexToStrictUtf8(message);
     if (decoded !== null) {
       const hexBinding = parseAccountBindingText(decoded);
       if (hexBinding !== null) return hexBinding;
+      const hexRebind = parseRebindOwnerApprovalText(decoded);
+      if (hexRebind !== null) return hexRebind;
     }
     return null;
   }
@@ -287,6 +459,13 @@ export const CREDENTIAL_SIGNING_COPY = {
     scopeLabel: "No storage or secret access",
     scopeNote: "Apps receive only the fact you approve. Signing keys stay in your TinyCloud node.",
   },
+  rebindApproval: {
+    containerTitle: "Approve Credential Refresh",
+    headline: "Approve credential copy for listed targets",
+    hint: "Authorizes copying your verified credential only to the exact target keys listed below.",
+    scopeLabel: "No storage or secret access",
+    scopeNote: "Only allows copying this credential to the listed targets. Signing keys stay in your TinyCloud node.",
+  },
   heldPresentation: {
     containerTitle: "Verify Credential",
     headline: "Confirm your credential",
@@ -303,6 +482,8 @@ export const CREDENTIAL_SIGNING_COPY = {
     sharedWith: "Shared with",
     sharing: "Sharing",
     expiresIn: "Expires in",
+    approvedTargets: "Target DIDs",
+    verifier: "Verifier",
   },
   profiles: {
     email: "Verified email",
@@ -310,8 +491,12 @@ export const CREDENTIAL_SIGNING_COPY = {
   },
   warnings: {
     accountMismatchBinding: "This credential is for a different account than the key you are signing with.",
+    missingOwnerKeyBinding:
+      "This credential binding does not name your account, so OpenKey couldn't verify it matches the key you are signing with.",
+    accountMismatchRebind: "This credential approval is for a different account than the key you are signing with.",
     accountMismatchPresentation: "This proof is for a different account than the key you are signing with.",
     unexpectedAudience: "This credential binding uses an unexpected audience.",
+    unexpectedRebindAudience: "This credential approval uses an unexpected verifier.",
     missingExpiry: "This credential proof has no expiration time.",
     unverifiedOrigin: "OpenKey couldn't verify which site sent this request.",
     originMismatch: (audience: string, originHost: string) =>
@@ -329,6 +514,13 @@ export function credentialSigningHeadline(parsed: ParsedCredentialSigning): {
       containerTitle: CREDENTIAL_SIGNING_COPY.heldPresentation.containerTitle,
       headline: CREDENTIAL_SIGNING_COPY.heldPresentation.headline,
       hint: CREDENTIAL_SIGNING_COPY.heldPresentation.hint,
+    };
+  }
+  if (parsed.kind === "rebind-owner-approval") {
+    return {
+      containerTitle: CREDENTIAL_SIGNING_COPY.rebindApproval.containerTitle,
+      headline: CREDENTIAL_SIGNING_COPY.rebindApproval.headline,
+      hint: CREDENTIAL_SIGNING_COPY.rebindApproval.hint,
     };
   }
   const headline =
@@ -410,7 +602,9 @@ export function credentialSigningWarnings(
 
   if (parsed.kind === "account-binding") {
     if (parsed.holderKeyKind === "node-key") {
-      if (signer !== null && parsed.holderAddress !== null && parsed.holderAddress.toLowerCase() !== signer) {
+      if (signer !== null && parsed.holderAddress === null) {
+        warnings.push(CREDENTIAL_SIGNING_COPY.warnings.missingOwnerKeyBinding);
+      } else if (signer !== null && parsed.holderAddress !== null && parsed.holderAddress.toLowerCase() !== signer) {
         warnings.push(CREDENTIAL_SIGNING_COPY.warnings.accountMismatchBinding);
       }
     } else if (signer !== null && (parsed.holderAddress === null || parsed.holderAddress.toLowerCase() !== signer)) {
@@ -418,6 +612,16 @@ export function credentialSigningWarnings(
     }
     if (parsed.audience !== EXPECTED_BINDING_AUDIENCE) {
       warnings.push(CREDENTIAL_SIGNING_COPY.warnings.unexpectedAudience);
+    }
+    return warnings;
+  }
+
+  if (parsed.kind === "rebind-owner-approval") {
+    if (signer !== null && parsed.ownerAddress.toLowerCase() !== signer) {
+      warnings.push(CREDENTIAL_SIGNING_COPY.warnings.accountMismatchRebind);
+    }
+    if (parsed.audience !== EXPECTED_REBIND_AUDIENCE) {
+      warnings.push(CREDENTIAL_SIGNING_COPY.warnings.unexpectedRebindAudience);
     }
     return warnings;
   }
@@ -443,8 +647,9 @@ export function credentialSigningWarnings(
 
 /**
  * Deterministic `StatementEntry` projection for parsed OpenCredentials signing
- * messages (`account-binding/v1`, `org-binding/v1`, `key-binding/v1`, and
- * held-presentation SIWE), matching the `statements.ts` row shape.
+ * messages (`account-binding/v1`, `org-binding/v1`, `key-binding/v1`,
+ * `rebind-owner-approval/v1`, and held-presentation SIWE), matching the `statements.ts`
+ * row shape.
  */
 export function credentialSigningStatement(parsed: ParsedCredentialSigning): StatementEntry {
   if (parsed.kind === "held-presentation") {
@@ -454,6 +659,18 @@ export function credentialSigningStatement(parsed: ParsedCredentialSigning): Sta
       detail: `${CREDENTIAL_SIGNING_COPY.heldPresentation.proofSummary} (${validFor}). ${CREDENTIAL_SIGNING_COPY.heldPresentation.scopeNote}`,
       service: "tinycloud.credentials",
       resource: parsed.audience,
+      severity: "attention",
+    };
+  }
+  if (parsed.kind === "rebind-owner-approval") {
+    const count = parsed.allowedTargetDids.length;
+    const validFor = credentialSigningDurationLabel(parsed.approvalLifetimeSeconds);
+    const targets = parsed.allowedTargetDids.join(", ");
+    return {
+      primaryText: count === 1 ? "Approve credential copy to 1 target" : `Approve credential copy to ${count} targets`,
+      detail: `Allowed target DID${count === 1 ? "" : "s"}: ${targets}. Valid for ${validFor}. ${CREDENTIAL_SIGNING_COPY.rebindApproval.scopeNote}`,
+      service: "tinycloud.credentials",
+      resource: REBIND_OWNER_APPROVAL_DOMAIN,
       severity: "attention",
     };
   }

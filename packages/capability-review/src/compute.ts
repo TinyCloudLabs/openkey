@@ -44,6 +44,9 @@ export const COMPUTE_RECOGNIZED_ABILITIES: ReadonlySet<string> = new Set([
 export const COMPUTE_APPROVED_FACT_NOTE =
   "Apps receive only the fact you approve.";
 
+export const COMPUTE_EXECUTE_NOTE =
+  "Runs the connected compute function on your node.";
+
 export const COMPUTE_PRIVACY_FRAMING =
   "Apps receive only the fact you approve. Signing keys stay in your TinyCloud node.";
 
@@ -53,10 +56,53 @@ const RESTRICTED_SPACE_NAMES: ReadonlySet<string> = new Set([
   "secrets",
   "biometrics",
 ]);
-const ARTIFACT_CID_RE = /^[a-z2-7]{32,128}$/;
+const ARTIFACT_CID_RE = /^b[a-z2-7]{31,127}$/;
 const BINDING_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const TEMPLATE_ID_RE = /^[a-z0-9][a-z0-9._/@-]{0,95}$/i;
 const SAFE_FIELD_NAME_RE = /^[a-zA-Z0-9_.-]{1,40}$/;
+const MAX_SCHEMA_DEPTH = 16;
+
+const SCHEMA_ANNOTATIONS: ReadonlySet<string> = new Set([
+  "title",
+  "description",
+  "$comment",
+]);
+const OBJECT_SCHEMA_KEYS: ReadonlySet<string> = new Set([
+  "type",
+  "properties",
+  "required",
+  "additionalProperties",
+  ...SCHEMA_ANNOTATIONS,
+]);
+const ARRAY_SCHEMA_KEYS: ReadonlySet<string> = new Set([
+  "type",
+  "items",
+  "minItems",
+  "maxItems",
+  ...SCHEMA_ANNOTATIONS,
+]);
+const STRING_SCHEMA_KEYS: ReadonlySet<string> = new Set([
+  "type",
+  "minLength",
+  "maxLength",
+  "enum",
+  "const",
+  ...SCHEMA_ANNOTATIONS,
+]);
+const NUMBER_SCHEMA_KEYS: ReadonlySet<string> = new Set([
+  "type",
+  "minimum",
+  "maximum",
+  "enum",
+  "const",
+  ...SCHEMA_ANNOTATIONS,
+]);
+const BOOLEAN_OR_NULL_SCHEMA_KEYS: ReadonlySet<string> = new Set([
+  "type",
+  "enum",
+  "const",
+  ...SCHEMA_ANNOTATIONS,
+]);
 
 const QUOTA_WINDOWS: Readonly<Record<string, string>> = {
   PT1H: "per hour",
@@ -65,6 +111,17 @@ const QUOTA_WINDOWS: Readonly<Record<string, string>> = {
   P30D: "per 30 days",
   lifetime: "total",
 };
+
+export interface VerifiedComputeTemplatePin {
+  readonly templateId: string;
+  readonly functionCid: string;
+  readonly canonicalOutputSchema: string;
+}
+
+export const VERIFIED_COMPUTE_TEMPLATES: ReadonlyMap<
+  string,
+  VerifiedComputeTemplatePin
+> = new Map();
 
 export type ParsedComputeResource =
   | {
@@ -137,7 +194,11 @@ export const COMPUTE_BATCH_RENEWAL_COPY = {
 } as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function verbOf(ability: string): string {
@@ -147,6 +208,44 @@ function verbOf(ability: string): string {
 
 export function abbreviateCid(cid: string): string {
   return cid.length > 14 ? `${cid.slice(0, 7)}…${cid.slice(-4)}` : cid;
+}
+
+/**
+ * Deterministic canonical JSON serialization matching `tinycloud-compute/src/schema.rs`
+ * (`canonical_string`): keys sorted by UTF-8 code units, no insignificant whitespace.
+ */
+export function canonicalComputeJson(
+  value: unknown,
+  depth = 0,
+): string | null {
+  if (depth > MAX_SCHEMA_DEPTH + 4) return null;
+  if (value === null || typeof value === "boolean") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? JSON.stringify(value) : null;
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const items: string[] = [];
+    for (const item of value) {
+      const encoded = canonicalComputeJson(item, depth + 1);
+      if (encoded === null) return null;
+      items.push(encoded);
+    }
+    return `[${items.join(",")}]`;
+  }
+  if (!isPlainObject(value)) return null;
+  const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const entries: string[] = [];
+  for (const key of keys) {
+    const encoded = canonicalComputeJson(value[key], depth + 1);
+    if (encoded === null) return null;
+    entries.push(`${JSON.stringify(key)}:${encoded}`);
+  }
+  return `{${entries.join(",")}}`;
 }
 
 /**
@@ -259,28 +358,206 @@ export function formatComputeQuota(quota: unknown): string | null {
   return `Up to ${max} ${unit} ${QUOTA_WINDOWS[window]!}`;
 }
 
-function describePrimitiveSchema(schema: Record<string, unknown>): string | null {
-  if (Array.isArray(schema.enum) && schema.enum.length > 0 && schema.enum.length <= 4) {
-    const items = schema.enum.filter(
-      (item): item is string | number | boolean =>
-        typeof item === "string" ||
-        typeof item === "number" ||
-        typeof item === "boolean",
-    );
-    if (items.length === schema.enum.length) {
-      return items.map((item) => renderLiteral(String(item), 24)).join(" or ");
-    }
+function hasOnlyAllowedSchemaKeys(
+  schema: Record<string, unknown>,
+  allowedKeys: ReadonlySet<string>,
+): boolean {
+  for (const key of Object.keys(schema)) {
+    if (!allowedKeys.has(key)) return false;
   }
+  return true;
+}
+
+function describeEnumOrConst(
+  schema: Record<string, unknown>,
+  matcher: (value: unknown) => boolean,
+): { summary: string; valid: boolean } | null {
+  if (Object.hasOwn(schema, "const")) {
+    if (!matcher(schema.const)) return { summary: "fixed value", valid: false };
+    return { summary: renderLiteral(String(schema.const), 24), valid: true };
+  }
+  if (Object.hasOwn(schema, "enum")) {
+    if (!Array.isArray(schema.enum) || schema.enum.length === 0) {
+      return { summary: "value", valid: false };
+    }
+    if (!schema.enum.every(matcher)) {
+      return { summary: "value", valid: false };
+    }
+    const shown = schema.enum
+      .slice(0, 4)
+      .map((item) => renderLiteral(String(item), 24))
+      .join(" or ");
+    const extra = schema.enum.length - Math.min(4, schema.enum.length);
+    return {
+      summary: extra > 0 ? `${shown}, or ${extra} more` : shown,
+      valid: true,
+    };
+  }
+  return null;
+}
+
+function describeSchemaNode(
+  schema: unknown,
+  depth: number,
+): { summary: string; clamped: boolean } | null {
+  if (depth > MAX_SCHEMA_DEPTH || !isPlainObject(schema)) return null;
+  if (typeof schema.type !== "string") return null;
+
   switch (schema.type) {
-    case "boolean":
-      return "yes or no";
+    case "null": {
+      if (!hasOnlyAllowedSchemaKeys(schema, BOOLEAN_OR_NULL_SCHEMA_KEYS)) {
+        return { summary: "empty value", clamped: false };
+      }
+      return { summary: "empty", clamped: true };
+    }
+    case "boolean": {
+      if (!hasOnlyAllowedSchemaKeys(schema, BOOLEAN_OR_NULL_SCHEMA_KEYS)) {
+        return { summary: "yes or no", clamped: false };
+      }
+      const bounded = describeEnumOrConst(
+        schema,
+        (value): value is boolean => typeof value === "boolean",
+      );
+      if (bounded !== null) {
+        return { summary: bounded.summary, clamped: bounded.valid };
+      }
+      return { summary: "yes or no", clamped: true };
+    }
     case "integer":
-    case "number":
-      return "number";
-    case "string":
-      return "text";
-    case "array":
-      return "list";
+    case "number": {
+      if (!hasOnlyAllowedSchemaKeys(schema, NUMBER_SCHEMA_KEYS)) {
+        return { summary: "number", clamped: false };
+      }
+      const isInt = schema.type === "integer";
+      const validNum = (v: unknown) =>
+        typeof v === "number" &&
+        Number.isFinite(v) &&
+        (!isInt || Number.isSafeInteger(v));
+      if (Object.hasOwn(schema, "minimum") && !validNum(schema.minimum)) {
+        return { summary: "number", clamped: false };
+      }
+      if (Object.hasOwn(schema, "maximum") && !validNum(schema.maximum)) {
+        return { summary: "number", clamped: false };
+      }
+      if (
+        typeof schema.minimum === "number" &&
+        typeof schema.maximum === "number" &&
+        schema.minimum > schema.maximum
+      ) {
+        return { summary: "number", clamped: false };
+      }
+      const bounded = describeEnumOrConst(schema, validNum);
+      if (bounded !== null) {
+        return { summary: bounded.summary, clamped: bounded.valid };
+      }
+      return { summary: "number", clamped: true };
+    }
+    case "string": {
+      if (!hasOnlyAllowedSchemaKeys(schema, STRING_SCHEMA_KEYS)) {
+        return { summary: "free text", clamped: false };
+      }
+      const bounded = describeEnumOrConst(
+        schema,
+        (value): value is string => typeof value === "string",
+      );
+      if (bounded !== null) {
+        return { summary: bounded.summary, clamped: bounded.valid };
+      }
+      // Arbitrary strings without an explicit enum/const are treated as open free text.
+      return { summary: "free text", clamped: false };
+    }
+    case "array": {
+      if (!hasOnlyAllowedSchemaKeys(schema, ARRAY_SCHEMA_KEYS)) {
+        return { summary: "list", clamped: false };
+      }
+      const maxItems = schema.maxItems;
+      const minItems = schema.minItems ?? 0;
+      if (
+        typeof maxItems !== "number" ||
+        !Number.isSafeInteger(maxItems) ||
+        maxItems < 0 ||
+        typeof minItems !== "number" ||
+        !Number.isSafeInteger(minItems) ||
+        minItems < 0 ||
+        minItems > maxItems
+      ) {
+        return { summary: "list", clamped: false };
+      }
+      const itemDesc = describeSchemaNode(schema.items, depth + 1);
+      if (itemDesc === null || !itemDesc.clamped) {
+        return { summary: "list", clamped: false };
+      }
+      return { summary: `list of ${itemDesc.summary}`, clamped: true };
+    }
+    case "object": {
+      if (!hasOnlyAllowedSchemaKeys(schema, OBJECT_SCHEMA_KEYS)) {
+        return {
+          summary: "an object that may include extra fields",
+          clamped: false,
+        };
+      }
+      if (schema.additionalProperties !== false) {
+        return {
+          summary: "an object that may include extra fields",
+          clamped: false,
+        };
+      }
+      if (Object.hasOwn(schema, "properties") && !isPlainObject(schema.properties)) {
+        return {
+          summary: "an object that may include extra fields",
+          clamped: false,
+        };
+      }
+      const entries = isPlainObject(schema.properties)
+        ? Object.entries(schema.properties)
+        : [];
+      if (Object.hasOwn(schema, "required")) {
+        if (
+          !Array.isArray(schema.required) ||
+          !schema.required.every(
+            (key) =>
+              typeof key === "string" &&
+              isPlainObject(schema.properties) &&
+              Object.hasOwn(schema.properties, key),
+          )
+        ) {
+          return {
+            summary: "an object that may include extra fields",
+            clamped: false,
+          };
+        }
+      }
+      if (entries.length === 0) {
+        return { summary: "an empty object", clamped: true };
+      }
+
+      let allClamped = true;
+      const fieldDescriptions: string[] = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        const [name, propSchema] = entries[i]!;
+        if (!SAFE_FIELD_NAME_RE.test(name)) {
+          allClamped = false;
+          continue;
+        }
+        const child = describeSchemaNode(propSchema, depth + 1);
+        if (child === null || !child.clamped) {
+          allClamped = false;
+        }
+        if (fieldDescriptions.length < 4) {
+          const kind = child?.summary ?? "value";
+          fieldDescriptions.push(`${name} (${kind})`);
+        }
+      }
+      if (fieldDescriptions.length === 0) {
+        return { summary: "a fixed set of fields", clamped: allClamped };
+      }
+      const extraCount = entries.length - fieldDescriptions.length;
+      const suffix = extraCount > 0 ? `, plus ${extraCount} more` : "";
+      return {
+        summary: `${fieldDescriptions.join(", ")}${suffix}`,
+        clamped: allClamped,
+      };
+    }
     default:
       return null;
   }
@@ -293,64 +570,206 @@ function describePrimitiveSchema(schema: Record<string, unknown>): string | null
 export function describeComputeOutputSchema(
   schema: unknown,
 ): { summary: string; clamped: boolean } | null {
-  if (!isPlainObject(schema)) return null;
+  return describeSchemaNode(schema, 0);
+}
 
-  const primitive = describePrimitiveSchema(schema);
-  if (primitive !== null) {
-    return { summary: primitive, clamped: true };
-  }
+interface UniformCaveatField {
+  present: boolean;
+  uniform: boolean;
+  conflict: boolean;
+  value: unknown;
+  canonical: string | null;
+}
 
-  if (schema.type !== "object") return null;
-  const additionalFalse = schema.additionalProperties === false;
-  if (!additionalFalse) {
+interface ComputeCaveatAnalysis {
+  hasActions: boolean;
+  hasInvalidOrEmptyCaveat: boolean;
+  hasConflict: boolean;
+  functionCid: string | null;
+  provenance: unknown;
+  outputSchema: unknown;
+  quota: unknown;
+  bindingId: string | null;
+  bindingIdMismatch: boolean;
+}
+
+function inspectUniformField(
+  caveats: readonly Record<string, unknown>[],
+  readValue: (caveat: Record<string, unknown>) => unknown,
+): UniformCaveatField {
+  if (caveats.length === 0) {
     return {
-      summary: "an object that may include extra fields",
-      clamped: false,
+      present: false,
+      uniform: false,
+      conflict: false,
+      value: undefined,
+      canonical: null,
     };
   }
+  let anyPresent = false;
+  let allPresent = true;
+  let firstCanonical: string | null = null;
+  let firstValue: unknown;
+  let conflict = false;
 
-  if (!isPlainObject(schema.properties)) {
-    return { summary: "an empty object", clamped: true };
-  }
-
-  const entries = Object.entries(schema.properties);
-  if (entries.length === 0) {
-    return { summary: "an empty object", clamped: true };
-  }
-
-  const fieldDescriptions: string[] = [];
-  for (const [name, propSchema] of entries.slice(0, 4)) {
-    if (!SAFE_FIELD_NAME_RE.test(name) || !isPlainObject(propSchema)) {
-      return {
-        summary: "a fixed set of fields",
-        clamped: true,
-      };
+  for (const caveat of caveats) {
+    const val = readValue(caveat);
+    if (val === undefined) {
+      allPresent = false;
+      continue;
     }
-    const kind = describePrimitiveSchema(propSchema) ?? (propSchema.type === "object" ? "object" : "value");
-    fieldDescriptions.push(`${name} (${kind})`);
+    anyPresent = true;
+    const encoded = canonicalComputeJson(val);
+    if (encoded === null) {
+      conflict = true;
+      continue;
+    }
+    if (firstCanonical === null) {
+      firstCanonical = encoded;
+      firstValue = val;
+    } else if (encoded !== firstCanonical) {
+      conflict = true;
+    }
   }
-  const extraCount = entries.length - fieldDescriptions.length;
-  const suffix = extraCount > 0 ? `, plus ${extraCount} more` : "";
+
   return {
-    summary: `${fieldDescriptions.join(", ")}${suffix}`,
-    clamped: true,
+    present: anyPresent,
+    uniform: allPresent && anyPresent && !conflict && firstCanonical !== null,
+    conflict: conflict || (anyPresent && !allPresent),
+    value: firstValue,
+    canonical: firstCanonical,
   };
 }
 
-function firstCaveatValue(
+function analyzeComputeCaveats(
   grant: CapabilityGrant,
   verbs: ReadonlySet<string>,
-  key: string,
-): unknown {
+  resourceBindingId: string | null,
+): ComputeCaveatAnalysis {
+  const plainCaveats: Record<string, unknown>[] = [];
+  let hasActions = false;
+  let hasInvalidOrEmptyCaveat = false;
+  let hasDirectCidConflict = false;
+
   for (const action of grant.actions) {
     if (!verbs.has(verbOf(action.ability))) continue;
+    hasActions = true;
+    if (!Array.isArray(action.caveats) || action.caveats.length === 0) {
+      hasInvalidOrEmptyCaveat = true;
+      continue;
+    }
     for (const caveat of action.caveats) {
-      if (isPlainObject(caveat) && Object.hasOwn(caveat, key)) {
-        return caveat[key];
+      if (!isPlainObject(caveat)) {
+        hasInvalidOrEmptyCaveat = true;
+        continue;
       }
+      if (Object.keys(caveat).length === 0) {
+        hasInvalidOrEmptyCaveat = true;
+      }
+      if (
+        Object.hasOwn(caveat, "functionCid") &&
+        Object.hasOwn(caveat, "artifactCid") &&
+        caveat.functionCid !== caveat.artifactCid
+      ) {
+        hasDirectCidConflict = true;
+      }
+      plainCaveats.push(caveat);
     }
   }
-  return undefined;
+
+  const cidField = inspectUniformField(plainCaveats, (c) =>
+    Object.hasOwn(c, "functionCid")
+      ? c.functionCid
+      : Object.hasOwn(c, "artifactCid")
+        ? c.artifactCid
+        : undefined,
+  );
+  const provField = inspectUniformField(plainCaveats, (c) =>
+    Object.hasOwn(c, "provenance") ? c.provenance : undefined,
+  );
+  const schemaField = inspectUniformField(plainCaveats, (c) =>
+    Object.hasOwn(c, "outputSchema") ? c.outputSchema : undefined,
+  );
+  const quotaField = inspectUniformField(plainCaveats, (c) =>
+    Object.hasOwn(c, "quota") ? c.quota : undefined,
+  );
+  const bindingField = inspectUniformField(plainCaveats, (c) =>
+    Object.hasOwn(c, "bindingId") ? c.bindingId : undefined,
+  );
+
+  let bindingId = resourceBindingId;
+  let bindingIdMismatch = false;
+  if (bindingField.present) {
+    if (
+      !bindingField.uniform ||
+      typeof bindingField.value !== "string" ||
+      !BINDING_ID_RE.test(bindingField.value)
+    ) {
+      bindingIdMismatch = true;
+    } else if (
+      resourceBindingId !== null &&
+      bindingField.value !== resourceBindingId
+    ) {
+      bindingIdMismatch = true;
+    } else if (bindingId === null) {
+      bindingId = bindingField.value;
+    }
+  }
+
+  const functionCid =
+    !hasInvalidOrEmptyCaveat &&
+    !hasDirectCidConflict &&
+    cidField.uniform &&
+    typeof cidField.value === "string" &&
+    ARTIFACT_CID_RE.test(cidField.value)
+      ? cidField.value
+      : null;
+
+  const hasConflict =
+    hasDirectCidConflict ||
+    cidField.conflict ||
+    provField.conflict ||
+    schemaField.conflict ||
+    quotaField.conflict ||
+    bindingIdMismatch;
+
+  return {
+    hasActions,
+    hasInvalidOrEmptyCaveat,
+    hasConflict,
+    functionCid,
+    provenance: !hasInvalidOrEmptyCaveat && provField.uniform ? provField.value : undefined,
+    outputSchema: !hasInvalidOrEmptyCaveat && schemaField.uniform ? schemaField.value : undefined,
+    quota: !hasInvalidOrEmptyCaveat && quotaField.uniform ? quotaField.value : undefined,
+    bindingId,
+    bindingIdMismatch,
+  };
+}
+
+function matchPinnedTemplate(
+  rawProv: unknown,
+  functionCid: string | null,
+  rawSchema: unknown,
+  outputClamped: boolean,
+  verifiedTemplates: ReadonlyMap<string, VerifiedComputeTemplatePin>,
+): string | null {
+  if (
+    functionCid === null ||
+    !outputClamped ||
+    !isPlainObject(rawProv) ||
+    rawProv.kind !== "template" ||
+    typeof rawProv.templateId !== "string" ||
+    !TEMPLATE_ID_RE.test(rawProv.templateId)
+  ) {
+    return null;
+  }
+  const pin = verifiedTemplates.get(rawProv.templateId);
+  if (pin === undefined || pin.functionCid !== functionCid) return null;
+  const canonicalSchema = canonicalComputeJson(rawSchema);
+  if (canonicalSchema === null || canonicalSchema !== pin.canonicalOutputSchema) {
+    return null;
+  }
+  return pin.templateId;
 }
 
 /**
@@ -359,35 +778,55 @@ function firstCaveatValue(
  */
 export function extractComputeBindConfirmation(
   grant: CapabilityGrant,
+  verifiedTemplates: ReadonlyMap<string, VerifiedComputeTemplatePin> = VERIFIED_COMPUTE_TEMPLATES,
 ): ComputeBindConfirmation | null {
   const verbs = extractComputeVerbs(grant.actions.map((a) => a.ability));
   if (verbs === null || (!verbs.has("bind") && !verbs.has("*"))) return null;
 
   const parsed = parseComputeResource(grant.space, grant.path);
-  const bindingId = parsed?.kind === "binding" ? parsed.bindingId : null;
+  const resourceBindingId = parsed?.kind === "binding" ? parsed.bindingId : null;
+  const isWildcard = verbs.has("*");
 
-  const bindVerbs = new Set(["bind", "*"]);
-  const rawCid = firstCaveatValue(grant, bindVerbs, "functionCid");
-  const functionCid =
-    typeof rawCid === "string" && ARTIFACT_CID_RE.test(rawCid) ? rawCid : null;
-  const shortFunctionCid = functionCid ? abbreviateCid(functionCid) : null;
+  const bindAnalysis = analyzeComputeCaveats(
+    grant,
+    new Set(["bind", "*"]),
+    resourceBindingId,
+  );
+  let functionCid = bindAnalysis.functionCid;
+  let hasCaveatIssue =
+    bindAnalysis.hasInvalidOrEmptyCaveat || bindAnalysis.hasConflict;
 
-  const rawProv = firstCaveatValue(grant, bindVerbs, "provenance");
-  let templateId: string | null = null;
-  if (
-    isPlainObject(rawProv) &&
-    rawProv.kind === "verified-template" &&
-    typeof rawProv.templateId === "string" &&
-    TEMPLATE_ID_RE.test(rawProv.templateId)
-  ) {
-    templateId = rawProv.templateId;
+  if (verbs.has("execute")) {
+    const execAnalysis = analyzeComputeCaveats(
+      grant,
+      new Set(["execute"]),
+      resourceBindingId,
+    );
+    if (
+      execAnalysis.functionCid !== null &&
+      functionCid !== null &&
+      execAnalysis.functionCid !== functionCid
+    ) {
+      functionCid = null;
+      hasCaveatIssue = true;
+    }
   }
-  const isCustomCode = templateId === null;
 
-  const rawSchema = firstCaveatValue(grant, bindVerbs, "outputSchema");
-  const output = describeComputeOutputSchema(rawSchema);
+  const shortFunctionCid = functionCid ? abbreviateCid(functionCid) : null;
+  const output = describeComputeOutputSchema(bindAnalysis.outputSchema);
   const outputSummary = output?.summary ?? null;
-  const outputClamped = output?.clamped ?? false;
+  const outputClamped = Boolean(
+    output?.clamped && outputSummary !== null && !hasCaveatIssue,
+  );
+
+  const templateId = matchPinnedTemplate(
+    bindAnalysis.provenance,
+    functionCid,
+    bindAnalysis.outputSchema,
+    outputClamped,
+    verifiedTemplates,
+  );
+  const isCustomCode = templateId === null;
 
   const warnings: string[] = [];
   if (functionCid === null) {
@@ -396,6 +835,15 @@ export function extractComputeBindConfirmation(
   if (isCustomCode && !outputClamped) {
     warnings.push("Output shape is not restricted to fixed fields.");
   }
+  if (bindAnalysis.hasConflict) {
+    warnings.push("Caveats contain conflicting function or schema limits.");
+  }
+
+  const showApprovedFactNote =
+    !isWildcard &&
+    functionCid !== null &&
+    outputClamped &&
+    !hasCaveatIssue;
 
   if (!isCustomCode) {
     const headline = "Approve verified compute template";
@@ -403,8 +851,9 @@ export function extractComputeBindConfirmation(
       ? ` Returns ${outputClamped ? "only " : ""}${outputSummary}.`
       : "";
     const idPart = shortFunctionCid ? ` (${shortFunctionCid})` : "";
+    const tail = showApprovedFactNote ? ` ${COMPUTE_APPROVED_FACT_NOTE}` : "";
     return {
-      bindingId,
+      bindingId: bindAnalysis.bindingId,
       functionCid,
       shortFunctionCid,
       isCustomCode: false,
@@ -412,21 +861,24 @@ export function extractComputeBindConfirmation(
       outputSummary,
       outputClamped,
       headline,
-      summaryLine: `Verified template ${templateId}${idPart}.${outputPart} ${COMPUTE_APPROVED_FACT_NOTE}`,
+      summaryLine: `Verified template ${templateId}${idPart}.${outputPart}${tail}`,
       warnings,
     };
   }
 
   const headline = "Confirm custom compute function";
   const outputPart = outputSummary
-    ? ` Returns ${outputClamped ? "only " : ""}${outputSummary}.`
+    ? outputClamped
+      ? ` Returns only ${outputSummary}.`
+      : ` Returns ${outputSummary}. Output is not restricted to fixed fields.`
     : " Output shape is not fixed.";
   const lead = shortFunctionCid
     ? `Custom function ${shortFunctionCid}.${outputPart}`
     : `Custom compute function.${outputPart}`;
+  const tail = showApprovedFactNote ? ` ${COMPUTE_APPROVED_FACT_NOTE}` : "";
 
   return {
-    bindingId,
+    bindingId: bindAnalysis.bindingId,
     functionCid,
     shortFunctionCid,
     isCustomCode: true,
@@ -434,7 +886,7 @@ export function extractComputeBindConfirmation(
     outputSummary,
     outputClamped,
     headline,
-    summaryLine: `${lead} ${COMPUTE_APPROVED_FACT_NOTE}`,
+    summaryLine: `${lead}${tail}`,
     warnings,
   };
 }
@@ -491,18 +943,44 @@ export function computeDisplayLabel(
   return `${joined.charAt(0).toUpperCase()}${joined.slice(1)} compute functions`;
 }
 
-function buildExecuteDetail(grant: CapabilityGrant): string {
-  const execVerbs = new Set(["execute", "*"]);
-  const quota = formatComputeQuota(firstCaveatValue(grant, execVerbs, "quota"));
-  const rawCid = firstCaveatValue(grant, execVerbs, "functionCid");
-  const cidNote =
-    typeof rawCid === "string" && ARTIFACT_CID_RE.test(rawCid)
-      ? `Pinned function ${abbreviateCid(rawCid)}. `
-      : "";
-  if (quota) {
-    return `${quota}. ${cidNote}${COMPUTE_APPROVED_FACT_NOTE}`;
+function uniformExecuteQuota(
+  grant: CapabilityGrant,
+  resourceBindingId: string | null,
+): string | null {
+  const analysis = analyzeComputeCaveats(
+    grant,
+    new Set(["execute", "*"]),
+    resourceBindingId,
+  );
+  if (analysis.hasInvalidOrEmptyCaveat || analysis.hasConflict) return null;
+  return formatComputeQuota(analysis.quota);
+}
+
+function buildExecuteDetail(
+  grant: CapabilityGrant,
+  resourceBindingId: string | null,
+): string {
+  const analysis = analyzeComputeCaveats(
+    grant,
+    new Set(["execute", "*"]),
+    resourceBindingId,
+  );
+  const parts: string[] = [];
+  if (!analysis.hasInvalidOrEmptyCaveat && !analysis.hasConflict) {
+    const quota = formatComputeQuota(analysis.quota);
+    if (quota) parts.push(`${quota}.`);
+    if (analysis.functionCid) {
+      parts.push(`Pinned function ${abbreviateCid(analysis.functionCid)}.`);
+    }
+    const output = describeComputeOutputSchema(analysis.outputSchema);
+    if (analysis.functionCid && output?.clamped) {
+      parts.push(`Returns only ${output.summary}.`);
+      parts.push(COMPUTE_APPROVED_FACT_NOTE);
+      return parts.join(" ");
+    }
   }
-  return `${cidNote}${COMPUTE_APPROVED_FACT_NOTE}`;
+  parts.push(COMPUTE_EXECUTE_NOTE);
+  return parts.join(" ");
 }
 
 function resourceOfGrant(grant: CapabilityGrant): string {
@@ -523,6 +1001,7 @@ function resourceOfGrant(grant: CapabilityGrant): string {
  */
 export function buildComputeStatements(
   grant: CapabilityGrant,
+  verifiedTemplates: ReadonlyMap<string, VerifiedComputeTemplatePin> = VERIFIED_COMPUTE_TEMPLATES,
 ): StatementEntry[] | null {
   if (grant.family !== "compute" || grant.serviceMismatch === true) {
     return null;
@@ -534,13 +1013,25 @@ export function buildComputeStatements(
 
   const owner = ownerPrefix(grant.ownedBySelf);
   const resource = resourceOfGrant(grant);
-  const bindConfirmation = extractComputeBindConfirmation(grant);
+  const resourceBindingId = parsed.kind === "binding" ? parsed.bindingId : null;
+  const bindConfirmation = extractComputeBindConfirmation(
+    grant,
+    verifiedTemplates,
+  );
+  const executeQuota = verbs.has("execute") || verbs.has("*")
+    ? uniformExecuteQuota(grant, resourceBindingId)
+    : null;
 
   if (verbs.has("*")) {
+    const parts = [
+      "Can upload, connect, run, and list compute functions in this space.",
+    ];
+    if (bindConfirmation) parts.push(bindConfirmation.summaryLine);
+    if (executeQuota) parts.push(`${executeQuota}.`);
     return [
       {
         primaryText: `Manage and run ${owner}compute functions`,
-        detail: bindConfirmation?.summaryLine ?? COMPUTE_APPROVED_FACT_NOTE,
+        detail: parts.join(" "),
         service: grant.service,
         resource,
       },
@@ -581,7 +1072,7 @@ export function buildComputeStatements(
             parsed.kind === "binding"
               ? `Connect \`${parsed.bindingId}\` to ${owner}data`
               : `Connect ${owner}compute functions to data`,
-          detail: bindConfirmation?.summaryLine ?? COMPUTE_APPROVED_FACT_NOTE,
+          detail: bindConfirmation!.summaryLine,
           service: grant.service,
           resource,
           ...(parsed.kind === "binding" ? { codeSpans: true as const } : {}),
@@ -595,7 +1086,7 @@ export function buildComputeStatements(
             parsed.kind === "binding"
               ? `Run ${owner}function \`${parsed.bindingId}\``
               : `Run ${owner}compute functions`,
-          detail: buildExecuteDetail(grant),
+          detail: buildExecuteDetail(grant, resourceBindingId),
           service: grant.service,
           resource,
           ...(parsed.kind === "binding" ? { codeSpans: true as const } : {}),
@@ -615,11 +1106,27 @@ export function buildComputeStatements(
     parsed.kind === "binding"
       ? `${owner}function \`${parsed.bindingId}\``
       : `${owner}compute functions`;
-  const detail = bindConfirmation
-    ? bindConfirmation.summaryLine
-    : verbs.has("execute")
-      ? buildExecuteDetail(grant)
-      : undefined;
+
+  let detail: string | undefined;
+  if (bindConfirmation) {
+    if (executeQuota) {
+      const hasApprovedNote = bindConfirmation.summaryLine.endsWith(
+        COMPUTE_APPROVED_FACT_NOTE,
+      );
+      if (hasApprovedNote) {
+        const prefix = bindConfirmation.summaryLine
+          .slice(0, -COMPUTE_APPROVED_FACT_NOTE.length)
+          .trimEnd();
+        detail = `${prefix} ${executeQuota}. ${COMPUTE_APPROVED_FACT_NOTE}`;
+      } else {
+        detail = `${bindConfirmation.summaryLine} ${executeQuota}.`;
+      }
+    } else {
+      detail = bindConfirmation.summaryLine;
+    }
+  } else if (verbs.has("execute")) {
+    detail = buildExecuteDetail(grant, resourceBindingId);
+  }
 
   return [
     {

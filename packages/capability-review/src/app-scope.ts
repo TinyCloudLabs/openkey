@@ -106,10 +106,11 @@ export const NAMED_SECRETS_SERVICES: ReadonlySet<string> = new Set([
  * even own. Use `isSignerOwnedSecretsSpace` for the exact ownership proof.
  */
 export function isSecretsSpace(space: string): boolean {
+  const lower = space.toLowerCase();
   return (
-    space === "secrets" ||
-    /:secrets(?:\/|$)/.test(space) ||
-    /:secrets:/.test(space)
+    lower === "secrets" ||
+    /:secrets(?:\/|$)/.test(lower) ||
+    /:secrets:/.test(lower)
   );
 }
 

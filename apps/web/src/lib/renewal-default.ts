@@ -87,7 +87,9 @@ export function initialApprovalRenewalStartsTicked(
         lower.includes('secret') ||
         lower.includes('host') ||
         lower === 'bind' ||
-        lower.endsWith('/bind')
+        lower.endsWith('/bind') ||
+        lower === 'deploy' ||
+        lower.endsWith('/deploy')
       );
     })) {
       return false;

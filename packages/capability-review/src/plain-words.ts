@@ -82,11 +82,11 @@ const PLAIN_ACTIONS: Record<
     "key.unblock": ["Unblock {owner}keys", ["unblock"], "keys"],
   },
   compute: {
-    deploy: ["Upload {owner}compute functions", ["upload"], "compute functions"],
-    bind: ["Connect {owner}compute functions", ["connect"], "compute functions"],
-    execute: ["Run {owner}compute functions", ["run"], "compute functions"],
-    list: ["List {owner}compute functions", ["list"], "compute functions"],
-    "*": ["Manage {owner}compute functions", ["manage"], "compute functions"],
+    deploy: ["Upload compute functions on {owner}{data}", ["upload"], "compute functions on {data}"],
+    bind: ["Connect compute functions to {owner}{data}", ["connect"], "compute functions on {data}"],
+    execute: ["Run compute functions on {owner}{data}", ["run"], "compute functions on {data}"],
+    list: ["List compute functions on {owner}{data}", ["list"], "compute functions on {data}"],
+    "*": ["Manage compute functions on {owner}{data}", ["manage"], "compute functions on {data}"],
   },
   signing: {
     "key.create": ["Create {owner}signing keys", ["create"], "signing keys"],

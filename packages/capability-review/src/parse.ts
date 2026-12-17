@@ -17,7 +17,7 @@ import { isKeyDeleteAbility } from "./key-resource.js";
 import { parseEncryptionResource } from "./encryption-resource.js";
 import { parseSiweFields, siweExpirationTime } from "./siwe-fields.js";
 import { PROTOCOL_HINT } from "./copy.js";
-import { parseSigningResource, signingOwnerMatchesSigner } from "./signing-keys.js";
+import { parseSigningResource, signingActionRefusal, signingOwnerMatchesSigner } from "./signing-keys.js";
 import { SITE_RESOURCE_PREFIX, siteSpaceOwner } from "./tinycloud-site.js";
 import type {
   CapabilityAction,
@@ -624,16 +624,21 @@ function buildActions(
           typeof c === "object" &&
           Object.keys(c as Record<string, unknown>).length > 0,
       );
-    // `key.delete` can never be granted to an app: it is listed, never
-    // selected and never toggled.
-    const isKeyDelete = isKeyDeleteAbility(ability);
+    const resource = entry.resourceService
+      ? (entry.path ? `${entry.space}/${entry.resourceService}/${entry.path}` : `${entry.space}/${entry.resourceService}`)
+      : (entry.path ? `${entry.space}/${entry.path}` : entry.space);
+    // `key.delete` and refused signing scopes can never be granted to an app:
+    // they stay listed, never selected, and never editable.
+    const isNeverApprovable =
+      isKeyDeleteAbility(ability) ||
+      signingActionRefusal(resource, ability, caveats) !== null;
     return {
       id,
       ability,
       verb,
-      required: isRequired,
-      selected: isSelected && !isKeyDelete,
-      editable: ctx.editable && !isRequired && !hasMeaningfulCaveats && !isKeyDelete,
+      required: isRequired && !isNeverApprovable,
+      selected: isSelected && !isNeverApprovable,
+      editable: ctx.editable && !isRequired && !hasMeaningfulCaveats && !isNeverApprovable,
       caveats,
     };
   });

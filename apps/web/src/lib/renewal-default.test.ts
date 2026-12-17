@@ -109,9 +109,12 @@ describe('renewalNeedsSensitiveConfirm (broad: drives renewal opt-in and the D7 
 describe('initialApprovalRenewalStartsTicked (pre-SIWE default)', () => {
   const space = FIXTURE_META.ownSpace;
 
-  test('ticks standing ordinary scoped KV requests upfront', () => {
+  test('ticks standing ordinary scoped KV and personal compute/execute requests upfront', () => {
     expect(initialApprovalRenewalStartsTicked('standing', [
       { service: 'tinycloud.kv', space, path: 'notes/', actions: ['tinycloud.kv/get', 'tinycloud.kv/put'] },
+    ])).toBe(true);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      { service: 'tinycloud.compute', space, path: 'bindings/am-i-in-region', actions: ['tinycloud.compute/execute'] },
     ])).toBe(true);
   });
 
@@ -144,6 +147,36 @@ describe('initialApprovalRenewalStartsTicked (pre-SIWE default)', () => {
     ])).toBe(false);
     expect(initialApprovalRenewalStartsTicked('standing', [
       { service: 'tinycloud.compute', space, path: 'bindings/am-i-in-region', actions: ['tinycloud.compute/bind'] },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      { service: 'tinycloud.compute', space, path: 'artifacts/bafkreigw2eyevaox3iiymlamg3uwmm7ipldvfytdmncmaomvk4y5x6nip4', actions: ['tinycloud.compute/deploy'] },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      { service: 'tinycloud.compute', space, path: 'bindings/', actions: ['tinycloud.compute/*'] },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      {
+        service: 'tinycloud.compute',
+        space: `tinycloud:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}:secrets`,
+        path: 'bindings/am-i-in-region',
+        actions: ['tinycloud.compute/execute'],
+      },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      {
+        service: 'tinycloud.compute',
+        space: `tinycloud:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}:SECRETS`,
+        path: 'bindings/am-i-in-region',
+        actions: ['tinycloud.compute/execute'],
+      },
+    ])).toBe(false);
+    expect(initialApprovalRenewalStartsTicked('standing', [
+      {
+        service: 'tinycloud.compute',
+        space: `tinycloud:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.address}:biometrics`,
+        path: 'bindings/face-check',
+        actions: ['tinycloud.compute/execute'],
+      },
     ])).toBe(false);
   });
 });

@@ -41,6 +41,7 @@ import {
 import {
   extractSigningVerbs,
   isSigningService,
+  isSigningServiceName,
   parseSigningResource,
   signingDisplayLabel,
   signingOwnerMatchesSigner,
@@ -657,13 +658,19 @@ export function classifyRecapEntry(entry: RecapEntryLike): {
     };
   }
 
-  if (COMPUTE_SERVICES.has(service)) {
+  if (COMPUTE_SERVICES.has(service.toLowerCase())) {
     if (entry.serviceMismatch === true) {
       return unknownActionLabel(service);
     }
     const parsed = parseComputeResource(space, path);
     const verbs = extractComputeVerbs(entry.actions);
     if (parsed === null || verbs === null) {
+      if (isSecretsSpace(space)) {
+        return {
+          family: "unknown",
+          displayLabel: `Unrecognized ${service} access to secrets`,
+        };
+      }
       return unknownActionLabel(service);
     }
     return {
@@ -858,12 +865,12 @@ export function classifySeverityFromActions(
     case "compute": {
       const computeVerbs = extractComputeVerbs(actions);
       if (computeVerbs === null) {
-        return hasMutation || hasDecrypt ? "sensitive" : "attention";
+        return "sensitive";
       }
       return computeVerbsSeverity(computeVerbs, scope?.ownedBySelf === false);
     }
     case "signing-key": {
-      if (!scope || scope.ownedBySelf === false) return "sensitive";
+      if (!scope || scope.ownedBySelf !== true) return "sensitive";
       const resource = signingResourceOfEntry(scope);
       const parsed = resource === null ? null : parseSigningResource(resource);
       return signingSeverityFromActions(actions, parsed, true);
@@ -872,7 +879,8 @@ export function classifySeverityFromActions(
       if (
         scope &&
         (/(?:^|:)agents(?:[/:]|$)/.test(scope.space) ||
-          (COMPUTE_SERVICES.has(scope.service) && isSecretsSpace(scope.space)))
+          COMPUTE_SERVICES.has(scope.service.trim().toLowerCase()) ||
+          isSigningServiceName(scope.service))
       ) {
         return "sensitive";
       }

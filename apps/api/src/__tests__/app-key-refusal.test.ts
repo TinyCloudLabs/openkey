@@ -286,3 +286,132 @@ describe('refusal text', () => {
     });
   });
 });
+
+describe('signing key refusals (tinycloud.signing/*)', () => {
+  const SIGNING_URN = `urn:tinycloud:signing:${OWNER}:credentials/email-forum`;
+  const attCaveats = (resource: string, abilities: Record<string, unknown[]>) =>
+    JSON.stringify({ att: { [resource]: abilities }, prf: [] });
+
+  test.each([
+    ['exact issuer URL', 'https://issuer.credentials.org'],
+    ['wildcard witness URL', 'https://witness.credentials.org/*'],
+    ['trailing-dot witness host', 'https://witness.credentials.org.'],
+    ['witness DID URL fragment', 'did:web:issuer.credentials.org#controller'],
+  ])('refuses witness-targeted sign.kb-jwt (%s)', (_label, audience) => {
+    const msg = withRecapJson(
+      base,
+      attCaveats(SIGNING_URN, {
+        'tinycloud.signing/sign.kb-jwt': [
+          { allowedDisclosures: ['/emailDomain'], allowedAudiences: [audience] },
+        ],
+      }),
+    );
+    const refusal = appKeyRefusalForSiwe(msg);
+    expect(refusal).toEqual({ reason: 'signing_witness_audience' });
+    expect(appKeyRefusalStatus(refusal!)).toBe(403);
+    expect(appKeyRefusalCode(refusal!)).toBe('app_key_grant_refused');
+    expect(appKeyRefusalMessage(refusal!, 'browser')).toContain('issuer or witness');
+  });
+
+  test.each([
+    ['empty caveat object', [{}]],
+    [
+      'second branch empty in disjunction',
+      [
+        { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://forum.example.com'] },
+        {},
+      ],
+    ],
+    [
+      'non-https localhost audience',
+      [{ allowedDisclosures: ['/emailDomain'], allowedAudiences: ['http://localhost'] }],
+    ],
+    [
+      'explicit :443 port in origin',
+      [{ allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://forum.example.com:443'] }],
+    ],
+  ])('refuses unscoped or invalid-scope sign.kb-jwt (%s)', (_label, caveats) => {
+    const msg = withRecapJson(
+      base,
+      attCaveats(SIGNING_URN, { 'tinycloud.signing/sign.kb-jwt': caveats }),
+    );
+    const refusal = appKeyRefusalForSiwe(msg);
+    expect(refusal).toEqual({ reason: 'signing_unscoped' });
+    expect(appKeyRefusalStatus(refusal!)).toBe(403);
+    expect(appKeyRefusalCode(refusal!)).toBe('app_key_grant_refused');
+  });
+
+  test.each(['tinycloud.signing/*', 'tinycloud.signing/key.*'])('refuses wildcard %s', (ability) => {
+    const msg = withRecapJson(base, attCaveats(SIGNING_URN, { [ability]: [{}] }));
+    const refusal = appKeyRefusalForSiwe(msg);
+    expect(refusal).toEqual({ reason: 'signing_wildcard' });
+    expect(appKeyRefusalStatus(refusal!)).toBe(403);
+    expect(appKeyRefusalCode(refusal!)).toBe('app_key_grant_refused');
+
+    expect(
+      appKeyRefusalForSiwe('plain non-recap', [{ space: SIGNING_URN, path: '', actions: [ability] }]),
+    ).toEqual({ reason: 'signing_wildcard' });
+  });
+
+  test('refuses uppercase tinycloud.signing/KEY.DELETE ahead of other signing refusals', () => {
+    const deleteOnly = withRecapJson(
+      base,
+      attCaveats(SIGNING_URN, { 'tinycloud.signing/KEY.DELETE': [{}] }),
+    );
+    const refusal = appKeyRefusalForSiwe(deleteOnly);
+    expect(refusal).toEqual({ reason: 'key_delete' });
+    expect(appKeyRefusalStatus(refusal!)).toBe(403);
+    expect(appKeyRefusalCode(refusal!)).toBe('key_delete_not_grantable');
+
+    const mixed = withRecapJson(
+      base,
+      attCaveats(SIGNING_URN, {
+        'tinycloud.signing/sign.kb-jwt': [{}],
+        'tinycloud.signing/KEY.DELETE': [{}],
+      }),
+    );
+    expect(appKeyRefusalForSiwe(mixed)).toEqual({ reason: 'key_delete' });
+  });
+
+  test('passes valid scoped sign.kb-jwt and key.create (text, hex, and entries)', () => {
+    const valid = withRecapJson(
+      base,
+      attCaveats(SIGNING_URN, {
+        'tinycloud.signing/key.create': [{}],
+        'tinycloud.signing/sign.kb-jwt': [
+          {
+            credentialType: 'tinycloud.email-key-held/v1',
+            allowedDisclosures: ['/emailDomain'],
+            allowedAudiences: ['https://forum.example.com'],
+          },
+        ],
+      }),
+    );
+    const validHex = `0x${Buffer.from(valid, 'utf8').toString('hex')}`;
+    expect(appKeyRefusalForSiwe(valid)).toBeNull();
+    expect(
+      appKeyRefusalForSiwe(valid, [
+        {
+          service: 'tinycloud.signing',
+          space: SIGNING_URN,
+          path: '',
+          actions: ['tinycloud.signing/key.create', 'tinycloud.signing/sign.kb-jwt'],
+        },
+      ]),
+    ).toBeNull();
+    expect(appKeyRefusalForMessage(valid)).toBeNull();
+    expect(appKeyRefusalForMessage(validHex)).toBeNull();
+
+    const witnessMsg = withRecapJson(
+      base,
+      attCaveats(SIGNING_URN, {
+        'tinycloud.signing/sign.kb-jwt': [
+          { allowedDisclosures: ['/emailDomain'], allowedAudiences: ['https://witness.credentials.org'] },
+        ],
+      }),
+    );
+    expect(
+      appKeyRefusalForMessage(`0x${Buffer.from(witnessMsg, 'utf8').toString('hex')}`),
+    ).toEqual({ reason: 'signing_witness_audience' });
+  });
+});

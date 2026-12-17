@@ -15,6 +15,8 @@
 // Key-type selection (`did:pkh` vs `did:key`) is automatic and invisible to users.
 
 import { renderLiteral } from "./copy.js";
+import { credentialSigningDurationLabel } from "./credential-signing.js";
+import { isKeyDeleteAbility } from "./key-resource.js";
 import type { CapabilityAction, CapabilityGrant, PermissionSeverity } from "./model.js";
 import type { StatementEntry } from "./statements.js";
 
@@ -66,21 +68,20 @@ export const SIGNING_KEY_CUSTODY_NOTE =
 const MAX_KEY_PATH_BYTES = 255;
 const SEGMENT = "[a-z0-9][a-z0-9._-]{0,63}";
 const PKH_OWNER_RE = /^did:pkh:eip155:(\d+):(0x[a-fA-F0-9]{40})$/;
-const KEY_OWNER_RE = /^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{32,128}$/;
-const OWNER_RE = "(?:did:pkh:eip155:\\d+:0x[a-fA-F0-9]{40}|did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{32,128})";
+const KEY_OWNER_RE = /^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}$/;
+const OWNER_RE = "(?:did:pkh:eip155:\\d+:0x[a-fA-F0-9]{40}|did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44})";
 const SCOPE_RE = new RegExp(`^(${OWNER_RE}):credentials$`);
 const KEY_RE = new RegExp(
   `^(${OWNER_RE}):credentials/(${SEGMENT}(?:/${SEGMENT}){0,7})$`,
 );
 const DISCLOSURE_POINTER_RE = /^\/[a-zA-Z0-9_.-]{1,64}$/;
-const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
-  "localhost",
-  "127.0.0.1",
-  "[::1]",
-]);
+const PROFILE_OR_VCT_RE = /^[a-z0-9][a-z0-9._/-]{0,127}$/;
+const AUTHORITY_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::([1-9][0-9]{0,4}))?$/;
+const SPACE_SIGNING_RE = /^tinycloud:[^/]*\/(?:tinycloud\.)?signing(?:\/|$)/i;
 const WITNESS_HOSTS: ReadonlySet<string> = new Set([
   "issuer.credentials.org",
   "witness.credentials.org",
+  "credentials.org",
 ]);
 
 const KNOWN_DISCLOSURE_LABELS: Readonly<Record<string, string>> = {
@@ -112,12 +113,21 @@ export type SigningUrnView =
       grant: CapabilityGrant;
     };
 
+export type SigningActionRefusalReason =
+  | "key_delete"
+  | "signing_wildcard"
+  | "signing_witness_audience"
+  | "signing_unscoped";
+
 export interface ParsedSigningCaveats {
   allowedDisclosures: string[];
   disclosureLabels: string[];
   allowedAudiences: string[];
   audienceHosts: string[];
   credentialType: string | null;
+  credentialProfile: string | null;
+  maxTtlSeconds: number | null;
+  maxInvocations: number | null;
   hasValidScope: boolean;
   targetsWitnessAudience: boolean;
   warnings: string[];
@@ -148,7 +158,9 @@ export const SIGNING_BATCH_RENEWAL_COPY = {
 } as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function verbOf(ability: string): string {
@@ -162,12 +174,34 @@ function joinWords(words: readonly string[]): string {
     : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
 }
 
+function pushUnique(target: string[], value: string): boolean {
+  if (target.includes(value)) return false;
+  target.push(value);
+  return true;
+}
+
+function pushUniqueWarning(warnings: string[], message: string): void {
+  if (!warnings.includes(message)) warnings.push(message);
+}
+
 export function isSigningService(service: string | undefined): boolean {
   return service === "tinycloud.signing" || service === "signing";
 }
 
+export function isSigningServiceName(service: string | undefined): boolean {
+  const lower = service?.trim().toLowerCase();
+  return lower === "tinycloud.signing" || lower === "signing";
+}
+
+export function isSigningResourceUri(resource: string): boolean {
+  return (
+    resource.slice(0, SIGNING_URN_PREFIX.length).toLowerCase() ===
+      SIGNING_URN_PREFIX || SPACE_SIGNING_RE.test(resource)
+  );
+}
+
 export function isSigningKeyDeleteAction(action: { ability: string }): boolean {
-  return SIGNING_KEY_DELETE_ABILITIES.has(action.ability);
+  return isKeyDeleteAbility(action.ability);
 }
 
 /**
@@ -245,11 +279,17 @@ export function hasFailingSigningUrn(grant: CapabilityGrant): boolean {
 }
 
 export function canonicalSigningUrn(grant: CapabilityGrant): SigningUrnView {
-  if (!isSigningService(grant.service)) return { kind: "none" };
+  if (!isSigningServiceName(grant.service)) return { kind: "none" };
   const resourceService = grant.resourceService ?? "";
-  const inSpace = grant.space.startsWith(SIGNING_URN_PREFIX);
-  const inPath = grant.path.startsWith(SIGNING_URN_PREFIX);
-  const inService = resourceService.startsWith(SIGNING_URN_PREFIX);
+  const inSpace =
+    grant.space.slice(0, SIGNING_URN_PREFIX.length).toLowerCase() ===
+    SIGNING_URN_PREFIX;
+  const inPath =
+    grant.path.slice(0, SIGNING_URN_PREFIX.length).toLowerCase() ===
+    SIGNING_URN_PREFIX;
+  const inService =
+    resourceService.slice(0, SIGNING_URN_PREFIX.length).toLowerCase() ===
+    SIGNING_URN_PREFIX;
   if (!inSpace && !inPath && !inService) return { kind: "none" };
   const resource = inSpace
     ? grant.space
@@ -257,12 +297,13 @@ export function canonicalSigningUrn(grant: CapabilityGrant): SigningUrnView {
       ? grant.path
       : resourceService;
   const shapeOk =
-    (inSpace && !inPath && !inService && resourceService === "") ||
-    (inPath &&
-      !inSpace &&
-      !inService &&
-      grant.space === "signing" &&
-      resourceService === "");
+    isSigningService(grant.service) &&
+    ((inSpace && !inPath && !inService && resourceService === "") ||
+      (inPath &&
+        !inSpace &&
+        !inService &&
+        grant.space === "signing" &&
+        resourceService === ""));
   const parsed = shapeOk ? parseSigningResource(resource) : null;
   if (parsed === null) return { kind: "invalid", resource };
   return {
@@ -298,36 +339,73 @@ export function disclosureLabel(pointer: string): string {
   return `claim ${renderLiteral(clean, 32)}`;
 }
 
+function extractUrlHostForWitnessCheck(trimmed: string): string {
+  try {
+    return new URL(trimmed).hostname;
+  } catch {
+    const match = /^https?:\/\/([^/?#:*]+)/i.exec(trimmed);
+    return match?.[1] ?? "";
+  }
+}
+
 function parseAllowedAudience(raw: string): {
   host: string | null;
   isWitness: boolean;
 } {
-  if (raw.includes("*")) {
-    return { host: null, isWitness: false };
-  }
   const trimmed = raw.trim();
-  if (
-    trimmed.toLowerCase() === "did:web:issuer.credentials.org" ||
-    trimmed.toLowerCase() === "did:web:witness.credentials.org"
-  ) {
+  const lowerTrimmed = trimmed.toLowerCase();
+
+  // Check witness hosts and DIDs before wildcard checks so wildcarded or
+  // trailing-dot witness targets are still surfaced as witness refusals.
+  if (lowerTrimmed.startsWith("did:web:")) {
+    const rest = lowerTrimmed.slice("did:web:".length);
+    const sep = rest.search(/[:/?#*]/);
+    const didHost = (sep >= 0 ? rest.slice(0, sep) : rest).replace(/\.+$/, "");
+    return {
+      host: null,
+      isWitness: WITNESS_HOSTS.has(didHost),
+    };
+  }
+
+  const candidateHost = extractUrlHostForWitnessCheck(trimmed)
+    .replace(/\.+$/, "")
+    .toLowerCase();
+  if (WITNESS_HOSTS.has(candidateHost)) {
     return { host: null, isWitness: true };
   }
+
+  if (raw !== trimmed || trimmed.includes("*")) {
+    return { host: null, isWitness: false };
+  }
+  if (!trimmed.startsWith("https://")) {
+    return { host: null, isWitness: false };
+  }
+
   let url: URL;
   try {
     url = new URL(trimmed);
   } catch {
     return { host: null, isWitness: false };
   }
-  const hostname = url.hostname.toLowerCase();
-  if (WITNESS_HOSTS.has(hostname)) {
-    return { host: url.host, isWitness: true };
-  }
-  const isLoopback =
-    url.protocol === "http:" && LOOPBACK_HOSTS.has(hostname);
-  if (url.protocol !== "https:" && !isLoopback) {
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.pathname !== "/" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    url.origin !== trimmed ||
+    url.hostname.endsWith(".")
+  ) {
     return { host: null, isWitness: false };
   }
-  if (url.username !== "" || url.password !== "") {
+  const authority = trimmed.slice("https://".length);
+  const authMatch = AUTHORITY_RE.exec(authority);
+  if (
+    !authMatch ||
+    (authMatch[1] !== undefined &&
+      (Number(authMatch[1]) > 65535 || authMatch[1] === "443"))
+  ) {
     return { host: null, isWitness: false };
   }
   return { host: url.host, isWitness: false };
@@ -335,8 +413,9 @@ function parseAllowedAudience(raw: string): {
 
 /**
  * Validate `SigningCaveats` for `tinycloud.signing/sign.kb-jwt`:
- * requires exact, non-empty `allowedDisclosures` and `allowedAudiences` and
- * refuses credential-issuer/witness audiences.
+ * ReCap `caveats` is a disjunction of caveat objects, so EVERY element must
+ * individually specify exact, non-empty `allowedDisclosures` and canonical
+ * `https://` `allowedAudiences`, with zero witness audiences.
  */
 export function parseSigningCaveats(
   caveats: readonly unknown[],
@@ -346,81 +425,177 @@ export function parseSigningCaveats(
   const allowedAudiences: string[] = [];
   const audienceHosts: string[] = [];
   const warnings: string[] = [];
-  let credentialType: string | null = null;
+  let uniformCredentialType: string | null | undefined = undefined;
+  let uniformCredentialProfile: string | null | undefined = undefined;
+  let allHaveMaxTtl = true;
+  let maxTtlValue: number | null = null;
+  let allHaveMaxInvocations = true;
+  let maxInvocationsValue: number | null = null;
   let targetsWitnessAudience = false;
-  let hasInvalidEntry = false;
+  let hasInvalidEntry = !Array.isArray(caveats) || caveats.length === 0;
 
-  for (const caveat of caveats) {
-    if (!isPlainObject(caveat)) continue;
+  if (hasInvalidEntry) {
+    allHaveMaxTtl = false;
+    allHaveMaxInvocations = false;
+    pushUniqueWarning(warnings, "Missing exact approved disclosures and sites.");
+  }
 
-    if (
-      typeof caveat.credentialType === "string" &&
-      caveat.credentialType.trim().length > 0 &&
-      credentialType === null
-    ) {
-      credentialType = renderLiteral(caveat.credentialType.trim(), 64);
+  for (const caveat of Array.isArray(caveats) ? caveats : []) {
+    if (!isPlainObject(caveat)) {
+      hasInvalidEntry = true;
+      uniformCredentialType = null;
+      uniformCredentialProfile = null;
+      allHaveMaxTtl = false;
+      allHaveMaxInvocations = false;
+      pushUniqueWarning(warnings, "Contains an invalid signing caveat.");
+      continue;
     }
 
-    if (Object.hasOwn(caveat, "allowedDisclosures")) {
-      if (!Array.isArray(caveat.allowedDisclosures)) {
-        hasInvalidEntry = true;
-        warnings.push("Approved disclosures must be an explicit list.");
+    if (Object.hasOwn(caveat, "credentialType")) {
+      if (
+        typeof caveat.credentialType === "string" &&
+        PROFILE_OR_VCT_RE.test(caveat.credentialType)
+      ) {
+        if (uniformCredentialType === undefined) {
+          uniformCredentialType = caveat.credentialType;
+        } else if (uniformCredentialType !== caveat.credentialType) {
+          uniformCredentialType = null;
+        }
       } else {
-        for (const item of caveat.allowedDisclosures) {
-          if (typeof item !== "string" || !DISCLOSURE_POINTER_RE.test(item)) {
-            hasInvalidEntry = true;
-            warnings.push("Contains an invalid disclosure claim.");
-            continue;
-          }
-          if (!allowedDisclosures.includes(item)) {
-            allowedDisclosures.push(item);
-            disclosureLabels.push(disclosureLabel(item));
-          }
+        hasInvalidEntry = true;
+        uniformCredentialType = null;
+        pushUniqueWarning(warnings, "Contains an invalid credential type.");
+      }
+    } else {
+      uniformCredentialType = null;
+    }
+
+    if (Object.hasOwn(caveat, "credentialProfile")) {
+      if (
+        typeof caveat.credentialProfile === "string" &&
+        PROFILE_OR_VCT_RE.test(caveat.credentialProfile)
+      ) {
+        if (uniformCredentialProfile === undefined) {
+          uniformCredentialProfile = caveat.credentialProfile;
+        } else if (uniformCredentialProfile !== caveat.credentialProfile) {
+          uniformCredentialProfile = null;
+        }
+      } else {
+        hasInvalidEntry = true;
+        uniformCredentialProfile = null;
+        pushUniqueWarning(warnings, "Contains an invalid credential profile.");
+      }
+    } else {
+      uniformCredentialProfile = null;
+    }
+
+    if (Object.hasOwn(caveat, "maxTtlSeconds")) {
+      if (
+        typeof caveat.maxTtlSeconds === "number" &&
+        Number.isSafeInteger(caveat.maxTtlSeconds) &&
+        caveat.maxTtlSeconds >= 1
+      ) {
+        maxTtlValue =
+          maxTtlValue === null
+            ? caveat.maxTtlSeconds
+            : Math.max(maxTtlValue, caveat.maxTtlSeconds);
+      } else {
+        hasInvalidEntry = true;
+        allHaveMaxTtl = false;
+        pushUniqueWarning(warnings, "Contains an invalid proof lifetime limit.");
+      }
+    } else {
+      allHaveMaxTtl = false;
+    }
+
+    if (Object.hasOwn(caveat, "maxInvocations")) {
+      if (
+        typeof caveat.maxInvocations === "number" &&
+        Number.isSafeInteger(caveat.maxInvocations) &&
+        caveat.maxInvocations >= 1
+      ) {
+        maxInvocationsValue =
+          maxInvocationsValue === null
+            ? caveat.maxInvocations
+            : Math.max(maxInvocationsValue, caveat.maxInvocations);
+      } else {
+        hasInvalidEntry = true;
+        allHaveMaxInvocations = false;
+        pushUniqueWarning(warnings, "Contains an invalid proof count limit.");
+      }
+    } else {
+      allHaveMaxInvocations = false;
+    }
+
+    if (
+      !Object.hasOwn(caveat, "allowedDisclosures") ||
+      !Array.isArray(caveat.allowedDisclosures) ||
+      caveat.allowedDisclosures.length === 0
+    ) {
+      hasInvalidEntry = true;
+      pushUniqueWarning(warnings, "Approved disclosures must be an explicit list.");
+    } else {
+      for (const item of caveat.allowedDisclosures) {
+        if (
+          typeof item !== "string" ||
+          !DISCLOSURE_POINTER_RE.test(item) ||
+          item.includes("..")
+        ) {
+          hasInvalidEntry = true;
+          pushUniqueWarning(warnings, "Contains an invalid disclosure claim.");
+          continue;
+        }
+        if (pushUnique(allowedDisclosures, item)) {
+          disclosureLabels.push(disclosureLabel(item));
         }
       }
     }
 
-    if (Object.hasOwn(caveat, "allowedAudiences")) {
-      if (!Array.isArray(caveat.allowedAudiences)) {
-        hasInvalidEntry = true;
-        warnings.push("Approved sites must be an explicit list.");
-      } else {
-        for (const item of caveat.allowedAudiences) {
-          if (typeof item !== "string" || item.trim().length === 0) {
-            hasInvalidEntry = true;
-            warnings.push("Contains an invalid site audience.");
-            continue;
-          }
-          const parsedAudience = parseAllowedAudience(item);
-          if (parsedAudience.isWitness) {
-            targetsWitnessAudience = true;
-            warnings.push(
-              "Proof signing cannot target a credential issuer or witness.",
-            );
-            continue;
-          }
-          if (parsedAudience.host === null) {
-            hasInvalidEntry = true;
-            warnings.push("Contains an unapproved or wildcard site.");
-            continue;
-          }
-          if (!allowedAudiences.includes(item.trim())) {
-            allowedAudiences.push(item.trim());
-            audienceHosts.push(parsedAudience.host);
-          }
+    if (
+      !Object.hasOwn(caveat, "allowedAudiences") ||
+      !Array.isArray(caveat.allowedAudiences) ||
+      caveat.allowedAudiences.length === 0
+    ) {
+      hasInvalidEntry = true;
+      pushUniqueWarning(warnings, "Approved sites must be an explicit list.");
+    } else {
+      for (const item of caveat.allowedAudiences) {
+        if (typeof item !== "string" || item.trim().length === 0) {
+          hasInvalidEntry = true;
+          pushUniqueWarning(warnings, "Contains an invalid site audience.");
+          continue;
+        }
+        const parsedAudience = parseAllowedAudience(item);
+        if (parsedAudience.isWitness) {
+          targetsWitnessAudience = true;
+          pushUniqueWarning(
+            warnings,
+            "Proof signing cannot target a credential issuer or witness.",
+          );
+          continue;
+        }
+        if (parsedAudience.host === null) {
+          hasInvalidEntry = true;
+          pushUniqueWarning(warnings, "Contains an unapproved or non-canonical site.");
+          continue;
+        }
+        if (pushUnique(allowedAudiences, item)) {
+          audienceHosts.push(parsedAudience.host);
         }
       }
     }
   }
 
   if (allowedDisclosures.length === 0) {
-    warnings.push("Missing exact approved disclosures.");
+    pushUniqueWarning(warnings, "Missing exact approved disclosures.");
   }
   if (allowedAudiences.length === 0 && !targetsWitnessAudience) {
-    warnings.push("Missing exact approved sites.");
+    pushUniqueWarning(warnings, "Missing exact approved sites.");
   }
 
   const hasValidScope =
+    Array.isArray(caveats) &&
+    caveats.length > 0 &&
     !hasInvalidEntry &&
     !targetsWitnessAudience &&
     allowedDisclosures.length > 0 &&
@@ -431,11 +606,45 @@ export function parseSigningCaveats(
     disclosureLabels,
     allowedAudiences,
     audienceHosts,
-    credentialType,
+    credentialType: uniformCredentialType ?? null,
+    credentialProfile: uniformCredentialProfile ?? null,
+    maxTtlSeconds: allHaveMaxTtl ? maxTtlValue : null,
+    maxInvocations: allHaveMaxInvocations ? maxInvocationsValue : null,
     hasValidScope,
     targetsWitnessAudience,
     warnings,
   };
+}
+
+/**
+ * Shared refusal classifier for `tinycloud.signing/*` actions across the API,
+ * review parser, statement builder, and approval UI.
+ * When `caveats` is undefined (e.g. WASM summary entries without caveats),
+ * `sign.kb-jwt` caveat inspection is deferred to raw ReCap decoding.
+ */
+export function signingActionRefusal(
+  resource: string,
+  ability: string,
+  caveats?: readonly unknown[],
+): SigningActionRefusalReason | null {
+  if (isKeyDeleteAbility(ability)) {
+    return "key_delete";
+  }
+  const slash = ability.indexOf("/");
+  const namespace = slash >= 0 ? ability.slice(0, slash) : "";
+  if (!isSigningServiceName(namespace) && !isSigningResourceUri(resource)) {
+    return null;
+  }
+  if (ability.includes("*")) {
+    return "signing_wildcard";
+  }
+  if (verbOf(ability).toLowerCase() === "sign.kb-jwt") {
+    if (caveats === undefined) return null;
+    const parsed = parseSigningCaveats(caveats);
+    if (parsed.targetsWitnessAudience) return "signing_witness_audience";
+    if (!parsed.hasValidScope) return "signing_unscoped";
+  }
+  return null;
 }
 
 export function signingDisplayLabel(
@@ -455,21 +664,36 @@ export function signingDisplayLabel(
   if (verbs.size === 1 && verbs.has("key.delete")) {
     return "Refused: delete signing key";
   }
+  const isPrefix = parsed.kind === "prefix";
   const hasSign = verbs.has("sign.kb-jwt");
   const hasManage =
     verbs.has("key.create") ||
     verbs.has("key.block") ||
     verbs.has("key.unblock");
-  if (hasSign && hasManage) return "Create and use signing key";
-  if (hasSign) return "Sign credential proofs";
+  if (hasSign && hasManage) {
+    return isPrefix
+      ? "Create and use signing keys under prefix"
+      : "Create and use signing key";
+  }
+  if (hasSign) {
+    return isPrefix
+      ? "Sign credential proofs across key prefix"
+      : "Sign credential proofs";
+  }
   if (verbs.has("key.create") && verbs.size === 1) {
-    return "Create credential signing key";
+    return isPrefix
+      ? "Create credential signing keys under prefix"
+      : "Create credential signing key";
   }
   if (verbs.has("key.block") && verbs.size === 1) {
-    return "Block credential signing key";
+    return isPrefix
+      ? "Block credential signing keys under prefix"
+      : "Block credential signing key";
   }
   if (verbs.has("key.unblock") && verbs.size === 1) {
-    return "Unblock credential signing key";
+    return isPrefix
+      ? "Unblock credential signing keys under prefix"
+      : "Unblock credential signing key";
   }
   return "Manage credential signing keys";
 }
@@ -496,14 +720,21 @@ export function signingSeverityFromActions(
     : "sensitive";
 }
 
+function signingResourceString(grant: CapabilityGrant, view: SigningUrnView): string {
+  if (view.kind !== "none") return view.resource;
+  if (grant.resourceService !== null && grant.resourceService !== "") {
+    return grant.path
+      ? `${grant.space}/${grant.resourceService}/${grant.path}`
+      : `${grant.space}/${grant.resourceService}`;
+  }
+  return `${grant.space}${grant.path ? `/${grant.path}` : ""}`;
+}
+
 export function buildSigningKeyDeleteStatement(
   grant: CapabilityGrant,
   view: SigningUrnView,
 ): StatementEntry {
-  const resource =
-    view.kind === "none"
-      ? `${grant.space}${grant.path ? `/${grant.path}` : ""}`
-      : view.resource;
+  const resource = signingResourceString(grant, view);
   const parsed = view.kind === "urn" ? view.parsed : null;
   const label =
     parsed !== null && parsed.kind !== "scope"
@@ -519,32 +750,80 @@ export function buildSigningKeyDeleteStatement(
   };
 }
 
+export function buildSigningRefusalStatement(
+  grant: CapabilityGrant,
+  view: SigningUrnView,
+  reason: SigningActionRefusalReason,
+): StatementEntry {
+  if (reason === "key_delete") {
+    return buildSigningKeyDeleteStatement(grant, view);
+  }
+  const resource = signingResourceString(grant, view);
+  const failing = hasFailingSigningUrn(grant);
+  const service = failing ? renderLiteral(grant.service, 120) : grant.service;
+  const safeResource = failing ? renderLiteral(resource, 120) : resource;
+  switch (reason) {
+    case "signing_witness_audience":
+      return {
+        primaryText: "Refused: proof signing cannot target issuer",
+        detail: `${SIGNING_KEY_CUSTODY_NOTE} Proof signing cannot target a credential issuer or witness.`,
+        service,
+        resource: safeResource,
+        neverApprovable: true,
+        severity: "sensitive",
+      };
+    case "signing_unscoped":
+      return {
+        primaryText: "Refused: proof signing scope is not narrowed",
+        detail: `${SIGNING_KEY_CUSTODY_NOTE} Proof signing must list exact approved facts and sites.`,
+        service,
+        resource: safeResource,
+        neverApprovable: true,
+        severity: "sensitive",
+      };
+    case "signing_wildcard":
+      return {
+        primaryText: "Refused: wildcard signing access is not allowed",
+        detail: `${SIGNING_KEY_CUSTODY_NOTE} Apps must request specific signing permissions.`,
+        service,
+        resource: safeResource,
+        neverApprovable: true,
+        severity: "sensitive",
+      };
+  }
+}
+
+function describeCredentialKind(caveats: ParsedSigningCaveats): string | null {
+  if (
+    caveats.credentialProfile === "tinycloud.email-key-held/v1" ||
+    caveats.credentialProfile === "tinycloud.email-held/v1" ||
+    caveats.credentialType === "opencredentials.email/v1" ||
+    caveats.credentialType === "tinycloud.email-key-held/v1" ||
+    caveats.credentialType === "tinycloud.email-held/v1"
+  ) {
+    return "Verified email credential.";
+  }
+  if (caveats.credentialProfile) {
+    return `Credential profile: ${renderLiteral(caveats.credentialProfile, 64)}.`;
+  }
+  if (caveats.credentialType) {
+    return `Credential type: ${renderLiteral(caveats.credentialType, 64)}.`;
+  }
+  return null;
+}
+
 function buildSignKbJwtStatement(
   grant: CapabilityGrant,
+  parsed: Extract<SigningResource, { kind: "key" | "prefix" }>,
   action: CapabilityAction,
   resource: string,
+  view: SigningUrnView,
 ): StatementEntry {
+  const refusal = signingActionRefusal(resource, action.ability, action.caveats);
+  if (refusal !== null) {
+    return buildSigningRefusalStatement(grant, view, refusal);
+  }
   const caveats = parseSigningCaveats(action.caveats);
-  if (caveats.targetsWitnessAudience) {
-    return {
-      primaryText: "Refused: proof signing cannot target issuer",
-      detail: `${SIGNING_KEY_CUSTODY_NOTE} Proof signing cannot target a credential issuer or witness.`,
-      service: grant.service,
-      resource,
-      neverApprovable: true,
-      severity: "sensitive",
-    };
-  }
-  if (!caveats.hasValidScope) {
-    return {
-      primaryText: "Sign credential proofs (scope not narrowed)",
-      detail: `${SIGNING_KEY_CUSTODY_NOTE} Approved facts or sites are not fully listed.`,
-      service: grant.service,
-      resource,
-      severity: "sensitive",
-    };
-  }
-
   const facts = caveats.disclosureLabels;
   const hosts = caveats.audienceHosts;
   const singleFact = facts.length === 1 ? facts[0]! : `${facts.length} approved facts`;
@@ -556,12 +835,32 @@ function buildSignKbJwtStatement(
         ? "this site"
         : `${hosts.length} sites`;
 
-  const primaryText = `Prove ${singleFact} to ${sitePhrase}`;
+  const primaryText =
+    parsed.kind === "prefix"
+      ? `Prove ${singleFact} to ${sitePhrase} across key prefix`
+      : `Prove ${singleFact} to ${sitePhrase}`;
   const detailParts: string[] = [];
+  if (parsed.kind === "prefix") {
+    detailParts.push(
+      `Applies to all signing keys under ${renderLiteral(parsed.keyPath, 64)}.`,
+    );
+  }
   if (facts.length > 1 || hosts.length > 1 || (singleHost !== null && singleHost.length > 26)) {
     detailParts.push(
       `Shares ${joinWords(facts)} with ${joinWords(hosts.map((host) => renderLiteral(host, 64)))}.`,
     );
+  }
+  const credNote = describeCredentialKind(caveats);
+  if (credNote) {
+    detailParts.push(credNote);
+  }
+  if (caveats.maxInvocations !== null) {
+    const unit = caveats.maxInvocations === 1 ? "proof" : "proofs";
+    detailParts.push(`Up to ${caveats.maxInvocations} ${unit}.`);
+  }
+  if (caveats.maxTtlSeconds !== null) {
+    const ttlLabel = credentialSigningDurationLabel(caveats.maxTtlSeconds).toLowerCase();
+    detailParts.push(`Each proof valid up to ${ttlLabel}.`);
   }
   detailParts.push(SIGNING_PRIVACY_FRAMING);
 
@@ -585,25 +884,28 @@ function buildManagementStatement(
   switch (verb) {
     case "key.create":
       primaryText = plural
-        ? "Create credential signing keys"
+        ? "Create credential signing keys under prefix"
         : "Create a credential signing key";
       break;
     case "key.block":
       primaryText = plural
-        ? "Block credential signing keys"
+        ? "Block credential signing keys under prefix"
         : "Block a credential signing key";
       break;
     case "key.unblock":
       primaryText = plural
-        ? "Unblock credential signing keys"
+        ? "Unblock credential signing keys under prefix"
         : "Unblock a credential signing key";
       break;
     default:
-      primaryText = `Manage credential signing key`;
+      primaryText = "Manage credential signing key";
   }
+  const detail = plural
+    ? `Applies to all signing keys under ${renderLiteral(parsed.keyPath, 64)}. ${SIGNING_KEY_CUSTODY_NOTE}`
+    : SIGNING_KEY_CUSTODY_NOTE;
   return {
     primaryText,
-    detail: SIGNING_KEY_CUSTODY_NOTE,
+    detail,
     service: grant.service,
     resource,
     severity: "attention",
@@ -612,61 +914,94 @@ function buildManagementStatement(
 
 /**
  * Plain-English statement rows for `tinycloud.signing/*` grants.
- * Always keeps `key.delete` rows as `neverApprovable: true`, separates `sign.kb-jwt`
- * from key-management actions, and returns null on unrecognized/unowned shapes so
- * `statements.ts` fails closed to the literal fallback.
+ * Always keeps refused actions (`key.delete`, witness-targeted or unscoped
+ * `sign.kb-jwt`, and wildcard signing) as `neverApprovable: true`, separates
+ * `sign.kb-jwt` from key-management actions, and returns null on unrecognized
+ * or unowned shapes so `statements.ts` fails closed to the literal fallback.
  */
 export function buildSigningStatements(
   grant: CapabilityGrant,
 ): StatementEntry[] | null {
-  if (!isSigningService(grant.service)) return null;
+  if (!isSigningServiceName(grant.service)) return null;
   const view = canonicalSigningUrn(grant);
-  const deletes = grant.actions.filter(isSigningKeyDeleteAction);
-  const others = grant.actions.filter((a) => !isSigningKeyDeleteAction(a));
+  const resource = signingResourceString(grant, view);
+  const refused: Array<{ action: CapabilityAction; reason: SigningActionRefusalReason }> = [];
+  const allowed: CapabilityAction[] = [];
+
+  for (const action of grant.actions) {
+    const reason = signingActionRefusal(resource, action.ability, action.caveats);
+    if (reason !== null) {
+      refused.push({ action, reason });
+    } else {
+      allowed.push(action);
+    }
+  }
 
   if (
+    !isSigningService(grant.service) ||
     grant.serviceMismatch === true ||
     view.kind !== "urn" ||
     view.parsed.kind === "scope" ||
     grant.ownedBySelf !== true ||
     !extractSigningVerbs(grant.actions.map((a) => a.ability))
   ) {
-    if (deletes.length > 0 && others.length === 0) {
-      return deletes.map(() => buildSigningKeyDeleteStatement(grant, view));
+    if (refused.length > 0 && allowed.length === 0) {
+      return refused.map(({ reason }) =>
+        buildSigningRefusalStatement(grant, view, reason),
+      );
     }
     return null;
   }
 
   const parsed = view.parsed;
-  const resource = view.resource;
   const rows: StatementEntry[] = [];
 
-  for (const action of others) {
+  for (const action of allowed) {
     const verb = verbOf(action.ability);
     if (verb === "sign.kb-jwt") {
-      rows.push(buildSignKbJwtStatement(grant, action, resource));
+      rows.push(buildSignKbJwtStatement(grant, parsed, action, view.resource, view));
     } else {
-      rows.push(buildManagementStatement(grant, parsed, verb, resource));
+      rows.push(buildManagementStatement(grant, parsed, verb, view.resource));
     }
   }
-  for (const _del of deletes) {
-    rows.push(buildSigningKeyDeleteStatement(grant, view));
+  for (const { reason } of refused) {
+    rows.push(buildSigningRefusalStatement(grant, view, reason));
   }
   return rows;
 }
 
 /**
- * The `key.delete` rows of a signing grant, whether or not the action is
- * selected. Shown as refused and never approvable.
+ * All never-approvable signing rows of a grant (`key.delete`, witness-targeted
+ * `sign.kb-jwt`, unscoped/invalid `sign.kb-jwt`, and wildcard signing actions),
+ * whether or not selected. Shown as refused and never approvable.
  */
 export function signingKeyNotGrantableStatements(
   grant: CapabilityGrant,
 ): StatementEntry[] {
-  if (!isSigningService(grant.service)) return [];
-  const actions = grant.actions.filter(isSigningKeyDeleteAction);
-  if (actions.length === 0) return [];
   const view = canonicalSigningUrn(grant);
-  return actions.map(() => buildSigningKeyDeleteStatement({ ...grant, actions }, view));
+  const fallbackResource =
+    grant.resourceService !== null && grant.resourceService !== ""
+      ? grant.path
+        ? `${grant.space}/${grant.resourceService}/${grant.path}`
+        : `${grant.space}/${grant.resourceService}`
+      : `${grant.space}${grant.path ? `/${grant.path}` : ""}`;
+  const resource = view.kind === "none" ? fallbackResource : view.resource;
+  if (!isSigningServiceName(grant.service) && !isSigningResourceUri(resource)) {
+    return [];
+  }
+  const rows: StatementEntry[] = [];
+  for (const action of grant.actions) {
+    const reason = signingActionRefusal(resource, action.ability, action.caveats);
+    if (reason === null) continue;
+    rows.push(
+      buildSigningRefusalStatement(
+        { ...grant, actions: [action] },
+        view,
+        reason,
+      ),
+    );
+  }
+  return rows;
 }
 
 /**

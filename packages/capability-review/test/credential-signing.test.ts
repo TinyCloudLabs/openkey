@@ -7,9 +7,11 @@ import {
   CREDENTIAL_SIGNING_COPY,
   EMAIL_HELD_PROFILE,
   EMAIL_KEY_HELD_PROFILE,
+  EXPECTED_REBIND_AUDIENCE,
   HELD_PRESENTATION_STATEMENT,
   KEY_BINDING_DOMAIN,
   ORG_BINDING_DOMAIN,
+  REBIND_OWNER_APPROVAL_DOMAIN,
   SD_HASH_RESOURCE_PREFIX,
   buildCredentialSigningStatement,
   buildStatement,
@@ -348,5 +350,122 @@ describe("TC-4722: tinycloud.credentials/account-binding/v1 ReCap capability and
       ),
     ).toBeNull();
     expect(buildCredentialSigningStatement("not a credential payload")).toBeNull();
+  });
+
+  test("enforces exact 44-char did:key, rejects malformed ownerDid, and warns when ownerDid is omitted on key-binding/v1", () => {
+    const shortKeyDid = NODE_KEY_DID.slice(0, -1);
+    const longKeyDid = `${NODE_KEY_DID}H`;
+    expect(
+      parseCredentialSigningMessage(
+        accountBindingMessage({ profile: EMAIL_KEY_HELD_PROFILE, holderDid: shortKeyDid }, KEY_BINDING_DOMAIN),
+      ),
+    ).toBeNull();
+    expect(
+      parseCredentialSigningMessage(
+        accountBindingMessage({ profile: EMAIL_KEY_HELD_PROFILE, holderDid: longKeyDid }, KEY_BINDING_DOMAIN),
+      ),
+    ).toBeNull();
+
+    // Malformed ownerDid fails closed on both account-binding/v1 and key-binding/v1
+    expect(
+      parseCredentialSigningMessage(
+        accountBindingMessage({ ownerDid: "not-a-did" }, ACCOUNT_BINDING_DOMAIN),
+      ),
+    ).toBeNull();
+    expect(
+      parseCredentialSigningMessage(
+        accountBindingMessage(
+          { profile: EMAIL_KEY_HELD_PROFILE, holderDid: NODE_KEY_DID, ownerDid: "did:web:evil.example" },
+          KEY_BINDING_DOMAIN,
+        ),
+      ),
+    ).toBeNull();
+
+    // Missing ownerDid on key-binding/v1 warns when signing with an Ethereum account
+    const missingOwnerParsed = parseCredentialSigningMessage(
+      accountBindingMessage({ profile: EMAIL_KEY_HELD_PROFILE, holderDid: NODE_KEY_DID }, KEY_BINDING_DOMAIN),
+    );
+    expect(missingOwnerParsed?.kind).toBe("account-binding");
+    if (missingOwnerParsed?.kind !== "account-binding") throw new Error("expected account-binding");
+    expect(missingOwnerParsed.holderAddress).toBeNull();
+    expect(credentialSigningWarnings(missingOwnerParsed, ADDRESS)).toEqual([
+      CREDENTIAL_SIGNING_COPY.warnings.missingOwnerKeyBinding,
+    ]);
+  });
+
+  test("parses and validates tinycloud.credentials/rebind-owner-approval/v1 with exact target DIDs", () => {
+    const targetOne = NODE_KEY_DID;
+    const targetTwo = "did:key:z6MkrJVnaZkeFzdQyMZu1cgjg7k1pZZ6pvBQ7XJPt4swbTQ2";
+    const accountTarget = `did:pkh:eip155:1:${ADDRESS}`;
+    const baseRebindPayload = {
+      type: REBIND_OWNER_APPROVAL_DOMAIN,
+      audience: EXPECTED_REBIND_AUDIENCE,
+      ownerRootDid: accountTarget,
+      sourceDid: accountTarget,
+      sourceCredentialHash: VALID_SD_HASH,
+      allowedTargetDids: [targetOne, targetTwo],
+      issuedAt: 1_700_000_000,
+      expiresAt: 1_700_000_300,
+    };
+    const rebindText = `${REBIND_OWNER_APPROVAL_DOMAIN}\0${JSON.stringify(baseRebindPayload)}`;
+    const rebindHex = `0x${Buffer.from(rebindText, "utf8").toString("hex")}`;
+
+    for (const candidate of [rebindText, rebindHex]) {
+      const parsed = parseCredentialSigningMessage(candidate);
+      expect(parsed?.kind).toBe("rebind-owner-approval");
+      if (parsed?.kind !== "rebind-owner-approval") throw new Error("expected rebind-owner-approval");
+      expect(parsed.allowedTargetDids).toEqual([targetOne, targetTwo]);
+      expect(parsed.audienceHost).toBe("witness.credentials.org");
+      expect(parsed.approvalLifetimeSeconds).toBe(300);
+      expect(credentialSigningWarnings(parsed, ADDRESS)).toEqual([]);
+      expect(credentialSigningHeadline(parsed)).toEqual({
+        containerTitle: CREDENTIAL_SIGNING_COPY.rebindApproval.containerTitle,
+        headline: CREDENTIAL_SIGNING_COPY.rebindApproval.headline,
+        hint: CREDENTIAL_SIGNING_COPY.rebindApproval.hint,
+      });
+
+      const statement = credentialSigningStatement(parsed);
+      expect(statement.primaryText).toBe("Approve credential copy to 2 targets");
+      expect(statement.detail).toContain(targetOne);
+      expect(statement.detail).toContain(targetTwo);
+      expect(statement.detail).toContain("5 minutes");
+      expect(statement.resource).toBe(REBIND_OWNER_APPROVAL_DOMAIN);
+    }
+
+    // Account mismatch and unexpected audience emit clear warnings
+    const wrongVerifierText = `${REBIND_OWNER_APPROVAL_DOMAIN}\0${JSON.stringify({
+      ...baseRebindPayload,
+      audience: "https://other.credentials.org",
+    })}`;
+    const parsedWrongVerifier = parseCredentialSigningMessage(wrongVerifierText)!;
+    expect(credentialSigningWarnings(parsedWrongVerifier, OTHER_ADDRESS)).toEqual([
+      CREDENTIAL_SIGNING_COPY.warnings.accountMismatchRebind,
+      CREDENTIAL_SIGNING_COPY.warnings.unexpectedRebindAudience,
+    ]);
+
+    // Invalid shapes fail closed
+    const badPayloads: Array<Record<string, unknown>> = [
+      { ...baseRebindPayload, extra: true },
+      Object.fromEntries(Object.entries(baseRebindPayload).filter(([k]) => k !== "allowedTargetDids")),
+      { ...baseRebindPayload, ownerRootDid: NODE_KEY_DID },
+      { ...baseRebindPayload, sourceDid: "did:web:issuer.credentials.org" },
+      { ...baseRebindPayload, sourceCredentialHash: "short" },
+      { ...baseRebindPayload, allowedTargetDids: [`did:pkh:eip155:1:${OTHER_ADDRESS}`] },
+      { ...baseRebindPayload, allowedTargetDids: [targetOne, targetOne] },
+      {
+        ...baseRebindPayload,
+        allowedTargetDids: Array.from(
+          { length: 33 },
+          (_, i) => `${NODE_KEY_DID.slice(0, -1)}${"123456789ABCDEFGHJKLMNPQRSTUVWXYZ"[i]!}`,
+        ),
+      },
+      { ...baseRebindPayload, expiresAt: baseRebindPayload.issuedAt + 901 },
+      { ...baseRebindPayload, audience: "http://witness.credentials.org" },
+    ];
+    for (const bad of badPayloads) {
+      expect(
+        parseCredentialSigningMessage(`${REBIND_OWNER_APPROVAL_DOMAIN}\0${JSON.stringify(bad)}`),
+      ).toBeNull();
+    }
   });
 });
