@@ -1,0 +1,213 @@
+import { describe, expect, test } from "bun:test";
+import {
+  ACCOUNT_BINDING_DOMAIN,
+  CREDENTIAL_ACQUISITION_PROTOCOL,
+  CREDENTIAL_SIGNING_COPY,
+  EMAIL_HELD_PROFILE,
+  HELD_PRESENTATION_STATEMENT,
+  ORG_BINDING_DOMAIN,
+  SD_HASH_RESOURCE_PREFIX,
+  credentialPresentationValidForLabel,
+  credentialSigningDurationLabel,
+  credentialSigningHeadline,
+  credentialSigningIssuerLabel,
+  credentialSigningProfileLabel,
+  credentialSigningWarnings,
+  parseCredentialSigningMessage,
+} from "../src/index.js";
+
+const ADDRESS = "0xD55900000000000000000000000000000000F412";
+const OTHER_ADDRESS = "0x1111111111111111111111111111111111111111";
+const VALID_SD_HASH = "a".repeat(43);
+
+function accountBindingMessage(overrides: Record<string, unknown> = {}, domain = ACCOUNT_BINDING_DOMAIN): string {
+  const payload = {
+    audience: "tinycloud://credentials",
+    challengeNonce: "n".repeat(32),
+    completionContext: "sdk-acquisition",
+    completionOrigin: "https://localhost",
+    credentialLifetimeSeconds: 31_536_000,
+    descriptorDigest: "dc3_DuvzipXwYkTfjKqTaK1c3VS0YSPnaBsYSQriC0w",
+    expiresAt: "2026-12-17T17:15:00Z",
+    holderDid: `did:pkh:eip155:1:${ADDRESS}`,
+    issuedAt: "2026-12-17T17:05:00Z",
+    issuer: "did:web:issuer.credentials.org",
+    issuerKid: "did:web:issuer.credentials.org#controller",
+    jti: "urn:uuid:00000000-0000-4000-8000-000000000001",
+    normalizedClaimsDigest: "b".repeat(43),
+    openerOrigin: "https://localhost",
+    profile: EMAIL_HELD_PROFILE,
+    profileVersion: 1,
+    protocol: CREDENTIAL_ACQUISITION_PROTOCOL,
+    requestId: "r".repeat(32),
+    requirementDigest: "d".repeat(43),
+    type: domain,
+    ...overrides,
+  };
+  return `${domain}\0${JSON.stringify(payload)}`;
+}
+
+function heldPresentationSiwe(overrides: {
+  domain?: string;
+  address?: string;
+  statement?: string;
+  uri?: string;
+  version?: string;
+  chainId?: string;
+  nonce?: string;
+  issuedAt?: string;
+  expirationTime?: string | null;
+  resources?: string[];
+} = {}): string {
+  const domain = overrides.domain ?? "artful-reed-0f25be.tinycloud.site";
+  const address = overrides.address ?? ADDRESS;
+  const statement = overrides.statement ?? HELD_PRESENTATION_STATEMENT;
+  const uri = overrides.uri ?? `https://${domain}`;
+  const version = overrides.version ?? "1";
+  const chainId = overrides.chainId ?? "1";
+  const nonce = overrides.nonce ?? "AbCdEfGhIjKlMnOpQrStUvWx";
+  const issuedAt = overrides.issuedAt ?? "2026-12-17T17:05:00Z";
+  const expirationTime = overrides.expirationTime === undefined ? "2026-12-17T17:08:00Z" : overrides.expirationTime;
+  const resources = overrides.resources ?? [`${SD_HASH_RESOURCE_PREFIX}${VALID_SD_HASH}`];
+  return [
+    `${domain} wants you to sign in with your Ethereum account:`,
+    address,
+    "",
+    statement,
+    "",
+    `URI: ${uri}`,
+    `Version: ${version}`,
+    `Chain ID: ${chainId}`,
+    `Nonce: ${nonce}`,
+    `Issued At: ${issuedAt}`,
+    ...(expirationTime === null ? [] : [`Expiration Time: ${expirationTime}`]),
+    ...(resources.length > 0 ? ["Resources:", ...resources.map((r) => `- ${r}`)] : []),
+  ].join("\n");
+}
+
+const toHex = (text: string) => `0x${Buffer.from(text, "utf8").toString("hex")}`;
+
+describe("parseCredentialSigningMessage: account binding", () => {
+  test("parses verified email account-binding message from raw UTF-8 text and 0x hex", () => {
+    const raw = accountBindingMessage();
+    for (const input of [raw, toHex(raw)]) {
+      const parsed = parseCredentialSigningMessage(input);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.kind).toBe("account-binding");
+      if (parsed?.kind !== "account-binding") throw new Error("expected account-binding");
+      expect(parsed.profile).toBe(EMAIL_HELD_PROFILE);
+      expect(parsed.profileKind).toBe("email");
+      expect(parsed.issuer).toBe("did:web:issuer.credentials.org");
+      expect(parsed.issuerHost).toBe("issuer.credentials.org");
+      expect(parsed.holderAddress).toBe(ADDRESS);
+      expect(parsed.credentialLifetimeSeconds).toBe(31_536_000);
+      expect(credentialSigningHeadline(parsed)).toEqual({
+        containerTitle: "Save Credential",
+        headline: "Save verified email credential",
+        hint: CREDENTIAL_SIGNING_COPY.accountBinding.hint,
+      });
+      expect(credentialSigningProfileLabel(parsed)).toBe("Verified email");
+      expect(credentialSigningIssuerLabel(parsed)).toBe("OpenCredentials (issuer.credentials.org)");
+      expect(credentialSigningDurationLabel(parsed.credentialLifetimeSeconds)).toBe("1 year");
+      expect(credentialSigningWarnings(parsed, ADDRESS)).toEqual([]);
+    }
+  });
+
+  test("parses org-membership binding with org issuer host and 30-day lifetime", () => {
+    const raw = accountBindingMessage(
+      {
+        profile: "tinycloud.org-membership/v1",
+        issuer: "did:web:oaaaaaaaaaaaaaaaaaaaaaaaaaa.orgs.credentials.org",
+        issuerKid: "did:web:oaaaaaaaaaaaaaaaaaaaaaaaaaa.orgs.credentials.org#controller",
+        credentialLifetimeSeconds: 30 * 86_400,
+      },
+      ORG_BINDING_DOMAIN,
+    );
+    const parsed = parseCredentialSigningMessage(raw);
+    expect(parsed?.kind).toBe("account-binding");
+    if (parsed?.kind !== "account-binding") throw new Error("expected account-binding");
+    expect(parsed.profileKind).toBe("org-membership");
+    expect(credentialSigningHeadline(parsed).headline).toBe("Save organization credential");
+    expect(credentialSigningProfileLabel(parsed)).toBe("Organization membership");
+    expect(credentialSigningIssuerLabel(parsed)).toBe("oaaaaaaaaaaaaaaaaaaaaaaaaaa.orgs.credentials.org");
+    expect(credentialSigningDurationLabel(parsed.credentialLifetimeSeconds)).toBe("30 days");
+  });
+
+  test("warns on holder account mismatch or unexpected audience", () => {
+    const raw = accountBindingMessage({
+      holderDid: `did:pkh:eip155:1:${OTHER_ADDRESS}`,
+      audience: "https://evil.example",
+    });
+    const parsed = parseCredentialSigningMessage(raw)!;
+    const warnings = credentialSigningWarnings(parsed, ADDRESS);
+    expect(warnings).toContain(CREDENTIAL_SIGNING_COPY.warnings.accountMismatchBinding);
+    expect(warnings).toContain(CREDENTIAL_SIGNING_COPY.warnings.unexpectedAudience);
+  });
+
+  test("fails closed on missing fields, mismatched type, control chars, or expired/bad timestamps", () => {
+    expect(parseCredentialSigningMessage("plain hello world")).toBeNull();
+    expect(parseCredentialSigningMessage(`${ACCOUNT_BINDING_DOMAIN}\0not-json`)).toBeNull();
+    expect(parseCredentialSigningMessage(accountBindingMessage({ type: "other" }))).toBeNull();
+    expect(parseCredentialSigningMessage(accountBindingMessage({ protocol: "other" }))).toBeNull();
+    expect(parseCredentialSigningMessage(accountBindingMessage({ credentialLifetimeSeconds: 0 }))).toBeNull();
+    expect(parseCredentialSigningMessage(accountBindingMessage({ expiresAt: "2026-12-17T17:00:00Z" }))).toBeNull();
+    expect(parseCredentialSigningMessage(accountBindingMessage({ profile: "bad\nprofile" }))).toBeNull();
+    expect(parseCredentialSigningMessage(accountBindingMessage({ requestId: "" }))).toBeNull();
+  });
+});
+
+describe("parseCredentialSigningMessage: held presentation SIWE", () => {
+  test("parses valid held presentation SIWE with single sd-hash resource", () => {
+    const raw = heldPresentationSiwe();
+    const parsed = parseCredentialSigningMessage(raw);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.kind).toBe("held-presentation");
+    if (parsed?.kind !== "held-presentation") throw new Error("expected held-presentation");
+    expect(parsed.audience).toBe("artful-reed-0f25be.tinycloud.site");
+    expect(parsed.holderAddress).toBe(ADDRESS);
+    expect(parsed.sdHash).toBe(VALID_SD_HASH);
+    expect(credentialSigningHeadline(parsed)).toEqual({
+      containerTitle: "Verify Credential",
+      headline: "Prove a saved credential",
+      hint: CREDENTIAL_SIGNING_COPY.heldPresentation.hint,
+    });
+    expect(credentialPresentationValidForLabel(parsed)).toBe("3 minutes");
+    expect(credentialSigningWarnings(parsed, ADDRESS, "https://artful-reed-0f25be.tinycloud.site")).toEqual([]);
+  });
+
+  test("warns on audience/origin mismatch, signer mismatch, and missing expiration time", () => {
+    const raw = heldPresentationSiwe({
+      address: OTHER_ADDRESS,
+      expirationTime: null,
+    });
+    const parsed = parseCredentialSigningMessage(raw)!;
+    const warnings = credentialSigningWarnings(parsed, ADDRESS, "https://other.tinycloud.site");
+    expect(warnings).toContain(CREDENTIAL_SIGNING_COPY.warnings.accountMismatchPresentation);
+    expect(warnings).toContain(
+      CREDENTIAL_SIGNING_COPY.warnings.originMismatch("artful-reed-0f25be.tinycloud.site", "other.tinycloud.site"),
+    );
+    expect(warnings).toContain(CREDENTIAL_SIGNING_COPY.warnings.missingExpiry);
+  });
+
+  test("fails closed if SIWE includes extra resources, ReCap URIs, wrong statement, or mismatched URI", () => {
+    expect(
+      parseCredentialSigningMessage(
+        heldPresentationSiwe({
+          resources: [`${SD_HASH_RESOURCE_PREFIX}${VALID_SD_HASH}`, "urn:recap:eyJhdHQiOnt9fQ"],
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseCredentialSigningMessage(heldPresentationSiwe({ statement: "Sign in to example.com" })),
+    ).toBeNull();
+    expect(
+      parseCredentialSigningMessage(heldPresentationSiwe({ uri: "https://other.example" })),
+    ).toBeNull();
+    expect(
+      parseCredentialSigningMessage(heldPresentationSiwe({ uri: "http://artful-reed-0f25be.tinycloud.site" })),
+    ).toBeNull();
+    expect(
+      parseCredentialSigningMessage(heldPresentationSiwe({ resources: ["urn:tinycloud:sd-hash:short"] })),
+    ).toBeNull();
+  });
+});

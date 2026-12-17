@@ -1,0 +1,404 @@
+// Review of OpenCredentials signing payloads (TC-4750):
+//   1. Account-bound credential issuance (`tinycloud.credentials/account-binding/v1\0{...}`
+//      and `tinycloud.credentials/org-binding/v1\0{...}`), as exact UTF-8 text or `0x` hex.
+//   2. Held credential presentation SIWE (`Present a TinyCloud held credential` with a single
+//      `urn:tinycloud:sd-hash:<digest>` resource).
+//
+// Any missing or invalid field fails closed to `null`, keeping the default exact-byte / plain SIWE
+// view. The signed bytes and signing path are never altered.
+
+import { abbreviateDid } from "./host-siwe.js";
+import { parseSiweFields } from "./siwe-fields.js";
+
+export const ACCOUNT_BINDING_DOMAIN = "tinycloud.credentials/account-binding/v1";
+export const ORG_BINDING_DOMAIN = "tinycloud.credentials/org-binding/v1";
+export const CREDENTIAL_ACQUISITION_PROTOCOL = "tinycloud.credentials/acquisition/v1";
+export const HELD_PRESENTATION_STATEMENT = "Present a TinyCloud held credential";
+export const SD_HASH_RESOURCE_PREFIX = "urn:tinycloud:sd-hash:";
+
+export const EMAIL_HELD_PROFILE = "tinycloud.email-held/v1";
+export const ORG_MEMBERSHIP_PROFILES: ReadonlySet<string> = new Set([
+  "tinycloud.org-membership/v1",
+  "tinycloud.org-membership-free/v1",
+]);
+
+const EXPECTED_BINDING_AUDIENCE = "tinycloud://credentials";
+const OPENCREDENTIALS_ISSUER_DID = "did:web:issuer.credentials.org";
+
+const MAX_CREDENTIAL_MESSAGE_LENGTH = 32_768;
+const MAX_JSON_LENGTH = 16_384;
+
+const HEX_MESSAGE = /^0[xX](?:[0-9a-fA-F]{2})+$/;
+const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
+const PKH_DID = /^did:pkh:eip155:(\d+):(0x[0-9a-fA-F]{40})$/;
+const DID_WEB_HOST = /^did:web:([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)$/i;
+const SD_HASH_RESOURCE = /^urn:tinycloud:sd-hash:([A-Za-z0-9_-]{43})$/;
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export type CredentialProfileKind = "email" | "org-membership" | "other";
+
+export interface ParsedCredentialAccountBinding {
+  kind: "account-binding";
+  bindingDomain: typeof ACCOUNT_BINDING_DOMAIN | typeof ORG_BINDING_DOMAIN;
+  profile: string;
+  profileVersion: number;
+  profileKind: CredentialProfileKind;
+  issuer: string;
+  issuerHost: string | null;
+  issuerKid: string;
+  holderDid: string;
+  holderAddress: string | null;
+  audience: string;
+  credentialLifetimeSeconds: number;
+  issuedAt: string;
+  expiresAt: string;
+  requestId: string;
+}
+
+export interface ParsedCredentialHeldPresentation {
+  kind: "held-presentation";
+  audience: string;
+  holderAddress: string;
+  sdHash: string;
+  issuedAt: string;
+  expirationTime: string | null;
+}
+
+export type ParsedCredentialSigning =
+  | ParsedCredentialAccountBinding
+  | ParsedCredentialHeldPresentation;
+
+const cleanString = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0 && !CONTROL_CHAR.test(value);
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const isRfc3339 = (value: unknown): value is string =>
+  cleanString(value) && RFC3339.test(value) && Number.isFinite(Date.parse(value));
+
+function hexToStrictUtf8(message: string): string | null {
+  if (!HEX_MESSAGE.test(message)) return null;
+  const digits = message.slice(2);
+  const bytes = new Uint8Array(digits.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = Number.parseInt(digits.slice(i * 2, i * 2 + 2), 16);
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (error) {
+    if (error instanceof TypeError) return null;
+    throw error;
+  }
+}
+
+function classifyProfile(profile: string): CredentialProfileKind {
+  if (profile === EMAIL_HELD_PROFILE) return "email";
+  if (ORG_MEMBERSHIP_PROFILES.has(profile)) return "org-membership";
+  return "other";
+}
+
+function parseAccountBindingText(text: string): ParsedCredentialAccountBinding | null {
+  let bindingDomain: typeof ACCOUNT_BINDING_DOMAIN | typeof ORG_BINDING_DOMAIN | null = null;
+  if (text.startsWith(`${ACCOUNT_BINDING_DOMAIN}\0`)) {
+    bindingDomain = ACCOUNT_BINDING_DOMAIN;
+  } else if (text.startsWith(`${ORG_BINDING_DOMAIN}\0`)) {
+    bindingDomain = ORG_BINDING_DOMAIN;
+  } else {
+    return null;
+  }
+
+  const jsonBody = text.slice(bindingDomain.length + 1);
+  if (jsonBody.length === 0 || jsonBody.length > MAX_JSON_LENGTH || !jsonBody.startsWith("{")) {
+    return null;
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(jsonBody);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(raw)) return null;
+
+  if (raw.type !== bindingDomain) return null;
+  if (raw.protocol !== CREDENTIAL_ACQUISITION_PROTOCOL) return null;
+  if (!cleanString(raw.profile)) return null;
+  if (typeof raw.profileVersion !== "number" || !Number.isSafeInteger(raw.profileVersion) || raw.profileVersion < 1) {
+    return null;
+  }
+  if (!cleanString(raw.issuer) || !raw.issuer.startsWith("did:")) return null;
+  if (!cleanString(raw.issuerKid)) return null;
+  if (!cleanString(raw.holderDid)) return null;
+  if (!cleanString(raw.audience)) return null;
+  if (
+    typeof raw.credentialLifetimeSeconds !== "number" ||
+    !Number.isSafeInteger(raw.credentialLifetimeSeconds) ||
+    raw.credentialLifetimeSeconds <= 0
+  ) {
+    return null;
+  }
+  if (!isRfc3339(raw.issuedAt) || !isRfc3339(raw.expiresAt)) return null;
+  if (Date.parse(raw.expiresAt) <= Date.parse(raw.issuedAt)) return null;
+
+  const requiredStrings = [
+    "requestId",
+    "challengeNonce",
+    "jti",
+    "descriptorDigest",
+    "requirementDigest",
+    "normalizedClaimsDigest",
+    "openerOrigin",
+    "completionOrigin",
+    "completionContext",
+  ] as const;
+  for (const field of requiredStrings) {
+    if (!cleanString(raw[field])) return null;
+  }
+
+  const pkh = PKH_DID.exec(raw.holderDid);
+  const issuerHost = DID_WEB_HOST.exec(raw.issuer)?.[1] ?? null;
+
+  return {
+    kind: "account-binding",
+    bindingDomain,
+    profile: raw.profile,
+    profileVersion: raw.profileVersion,
+    profileKind: classifyProfile(raw.profile),
+    issuer: raw.issuer,
+    issuerHost,
+    issuerKid: raw.issuerKid,
+    holderDid: raw.holderDid,
+    holderAddress: pkh?.[2] ?? null,
+    audience: raw.audience,
+    credentialLifetimeSeconds: raw.credentialLifetimeSeconds,
+    issuedAt: raw.issuedAt,
+    expiresAt: raw.expiresAt,
+    requestId: raw.requestId as string,
+  };
+}
+
+function parseHeldPresentationText(text: string): ParsedCredentialHeldPresentation | null {
+  const parsed = parseSiweFields(text);
+  if (!parsed.ok) return null;
+  const { fields } = parsed;
+
+  if (fields.scheme !== undefined) return null;
+  if (fields.statement !== HELD_PRESENTATION_STATEMENT) return null;
+  if (fields.version !== "1" || fields.chainId !== "1") return null;
+  if (fields.notBefore !== undefined || fields.requestId !== undefined) return null;
+  if (!Array.isArray(fields.resources) || fields.resources.length !== 1) return null;
+
+  const sdMatch = SD_HASH_RESOURCE.exec(fields.resources[0]!);
+  if (!sdMatch?.[1]) return null;
+
+  let uri: URL;
+  try {
+    uri = new URL(fields.uri);
+  } catch {
+    return null;
+  }
+  if (uri.protocol !== "https:") return null;
+  if (uri.username !== "" || uri.password !== "" || uri.pathname !== "/" || uri.search !== "" || uri.hash !== "") {
+    return null;
+  }
+  if (uri.origin !== fields.uri) return null;
+  if (uri.host.toLowerCase() !== fields.domain.toLowerCase()) return null;
+
+  if (fields.expirationTime !== undefined) {
+    if (Date.parse(fields.expirationTime) <= Date.parse(fields.issuedAt)) return null;
+  }
+
+  return {
+    kind: "held-presentation",
+    audience: fields.domain,
+    holderAddress: fields.address,
+    sdHash: sdMatch[1],
+    issuedAt: fields.issuedAt,
+    expirationTime: fields.expirationTime ?? null,
+  };
+}
+
+/**
+ * Parse a credential-signing message (OpenCredentials account-binding payload or held-credential
+ * presentation SIWE). Returns `null` for any other message or any malformed payload so callers
+ * fail closed to the default exact-byte / plain SIWE review.
+ */
+export function parseCredentialSigningMessage(message: string): ParsedCredentialSigning | null {
+  if (typeof message !== "string" || message.length === 0 || message.length > MAX_CREDENTIAL_MESSAGE_LENGTH) {
+    return null;
+  }
+
+  const directBinding = parseAccountBindingText(message);
+  if (directBinding !== null) return directBinding;
+
+  if (HEX_MESSAGE.test(message)) {
+    const decoded = hexToStrictUtf8(message);
+    if (decoded !== null) {
+      const hexBinding = parseAccountBindingText(decoded);
+      if (hexBinding !== null) return hexBinding;
+    }
+    return null;
+  }
+
+  return parseHeldPresentationText(message);
+}
+
+// ---------------------------------------------------------------------------
+// Copy & helpers for the OpenKey approval screen (TC-4750).
+
+export const CREDENTIAL_SIGNING_COPY = {
+  badge: "OpenCredentials",
+  sectionLabel: "Credential signature",
+  warningHeading: "Check before you sign",
+  accountBinding: {
+    containerTitle: "Save Credential",
+    emailHeadline: "Save verified email credential",
+    orgHeadline: "Save organization credential",
+    genericHeadline: "Bind credential to your account",
+    hint: "Links this verified credential to your account so you can reuse it without proving again.",
+    scopeLabel: "No storage or secret access",
+    scopeNote: "Only links this credential to your account. Does not grant access to your data.",
+  },
+  heldPresentation: {
+    containerTitle: "Verify Credential",
+    headline: "Prove a saved credential",
+    hint: "Proves you hold a saved credential to unlock this site.",
+    proofType: "Saved credential presentation",
+    noExpiry: "Doesn't expire",
+    scopeLabel: "No storage or secret access",
+    scopeNote: "Only proves your credential for this check. Does not grant access to your data.",
+  },
+  labels: {
+    credential: "Credential",
+    issuedBy: "Issued by",
+    validFor: "Valid for",
+    proofFor: "Proof for",
+    proofType: "Proof type",
+  },
+  profiles: {
+    email: "Verified email",
+    orgMembership: "Organization membership",
+  },
+  warnings: {
+    accountMismatchBinding: "This credential is for a different account than the key you are signing with.",
+    accountMismatchPresentation: "This proof is for a different account than the key you are signing with.",
+    unexpectedAudience: "This credential binding uses an unexpected audience.",
+    missingExpiry: "This credential proof has no expiration time.",
+    originMismatch: (audience: string, originHost: string) =>
+      `This proof is for ${audience}, not ${originHost}.`,
+  },
+} as const;
+
+export function credentialSigningHeadline(parsed: ParsedCredentialSigning): {
+  containerTitle: string;
+  headline: string;
+  hint: string;
+} {
+  if (parsed.kind === "held-presentation") {
+    return {
+      containerTitle: CREDENTIAL_SIGNING_COPY.heldPresentation.containerTitle,
+      headline: CREDENTIAL_SIGNING_COPY.heldPresentation.headline,
+      hint: CREDENTIAL_SIGNING_COPY.heldPresentation.hint,
+    };
+  }
+  const headline =
+    parsed.profileKind === "email"
+      ? CREDENTIAL_SIGNING_COPY.accountBinding.emailHeadline
+      : parsed.profileKind === "org-membership"
+        ? CREDENTIAL_SIGNING_COPY.accountBinding.orgHeadline
+        : CREDENTIAL_SIGNING_COPY.accountBinding.genericHeadline;
+  return {
+    containerTitle: CREDENTIAL_SIGNING_COPY.accountBinding.containerTitle,
+    headline,
+    hint: CREDENTIAL_SIGNING_COPY.accountBinding.hint,
+  };
+}
+
+export function credentialSigningProfileLabel(parsed: ParsedCredentialAccountBinding): string {
+  if (parsed.profileKind === "email") return CREDENTIAL_SIGNING_COPY.profiles.email;
+  if (parsed.profileKind === "org-membership") return CREDENTIAL_SIGNING_COPY.profiles.orgMembership;
+  return parsed.profile;
+}
+
+export function credentialSigningIssuerLabel(parsed: ParsedCredentialAccountBinding): string {
+  if (parsed.issuer === OPENCREDENTIALS_ISSUER_DID) {
+    return "OpenCredentials (issuer.credentials.org)";
+  }
+  return parsed.issuerHost ?? abbreviateDid(parsed.issuer);
+}
+
+export function credentialSigningDurationLabel(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "Less than a minute";
+  const DAY = 86_400;
+  const HOUR = 3_600;
+  const MINUTE = 60;
+  if (seconds % (365 * DAY) === 0) {
+    const years = seconds / (365 * DAY);
+    return years === 1 ? "1 year" : `${years} years`;
+  }
+  if (seconds % DAY === 0) {
+    const days = seconds / DAY;
+    return days === 1 ? "1 day" : `${days} days`;
+  }
+  if (seconds >= DAY) {
+    const days = Math.round(seconds / DAY);
+    return days === 1 ? "1 day" : `${days} days`;
+  }
+  if (seconds % HOUR === 0) {
+    const hours = seconds / HOUR;
+    return hours === 1 ? "1 hour" : `${hours} hours`;
+  }
+  if (seconds >= HOUR) {
+    const hours = Math.round(seconds / HOUR);
+    return hours === 1 ? "1 hour" : `${hours} hours`;
+  }
+  if (seconds >= MINUTE) {
+    const mins = Math.round(seconds / MINUTE);
+    return mins === 1 ? "1 minute" : `${mins} minutes`;
+  }
+  return seconds === 1 ? "1 second" : `${Math.round(seconds)} seconds`;
+}
+
+export function credentialPresentationValidForLabel(parsed: ParsedCredentialHeldPresentation): string {
+  if (parsed.expirationTime === null) return CREDENTIAL_SIGNING_COPY.heldPresentation.noExpiry;
+  const diffSeconds = Math.round((Date.parse(parsed.expirationTime) - Date.parse(parsed.issuedAt)) / 1000);
+  return credentialSigningDurationLabel(diffSeconds);
+}
+
+export function credentialSigningWarnings(
+  parsed: ParsedCredentialSigning,
+  signerAddress: string | null | undefined,
+  verifiedOrigin?: string | null,
+): string[] {
+  const warnings: string[] = [];
+  const signer = typeof signerAddress === "string" ? signerAddress.toLowerCase() : null;
+
+  if (parsed.kind === "account-binding") {
+    if (signer !== null && (parsed.holderAddress === null || parsed.holderAddress.toLowerCase() !== signer)) {
+      warnings.push(CREDENTIAL_SIGNING_COPY.warnings.accountMismatchBinding);
+    }
+    if (parsed.audience !== EXPECTED_BINDING_AUDIENCE) {
+      warnings.push(CREDENTIAL_SIGNING_COPY.warnings.unexpectedAudience);
+    }
+    return warnings;
+  }
+
+  if (signer !== null && parsed.holderAddress.toLowerCase() !== signer) {
+    warnings.push(CREDENTIAL_SIGNING_COPY.warnings.accountMismatchPresentation);
+  }
+  if (typeof verifiedOrigin === "string" && verifiedOrigin.length > 0) {
+    try {
+      const originHost = new URL(verifiedOrigin).host;
+      if (originHost.toLowerCase() !== parsed.audience.toLowerCase()) {
+        warnings.push(CREDENTIAL_SIGNING_COPY.warnings.originMismatch(parsed.audience, originHost));
+      }
+    } catch {
+      // Ignore unparseable origin strings; SigningApproval handles origin warnings separately.
+    }
+  }
+  if (parsed.expirationTime === null) {
+    warnings.push(CREDENTIAL_SIGNING_COPY.warnings.missingExpiry);
+  }
+  return warnings;
+}

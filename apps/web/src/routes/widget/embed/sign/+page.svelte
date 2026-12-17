@@ -45,6 +45,8 @@
     registryRecordSignRefusal,
     isSiweShaped,
     siweExpirationTime,
+    parseCredentialSigningMessage,
+    credentialSigningHeadline,
   } from '@openkey/capability-review';
   import SiweOriginRefusal from '$lib/components/signing/siwe-origin-refusal.svelte';
   import RegistryRecordRefusal from '$lib/components/signing/registry-record-refusal.svelte';
@@ -1749,6 +1751,12 @@
     !!key &&
     !!reviewModel
   );
+  const credentialHeaderTitle = $derived.by(() => {
+    if (!showingReview || !reviewModel) return null;
+    if (reviewModel.protocol !== 'legacy-message' && reviewModel.protocol !== 'siwe-plain') return null;
+    const parsed = parseCredentialSigningMessage(reviewModel.rawMessage);
+    return parsed ? credentialSigningHeadline(parsed).containerTitle : null;
+  });
 
 </script>
 
@@ -1761,7 +1769,7 @@
       </svg>
     </div>
     <h1 class="text-lg font-semibold text-surface-900">
-      {showingBiometrics ? 'Voiceprint access' : 'Sign Message'}
+      {showingBiometrics ? 'Voiceprint access' : (credentialHeaderTitle ?? 'Sign Message')}
     </h1>
   </div>
 
