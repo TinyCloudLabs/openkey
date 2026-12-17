@@ -84,6 +84,7 @@ export function requireBiometricRequester(deps: BiometricRequesterDeps): Middlew
 export function isBiometricRequesterPath(method: string, pathname: string): boolean {
   if (pathname === '/api/biometrics/match') return true;
   if (pathname === '/api/biometrics/consent-links/family-grants') return method === 'GET' || method === 'OPTIONS';
+  if (pathname === '/api/biometrics/consent-links/renewal-status') return method === 'POST' || method === 'OPTIONS';
   if (/^\/api\/biometrics\/invoke\/(match|enroll|status|revoke)$/.test(pathname)) return true;
   if (pathname === '/api/biometrics/consent-links' || pathname === '/api/biometrics/consent-links/') {
     return method === 'POST' || method === 'OPTIONS';

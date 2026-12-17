@@ -879,6 +879,97 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       });
     }
 
+    for (const kind of ['web', 'native'] as const) {
+      test(`${kind} public PKCE: real provider rotates offline access independently of the website session`, async () => {
+        const { requester, browser, mac } = await family();
+        const device = kind === 'web' ? browser : mac;
+        const client_id = device.clientId;
+        const redirect_uri = kind === 'web' ? webRedirect : nativeRedirects[0]!;
+        await prisma.oauthClient.update({ where: { clientId: client_id }, data: {
+          type: kind === 'web' ? 'spa' : 'native', tokenEndpointAuthMethod: 'none',
+          scopes: ['openid', 'email', 'keys', 'offline_access'],
+        } });
+        const verifier = randomUUID() + randomUUID();
+        const query = new URLSearchParams({
+          client_id, redirect_uri, response_type: 'code', scope: 'openid offline_access', state: randomUUID(),
+          code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+        });
+        const auth = '/api/auth/oauth2';
+        const redirect = await call(indexApp, `${auth}/authorize?${query}`, {}, requester.cookie);
+        expect(redirect.status).toBe(302);
+        const consent = new URL(redirect.headers.get('location')!, api);
+        const approved = await json(await call(indexApp, `${auth}/consent`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ accept: true, oauth_query: consent.searchParams.toString() }),
+        }, requester.cookie), 200);
+        const issue = async (params: Record<string, string>) => {
+          const response = await call(indexApp, `${auth}/token`, {
+            method: 'POST', headers: { origin: device.bearer.origin }, body: new URLSearchParams({ client_id, ...params }),
+          });
+          expect(response.status).toBe(200);
+          const tokens = await response.json() as { refresh_token: string; expires_in: number };
+          expect(tokens.expires_in).toBe(300);
+          expect(typeof tokens.refresh_token).toBe('string');
+          return tokens.refresh_token;
+        };
+        const first = await issue({ grant_type: 'authorization_code', redirect_uri, code_verifier: verifier,
+          code: new URL(approved.url).searchParams.get('code')! });
+        const status = async (refresh_token: string) => json(await call(indexApp, `${links}/renewal-status`, {
+          method: 'POST', headers: { origin: device.bearer.origin }, body: new URLSearchParams({ client_id, refresh_token }),
+        }), 200);
+        expect(await status(first)).toEqual({ active: true });
+        const logout = await call(indexApp, '/api/auth/sign-out', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+        }, requester.cookie);
+        expect(logout.status).toBe(200);
+        const next = await issue({ grant_type: 'refresh_token', refresh_token: first });
+        expect(next !== first).toBe(true);
+        expect(await status(first)).toEqual({ active: false });
+        expect(await status(next)).toEqual({ active: true });
+        const row = await prisma.oauthRefreshToken.findUniqueOrThrow({
+          where: { token: createHash('sha256').update(next).digest('base64url') },
+        });
+        expect(row.expiresAt.getTime() - row.createdAt.getTime()).toBe(7 * 86400_000);
+        const revoked = await call(indexApp, `${auth}/revoke`, {
+          method: 'POST', headers: { origin: device.bearer.origin },
+          body: new URLSearchParams({ client_id, token: next, token_type_hint: 'refresh_token' }),
+        });
+        expect(revoked.ok).toBe(true);
+        expect(await status(next)).toEqual({ active: false });
+      });
+    }
+
+    test('an interrupted rotation can check its own unspent credential without disclosing identity or replaying it', async () => {
+      const { browser, mac } = await family();
+      const raw = randomUUID();
+      const token = createHash('sha256').update(raw).digest('base64url');
+      const where = { token };
+      await prisma.oauthRefreshToken.create({ data: {
+        id: randomUUID(), token, userId: browser.userId, clientId: browser.clientId,
+        scopes: ['openid', 'offline_access'], expiresAt: new Date(Date.now() + 60_000),
+      } });
+      const check = async (device = browser, origin = device.bearer.origin, value = raw, status = 200) => {
+        const response = await call(indexApp, `${links}/renewal-status`, {
+          method: 'POST', headers: { origin },
+          body: new URLSearchParams({ client_id: device.clientId, refresh_token: value }),
+        });
+        expect(response.headers.get('cache-control')).toBe('no-store');
+        expect(response.headers.get('access-control-allow-origin')).toBe('*');
+        expect(response.headers.get('access-control-allow-credentials')).toBeNull();
+        return json(response, status);
+      };
+      expect(await check()).toEqual({ active: true });
+      expect(await check(mac)).toEqual({ active: false });
+      expect(await check(browser, webOrigin, randomUUID())).toEqual({ active: false });
+      await check(browser, 'https://preview.example', raw, 403);
+      await check(browser, mac.bearer.origin, raw, 403);
+      expect(await check()).toEqual({ active: true });
+      await prisma.oauthRefreshToken.update({ where, data: { revoked: new Date() } });
+      expect(await check()).toEqual({ active: false });
+      await prisma.oauthRefreshToken.update({ where, data: { revoked: null, expiresAt: new Date(0) } });
+      expect(await check()).toEqual({ active: false });
+    });
+
     test('discovery is a credential-free OAuth CORS path, not a public link preview or session API', async () => {
       flag(true);
       const preflight = await call(indexApp, discovery, {
