@@ -200,12 +200,16 @@ test('default-only space registration: plain copy, Continue confirms with passke
   await mockSpaceRegistrationApi(page, 'default-only');
 
   const { popup, answers } = await openSpaceRegisterPopup(page, 'credentials', { width: 1280, height: 800 }, 'light');
-  await expect(popup.getByRole('heading', { name: 'Additional configuration required' })).toBeVisible();
+  await expect(popup.getByRole('heading', { name: 'Set up your credentials space' })).toBeVisible();
   await expect(popup.getByTestId('space-register-body')).toHaveText(
-    "Your credentials space isn't registered on your TinyCloud server yet. Continue to register it on node.tinycloud.xyz.",
+    'One-time setup to add your credentials space to node.tinycloud.xyz.',
   );
-  await expect(popup.getByTestId('space-register-requester')).toContainText(`Requested by ${HOST}`);
-  await expect(popup.getByTestId('space-register-account')).toHaveText(`Account: ${address}`);
+  await expect(popup.getByTestId('space-register-space')).toHaveText('credentials');
+  await expect(popup.getByTestId('space-register-server')).toHaveText('node.tinycloud.xyz');
+  await expect(popup.getByTestId('space-register-requester')).toContainText('Requested by');
+  await expect(popup.getByTestId('space-register-requester')).toContainText(HOST);
+  await expect(popup.getByTestId('space-register-account')).toHaveText('0x1234…7890');
+  await expect(popup.getByTestId('space-register-account')).toHaveAttribute('title', address);
   await expect(popup.getByTestId('space-register-approve')).toHaveText('Continue');
   await expect(popup.getByTestId('space-register-cancel')).toHaveText('Cancel');
   // Never show raw JSON/delegations to end users
@@ -214,7 +218,7 @@ test('default-only space registration: plain copy, Continue confirms with passke
   // Switch viewport & dark scheme to confirm responsive dark-mode rendering
   await popup.setViewportSize({ width: 390, height: 844 });
   await popup.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
-  await expect(popup.getByRole('heading', { name: 'Additional configuration required' })).toBeVisible();
+  await expect(popup.getByRole('heading', { name: 'Set up your credentials space' })).toBeVisible();
   await expect(popup.getByTestId('space-register-approve')).toBeVisible();
 
   await popup.getByTestId('space-register-approve').click();
@@ -227,9 +231,9 @@ test('multi-host space registration: host radio chooser renders badges cleanly a
   const calls = await mockSpaceRegistrationApi(page, 'multi-host');
 
   const { popup, answers } = await openSpaceRegisterPopup(page, 'notes', { width: 390, height: 844 }, 'light');
-  await expect(popup.getByRole('heading', { name: 'Register your notes space' })).toBeVisible();
+  await expect(popup.getByRole('heading', { name: 'Set up your notes space' })).toBeVisible();
   await expect(popup.getByTestId('space-register-body')).toHaveText(
-    'Choose which TinyCloud server should host your notes space.',
+    'Choose which TinyCloud server will host your notes space.',
   );
 
   const options = popup.getByTestId('space-register-host-option');
@@ -247,7 +251,7 @@ test('multi-host space registration: host radio chooser renders badges cleanly a
 
   await popup.setViewportSize({ width: 1280, height: 800 });
   await popup.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
-  await expect(popup.getByRole('heading', { name: 'Register your notes space' })).toBeVisible();
+  await expect(popup.getByRole('heading', { name: 'Set up your notes space' })).toBeVisible();
   await expect(options.nth(1)).toHaveAttribute('data-selected', 'true');
 
   await popup.getByTestId('space-register-approve').click();
@@ -261,7 +265,7 @@ test('Cancel resolves cleanly as skipped without trapping the owner', async ({ p
   await mockSpaceRegistrationApi(page, 'default-only');
 
   const { popup, answers } = await openSpaceRegisterPopup(page, 'notes', { width: 1280, height: 800 }, 'light');
-  await expect(popup.getByRole('heading', { name: 'Additional configuration required' })).toBeVisible();
+  await expect(popup.getByRole('heading', { name: 'Set up your notes space' })).toBeVisible();
   await popup.getByTestId('space-register-cancel').click();
   await expect.poll(answers).toEqual([
     { type: 'openkey:space-register:response', requestId: 'sr-req-1', protocolVersion: 1, success: true, outcome: 'skipped' },
@@ -280,23 +284,34 @@ test('present response closes popup immediately with zero heading flash', async 
   ]);
 });
 
-test('/widget/embed/space-register hands off to /widget/space-register?via=embed and relays outcome', async ({ page }) => {
+test('/widget/embed/space-register hands off to /widget/space-register?via=embed, reports correlated resize, and relays outcome', async ({ page }) => {
   await mockSpaceRegistrationApi(page, 'default-only');
+  // Emulate dark color scheme to confirm the embedded hand-off stays on OpenKey's light #fafafa modal shell.
+  await page.emulateMedia({ colorScheme: 'dark' });
 
   await page.goto('/__parity_harness');
   await page.evaluate(() => {
     const host = window as unknown as {
       frameAnswers: unknown[];
+      frameResizes: Array<{ type: string; height: number; requestId?: string; protocolVersion?: number }>;
       iframe: HTMLIFrameElement;
     };
     host.frameAnswers = [];
+    host.frameResizes = [];
     const iframe = document.createElement('iframe');
     iframe.src = `/widget/embed/space-register?origin=${encodeURIComponent(location.origin)}`;
     iframe.style.width = '400px';
-    iframe.style.height = '260px';
+    iframe.style.height = '400px';
     window.addEventListener('message', (event) => {
       if (event.origin !== location.origin || event.source !== iframe.contentWindow) return;
       if (event.data?.type === 'openkey:loading') return;
+      if (event.data?.type === 'openkey:resize') {
+        host.frameResizes.push(event.data);
+        if (typeof event.data.height === 'number' && event.data.height > 0) {
+          iframe.style.height = `${event.data.height}px`;
+        }
+        return;
+      }
       if (event.data?.type === 'openkey:ready') {
         iframe.contentWindow!.postMessage({
           type: 'openkey:space-register:request',
@@ -314,14 +329,33 @@ test('/widget/embed/space-register hands off to /widget/space-register?via=embed
   });
 
   const frame = page.frameLocator('iframe');
+  await expect(frame.getByTestId('space-register-handoff-heading')).toHaveText('Set up your notes space');
   await expect(frame.getByTestId('space-register-finish')).toBeEnabled();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as unknown as { frameResizes: Array<{ requestId?: string; protocolVersion?: number; height: number }> }).frameResizes),
+    )
+    .toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'openkey:resize',
+          requestId: 'sr-embed-1',
+          protocolVersion: 1,
+          height: expect.any(Number),
+        }),
+      ]),
+    );
+  const bg = await frame.getByTestId('space-register-handoff').evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(bg).toBe('rgb(250, 250, 250)');
+
   const popupPromise = page.waitForEvent('popup');
   await frame.getByTestId('space-register-finish').click();
   const popup = await popupPromise;
   await addPasskey(popup);
   expect(popup.url()).toContain('/widget/space-register?via=embed');
-  await expect(popup.getByRole('heading', { name: 'Additional configuration required' })).toBeVisible();
-  await expect(popup.getByTestId('space-register-requester')).toContainText(`Requested by ${HOST}`);
+  await expect(popup.getByRole('heading', { name: 'Set up your notes space' })).toBeVisible();
+  await expect(popup.getByTestId('space-register-requester')).toContainText('Requested by');
+  await expect(popup.getByTestId('space-register-requester')).toContainText(HOST);
   await popup.getByTestId('space-register-approve').click();
 
   await expect
@@ -397,7 +431,7 @@ test('passkey retry fetches a fresh challenge token after passkey_approval_inval
   });
 
   const { popup, answers } = await openSpaceRegisterPopup(page, 'credentials', { width: 1280, height: 800 }, 'light');
-  await expect(popup.getByRole('heading', { name: 'Additional configuration required' })).toBeVisible();
+  await expect(popup.getByRole('heading', { name: 'Set up your credentials space' })).toBeVisible();
   expect(passkeyCalls).toEqual(['token-1']);
 
   await popup.getByTestId('space-register-approve').click();

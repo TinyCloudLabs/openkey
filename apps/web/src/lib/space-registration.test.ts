@@ -10,6 +10,7 @@ import {
   readSpaceRegistrationRequest,
   spaceRegistrationAnswer,
   spaceRegistrationFailure,
+  spaceRegistrationResizeMessage,
   spaceRegistrationSuccess,
 } from './space-registration';
 
@@ -116,13 +117,30 @@ describe('space-registration protocol helpers', () => {
   });
 
   test('plain English copy builders match product UX wording', () => {
-    expect(SPACE_REGISTRATION_COPY.defaultHeading).toBe('Additional configuration required');
+    expect(SPACE_REGISTRATION_COPY.defaultHeading('credentials')).toBe('Set up your credentials space');
     expect(SPACE_REGISTRATION_COPY.defaultBody('notes', 'node.tinycloud.xyz')).toBe(
-      "Your notes space isn't registered on your TinyCloud server yet. Continue to register it on node.tinycloud.xyz.",
+      'One-time setup to add your notes space to node.tinycloud.xyz.',
     );
-    expect(SPACE_REGISTRATION_COPY.chooseHeading('notes')).toBe('Register your notes space');
+    expect(SPACE_REGISTRATION_COPY.chooseHeading('notes')).toBe('Set up your notes space');
     expect(SPACE_REGISTRATION_COPY.chooseBody('notes')).toBe(
-      'Choose which TinyCloud server should host your notes space.',
+      'Choose which TinyCloud server will host your notes space.',
     );
+    expect(SPACE_REGISTRATION_COPY.handoffHeading('credentials')).toBe('Set up your credentials space');
+    expect(SPACE_REGISTRATION_COPY.handoffBody('credentials', 'app.example')).toBe(
+      'Open OpenKey to add your credentials space to your TinyCloud server for app.example.',
+    );
+  });
+
+  test('spaceRegistrationResizeMessage builds correlated openkey:resize payloads', () => {
+    const req = { requestId: 'sr-resize-1', protocolVersion: 1 as const };
+    expect(spaceRegistrationResizeMessage(req, 284.2)).toEqual({
+      type: 'openkey:resize',
+      height: 285,
+      requestId: 'sr-resize-1',
+      protocolVersion: 1,
+    });
+    expect(spaceRegistrationResizeMessage(req, 0)).toBeNull();
+    expect(spaceRegistrationResizeMessage(req, -10)).toBeNull();
+    expect(spaceRegistrationResizeMessage(req, Number.NaN)).toBeNull();
   });
 });
