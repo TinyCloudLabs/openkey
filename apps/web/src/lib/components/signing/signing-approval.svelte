@@ -459,7 +459,12 @@
   const credentialSigningCopy = $derived(credentialSigning ? credentialSigningHeadline(credentialSigning) : null);
   const credentialSigningAlerts = $derived(
     credentialSigning
-      ? credentialSigningWarnings(credentialSigning, model.signer.address, model.requester.verifiedOrigin)
+      ? credentialSigningWarnings(
+          credentialSigning,
+          model.signer.address,
+          model.requester.verifiedOrigin,
+          model.requester.originWarning,
+        )
       : [],
   );
   const hint = $derived(
@@ -1374,19 +1379,19 @@
             </div>
           {:else}
             <div class="host-fact" data-testid="credential-signing-audience">
-              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.proofFor}</dt>
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.sharedWith}</dt>
               <dd class="host-fact-value">
                 <span class="host-fact-name mono">{credentialSigning.audience}</span>
               </dd>
             </div>
             <div class="host-fact" data-testid="credential-signing-proof-type">
-              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.proofType}</dt>
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.sharing}</dt>
               <dd class="host-fact-value">
-                <span class="host-fact-name">{CREDENTIAL_SIGNING_COPY.heldPresentation.proofType}</span>
+                <span class="host-fact-name">{CREDENTIAL_SIGNING_COPY.heldPresentation.proofSummary}</span>
               </dd>
             </div>
             <div class="host-fact" data-testid="credential-signing-valid-for">
-              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.validFor}</dt>
+              <dt class="host-fact-label">{CREDENTIAL_SIGNING_COPY.labels.expiresIn}</dt>
               <dd class="host-fact-value">
                 <span class="host-fact-name">{credentialPresentationValidForLabel(credentialSigning)}</span>
               </dd>
@@ -2295,7 +2300,16 @@
   .credential-signing-review {
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
+    gap: 0.625rem;
+  }
+
+  .credential-signing-review .host-fact {
+    grid-template-columns: 92px minmax(0, 1fr);
+  }
+
+  .credential-signing-review .summary-note {
+    padding-top: 8px;
+    border-top: 1px solid #e2e8f0;
   }
 
   .credential-badge-row {

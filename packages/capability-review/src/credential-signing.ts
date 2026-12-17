@@ -34,6 +34,7 @@ const PKH_DID = /^did:pkh:eip155:(\d+):(0x[0-9a-fA-F]{40})$/;
 const DID_WEB_HOST = /^did:web:([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)$/i;
 const SD_HASH_RESOURCE = /^urn:tinycloud:sd-hash:([A-Za-z0-9_-]{43})$/;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export type CredentialProfileKind = "email" | "org-membership" | "other";
 
@@ -198,7 +199,8 @@ function parseHeldPresentationText(text: string): ParsedCredentialHeldPresentati
   } catch {
     return null;
   }
-  if (uri.protocol !== "https:") return null;
+  const isLoopbackHttp = uri.protocol === "http:" && LOOPBACK_HOSTNAMES.has(uri.hostname.toLowerCase());
+  if (uri.protocol !== "https:" && !isLoopbackHttp) return null;
   if (uri.username !== "" || uri.password !== "" || uri.pathname !== "/" || uri.search !== "" || uri.hash !== "") {
     return null;
   }
@@ -262,19 +264,20 @@ export const CREDENTIAL_SIGNING_COPY = {
   },
   heldPresentation: {
     containerTitle: "Verify Credential",
-    headline: "Prove a saved credential",
-    hint: "Proves you hold a saved credential to unlock this site.",
-    proofType: "Saved credential presentation",
+    headline: "Confirm your credential",
+    hint: "Confirms to this site that you hold a valid saved credential.",
+    proofSummary: "One-time credential check",
     noExpiry: "Doesn't expire",
-    scopeLabel: "No storage or secret access",
-    scopeNote: "Only proves your credential for this check. Does not grant access to your data.",
+    scopeLabel: "No account access",
+    scopeNote: "Only confirms your credential for this check. Does not grant access to your files or secrets.",
   },
   labels: {
     credential: "Credential",
     issuedBy: "Issued by",
     validFor: "Valid for",
-    proofFor: "Proof for",
-    proofType: "Proof type",
+    sharedWith: "Shared with",
+    sharing: "Sharing",
+    expiresIn: "Expires in",
   },
   profiles: {
     email: "Verified email",
@@ -285,6 +288,7 @@ export const CREDENTIAL_SIGNING_COPY = {
     accountMismatchPresentation: "This proof is for a different account than the key you are signing with.",
     unexpectedAudience: "This credential binding uses an unexpected audience.",
     missingExpiry: "This credential proof has no expiration time.",
+    unverifiedOrigin: "OpenKey couldn't verify which site sent this request.",
     originMismatch: (audience: string, originHost: string) =>
       `This proof is for ${audience}, not ${originHost}.`,
   },
@@ -370,9 +374,14 @@ export function credentialSigningWarnings(
   parsed: ParsedCredentialSigning,
   signerAddress: string | null | undefined,
   verifiedOrigin?: string | null,
+  originWarning = false,
 ): string[] {
   const warnings: string[] = [];
   const signer = typeof signerAddress === "string" ? signerAddress.toLowerCase() : null;
+
+  if (originWarning) {
+    warnings.push(CREDENTIAL_SIGNING_COPY.warnings.unverifiedOrigin);
+  }
 
   if (parsed.kind === "account-binding") {
     if (signer !== null && (parsed.holderAddress === null || parsed.holderAddress.toLowerCase() !== signer)) {

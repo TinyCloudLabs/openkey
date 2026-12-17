@@ -154,7 +154,7 @@ const presentationSiwe = (domain = SITE_HOST, address = ADDRESS) =>
     `- ${SD_HASH_RESOURCE_PREFIX}${'a'.repeat(43)}`,
   ].join('\n');
 
-function modelFor(message: string, verifiedOrigin = SITE_ORIGIN) {
+function modelFor(message: string, verifiedOrigin: string | null = SITE_ORIGIN, originWarning = false) {
   return parseCapabilityReview({
     message,
     postMessageOrigin: verifiedOrigin,
@@ -172,7 +172,7 @@ function modelFor(message: string, verifiedOrigin = SITE_ORIGIN) {
       manifestIdProvenance: 'none',
       manifestDigest: null,
       domainWarning: false,
-      originWarning: false,
+      originWarning,
     },
     requesterAddress: null,
     requesterVerified: false,
@@ -195,8 +195,8 @@ function transportFor(kind: 'cli' | 'widget') {
       };
 }
 
-function renderAll(message: string, verifiedOrigin = SITE_ORIGIN) {
-  const model = modelFor(message, verifiedOrigin);
+function renderAll(message: string, verifiedOrigin: string | null = SITE_ORIGIN, originWarning = false) {
+  const model = modelFor(message, verifiedOrigin, originWarning);
   return ADAPTERS.map((adapter) => {
     const target = document.createElement('div');
     document.body.appendChild(target);
@@ -253,24 +253,30 @@ describe('SigningApproval: OpenCredentials signing messages', () => {
 
     const view = views[0]!;
     expect(view.hasReview).toBe(true);
-    expect(view.headline).toBe('Prove a saved credential');
+    expect(view.headline).toBe('Confirm your credential');
     expect(view.badge).toBe('OpenCredentials');
     expect(view.summaryText).not.toContain('No capability payload');
+    expect(view.summaryText).not.toContain('presentation');
+    expect(view.summaryText).toContain('Shared with');
     expect(view.summaryText).toContain(SITE_HOST);
-    expect(view.summaryText).toContain('Saved credential presentation');
+    expect(view.summaryText).toContain('One-time credential check');
+    expect(view.summaryText).toContain('Expires in');
     expect(view.summaryText).toContain('3 minutes');
-    expect(view.summaryText).toContain('No storage or secret access');
+    expect(view.summaryText).toContain('No account access');
     expect(view.warningText).toBe('');
     expect(view.advancedText).toContain(HELD_PRESENTATION_STATEMENT);
   });
 
-  test('account mismatch and origin mismatch surface alert warnings', () => {
+  test('account mismatch, origin mismatch, and unverified origin surface alert warnings', () => {
     const bindingViews = renderAll(bindingMessage({ holderDid: `did:pkh:eip155:1:${OTHER_ADDRESS}` }));
     expect(bindingViews[0]!.warningText).toContain('different account');
 
     const presViews = renderAll(presentationSiwe('other.tinycloud.site', OTHER_ADDRESS));
     expect(presViews[0]!.warningText).toContain('different account');
     expect(presViews[0]!.warningText).toContain('other.tinycloud.site');
+
+    const unverifiedViews = renderAll(presentationSiwe(), null, true);
+    expect(unverifiedViews[0]!.warningText).toContain("couldn't verify which site sent this request");
   });
 
   test('ordinary non-credential plain text still falls back to exact-byte review', () => {
