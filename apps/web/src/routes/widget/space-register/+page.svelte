@@ -140,76 +140,113 @@
 </script>
 
 <svelte:head>
-  <title>Register your TinyCloud space · OpenKey</title>
+  <title>Set up your TinyCloud space · OpenKey</title>
 </svelte:head>
 
 <div class="sr-page-shell min-h-screen bg-[#fafafa] text-surface-950 flex flex-col items-center justify-center px-4 py-8">
-  <Card
-    class="sr-card w-full max-w-[440px] p-5 sm:p-6"
-    data-testid="space-register-card"
-    data-phase={phase}
-  >
-    {#if skipped}
-      <p class="text-sm text-surface-700 dark:text-neutral-300">Registration cancelled.</p>
-    {:else if $session.isPending}
-      <p class="text-sm text-surface-500 dark:text-neutral-400">Checking space status…</p>
-    {:else if !signedIn}
-      <h1 class="text-lg font-semibold text-surface-950 dark:text-neutral-100">Register your TinyCloud space</h1>
-      <p class="mt-3 text-sm text-surface-600 dark:text-neutral-400">
-        Sign in to OpenKey to continue, or cancel to return without changes.
-      </p>
-      <div class="mt-5 flex flex-col gap-2.5">
-        <Button href={loginHref} class="w-full rounded-xl sr-btn-primary">
-          Sign in
-        </Button>
-        <Button
-          variant="secondary"
-          onclick={handleSkip}
-          class="w-full rounded-xl sr-btn-secondary"
-          data-testid="space-register-cancel"
-        >
-          Cancel
-        </Button>
+  <div class="w-full max-w-[400px] flex flex-col gap-4">
+    <!-- Brand lockup (intentionally non-h1 so zero-heading-flash holds when a space is already present) -->
+    <div class="flex items-center justify-center gap-2.5" data-testid="space-register-brand">
+      <div class="sr-brand-icon flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-surface-800 to-surface-950 shadow-sm">
+        <svg class="h-4 w-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" />
+        </svg>
       </div>
-    {:else if keyFailure}
-      <h1 class="text-lg font-semibold text-surface-950 dark:text-neutral-100">Space registration paused</h1>
-      <p class="mt-3 text-sm text-surface-700 dark:text-neutral-300" role="alert">{keyFailure}</p>
-      <div class="mt-5 flex flex-col gap-2.5">
-        <Button
-          variant="secondary"
-          onclick={handleSkip}
-          class="w-full rounded-xl sr-btn-secondary"
-          data-testid="space-register-cancel"
-        >
-          Cancel
-        </Button>
-      </div>
-    {:else if !standalone && !request}
-      <p class="text-sm text-surface-500 dark:text-neutral-400" data-testid="space-register-waiting">Waiting for the app…</p>
-    {:else if !activeSpaceName}
-      <h1 class="text-lg font-semibold text-surface-950 dark:text-neutral-100">Space name required</h1>
-      <p class="mt-3 text-sm text-surface-600 dark:text-neutral-400">Provide a valid TinyCloud space name to continue.</p>
-    {:else if !key}
-      <p class="text-sm text-surface-500 dark:text-neutral-400" data-testid="space-register-checking">Checking space status…</p>
-    {:else}
-      <SpaceRegistrationFlow
-        {key}
-        spaceName={activeSpaceName}
-        requestOrigin={request?.requester ?? null}
-        requesterNote={relayed ? 'the site that asked OpenKey to open this window' : 'the site that opened this window'}
-        {passkeysSupported}
-        allowPopupFallback={false}
-        inline={false}
-        {standalone}
-        ondone={handleDone}
-        oncancel={handleCancel}
-        onskip={handleSkip}
-        onleaveForTinyCloudOne={leaveForTinyCloudOne}
-        onclose={() => window.close()}
-        onphasechange={(next) => { phase = next; }}
-      />
-    {/if}
-  </Card>
+      <span class="text-sm font-semibold tracking-tight text-surface-900 dark:text-neutral-100">OpenKey</span>
+    </div>
+
+    <Card
+      class="sr-card w-full p-5 sm:p-6 shadow-sm"
+      data-testid="space-register-card"
+      data-phase={phase}
+    >
+      {#if skipped}
+        <p class="py-2 text-center text-sm text-surface-600 dark:text-neutral-300">Setup cancelled.</p>
+      {:else if $session.isPending}
+        <div class="flex flex-col items-center justify-center gap-3 py-6 text-center">
+          <svg class="h-5 w-5 animate-spin text-surface-400 dark:text-neutral-400" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+          </svg>
+          <p class="text-sm text-surface-500 dark:text-neutral-400">Checking space status…</p>
+        </div>
+      {:else if !signedIn}
+        <h1 class="text-lg font-semibold tracking-tight text-surface-950 dark:text-neutral-100">Set up your TinyCloud space</h1>
+        <p class="mt-2 text-sm leading-relaxed text-surface-600 dark:text-neutral-400">
+          Sign in to OpenKey to continue, or cancel to return without changes.
+        </p>
+        <div class="mt-5 flex flex-col gap-2.5">
+          <Button href={loginHref} class="h-11 w-full rounded-xl text-sm sr-btn-primary">
+            Sign in
+          </Button>
+          <Button
+            variant="secondary"
+            onclick={handleSkip}
+            class="h-10 w-full rounded-xl text-sm sr-btn-secondary"
+            data-testid="space-register-cancel"
+          >
+            Cancel
+          </Button>
+        </div>
+      {:else if keyFailure}
+        <h1 class="text-lg font-semibold tracking-tight text-surface-950 dark:text-neutral-100">Space setup paused</h1>
+        <p class="mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700 sr-alert" role="alert">{keyFailure}</p>
+        <div class="mt-5 flex flex-col gap-2.5">
+          <Button
+            variant="secondary"
+            onclick={handleSkip}
+            class="h-10 w-full rounded-xl text-sm sr-btn-secondary"
+            data-testid="space-register-cancel"
+          >
+            Cancel
+          </Button>
+        </div>
+      {:else if !standalone && !request}
+        <div class="flex flex-col items-center justify-center gap-3 py-6 text-center">
+          <svg class="h-5 w-5 animate-spin text-surface-400 dark:text-neutral-400" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+          </svg>
+          <p class="text-sm text-surface-500 dark:text-neutral-400" data-testid="space-register-waiting">Waiting for the app…</p>
+        </div>
+      {:else if !activeSpaceName}
+        <h1 class="text-lg font-semibold tracking-tight text-surface-950 dark:text-neutral-100">Space name required</h1>
+        <p class="mt-2 text-sm leading-relaxed text-surface-600 dark:text-neutral-400">Provide a valid TinyCloud space name to continue.</p>
+      {:else if !key}
+        <div class="flex flex-col items-center justify-center gap-3 py-6 text-center">
+          <svg class="h-5 w-5 animate-spin text-surface-400 dark:text-neutral-400" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+          </svg>
+          <p class="text-sm text-surface-500 dark:text-neutral-400" data-testid="space-register-checking">Checking space status…</p>
+        </div>
+      {:else}
+        <SpaceRegistrationFlow
+          {key}
+          spaceName={activeSpaceName}
+          requestOrigin={request?.requester ?? null}
+          requesterNote={relayed ? 'the site that asked OpenKey to open this window' : 'the site that opened this window'}
+          {passkeysSupported}
+          allowPopupFallback={false}
+          inline={false}
+          {standalone}
+          ondone={handleDone}
+          oncancel={handleCancel}
+          onskip={handleSkip}
+          onleaveForTinyCloudOne={leaveForTinyCloudOne}
+          onclose={() => window.close()}
+          onphasechange={(next) => { phase = next; }}
+        />
+      {/if}
+    </Card>
+
+    <div class="flex items-center justify-center gap-1.5 text-surface-400 dark:text-neutral-500">
+      <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" />
+      </svg>
+      <span class="text-xs">Protected by TEE hardware security</span>
+    </div>
+  </div>
 </div>
 
 <style>
@@ -219,10 +256,19 @@
       background-color: #0a0a0a;
       color: #f5f5f5;
     }
+    .sr-brand-icon {
+      background: linear-gradient(135deg, #262626, #171717);
+      border: 1px solid #333333;
+    }
     :global(.sr-card) {
-      background-color: #171717;
+      background-color: #141414;
       border-color: #262626;
       color: #f5f5f5;
+    }
+    :global(.sr-alert) {
+      background-color: rgba(127, 29, 29, 0.25);
+      border-color: rgba(185, 28, 28, 0.45);
+      color: #fca5a5;
     }
     :global(.sr-btn-primary) {
       background-color: #fafafa;
@@ -233,9 +279,15 @@
       background-color: #e5e5e5;
       border-color: #e5e5e5;
     }
+    :global(.sr-btn-primary:disabled) {
+      background-color: #d4d4d4;
+      border-color: #d4d4d4;
+      color: #171717;
+      opacity: 0.72;
+    }
     :global(.sr-btn-secondary) {
       background-color: #171717;
-      border-color: #404040;
+      border-color: #333333;
       color: #fafafa;
     }
     :global(.sr-btn-secondary:hover) {

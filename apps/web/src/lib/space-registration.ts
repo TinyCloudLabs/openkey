@@ -18,15 +18,44 @@ export const SPACE_REGISTRATION_RATE_LIMITED_MESSAGE =
   'Too many attempts in the last hour. Wait an hour, then try once more.';
 
 export const SPACE_REGISTRATION_COPY = {
-  defaultHeading: 'Additional configuration required',
+  defaultHeading: (spaceName: string) => `Set up your ${spaceName} space`,
   defaultBody: (spaceName: string, hostname: string) =>
-    `Your ${spaceName} space isn't registered on your TinyCloud server yet. Continue to register it on ${hostname}.`,
+    `One-time setup to add your ${spaceName} space to ${hostname}.`,
   defaultApprove: 'Continue',
-  chooseHeading: (spaceName: string) => `Register your ${spaceName} space`,
-  chooseBody: (spaceName: string) => `Choose which TinyCloud server should host your ${spaceName} space.`,
+  chooseHeading: (spaceName: string) => `Set up your ${spaceName} space`,
+  chooseBody: (spaceName: string) => `Choose which TinyCloud server will host your ${spaceName} space.`,
   chooseApprove: 'Approve',
   cancel: 'Cancel',
+  handoffHeading: (spaceName: string) => `Set up your ${spaceName} space`,
+  handoffFallbackHeading: 'Set up your TinyCloud space',
+  handoffBody: (spaceName: string, requesterHost: string | null) =>
+    requesterHost
+      ? `Open OpenKey to add your ${spaceName} space to your TinyCloud server for ${requesterHost}.`
+      : `Open OpenKey to add your ${spaceName} space to your TinyCloud server.`,
+  handoffFallbackBody: 'Open OpenKey to finish one-time setup for your TinyCloud space.',
+  handoffApprove: 'Continue in OpenKey',
+  handoffPending: 'Waiting for OpenKey…',
 } as const;
+
+export interface SpaceRegistrationResizeMessage {
+  type: 'openkey:resize';
+  height: number;
+  requestId: string;
+  protocolVersion: typeof SPACE_REGISTRATION_PROTOCOL_VERSION;
+}
+
+export function spaceRegistrationResizeMessage(
+  request: Pick<SpaceRegistrationRequest, 'requestId' | 'protocolVersion'>,
+  height: number,
+): SpaceRegistrationResizeMessage | null {
+  if (!Number.isFinite(height) || height <= 0) return null;
+  return {
+    type: 'openkey:resize',
+    height: Math.ceil(height),
+    requestId: request.requestId,
+    protocolVersion: request.protocolVersion,
+  };
+}
 
 export type SpaceRegistrationErrorCode =
   | 'USER_CANCELLED'

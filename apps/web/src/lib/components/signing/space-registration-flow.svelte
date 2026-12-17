@@ -2,11 +2,12 @@
   // Self-correcting space registration flow (/widget/space-register).
   // When the registry already shows the named space on a usable read-write node, prepare() answers `present`
   // and this component calls `ondone('present')` before rendering any confirmation heading (zero screen flash).
-  // Otherwise it renders either a single-action default screen ("Additional configuration required") or a
-  // multi-host / custom-host radio chooser ("Register your <spaceName> space") without raw JSON.
+  // Otherwise it renders either a single-action default screen ("Set up your <spaceName> space") or a
+  // multi-host / custom-host radio chooser ("Set up your <spaceName> space") without raw JSON.
   import { untrack } from 'svelte';
   import { api, type EthereumKey } from '$lib/api';
   import Button from '$lib/components/ui/button.svelte';
+  import { shortRecipientKey } from '$lib/recipient-key';
   import {
     confirmWithPasskey,
     isPasskeyNotSupportedError,
@@ -538,28 +539,63 @@
 
 {#snippet title(text: string)}
   {#if inline}
-    <h2 class="text-lg font-semibold text-surface-950 dark:text-neutral-100">{text}</h2>
+    <h2 class="text-lg font-semibold tracking-tight text-surface-950 dark:text-neutral-100">{text}</h2>
   {:else}
-    <h1 class="text-lg font-semibold text-surface-950 dark:text-neutral-100">{text}</h1>
+    <h1 class="text-lg font-semibold tracking-tight text-surface-950 dark:text-neutral-100">{text}</h1>
   {/if}
 {/snippet}
 
-{#snippet metadataLines()}
-  <div class="mt-3 space-y-1 text-xs text-surface-500 dark:text-neutral-400">
-    {#if requesterHost}
-      <p data-testid="space-register-requester">
-        Requested by <span class="font-medium text-surface-800 dark:text-neutral-200">{requesterHost}</span>{#if requesterNote}{' '}({requesterNote}){/if}
-      </p>
+{#snippet detailsPanel(serverHostname: string | null = null)}
+  <dl
+    class="sr-details mt-4 divide-y divide-surface-200/80 rounded-xl border border-surface-200 bg-surface-50 text-xs"
+    data-testid="space-register-details"
+  >
+    <div class="sr-details-row flex items-center justify-between gap-3 px-3.5 py-2.5">
+      <dt class="shrink-0 text-surface-500 dark:text-neutral-400">Space</dt>
+      <dd class="min-w-0 truncate" data-testid="space-register-space">
+        <span class="sr-space-pill inline-flex items-center rounded-md border border-surface-200 bg-white px-2 py-0.5 font-mono text-xs font-medium text-surface-900">
+          {spaceName}
+        </span>
+      </dd>
+    </div>
+    {#if serverHostname}
+      <div class="sr-details-row flex items-center justify-between gap-3 px-3.5 py-2.5">
+        <dt class="shrink-0 text-surface-500 dark:text-neutral-400">Server</dt>
+        <dd class="min-w-0 truncate font-medium text-surface-900 dark:text-neutral-100" data-testid="space-register-server">
+          {serverHostname}
+        </dd>
+      </div>
     {/if}
-    <p class="font-mono break-all" data-testid="space-register-account">Account: {key.address}</p>
-  </div>
+    {#if requesterHost}
+      <div class="sr-details-row flex items-center justify-between gap-3 px-3.5 py-2.5" data-testid="space-register-requester">
+        <dt class="shrink-0 text-surface-500 dark:text-neutral-400">Requested by</dt>
+        <dd
+          class="min-w-0 truncate font-medium text-surface-900 dark:text-neutral-100"
+          title={requesterNote ? `${requesterHost} (${requesterNote})` : requesterHost}
+        >
+          {requesterHost}
+        </dd>
+      </div>
+    {/if}
+    <div class="sr-details-row flex items-center justify-between gap-3 px-3.5 py-2.5">
+      <dt class="shrink-0 text-surface-500 dark:text-neutral-400">Account</dt>
+      <dd
+        class="shrink-0 font-mono text-xs font-medium text-surface-800 dark:text-neutral-200"
+        title={key.address}
+        data-address={key.address}
+        data-testid="space-register-account"
+      >
+        {shortRecipientKey(key.address)}
+      </dd>
+    </div>
+  </dl>
 {/snippet}
 
 {#snippet cancelAction(label: string = SPACE_REGISTRATION_COPY.cancel)}
   <Button
     variant="secondary"
     onclick={handleCancel}
-    class="w-full rounded-xl sr-btn-secondary"
+    class="h-10 w-full rounded-xl text-sm sr-btn-secondary"
     data-testid="space-register-cancel"
   >
     {label}
@@ -568,7 +604,11 @@
 
 {#snippet noticeBlock()}
   {#if notice}
-    <p class="mt-3 text-sm text-red-700 dark:text-red-400" role="alert" data-testid="space-register-notice">
+    <p
+      class="sr-alert mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700"
+      role="alert"
+      data-testid="space-register-notice"
+    >
       {notice}
       {#if popupSetupUrl}
         {' '}<a class="underline" href={TINYCLOUD_ONE_SETUP_URL} target="_blank" rel="noopener">Open TinyCloud One</a>
@@ -628,19 +668,35 @@
       <Button
         onclick={openPopupFallback}
         disabled={popupOpen}
-        class="w-full rounded-xl sr-btn-primary"
+        class="h-11 w-full rounded-xl text-sm sr-btn-primary"
         data-testid="space-register-open-window"
       >
-        {popupOpen ? 'Finishing registration…' : 'Continue in a new window'}
+        {#if popupOpen}
+          <svg class="h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+          </svg>
+          <span>Finishing setup…</span>
+        {:else}
+          <span>Continue in a new window</span>
+        {/if}
       </Button>
     {:else}
       <Button
         onclick={handlePrimaryAction}
         disabled={phase !== 'confirm' || waitingForCode}
-        class="w-full rounded-xl sr-btn-primary"
+        class="h-11 w-full rounded-xl text-sm sr-btn-primary"
         data-testid="space-register-approve"
       >
-        {phase === 'approving' ? 'Registering…' : approveLabel}
+        {#if phase === 'approving'}
+          <svg class="h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+          </svg>
+          <span>Registering…</span>
+        {:else}
+          {approveLabel}
+        {/if}
       </Button>
     {/if}
     {@render cancelAction()}
@@ -648,22 +704,29 @@
 {/snippet}
 
 {#if phase === 'checking' && !checked}
-  <p class="text-sm text-surface-500 dark:text-neutral-400" data-testid="space-register-checking">Checking space status…</p>
+  <div class="flex flex-col items-center justify-center gap-3 py-6 text-center">
+    <svg class="h-5 w-5 animate-spin text-surface-400 dark:text-neutral-400" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+      <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+    </svg>
+    <p class="text-sm text-surface-500 dark:text-neutral-400" data-testid="space-register-checking">Checking space status…</p>
+  </div>
   {#if slowPrepare}
-    <div class="mt-5 flex flex-col gap-2.5">{@render cancelAction()}</div>
+    <div class="mt-4 flex flex-col gap-2.5">{@render cancelAction()}</div>
   {/if}
 {:else if (phase === 'confirm' || phase === 'approving') && isDefaultOnly && prepared}
-  {@render title(SPACE_REGISTRATION_COPY.defaultHeading)}
-  <p class="mt-3 text-sm leading-relaxed text-surface-700 dark:text-neutral-300" data-testid="space-register-body">
-    {SPACE_REGISTRATION_COPY.defaultBody(spaceName, hostOfUrl(prepared.nodeUrl))}
+  {@const serverHost = hostOfUrl(prepared.nodeUrl)}
+  {@render title(SPACE_REGISTRATION_COPY.defaultHeading(spaceName))}
+  <p class="mt-2 text-sm leading-relaxed text-surface-600 dark:text-neutral-400" data-testid="space-register-body">
+    {SPACE_REGISTRATION_COPY.defaultBody(spaceName, serverHost)}
   </p>
-  {@render metadataLines()}
+  {@render detailsPanel(serverHost)}
   {@render emailStepUpForm(SPACE_REGISTRATION_COPY.defaultApprove)}
   {@render noticeBlock()}
   {@render primaryAndCancel(SPACE_REGISTRATION_COPY.defaultApprove)}
 {:else if (phase === 'confirm' || phase === 'approving') && !isDefaultOnly && hosts.length > 0}
   {@render title(SPACE_REGISTRATION_COPY.chooseHeading(spaceName))}
-  <p class="mt-3 text-sm leading-relaxed text-surface-700 dark:text-neutral-300" data-testid="space-register-body">
+  <p class="mt-2 text-sm leading-relaxed text-surface-600 dark:text-neutral-400" data-testid="space-register-body">
     {SPACE_REGISTRATION_COPY.chooseBody(spaceName)}
   </p>
   <fieldset class="mt-4 space-y-2.5" data-testid="space-register-host-list" disabled={phase === 'approving'}>
@@ -672,7 +735,7 @@
       {@const selected = selectedNodeDid === host.nodeDid}
       {@const badgeLabel = host.placement === 'custom' ? 'Your server' : host.isDefault ? 'Default' : 'TinyCloud'}
       <label
-        class={`sr-host-card flex min-h-12 cursor-pointer items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 ${
+        class={`sr-host-card flex min-h-12 cursor-pointer items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 transition-colors ${
           selected ? 'border-surface-950 bg-surface-50' : 'border-surface-200 bg-white hover:border-surface-300'
         }`}
         data-selected={selected ? 'true' : 'false'}
@@ -702,14 +765,14 @@
       </label>
     {/each}
   </fieldset>
-  {@render metadataLines()}
+  {@render detailsPanel(null)}
   {@render emailStepUpForm(SPACE_REGISTRATION_COPY.chooseApprove)}
   {@render noticeBlock()}
   {@render primaryAndCancel(SPACE_REGISTRATION_COPY.chooseApprove)}
 {:else if phase === 'unavailable'}
-  {@render title("Space registration isn't available here")}
-  <p class="mt-3 text-sm text-surface-700 dark:text-neutral-300" role="alert">
-    {unavailableMessage ?? "OpenKey can't register this space here. Finish setup in TinyCloud One."}
+  {@render title("Space setup isn't available here")}
+  <p class="sr-alert mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700" role="alert">
+    {unavailableMessage ?? "OpenKey can't set up this space here. Finish setup in TinyCloud One."}
   </p>
   <div class="mt-5 flex flex-col gap-2.5">
     <a
@@ -717,21 +780,21 @@
       target="_blank"
       rel="noopener"
       onclick={handleLeaveForTinyCloudOne}
-      class="inline-flex h-10 w-full items-center justify-center rounded-xl bg-surface-950 px-4 text-sm font-medium text-white hover:bg-surface-800 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200"
+      class="sr-btn-primary inline-flex h-11 w-full items-center justify-center rounded-xl bg-surface-950 px-4 text-sm font-semibold text-white hover:bg-surface-800"
     >
       Open TinyCloud One
     </a>
     {@render cancelAction('Close')}
   </div>
 {:else if phase === 'retry'}
-  {@render title('Space registration paused')}
-  <p class="mt-3 text-sm text-surface-700 dark:text-neutral-300" role="alert">
-    {notice ?? 'Something interrupted registration. Try again when ready.'}
+  {@render title('Space setup paused')}
+  <p class="sr-alert mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700" role="alert">
+    {notice ?? 'Something interrupted setup. Try again when ready.'}
   </p>
   <div class="mt-5 flex flex-col gap-2.5">
     <Button
       onclick={retry}
-      class="w-full rounded-xl sr-btn-primary"
+      class="h-11 w-full rounded-xl text-sm sr-btn-primary"
       data-testid="space-register-retry"
     >
       Try again
@@ -739,14 +802,14 @@
     {@render cancelAction()}
   </div>
 {:else if phase === 'start-over'}
-  {@render title('Start registration over')}
-  <p class="mt-3 text-sm text-surface-700 dark:text-neutral-300" role="alert">
-    {notice ?? 'Start registration over to load your latest TinyCloud servers.'}
+  {@render title('Start setup over')}
+  <p class="sr-alert mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700" role="alert">
+    {notice ?? 'Start setup over to load your latest TinyCloud servers.'}
   </p>
   <div class="mt-5 flex flex-col gap-2.5">
     <Button
       onclick={() => void prepareInitial()}
-      class="w-full rounded-xl sr-btn-primary"
+      class="h-11 w-full rounded-xl text-sm sr-btn-primary"
       data-testid="space-register-start-over"
     >
       Start over
@@ -754,15 +817,22 @@
     {@render cancelAction()}
   </div>
 {:else if phase === 'done' && (doneOutcome === 'published' || (standalone && doneOutcome === 'present'))}
-  {@render title(doneOutcome === 'present' ? 'Space already registered' : 'Space registered')}
-  <p class="mt-3 text-sm text-surface-700 dark:text-neutral-300">
-    Your <span class="font-medium text-surface-950 dark:text-neutral-100">{spaceName}</span> space is ready to use.
-  </p>
+  <div class="flex flex-col items-center py-2 text-center">
+    <div class="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400">
+      <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5" />
+      </svg>
+    </div>
+    {@render title(doneOutcome === 'present' ? 'Space already set up' : 'Space ready')}
+    <p class="mt-2 text-sm text-surface-600 dark:text-neutral-400">
+      Your <span class="font-medium text-surface-950 dark:text-neutral-100">{spaceName}</span> space is ready to use.
+    </p>
+  </div>
   {#if !standalone && onclose}
     <div class="mt-5 flex flex-col gap-2.5">
       <Button
         onclick={onclose}
-        class="w-full rounded-xl sr-btn-primary"
+        class="h-11 w-full rounded-xl text-sm sr-btn-primary"
       >
         Done
       </Button>
@@ -772,9 +842,26 @@
 
 <style>
   @media (prefers-color-scheme: dark) {
+    .sr-details {
+      background-color: #1c1c1c;
+      border-color: #2c2c2c;
+    }
+    .sr-details-row {
+      border-color: #2c2c2c;
+    }
+    .sr-space-pill {
+      background-color: #262626;
+      border-color: #3a3a3a;
+      color: #f5f5f5;
+    }
+    .sr-alert {
+      background-color: rgba(127, 29, 29, 0.25);
+      border-color: rgba(185, 28, 28, 0.45);
+      color: #fca5a5;
+    }
     .sr-host-card {
-      background-color: #171717;
-      border-color: #404040;
+      background-color: #1c1c1c;
+      border-color: #333333;
     }
     .sr-host-card:hover {
       border-color: #525252;
@@ -792,9 +879,15 @@
       background-color: #e5e5e5;
       border-color: #e5e5e5;
     }
+    :global(.sr-btn-primary:disabled) {
+      background-color: #d4d4d4;
+      border-color: #d4d4d4;
+      color: #171717;
+      opacity: 0.72;
+    }
     :global(.sr-btn-secondary) {
       background-color: #171717;
-      border-color: #404040;
+      border-color: #333333;
       color: #fafafa;
     }
     :global(.sr-btn-secondary:hover) {
