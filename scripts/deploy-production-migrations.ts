@@ -276,7 +276,8 @@ function requirePostgresUrl() {
 // REQUIREMENTS AND RISKS for whoever runs this:
 //  - DATABASE_URL must be a DIRECT (not pooled) endpoint. The settings reach the server as a startup
 //    parameter, which a pooler such as PgBouncer usually refuses; the connection then fails before any
-//    statement runs and nothing is applied.
+//    statement runs and nothing is applied. Neon -pooler hosts are mapped automatically to their
+//    sibling direct compute host for migration child processes.
 //  - A migration that holds ACCESS EXCLUSIVE on ethereum_keys while it waits for another table (the
 //    reviewed org-custody migrations take all their locks up front to avoid this) can deadlock with
 //    application transactions that touch "user" and then ethereum_keys. Run the deploy in a low-traffic
@@ -329,13 +330,42 @@ export function withMigrationLockTimeout(databaseUrl: string, timeoutMs: number 
   return withSessionSettings(databaseUrl, [['lock_timeout', timeoutMs]]);
 }
 
+// Neon's PgBouncer pooler (`ep-*-pooler.<cluster>.neon.tech`) refuses startup `options=`
+// parameters like `lock_timeout` and `statement_timeout`, closing the handshake (Prisma P1001).
+// Every Neon pooler host has an identical direct compute host without `-pooler` that accepts
+// both startup options and Prisma's migration advisory locks. Only rewrite the authority host
+// (never userinfo, path, or query) and only for strict `ep-*-pooler.*.neon.tech` hosts.
+const NEON_POOLER_HOST_RE = /^(ep-[a-z0-9-]+)-pooler(\.(?:[a-z0-9-]+\.)+neon\.tech)$/i;
+
+export function toDirectNeonMigrationUrl(databaseUrl: string): string {
+  const schemeMatch = /^postgres(?:ql)?:\/\//i.exec(databaseUrl);
+  if (!schemeMatch) return databaseUrl;
+  const authorityStart = schemeMatch[0].length;
+  const rest = databaseUrl.slice(authorityStart);
+  const authorityEndRel = rest.search(/[/?#]/);
+  const authorityEnd = authorityEndRel === -1 ? databaseUrl.length : authorityStart + authorityEndRel;
+  const authority = databaseUrl.slice(authorityStart, authorityEnd);
+  const atIndex = authority.lastIndexOf('@');
+  const hostPortStart = authorityStart + (atIndex === -1 ? 0 : atIndex + 1);
+  const hostPort = databaseUrl.slice(hostPortStart, authorityEnd);
+  if (hostPort.startsWith('[')) return databaseUrl;
+  const colonIndex = hostPort.indexOf(':');
+  const host = colonIndex === -1 ? hostPort : hostPort.slice(0, colonIndex);
+  const portSuffix = colonIndex === -1 ? '' : hostPort.slice(colonIndex);
+  const match = NEON_POOLER_HOST_RE.exec(host);
+  if (!match) return databaseUrl;
+  const directHost = `${match[1]}${match[2]}`;
+  return `${databaseUrl.slice(0, hostPortStart)}${directHost}${portSuffix}${databaseUrl.slice(authorityEnd)}`;
+}
+
 // lock_timeout, statement_timeout and idle_in_transaction_session_timeout for the migration connection.
 export function withMigrationSessionLimits(databaseUrl: string): string {
-  return withSessionSettings(databaseUrl, [
+  const withLimits = withSessionSettings(databaseUrl, [
     ['lock_timeout', MIGRATION_LOCK_TIMEOUT_MS],
     ['statement_timeout', MIGRATION_STATEMENT_TIMEOUT_MS],
     ['idle_in_transaction_session_timeout', MIGRATION_IDLE_IN_TRANSACTION_TIMEOUT_MS],
   ]);
+  return toDirectNeonMigrationUrl(withLimits);
 }
 
 // The environment of every migration child process: the caller's environment
