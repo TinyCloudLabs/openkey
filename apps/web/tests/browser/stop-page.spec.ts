@@ -113,11 +113,13 @@ test('a malformed permission list shows the developer detail as plain text', asy
     ? json(route, 400, { code: 'invalid_permissions', message: detail }) : undefined);
   await page.goto(link);
   const stop = page.getByTestId('stop-page');
-  await expect(stop.getByRole('heading', { name: 'The app’s request has a mistake in it' })).toBeVisible();
+  await expect(stop.getByRole('heading', { name: 'This link looks garbled and caused this error.' })).toBeVisible();
+  await expect(stop.getByText('Nothing was approved', { exact: true })).toBeVisible();
+  await expect(stop).toContainText('Get a fresh link from the app or agent that sent it');
   await expect(stop.getByText(detail, { exact: true })).toBeVisible();
   await expect(stop.locator('strong')).toHaveCount(0);
   await expect(stop.locator('[data-support-line]')).toHaveText('HTTP 400 · invalid_permissions');
-  await stop.getByRole('button', { name: 'Copy details for the developer' }).click();
+  await stop.getByRole('button', { name: 'Copy error details' }).click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`HTTP 400 · invalid_permissions · ${detail}`);
 });
 

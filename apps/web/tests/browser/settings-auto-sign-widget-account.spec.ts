@@ -63,7 +63,7 @@ async function createAccountInTheWidget(page: Page) {
   await page.getByLabel('Verification code').fill('123456');
   await page.getByRole('button', { name: 'Verify and continue' }).click();
   await page.getByRole('button', { name: 'Create a new account' }).click();
-  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('openkey_session_token'))).toBe('tok-widget');
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('openkey_session_token'))).toBe('tok-widget');
 }
 
 async function openAdvanced(page: Page) {
@@ -96,8 +96,8 @@ test('a widget-created account turns Auto-Sign off on openkey.so from the same t
 test('the settings page shows and changes the cookie account even if the tab holds another account\'s token', async ({ page }) => {
   const api = await mockApi(page);
   api.signedIn = true;
-  // The widget left account B's token in this tab; the tab's cookie session is account A's.
-  await page.addInitScript(() => sessionStorage.setItem('openkey_session_token', 'token-of-B'));
+  // The widget left account B's token in this origin; the tab's cookie session is account A's.
+  await page.addInitScript(() => localStorage.setItem('openkey_session_token', 'token-of-B'));
 
   await page.goto('/dashboard/settings');
   await openAdvanced(page);

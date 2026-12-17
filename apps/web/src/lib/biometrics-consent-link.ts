@@ -22,6 +22,14 @@ export const ENROLLMENT_PASSPHRASE =
 export type ConsentLinkPurpose = 'voiceprint_peer_match' | 'voiceprint_app_match';
 export type ConsentLinkSurface = 'attested_tee' | 'on_device';
 
+const ONE_SURFACES = ['Web', 'macOS', 'iOS', 'Android'] as const;
+export type BiometricFamily = {
+  scope: 'tinycloud-one/v1';
+  name: 'TinyCloud One';
+  surfaces: typeof ONE_SURFACES;
+  digest: string;
+};
+
 export type ConsentLinkInvite = {
   linkId: string;
   requesterDid: string;
@@ -38,6 +46,8 @@ export type ConsentLinkInvite = {
   expiresAt: string;
   /** Always false: the requester name and legal entity are what the requester typed; OpenKey has not checked them. */
   requesterVerified: false;
+  /** OpenKey's disclosure, never inferred from the app name or origins. */
+  family?: BiometricFamily;
   /** Registered name of the OpenKey OAuth app that created the link, when one did. */
   appName: string | null;
   /** Origins the app proved by registering them as redirect URIs; empty when a signed-in OpenKey session created the link. */
@@ -84,6 +94,16 @@ function exactOrigin(value: unknown): string | null {
 /** Fills the newer invite fields for an older API answer: never verified, no app, no origins, no callback host. */
 export function normalizeInvite(raw: ConsentLinkInvite): ConsentLinkInvite {
   const value = raw as Partial<ConsentLinkInvite> & Record<string, unknown>;
+  // An unknown or incomplete disclosure must never turn into a single-client approval.
+  const { family } = raw;
+  if (family !== undefined && (
+    !family || family.scope !== 'tinycloud-one/v1' || family.name !== 'TinyCloud One' ||
+    !Array.isArray(family.surfaces) || family.surfaces.length !== ONE_SURFACES.length ||
+    !ONE_SURFACES.every((surface, index) => family.surfaces[index] === surface) ||
+    typeof family.digest !== 'string' || !/^[0-9a-f]{64}$/i.test(family.digest) ||
+    raw.purpose !== 'voiceprint_peer_match' || raw.processingSurface !== 'attested_tee' ||
+    typeof raw.requesterDid !== 'string' || !/^did:pkh:eip155:1:0x[0-9a-f]{40}$/i.test(raw.requesterDid)
+  )) throw new ConsentLinkApiError(409, 'family_scope_changed', {});
   const origins = Array.isArray(value.appOrigins) ? value.appOrigins.map(exactOrigin).filter((o): o is string => o !== null) : [];
   return {
     ...raw,
@@ -182,7 +202,12 @@ export const consentLinkApi = {
     call<ApprovalPasskeyNeed>(`${linkPath(linkId)}/passkey`, { method: 'POST', body: '{}' }, fetcher),
   approve: (
     linkId: string,
-    input: { expiresInSeconds: number; optionalDisplayName: string | null; passkeyAssertion?: ApprovalPasskeyAssertion },
+    input: {
+      expiresInSeconds: number;
+      optionalDisplayName: string | null;
+      familyDigest?: string;
+      passkeyAssertion?: ApprovalPasskeyAssertion;
+    },
     fetcher?: Fetcher,
   ) =>
     call<{ callback: BiometricConsentLinkCallback; redirectUrl: string | null }>(`${linkPath(linkId)}/approve`, {
@@ -380,6 +405,7 @@ export function consentLinkErrorMessage(error: unknown): string {
     case 'not_found': return 'This link does not exist. Ask the requester for a new one.';
     case 'consent_link_expired': return 'This link has expired. Ask the requester for a new one.';
     case 'consent_link_already_answered': return 'This link has already been answered.';
+    case 'family_scope_changed': return 'The apps covered by this request have changed or could not be verified. No new access was granted. Ask the requester for a new link.';
     case 'biometric_release_required': return 'Please agree to the biometric release first.';
     case 'enrollment_required': return 'Please add your voiceprint first.';
     case 'terms_required': return 'Please accept the OpenKey Terms in your account first, then come back to this link.';

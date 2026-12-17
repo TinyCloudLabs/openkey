@@ -30,9 +30,10 @@ import {
   type BiometricWebhookDeliveryOptions,
   type BiometricWebhookDeliveryReport,
 } from './biometric-webhooks';
-import { purgeBiometricsNow } from './biometric-retention-sweeper';
+import { purgeBiometricsNow, type BiometricRetentionDatabase } from './biometric-retention-sweeper';
 import { clearBiometricEnrollmentMetadata, hasStoredTemplate, nodeTemplateEraser } from './biometrics-template-erasure';
 import { lastTemplateHost } from './biometrics-storage-host';
+import { familyConsent, familyView, type FamilyDisclosure } from './biometrics-family';
 
 type Database = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | '$transaction'>;
 type Tx = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
@@ -299,6 +300,7 @@ export async function recordBiometricUse(
 
 export type ActiveBiometricDelegation = {
   delegationCid: string;
+  family?: FamilyDisclosure;
   recordId: string;
   requesterDid: string | null;
   requesterName: string | null;
@@ -332,6 +334,7 @@ export function deriveActiveBiometricDelegations(
       view: {
         delegationCid: grant.delegationCid!,
         recordId: grant.id,
+        ...familyView(grant),
         requesterDid: grant.requesterDid,
         requesterName: grant.requesterName,
         requesterLegalEntity: grant.requesterLegalEntity,
@@ -527,9 +530,21 @@ export async function revokeBiometricDelegation(
       if (!records.some((record) => record.eventType === 'delegation_granted' && record.delegationCid === delegationCid)) {
         return { ok: false, status: 404, error: 'not_found' };
       }
-      const active = deriveActiveBiometricDelegations(records, now()).find(({ view }) => view.delegationCid === delegationCid);
+      const delegations = deriveActiveBiometricDelegations(records, now());
+      const active = delegations.find(({ view }) => view.delegationCid === delegationCid);
       if (!active) return { ok: false, status: 409, error: 'not_active' };
-      const { appended, revoked } = await revokeOnNodeAndRecord(tx, revoker, userId, [active], context);
+      const targets = [active];
+      const family = familyConsent(active.grant);
+      if (family) {
+        // The owner action explicitly covers older peer permissions for this requester on
+        // the disclosed apps, even if a member is no longer enabled. No session grants.
+        for (const entry of delegations) {
+          const grant = entry.grant;
+          if (grant.requesterUserId === active.grant.familyRequesterId && grant.purpose === 'voiceprint_peer_match'
+            && family.members.some(m => m.clientId === grant.requesterClientId)) targets.push(entry);
+        }
+      }
+      const { appended, revoked } = await revokeOnNodeAndRecord(tx, revoker, userId, targets, context);
       return { ok: true, record: appended[0]!, revoked };
     }, TX_OPTIONS);
   } catch (error) {
@@ -647,7 +662,7 @@ export async function deleteVoiceprint(
  * still stands (`purgeFailed: true`) and the retention sweep erases it on its next pass.
  */
 export async function withdrawBiometricConsent(
-  database: Database,
+  database: BiometricRetentionDatabase,
   userId: string,
   context: RequestContext,
   deps: BiometricsManagementDeps = {},

@@ -167,7 +167,8 @@
     return prepare(preparedKeys(), renewal);
   }
   function useLease(leaseMs: number) {
-    return setRenewal({ choice: 'leased', leaseLifetimeSeconds: Math.round(leaseMs / 1000) });
+    // TC-4627: never past the lease cap (30 days on access to secrets or encrypted data).
+    return setRenewal({ choice: 'leased', leaseLifetimeSeconds: Math.round(Math.min(leaseMs, leaseMaxMs) / 1000) });
   }
   function toggleRenewal(event: Event) {
     const checkbox = event.currentTarget as HTMLInputElement;

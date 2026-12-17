@@ -39,6 +39,8 @@
   import { biometricDelegateDurations, biometricExpiryNeedsPrepare } from '$lib/biometrics-consent';
   import PreparedHandoff from './PreparedHandoff.svelte';
   import OwnerRevocationHandoff from './OwnerRevocationHandoff.svelte';
+  import RegistryPublishApproval, { type RegistryPublishApprovalState } from './RegistryPublishApproval.svelte';
+  import SpaceHostApproval, { type SpaceHostApprovalState } from './SpaceHostApproval.svelte';
   import DeviceRequestNotice from '$lib/components/device/device-request-notice.svelte';
   import { publicDelegationForCode } from '$lib/delegation-code-body';
   import {
@@ -79,7 +81,8 @@
   import DelegateSigningHint from '$lib/components/signing/delegate-signing-hint.svelte';
   import { shouldShowLoopbackHint } from '$lib/delegate-signing-hint';
   import { startCodeCountdown, remainingFromServerClock, CODE_AND_APPROVAL_EXPIRED_TEXT, type CodeCountdownSnapshot } from '$lib/delegate-code-countdown';
-  import { MAX_LEASE_MS, MIN_EXPIRY_MS, SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS, accessLastsLine, approvalRequestStartSeconds, defaultLeaseMs, formatDuration, remainingAccessMs, requestedExpiryMs } from '$lib/approval-expiry';
+  import { MAX_LEASE_MS, MIN_EXPIRY_MS, SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS, SENSITIVE_RENEWAL_WINDOW_MS, accessLastsLine, approvalRequestStartSeconds, defaultLeaseMs, formatDuration, leaseCapMs, remainingAccessMs, requestedExpiryMs, sensitiveRenewalWindowMs } from '$lib/approval-expiry';
+  import { selectedGrantsOf } from '$lib/widget-selection';
   import {
     parseSpaceSetup,
     spaceReadinessResult,
@@ -92,6 +95,7 @@
     biometricEntryOfGrant,
     classifyBiometricCapabilities,
     parseCapabilityReview,
+    parseSiweFields,
     defaultSelection,
     siweExpirationTime,
     type CapabilityReviewModel,
@@ -348,6 +352,10 @@
   // Parse query params
   let approvalRequestLoading = $state(approvalRequestMode);
   let approvalRequestLoaded = $state(false);
+  let registryPublishRequest = $state<RegistryPublishApprovalState | null>(null);
+  let spaceHostRequest = $state<SpaceHostApprovalState | null>(null);
+  /** A typed request has its own page, which loads the keys and picks the one it names: the key steps below don't run. */
+  const typedRequest = $derived(registryPublishRequest !== null || spaceHostRequest !== null);
   // The owner declined this request (TC-2459): from the Decline button, or the link was declined before.
   let declined = $state(false);
   let declining = $state(false);
@@ -483,6 +491,11 @@
   let renewalPurpose: unknown = undefined;
   let renewalDefaulted = false;
   let renewalLeaseMs = $state<number | null>(null);
+  // TC-4627: the selected grants decide the renewal caps: on access to secrets or encrypted data the lease lasts at
+  // most 30 days, and so does each renewal.
+  const selectedReviewGrants = $derived(selectedGrantsOf(reviewModel, reviewSelection));
+  const renewalSensitive = $derived(renewalNeedsSensitiveConfirm(selectedReviewGrants));
+  const effectiveRenewalMaxLeaseMs = $derived(renewalMaxLeaseMs === null ? null : leaseCapMs(renewalMaxLeaseMs, renewalSensitive));
   // A renewed grant repeats this window. Use the device suggestion while the owner leaves the window at its default.
   const deviceRenewalDefaultMs = $derived(renewalLeaseMs !== null && !expiryChosen ? deviceRenewalSuggestedMs : null);
   const reviewedExpiryParam = $derived(deviceRenewalDefaultMs === null ? expiryParam : `${deviceRenewalDefaultMs / 1000}s`);
@@ -494,7 +507,7 @@
     // Biometric access never renews on its own (TC-4607).
     const shouldTick = renewalStartsTicked(renewalPurpose, reviewModel.permissions) && !biometricClassification?.hasBiometric;
     if (shouldTick && renewalLeaseMs === null) {
-      void changeRenewal(defaultLeaseMs(renewalMaxLeaseMs));
+      void changeRenewal(defaultLeaseMs(leaseCapMs(renewalMaxLeaseMs, renewalNeedsSensitiveConfirm(reviewModel.permissions))));
     } else if (!shouldTick && renewalLeaseMs !== null) {
       void changeRenewal(null);
     }
@@ -503,7 +516,8 @@
   function renewalChoiceBody(forceFinite = false) {
     if (deviceRenewalMaxLeaseMs === null && renewalMaxLeaseMs === null) return null;
     if (forceFinite || renewalLeaseMs === null) return { choice: 'finite' };
-    return { choice: 'leased', leaseLifetimeSeconds: Math.round(renewalLeaseMs / 1000) };
+    const leaseMs = Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs ?? renewalLeaseMs);
+    return { choice: 'leased', leaseLifetimeSeconds: Math.round(leaseMs / 1000) };
   }
   const RENEWAL_NOT_SET_UP = "Renewal wasn't set up, so nothing was approved. Try again.";
   // While an external wallet signs the lease: how long renewal lasts, shown in the prompt.
@@ -514,6 +528,9 @@
       error = 'Missing key or JWK parameter.';
       return;
     }
+    // TC-4627: never past the caps of the selected grants (30 days of lease, 30 days each renewal on a sensitive grant).
+    if (leaseMs !== null && effectiveRenewalMaxLeaseMs !== null) leaseMs = Math.min(leaseMs, effectiveRenewalMaxLeaseMs);
+    if (renewalSensitive && windowMs !== undefined && windowMs !== null && windowMs > SENSITIVE_RENEWAL_WINDOW_MS) windowMs = SENSITIVE_RENEWAL_WINDOW_MS;
     const previous = { lease: renewalLeaseMs, choice: expiryChoiceMs, chosen: expiryChosen, param: expiryParam, requested: requestedExpiryParam };
     renewalLeaseMs = leaseMs;
     if (windowMs !== undefined) {
@@ -697,7 +714,7 @@
         }
       }
     } catch {
-      permissionsParamError = 'Could not decode the requested permissions. Restart the CLI command to get a new link.';
+      permissionsParamError = 'This link looks garbled and caused this error. Get a fresh link from the app or agent that sent it.';
       error = permissionsParamError;
     }
   }
@@ -907,6 +924,45 @@
         sessionStorage.removeItem(storageKey);
       }
       const request = result.request;
+      // The signed-in account's Terms answer seeds the page's Terms gate for every kind of request, typed ones included.
+      const bootSession = result.bootstrap && typeof result.bootstrap === 'object' ? result.bootstrap.session : null;
+      if (bootSession && typeof bootSession === 'object' && bootSession.user?.id && result.bootstrap.terms && typeof result.bootstrap.terms === 'object') {
+        termsGate.seed(bootSession.user.id, result.bootstrap.terms);
+      }
+      if (request.context?.kind === 'registry-publish' && request.context?.version === 1 && request.context?.payload) {
+        registryPublishRequest = {
+          requestId: approvalRequestId,
+          reference,
+          payload: request.context.payload,
+          approved: Boolean(result.approved),
+          denied: result.denied === true,
+          bootstrap: result.bootstrap && typeof result.bootstrap === 'object' ? result.bootstrap : null,
+        };
+        if (result.approved || result.denied === true) {
+          sessionStorage.removeItem(storageKey);
+        }
+        approvalRequestLoaded = true;
+        loading = false;
+        return;
+      }
+      if (request.context?.kind === 'space-host' && request.context?.version === 1 && request.context?.payload) {
+        if (typeof result.spaceHost?.message !== 'string') throw new ServerReplyError(status);
+        spaceHostRequest = {
+          requestId: approvalRequestId,
+          reference,
+          payload: request.context.payload,
+          message: result.spaceHost.message,
+          approved: Boolean(result.approved),
+          denied: result.denied === true,
+          bootstrap: result.bootstrap && typeof result.bootstrap === 'object' ? result.bootstrap : null,
+        };
+        if (result.approved || result.denied === true) {
+          sessionStorage.removeItem(storageKey);
+        }
+        approvalRequestLoaded = true;
+        loading = false;
+        return;
+      }
       did = request.targetDid;
       jwk = request.targetPublicJwk;
       host = request.nodeOrigin;
@@ -935,9 +991,6 @@
         } else if (boot.session && typeof boot.session === 'object' && boot.session.user?.id) {
           bootstrapSession = boot.session;
           bootstrapSessionKnown = true;
-          if (boot.terms && typeof boot.terms === 'object') {
-            termsGate.seed(boot.session.user.id, boot.terms);
-          }
           if (!done && !declined && Array.isArray(boot.keys)) {
             keys = activeKeys(boot.keys);
             keysLoaded = true;
@@ -1054,7 +1107,7 @@
 
   // Reactively load keys when session becomes available
   $effect(() => {
-    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && effectiveSession && !keysLoaded) {
+    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !typedRequest && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && effectiveSession && !keysLoaded) {
       keysLoaded = true;
       loadKeys();
     }
@@ -1088,7 +1141,7 @@
   // Only runs on the initial 'select-key' step so revisiting the picker
   // doesn't trap the user in an auto-advance loop.
   $effect(() => {
-    if (!dispatchReady || (approvalRequestMode && !approvalRequestLoaded) || linkStop || deviceLinkPending || failure || done || preparedMode || loading || preselectAttempted || !effectiveSession) return;
+    if (!dispatchReady || (approvalRequestMode && !approvalRequestLoaded) || typedRequest || linkStop || deviceLinkPending || failure || done || preparedMode || loading || preselectAttempted || !effectiveSession) return;
     if (step !== 'select-key') return;
     preselectAttempted = true;
     const match = autoSelectKey(keys, expectedAddress);
@@ -1245,7 +1298,7 @@
           signer: {
             label: selectedKey.label ?? `Key ${selectedKey.keyIndex}`,
             address: selectedKey.address,
-            chainId: 1,
+            chainId: siweChainId(siweMessage),
             provenance: selectedKey.keyType === 'EXTERNAL' ? 'external' : 'managed',
           },
           editable: true,
@@ -1286,6 +1339,13 @@
     approveBlockedByFailure = false;
   }
 
+  // The chain the prepared message names (1 when it does not parse), so the review shows the signer on that chain.
+  function siweChainId(message: string): number {
+    const parsed = parseSiweFields(message);
+    const chainId = parsed.ok ? Number(parsed.fields.chainId) : NaN;
+    return Number.isSafeInteger(chainId) && chainId > 0 ? chainId : 1;
+  }
+
   function resetDelegationState() {
     preparedData = null;
     siweMessage = '';
@@ -1308,6 +1368,9 @@
     expiryChosen = false;
     if (requestedExpiryParam !== null) expiryParam = requestedExpiryParam;
     requestedExpiryParam = null;
+    // The next key starts the renewal box afresh (its default tick included).
+    renewalDefaulted = false;
+    renewalLeaseMs = null;
   }
 
   function showLinkWallet() {
@@ -2234,6 +2297,30 @@
       <Button variant="ghost" class="w-full" onclick={() => { deviceCodeMismatch = false; }}>{DEVICE.noMisread}</Button>
     </div>
   </Slip>
+{:else if registryPublishRequest}
+  <RegistryPublishApproval
+    request={registryPublishRequest}
+    onApproved={() => {
+      sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
+      registryPublishRequest = { ...registryPublishRequest!, approved: true };
+    }}
+    onDeclined={() => {
+      sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
+      registryPublishRequest = { ...registryPublishRequest!, denied: true };
+    }}
+  />
+{:else if spaceHostRequest}
+  <SpaceHostApproval
+    request={spaceHostRequest}
+    onApproved={() => {
+      sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
+      spaceHostRequest = { ...spaceHostRequest!, approved: true };
+    }}
+    onDeclined={() => {
+      sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
+      spaceHostRequest = { ...spaceHostRequest!, denied: true };
+    }}
+  />
 {:else if preparedMode}
   {#if ownerRevocationMode || ownerRevocationSelected}
     <OwnerRevocationHandoff encoded={preparedFragment} onClear={() => { ownerRevocationSelected = true; preparedFragment = ''; }} />
@@ -2494,7 +2581,7 @@
               onEditingStateChange={(editing) => { reviewEditing = editing; }}
               showSigner={keys.length > 1}
               oneSecret={oneSecretWords}
-              unverifiedRequester={approvalRequestMode && !requester ? { name: UNVERIFIED_REQUESTER.name, line: UNVERIFIED_REQUESTER.line, reason: requesterRefusalText } : null}
+              unverifiedRequester={!requester ? { name: UNVERIFIED_REQUESTER.name, line: UNVERIFIED_REQUESTER.line, reason: requesterRefusalText } : null}
               recipientKey={approvalRequestMode && did ? did : null}
               requesterKey={approvalRequestMode && approvalIssuer ? approvalIssuer : null}
               signInApp={requester?.displayName ?? null}
@@ -2524,6 +2611,21 @@
                   });
                   const forceFinite = Boolean(deviceTransactionId) && renewalLeaseMs !== null
                     && selected !== undefined && renewalNeedsSensitiveConfirm(selected);
+                  // TC-4627: elsewhere renewal stays on, within the caps the added access to secrets or encrypted data
+                  // brings: the lease, and a window longer than each renewal may last, come down before the prepare.
+                  if (!forceFinite && renewalLeaseMs !== null && selected !== undefined && renewalNeedsSensitiveConfirm(selected)) {
+                    renewalLeaseMs = Math.min(renewalLeaseMs, leaseCapMs(renewalMaxLeaseMs ?? renewalLeaseMs, true));
+                    const windowMs = sensitiveRenewalWindowMs(
+                      expiryChoiceMs,
+                      approvalRequestStartMs ?? requestedExpiryMs(reviewModel?.immutable?.issuedAt, reviewModel?.immutable?.expirationTime),
+                    );
+                    if (windowMs !== null) {
+                      requestedExpiryParam ??= expiryParam;
+                      expiryChoiceMs = windowMs;
+                      expiryChosen = true;
+                      expiryParam = `${Math.round(windowMs / 1000)}s`;
+                    }
+                  }
                   return updatePermissions(nextServerKeys, forceFinite);
                 },
                 expiry: {
@@ -2546,8 +2648,8 @@
                 },
                 ...(renewalMaxLeaseMs !== null ? {
                   renewal: {
-                    leaseMs: renewalLeaseMs,
-                    maxLeaseMs: renewalMaxLeaseMs,
+                    leaseMs: renewalLeaseMs === null || effectiveRenewalMaxLeaseMs === null ? renewalLeaseMs : Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs),
+                    maxLeaseMs: effectiveRenewalMaxLeaseMs ?? renewalMaxLeaseMs,
                     ...(deviceTransactionId ? { deviceSignIn: true } : {}),
                     onChange: (ms: number | null, windowMs?: number | null) => { void changeRenewal(ms, windowMs); },
                   },

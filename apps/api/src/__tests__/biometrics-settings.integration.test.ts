@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { serializeSignedCookie } from 'better-call';
 import type { PrismaClient } from '@openkey/db';
+import { biometricLedgerId } from '../services/biometrics-consent';
 import type * as Management from '../services/biometrics-management';
 import type * as Webhooks from '../services/biometric-webhooks';
 import type * as Sweeper from '../services/biometric-retention-sweeper';
@@ -175,7 +176,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
   async function grant(userId: string, delegationCid: string, extra: { expiresAt?: Date; requesterDid?: string } = {}) {
     return await prisma.biometricConsentRecord.create({
       data: {
-        id: randomUUID(), userId, eventType: 'delegation_granted', purpose: 'voiceprint_app_match', biometricType: 'voiceprint',
+        id: biometricLedgerId(), userId, eventType: 'delegation_granted', purpose: 'voiceprint_app_match', biometricType: 'voiceprint',
         ageVerified18Plus: true, policyVersion: current.policyVersion, copySha256: current.copySha256,
         signatureMethod: 'passkey', surface: 'web', appVersion: 'test', processingSurface: 'attested_tee',
         modelId: 'voice-embed-v1', requesterDid: extra.requesterDid ?? 'did:key:z6MkMeetingApp', requesterName: 'Meeting App',

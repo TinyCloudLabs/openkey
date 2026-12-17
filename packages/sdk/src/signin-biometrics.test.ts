@@ -1,5 +1,6 @@
-// `authorizeTinyCloud({ biometrics })`: the voiceprint ask shown on the second screen of the sign-in popup. The SDK
-// checks the ask, forces popup mode, forwards it, and returns the owner's answer; declining keeps the sign-in.
+// `authorizeTinyCloud({ biometrics })`: the voiceprint ask shown on the second screen of the sign-in flow (embedded
+// iframe by default, or popup when requested). The SDK checks the ask, forwards it, and returns the owner's answer;
+// declining keeps the sign-in.
 
 // @ts-expect-error bun:test is a runtime-only module; tsc doesn't ship types
 import { describe, expect, test } from 'bun:test';
@@ -39,13 +40,23 @@ function openKeyWith(widgetAnswer: Record<string, unknown>) {
   return { openkey, calls, reserved };
 }
 
-const authorize = (openkey: OpenKey, extra: Record<string, unknown>) =>
-  openkey.authorizeTinyCloud({ protocolVersion: 1, siwe, jwk: {}, ...extra } as Parameters<OpenKey['authorizeTinyCloud']>[0], { mode: 'iframe' });
+const authorize = (openkey: OpenKey, extra: Record<string, unknown>, opts?: { mode?: 'iframe' | 'popup' }) =>
+  openkey.authorizeTinyCloud({ protocolVersion: 1, siwe, jwk: {}, ...extra } as Parameters<OpenKey['authorizeTinyCloud']>[0], opts ?? { mode: 'iframe' });
 
 describe('the voiceprint ask', () => {
-  test('is forwarded in a popup, and the grant comes back', async () => {
+  test('is forwarded in embedded iframe mode by default, and the grant comes back', async () => {
     const { openkey, calls, reserved } = openKeyWith({ ...grant, biometrics: granted });
     const result = await authorize(openkey, { biometrics: ASK });
+    expect(calls[0]!.request.biometrics).toEqual(ASK);
+    expect(calls[0]!.mode).toBe('iframe');
+    expect(reserved).toEqual([]);
+    expect(result.biometrics).toEqual(granted as never);
+    expect(result.signature).toBe('0xsig');
+  });
+
+  test('is forwarded in popup mode when requested, and the grant comes back', async () => {
+    const { openkey, calls, reserved } = openKeyWith({ ...grant, biometrics: granted });
+    const result = await authorize(openkey, { biometrics: ASK }, { mode: 'popup' });
     expect(calls[0]!.request.biometrics).toEqual(ASK);
     expect(calls[0]!.mode).toBe('popup');
     expect(reserved).toEqual(['sign']);

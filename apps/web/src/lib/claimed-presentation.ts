@@ -34,7 +34,7 @@ export const RESERVED_NAMES: readonly string[] = [
 
 /**
  * Requesters that may call themselves by a reserved name: the exact https origins of OpenKey's own pages and of the
- * TinyCloud apps that sign in through OpenKey (TinyCloud One on tinycloud.one, Share, Secret Manager). Matching is
+ * TinyCloud apps that sign in through OpenKey (TinyCloud One on tinycloud.one, Share, Secret Manager, Courier). Matching is
  * byte-exact on the verified origin the widget saw. A desktop webview origin is not here: every app in that webview
  * has it.
  */
@@ -44,6 +44,7 @@ export const TRUSTED_SHELL_ORIGINS: Record<string, true | undefined> = {
   'https://tinycloud.one': true,
   'https://share.tinycloud.xyz': true,
   'https://secrets.tinycloud.xyz': true,
+  'https://courier.tinycloud.xyz': true,
 };
 
 /** What survives of an app's presentation. Every text is cleaned; an absent field is `null`. */

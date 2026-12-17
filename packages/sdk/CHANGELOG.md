@@ -1,5 +1,24 @@
 # @openkey/sdk
 
+## 0.13.0-beta.10
+
+### Minor Changes
+
+- 081988d: Add `openkey.registerSpace({ spaceName, keyId? })` and `OpenKeyProvider` helpers (`isOpenKeyProvider`, `getOpenKeyClient`, `getAuth`, `registerSpace`, `setupAccount`) for the self-correcting TinyCloud space registration popup flow (`/widget/space-register` and embedded fallback `/widget/embed/space-register`) using `openkey:space-register:request` / `openkey:space-register:response` v1 messages.
+
+### Patch Changes
+
+- 5b77d9b: The expired code page's failure line reads "Couldn’t get a new code. Try once more, or start over in the CLI." Details: TC-4446
+- a79f6df: Lead the `/delegate` malformed-link and `invalid_permissions` stop screens (`S11`, `S19`) with "This link looks garbled and caused this error.", add the next step to get a fresh link from the app or agent that sent it, and relabel the copy button to "Copy error details".
+  
+  Details: TC-4672
+
+## 0.13.0-beta.9
+
+### Patch Changes
+
+- 48c3649: Support biometric (voiceprint) session grants in embedded iframe mode (`beginTinyCloudSignIn` and `authorizeTinyCloud`) alongside popup mode, and allow post-approval biometrics resize in `IframeModal`.
+
 ## 0.13.0-beta.8
 
 ### Minor Changes

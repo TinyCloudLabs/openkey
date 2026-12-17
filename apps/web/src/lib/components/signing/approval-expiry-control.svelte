@@ -17,6 +17,7 @@
     SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS,
     SENSITIVE_RENEWAL_WINDOW_MS,
     accessLastsLine,
+    renewalLine,
     defaultLeaseMs,
     leaseCapMs,
     formatDuration,
@@ -51,8 +52,6 @@
     sensitive?: boolean;
     /** The exact end of the window, shown inside the open fold after the choice; omitted where the screen shows it elsewhere. */
     endsAt?: string | null;
-    /** How many permission rows the line sits under: more than one reads in the plural. */
-    permissionCount?: number;
     /**
      * Set on a one-time approval (secrets or decrypt, TC-4156). `caution` says what the access can open and shows
      * under the length; `longer` is the second option next to 1 hour, null where the app asked for an hour or less.
@@ -86,7 +85,6 @@
     renewalPending = false,
     sensitive = false,
     endsAt = null,
-    permissionCount = 1,
     onceChoice = null,
     compact = null,
     lengthNote = null,
@@ -147,8 +145,11 @@
   const accessLine = $derived(shownMs === null ? "" : accessLastsLine(renewal?.deviceSignIn ? "device" : holder, shownMs));
   const leaseMaxMs = $derived(renewal ? leaseCapMs(renewal.maxLeaseMs, sensitive) : MAX_LEASE_MS);
   const proposedLeaseMs = $derived(renewal ? defaultLeaseMs(leaseMaxMs) : 0);
+  // TC-4627: the lease as it can be approved, never over the cap (30 days on a sensitive grant), so the line never names
+  // a longer lease than the one that will be signed.
+  const effectiveLeaseMs = $derived(renewal && renewal.leaseMs !== null ? Math.min(renewal.leaseMs, leaseMaxMs) : null);
   // Spec D6 rule 4: a lease no longer than the window never renews, so the line says it expires.
-  const renews = $derived(ticked && shownMs !== null && renewal!.leaseMs! > shownMs);
+  const renews = $derived(ticked && shownMs !== null && effectiveLeaseMs !== null && effectiveLeaseMs > shownMs);
   const showWarning = $derived(shownMs !== null && shownMs > LONG_EXPIRY_MS);
 
   function toggle(event: Event) {
@@ -246,7 +247,7 @@
           />
           <span data-testid={!ticked && !compactOn ? "approval-expiry-renew-label" : "approval-expiry-line"}>
             {#if renews}
-              {permissionCount > 1 ? "These permissions renew" : "This permission renews"} automatically for up to {formatDuration(renewal.leaseMs!)}{renewal.deviceSignIn ? "." : ""}
+              {renewalLine(shownMs!, effectiveLeaseMs!)}
             {:else if compactOn || !ticked}
               {SECRET_BLOCK_COPY.renewLabel(formatDuration(proposedLeaseMs))}
             {:else}

@@ -633,10 +633,12 @@ The `production-api` concurrency group serializes runs; non-`main` refs are refu
 Run `gh workflow run deploy-api.yml --ref main -f preflight_only=true` first.
 This uses the same production environment and concurrency guard but performs
 only provider reads and a read-only database transaction. Its output records
-the complete app CVM inventory, immutable rollback image, changed environment
+the complete app CVM inventory (`vm_uuid`, `instance_id`, OS state, pre-launch
+script version/sha256 match), immutable rollback image(s), changed environment
 key names, public audience expressions, and reviewed pending migrations. No
-encrypted environment values or user records are printed. The existing
-single-CVM deployment requires exactly one stable running app instance.
+encrypted environment values or user records are printed. All active CVMs under
+the pinned `PHALA_APP_ID` must be running and stable before inspection or
+deployment proceeds.
 Resolve unexpected live configuration differences before the deploy; do not
 overwrite operator changes. Re-run this inspection after rollout to confirm
 the image and migration state and check `unclassified_passkeys`. A zero count
@@ -675,6 +677,48 @@ app-compose as `app-compose.<compose_hash>.json` to the release
 `openkey-api-<commit>`. `sha256sum` of the asset equals the `compose_hash` in
 the attestation. A failure fails the publish run, not the deploy run, so the
 Share sender smoke and the next deploy's smoke gate are unaffected.
+
+#### OS image and pre-launch script (TC-962)
+
+The workflow uses `phala@1.3.1`, pins `PHALA_APP_ID` (`b7d6e87778f73904a8f5fd26e4d0f1d1310234be`),
+discovers every active CVM via `/apps/${PHALA_APP_ID}/cvms`, and targets each CVM
+sequentially by its `vm_uuid`. It pins the dstack OS in `PHALA_OS_IMAGE` /
+`PHALA_OS_IMAGE_HASH` (`dstack-0.6.6`) and stops before any change unless every
+active CVM runs it. Phala moves a CVM forward only: once on 0.6.x it can't
+return to 0.5.x.
+
+While `PHALA_OS_SWITCH_FROM` is set, a CVM on exactly that image (`dstack-0.5.15`)
+is accepted too. In the rolling deploy loop, `phala deploy --cvm-id <vm_uuid>`
+updates that CVM first with `--image` omitted (so `phala@1.3.1` applies the new
+compose and 0.6-safe pre-launch script on 0.5.15 without starting an OS swap
+before the script lands), and then `PATCH /cvms/<vm_uuid>/os-image` moves that
+CVM to `dstack-0.6.6` and waits up to 20 minutes until it is running on the
+pinned OS. On steady-state CVMs already running `PHALA_OS_IMAGE`, a bounded
+post-deploy retry loop on `phala cvms get` confirms the CVM is running with
+`in_progress == false` and valid gateway/instance metadata. After each CVM
+updates, `scripts/probe-cvm-health.ts` verifies that specific CVM directly over
+TLS passthrough (`https://<instance_id>-443s.<gateway_domain>/health`, validating
+the `api.openkey.so` certificate and requiring HTTP `200`, `status: "ok"`,
+`tee_mode: "production"`, and `commit == $GITHUB_SHA`), and shared
+`https://api.openkey.so/health` is checked before advancing to the next CVM, so
+an unhealthy updated CVM stops the rollout even when peer CVMs keep answering on
+shared ingress. The post-deploy OS check, ingress health check, and TC-1012
+gateway port probes verify every active CVM and gateway on the new OS. Remove
+`PHALA_OS_SWITCH_FROM` once every CVM runs the pin.
+
+Every deploy sends `ops/phala-prelaunch/prelaunch.sh`, Phala's official
+pre-launch script, with `--pre-launch-script`. dstack 0.6 runs it under
+`set -euo pipefail` with a read-only root filesystem, which older copies of the
+script fail on. The deploy checks its sha256 against
+`ops/phala-prelaunch/prelaunch.sh.sha256` first (see
+`ops/phala-prelaunch/README.md`). The script is part of the measured
+app-compose, so the first deploy with it changes the `compose_hash`.
+
+The app id, the v0 `GetKey` keys that seal every wallet and Nostr key, and the
+data disk carry over to 0.6 unchanged; `@phala/dstack-sdk` stays at `0.5.7`
+(see `docs/tee-overview.md`). After the move, rolling back the API image means
+re-running a deploy from this change onward: older runs pin 0.5.15 and stop at
+the OS check.
 
 #### Release order when web and API ship together
 
@@ -758,7 +802,7 @@ serving.
 
 4. Deploy via Phala CLI:
    ```bash
-   phala deploy -c docker-compose.prod.yml -n openkey-api --no-public-logs --no-public-sysinfo
+   phala deploy -c docker-compose.prod.yml -n openkey-api --pre-launch-script ops/phala-prelaunch/prelaunch.sh --no-public-logs --no-public-sysinfo
    ```
 
 5. Verify TEE attestation is working, with a signed-in session for a managed key you own:

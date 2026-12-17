@@ -46,6 +46,7 @@ export const FAMILY_LABEL: Record<CapabilityFamily, string> = {
   "duckdb-data": "DuckDB database",
   "database-admin": "Database administration",
   "file-data": "Files",
+  "site-publishing": "Your sites on tinycloud.site",
   unknown: "Unknown capability",
 };
 

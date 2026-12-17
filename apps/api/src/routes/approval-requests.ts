@@ -1,18 +1,29 @@
 import { Hono } from 'hono';
 import { createPrismaClient } from '@openkey/db';
-import { parseLink, resolveLink, parseApprovalRequest, validateLinkHeader, verifyHeader, linkIssuerPublicKey } from '@tinycloud/share-envelope/links';
+import { isLinkError, openLinkRecord, parseLink, resolveLink, validateLinkHeader, verifyHeader, linkIssuerPublicKey } from '@tinycloud/share-envelope/links';
 import { approvalLifetimeCapSeconds } from '@openkey/capability-review';
 import { LATEST_SIWE_TIME_MS, MIN_DELEGATION_EXPIRY_MS } from '../services/approval-expiry';
 import { isAccountOriginAllowed } from '../origin-policy';
 import { bearerFromAccountOriginError } from '../middleware/bearer-origin';
+import { rejectNonOpenKeySignRequest } from '../middleware/browser-control';
+import { approvalPasskeyOffer, approvalRequestDigest, checkApprovalPasskey } from '../services/approval-passkey';
+import {
+  inspectRegistryPublishPayload,
+  isRegistryPublishApprovalRequest,
+} from '../services/registry-publish-approval';
+import { buildSpaceHostMessage, isSpaceHostApprovalRequest, isTypedApprovalRequest, parseOpenKeyApprovalRequest } from '../services/space-host-approval';
+import { HOST_SIGNING_FIRST_PARTY_ONLY, refusesThirdPartySpaceHost } from '../services/space-host-signing';
+import { ownPageProvisionAuthority } from '../services/provision-authority';
 import { listKeysForUser } from '../services/key-listing';
 import { reviewerForUser } from '../services/reviewer-accounts';
+import { personalKeyWhere } from '../services/primary-key';
 import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tinycloud-account';
 import { termsRelease, termsStatus } from '../services/terms';
 import { MAX_ISSUED_AT_SKEW_MS } from '../services/tinycloud-manage-key-policy';
 import { ApprovalResultError, ApprovalResultService, linkRequiredError, type ApprovalRequestRecord } from '../services/approval-results';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
 import { requireSession } from '../middleware/session';
+import { attachSetCookies, extractCookieSessionSetCookies } from '../services/session-cookies';
 import { FixedWindowCounter } from '../middleware/fixed-window-counter';
 import { createPrismaApprovalRequestStore } from '../services/approval-request-store';
 import { SESSION_PROOF_MAX_SKEW_SECONDS, verifySessionProofClaims } from '../services/native-delegation/session-proof';
@@ -74,6 +85,43 @@ async function fetchLink(input: Parameters<typeof fetch>[0], init?: Parameters<t
   return fetch(source, { ...init, redirect: 'error', credentials: 'omit' });
 }
 
+/**
+ * Opens an approval link. The links library reads the request last, after it has checked the link, the stored record,
+ * its signature and its audience, and refuses a typed request kind it does not know yet (`body_validation_failed`).
+ * Such a request is read here from the same record instead, by the same strict parser that saves it.
+ */
+async function openApprovalLink(link: string): ReturnType<typeof resolveLink> {
+  let stored: Response | undefined;
+  const observed = async (...args: Parameters<typeof fetchLink>) => {
+    const response = await fetchLink(...args);
+    stored = response.clone();
+    return response;
+  };
+  try {
+    return await resolveLink(link, { trustedOrigins: [viewerOrigin], apiOrigin: linksOrigin, fetch: Object.assign(observed, { preconnect: fetch.preconnect }) });
+  } catch (error) {
+    if (!isLinkError(error) || error.code !== 'body_validation_failed' || !stored) throw error;
+    const parsed = parseLink(link, { trustedOrigins: [viewerOrigin] });
+    if (parsed.form !== 'short') throw error;
+    const recordHeader = stored.headers.get('x-link-record');
+    let signed: Record<string, unknown>;
+    try {
+      signed = recordHeader ? JSON.parse(Buffer.from(recordHeader, 'base64url').toString()) as Record<string, unknown> : {};
+    } catch {
+      signed = {};
+    }
+    if (!signed || typeof signed !== 'object' || Array.isArray(signed) || !signed.header) {
+      throw new ApprovalResultError('invalid_request', 'The approval link could not be read', 400);
+    }
+    const opened = await openLinkRecord({ ...signed, body: Buffer.from(await stored.arrayBuffer()).toString('base64url') } as Parameters<typeof openLinkRecord>[0], parsed.key);
+    // The same link checks the library made before it read the request: this link's type, its body and this audience.
+    if (opened.type !== parsed.pathType || opened.header.bodyCid !== parsed.c || opened.header.audience !== linksOrigin) throw error;
+    if (!isTypedApprovalRequest(opened.value)) throw error;
+    parseOpenKeyApprovalRequest(opened.value, { issuer: opened.header.issuer });
+    return { ...opened, form: 'short', id: parsed.id };
+  }
+}
+
 function validateGrantLifetime(value: unknown): asserts value is { grantLifetimeSeconds: number } {
   let seconds: unknown;
   if (value && typeof value === 'object' && 'grantLifetimeSeconds' in value) {
@@ -133,9 +181,10 @@ function expectedSignerForRequest(permissions: readonly unknown[]): ExpectedSign
 }
 
 type BootstrapAuthState =
-  | { kind: 'signed-out' }
+  | { kind: 'signed-out'; setCookies?: string[] }
   | {
       kind: 'signed-in';
+      setCookies?: string[];
       session: { session: { id: string; userId: string; expiresAt: string }; user: { id: string; email: string; name?: string } };
       terms: Awaited<ReturnType<typeof termsStatus>>;
       isReviewer: boolean;
@@ -155,8 +204,16 @@ async function readAuthenticatedLoadState(headers: Headers): Promise<BootstrapAu
     if (originError) return null;
 
     const { auth } = await import('../auth');
-    const resolved = await auth.api.getSession({ headers });
-    if (!resolved) return { kind: 'signed-out' };
+    const sessionRead = await auth.api.getSession({ headers, returnHeaders: true }) as {
+      headers?: Headers;
+      response: {
+        session: { id: string; userId: string; expiresAt: Date | string };
+        user: { id: string; email: string; name?: string | null };
+      } | null;
+    };
+    const setCookies = extractCookieSessionSetCookies(headers, sessionRead.headers);
+    const resolved = sessionRead.response;
+    if (!resolved) return { kind: 'signed-out', setCookies };
 
     const [terms, reviewer] = await Promise.all([
       termsStatus(prisma, resolved.user.id, termsRelease()),
@@ -178,11 +235,11 @@ async function readAuthenticatedLoadState(headers: Headers): Promise<BootstrapAu
       },
     };
     if (terms.requiresAcceptance || isReviewer) {
-      return { kind: 'signed-in', session, terms, isReviewer, keys: null };
+      return { kind: 'signed-in', setCookies, session, terms, isReviewer, keys: null };
     }
     scheduleDefaultTinyCloudAccountForUser(prisma, resolved.user.id);
     const keys = await listKeysForUser(prisma, resolved.user.id, false);
-    return { kind: 'signed-in', session, terms, isReviewer: false, keys };
+    return { kind: 'signed-in', setCookies, session, terms, isReviewer: false, keys };
   } catch {
     return null;
   }
@@ -194,10 +251,10 @@ async function resolveAndStoreApprovalRequest(id: string, reference: string): Pr
   if (parsed.form !== 'short' || parsed.pathType !== 'openkey-approval-request' || parsed.id !== id) {
     throw new ApprovalResultError('invalid_request', 'Approval request reference does not match this request', 400);
   }
-  const opened = await resolveLink(link, { trustedOrigins: [viewerOrigin], apiOrigin: linksOrigin, fetch: Object.assign(fetchLink, { preconnect: fetch.preconnect }) });
+  const opened = await openApprovalLink(link);
   if (opened.type !== 'openkey-approval-request') throw new ApprovalResultError('invalid_request', 'Not an approval request', 400);
   validateGrantLifetime(opened.value);
-  const request = parseApprovalRequest(opened.value, { issuer: opened.header.issuer });
+  const request = parseOpenKeyApprovalRequest(opened.value, { issuer: opened.header.issuer });
   assertBiometricApprovalRequest(request.permissions, request.grantLifetimeSeconds);
   return store.register({ id, bodyCid: opened.header.bodyCid, issuer: opened.header.issuer, request, expiresAt: new Date(opened.header.expiresAt), createdAt: new Date(), resultRef: null, encryptedResult: null, resultExpiresAt: null });
 }
@@ -212,7 +269,7 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
   const hasSessionCredential = Boolean(c.req.header('cookie') || c.req.header('authorization'));
   const [record, authState] = await Promise.all([
     resolveAndStoreApprovalRequest(id, body.reference),
-    hasSessionCredential ? readAuthenticatedLoadState(c.req.raw.headers) : Promise.resolve({ kind: 'signed-out' } as const),
+    hasSessionCredential ? readAuthenticatedLoadState(c.req.raw.headers) : Promise.resolve<BootstrapAuthState>({ kind: 'signed-out' }),
   ]);
 
   let bootstrap: Record<string, unknown> | undefined;
@@ -226,7 +283,17 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
       let prepared: Record<string, unknown> | null = null;
       let preparedKeyId: string | null = null;
       let preparedRenewal: Record<string, unknown> | null = null;
-      if (!record.resultRef && !record.deniedAt && record.expiresAt.getTime() > Date.now()) {
+      let registryPublish: { canonicalMessage: string; matchedKeyId: string | null; subjectAddress: string } | undefined;
+      if (isRegistryPublishApprovalRequest(record.request)) {
+        const { canonicalMessage, parsed } = inspectRegistryPublishPayload(record.request.context.payload);
+        const subjectAddress = parsed.subjectAddress!;
+        const matchedKey = keys.find((key) => key.address.toLowerCase() === subjectAddress.toLowerCase()) ?? null;
+        registryPublish = {
+          canonicalMessage,
+          matchedKeyId: matchedKey?.id ?? null,
+          subjectAddress,
+        };
+      } else if (!isSpaceHostApprovalRequest(record.request) && !record.resultRef && !record.deniedAt && record.expiresAt.getTime() > Date.now()) {
         const expected = expectedSignerForRequest(record.request.permissions);
         const matchedKey = expected.kind === 'owner'
           ? keys.find((key) => key.address.toLowerCase() === expected.address) ?? null
@@ -276,8 +343,13 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
         prepared,
         preparedKeyId,
         preparedRenewal,
+        ...(registryPublish ? { registryPublish } : {}),
       };
     }
+  }
+
+  if (authState?.setCookies?.length) {
+    attachSetCookies(c, authState.setCookies);
   }
 
   // `denied` is additive (TC-2459): a reopened declined link can say so. `approved` keeps its meaning.
@@ -291,6 +363,8 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
     approved: !!record.resultRef,
     denied: !!record.deniedAt,
     renewalAvailable: renewalLeasesEnabled(),
+    // The host message OpenKey built for a `space-host` request: what the page shows and what is signed.
+    ...(isSpaceHostApprovalRequest(record.request) ? { spaceHost: { message: buildSpaceHostMessage(record).message } } : {}),
     ...(bootstrap ? { bootstrap } : {}),
   });
 });
@@ -424,7 +498,7 @@ approvalRequestRouter.post('/approval-requests/:id/deny', requireAccountOriginFo
     const link = viewerOrigin + reference;
     const parsed = parseLink(link, { trustedOrigins: [viewerOrigin] });
     if (parsed.form !== 'short' || parsed.pathType !== 'openkey-approval-request' || parsed.id !== id) throw linkRequiredError();
-    const opened = await resolveLink(link, { trustedOrigins: [viewerOrigin], apiOrigin: linksOrigin, fetch: Object.assign(fetchLink, { preconnect: fetch.preconnect }) });
+    const opened = await openApprovalLink(link);
     if (opened.type !== 'openkey-approval-request') throw linkRequiredError();
     header = opened.header;
   } catch (error) {
@@ -442,6 +516,210 @@ approvalRequestRouter.post('/approval-requests/:id/deny', requireAccountOriginFo
     throw error;
   }
   return c.json(await service.deny(id, header));
+});
+
+function registryPublishPasskeyBinding(id: string, bodyCid: string, keyId: string, canonicalMessage: string) {
+  return {
+    purpose: 'key_sign' as const,
+    requestDigest: approvalRequestDigest('registry_publish', id, bodyCid, keyId, canonicalMessage),
+  };
+}
+
+approvalRequestRouter.post('/approval-requests/:id/registry-publish/passkey', requireAccountOriginForBearer, requireSession, async (c) => {
+  const originRefusal = rejectNonOpenKeySignRequest(c);
+  if (originRefusal) return originRefusal;
+  const id = c.req.param('id');
+  const user = c.get('user');
+  const body = await c.req.json<{ keyId?: unknown }>().catch(() => null);
+  if (!body || typeof body.keyId !== 'string') {
+    throw new ApprovalResultError('invalid_request', 'keyId is required', 400);
+  }
+  const record = await store.findById(id);
+  if (!record) throw new ApprovalResultError('not_found', 'Approval request not found', 404);
+  if (record.deniedAt || record.resultRef || record.expiresAt.getTime() <= Date.now()) {
+    throw new ApprovalResultError('expired_request', 'Approval request is no longer pending', 410);
+  }
+  if (!isRegistryPublishApprovalRequest(record.request)) {
+    throw new ApprovalResultError('invalid_request', 'Not a registry-publish approval request', 400);
+  }
+  const { canonicalMessage, parsed } = inspectRegistryPublishPayload(record.request.context.payload);
+  const key = await prisma.ethereumKey.findFirst({
+    where: { id: body.keyId, ...personalKeyWhere(user.id), archivedAt: null },
+    select: { id: true, address: true, keyType: true },
+  });
+  if (!key) return c.json({ error: 'Key not found' }, 404);
+  if (!parsed.subjectAddress || key.address.toLowerCase() !== parsed.subjectAddress.toLowerCase()) {
+    return c.json({ error: 'The selected account does not match this storage settings request', code: 'account_mismatch' }, 403);
+  }
+  if (key.keyType === 'EXTERNAL') return c.json({ required: false });
+  return c.json(await approvalPasskeyOffer(
+    prisma,
+    { userId: user.id, sessionId: c.get('session')?.id ?? null },
+    registryPublishPasskeyBinding(id, record.bodyCid, key.id, canonicalMessage),
+    'sensitive',
+  ));
+});
+
+approvalRequestRouter.post('/approval-requests/:id/registry-publish/approve', requireAccountOriginForBearer, requireSession, async (c) => {
+  const originRefusal = rejectNonOpenKeySignRequest(c);
+  if (originRefusal) return originRefusal;
+  const id = c.req.param('id');
+  const user = c.get('user');
+  const service = approvalResultService();
+  const body = await c.req.json<{
+    keyId?: unknown;
+    passkeyAssertion?: unknown;
+    passkeyUnsupported?: unknown;
+    externalSignature?: unknown;
+  }>().catch(() => null);
+  if (!body || typeof body.keyId !== 'string') {
+    throw new ApprovalResultError('invalid_request', 'keyId is required', 400);
+  }
+  const record = await store.findById(id);
+  if (!record) throw new ApprovalResultError('not_found', 'Approval request not found', 404);
+  if (record.deniedAt || record.resultRef || record.expiresAt.getTime() <= Date.now()) {
+    throw new ApprovalResultError('expired_request', 'Approval request is no longer pending', 410);
+  }
+  if (!isRegistryPublishApprovalRequest(record.request)) {
+    throw new ApprovalResultError('invalid_request', 'Not a registry-publish approval request', 400);
+  }
+  const { payload, canonicalMessage, parsed } = inspectRegistryPublishPayload(record.request.context.payload);
+  const key = await prisma.ethereumKey.findFirst({
+    where: { id: body.keyId, ...personalKeyWhere(user.id), archivedAt: null },
+  });
+  if (!key) return c.json({ error: 'Key not found' }, 404);
+  if (!parsed.subjectAddress || key.address.toLowerCase() !== parsed.subjectAddress.toLowerCase()) {
+    return c.json({ error: 'The selected account does not match this storage settings request', code: 'account_mismatch' }, 403);
+  }
+  if (key.keyType !== 'EXTERNAL') {
+    const passkeyRefusal = await checkApprovalPasskey(
+      prisma,
+      { userId: user.id, sessionId: c.get('session')?.id ?? null },
+      registryPublishPasskeyBinding(id, record.bodyCid, key.id, canonicalMessage),
+      'sensitive',
+      body.passkeyAssertion,
+      undefined,
+      undefined,
+      { passkeyUnsupported: body.passkeyUnsupported === true },
+    );
+    if (passkeyRefusal) return c.json(passkeyRefusal, 403);
+  }
+  const marker = await service.admit(id);
+  try {
+    let signature: string;
+    if (key.keyType === 'EXTERNAL') {
+      if (typeof body.externalSignature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(body.externalSignature)) {
+        throw new ApprovalResultError('invalid_request', 'External wallet signature is required', 400);
+      }
+      signature = body.externalSignature;
+    } else {
+      if (!key.sealedBlob) {
+        throw new ApprovalResultError('invalid_request', 'Managed key material is unavailable', 400);
+      }
+      const { signManagedKey } = await import('../services/managed-key-signing');
+      signature = await signManagedKey(key, key.sealedBlob, canonicalMessage);
+    }
+    const result = await service.approveRegistryPublish(id, user.id, {
+      ownerDid: payload.subject,
+      canonicalMessage,
+      signature,
+    }, marker);
+    c.header('Cache-Control', 'no-store');
+    return c.json(result);
+  } catch (error) {
+    await service.release(id, marker).catch(() => undefined);
+    throw error;
+  }
+});
+
+/**
+ * The pending `space-host` request, its host message and the caller's key, or the refusal to send. A managed key that
+ * OpenKey does not host-sign for is refused here by the rule every signing route uses (`refusesThirdPartySpaceHost`,
+ * TC-4436): the page that asks is OpenKey's own, so what is left is an owner whose account setup chose their own node.
+ */
+async function pendingSpaceHost(id: string, userId: string, keyId: unknown) {
+  if (typeof keyId !== 'string') throw new ApprovalResultError('invalid_request', 'keyId is required', 400);
+  const record = await store.findById(id);
+  if (!record) throw new ApprovalResultError('not_found', 'Approval request not found', 404);
+  if (record.deniedAt || record.resultRef || record.expiresAt.getTime() <= Date.now()) {
+    throw new ApprovalResultError('expired_request', 'Approval request is no longer pending', 410);
+  }
+  const { message, ownerAddress } = buildSpaceHostMessage(record);
+  const key = await prisma.ethereumKey.findFirst({ where: { id: keyId, ...personalKeyWhere(userId), archivedAt: null } });
+  if (!key) throw new ApprovalResultError('key_not_found', 'Key not found', 404);
+  if (key.address.toLowerCase() !== ownerAddress.toLowerCase()) {
+    throw new ApprovalResultError('account_mismatch', 'The selected account does not own this space', 403);
+  }
+  if (key.keyType !== 'EXTERNAL' && await refusesThirdPartySpaceHost({
+    prisma, message, key, authorities: [ownPageProvisionAuthority('approval-request')],
+  })) {
+    throw new ApprovalResultError(
+      HOST_SIGNING_FIRST_PARTY_ONLY,
+      "OpenKey can't approve hosting for this account, because you chose your own node when you set it up, or OpenKey couldn't check that choice.",
+      403,
+    );
+  }
+  const binding = {
+    purpose: 'key_sign' as const,
+    requestDigest: approvalRequestDigest('space_host', id, record.bodyCid, key.id, message),
+  };
+  return { message, key, binding };
+}
+
+approvalRequestRouter.post('/approval-requests/:id/space-host/passkey', requireAccountOriginForBearer, requireSession, async (c) => {
+  const originRefusal = rejectNonOpenKeySignRequest(c);
+  if (originRefusal) return originRefusal;
+  const user = c.get('user');
+  const body = await c.req.json<{ keyId?: unknown }>().catch(() => null);
+  const { key, binding } = await pendingSpaceHost(c.req.param('id'), user.id, body?.keyId);
+  if (key.keyType === 'EXTERNAL') return c.json({ required: false });
+  return c.json(await approvalPasskeyOffer(prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, binding, 'sensitive'));
+});
+
+approvalRequestRouter.post('/approval-requests/:id/space-host/approve', requireAccountOriginForBearer, requireSession, async (c) => {
+  const originRefusal = rejectNonOpenKeySignRequest(c);
+  if (originRefusal) return originRefusal;
+  const id = c.req.param('id');
+  const user = c.get('user');
+  const service = approvalResultService();
+  const body = await c.req.json<{
+    keyId?: unknown;
+    passkeyAssertion?: unknown;
+    passkeyUnsupported?: unknown;
+    externalSignature?: unknown;
+  }>().catch(() => null);
+  const { message, key, binding } = await pendingSpaceHost(id, user.id, body?.keyId);
+  if (key.keyType !== 'EXTERNAL') {
+    const passkeyRefusal = await checkApprovalPasskey(
+      prisma,
+      { userId: user.id, sessionId: c.get('session')?.id ?? null },
+      binding,
+      'sensitive',
+      body?.passkeyAssertion,
+      undefined,
+      undefined,
+      { passkeyUnsupported: body?.passkeyUnsupported === true },
+    );
+    if (passkeyRefusal) return c.json(passkeyRefusal, 403);
+  }
+  const marker = await service.admit(id);
+  try {
+    let signature: string;
+    if (key.keyType === 'EXTERNAL') {
+      if (typeof body?.externalSignature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(body.externalSignature)) {
+        throw new ApprovalResultError('invalid_request', 'External wallet signature is required', 400);
+      }
+      signature = body.externalSignature;
+    } else {
+      if (!key.sealedBlob) throw new ApprovalResultError('invalid_request', 'Managed key material is unavailable', 400);
+      const { signManagedKey } = await import('../services/managed-key-signing');
+      signature = await signManagedKey(key, key.sealedBlob, message);
+    }
+    return c.json(await service.approveSpaceHost(id, user.id, signature, marker));
+  } catch (error) {
+    await service.release(id, marker).catch(() => undefined);
+    throw error;
+  }
 });
 
 /** Rechecked immediately before signing, not only when the browser loads. */

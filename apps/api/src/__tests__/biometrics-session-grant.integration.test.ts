@@ -763,7 +763,7 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       const requester = await signedIn();
       // A consent-link grant names the requester account that asked for it (the ledger is append-only: the same
       // grant recorded again, naming the requester, is the one read).
-      const { id: _id, createdAt: _createdAt, requesterTerms, ...row } = (await prisma.biometricConsentRecord.findFirst({ where: { delegationCid: result.delegationCid, eventType: 'delegation_granted' } }))!;
+      const { id: _id, createdAt: _createdAt, requesterTerms, familyConsent: _familyConsent, ...row } = (await prisma.biometricConsentRecord.findFirst({ where: { delegationCid: result.delegationCid, eventType: 'delegation_granted' } }))!;
       await prisma.biometricConsentRecord.create({ data: { ...row, requesterTerms: requesterTerms ?? undefined, id: `bcr_${randomUUID()}`, requesterUserId: requester.userId } });
       await prisma.user.update({ where: { id: requester.userId }, data: { reviewerHoldAt: new Date() } });
       expect(await json(await invokeOp(key, result, 'match', probe(9)), 403)).toEqual({ error: 'requester_unavailable' });

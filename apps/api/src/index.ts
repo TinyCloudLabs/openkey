@@ -1,7 +1,7 @@
 import './log'; // Keep first: patches dependency console output before any dependency module runs.
 import './install-process-handlers'; // Install fatal handlers before dependency startup.
 import { appleReviewEnabled } from './services/reviewer-apple-policy';
-import { runReviewerCleanup } from './services/reviewer-cleanup';
+import { startReviewerCleanup } from './services/reviewer-cleanup';
 import { reviewerCleanupNode } from './services/reviewer-cleanup-node';
 import type { JSONWebKeySet } from 'jose';
 import { Hono, type MiddlewareHandler } from 'hono';
@@ -23,6 +23,7 @@ import { nostrKeysRouter } from './routes/nostr-keys';
 import { accountRouter } from './routes/account';
 import { createAccountBootstrapRouter } from './routes/account-bootstrap';
 import { accountSetupRouter } from './routes/account-setup';
+import { spaceRegistrationRouter } from './routes/space-registration';
 import { createAccountTermsRouter } from './routes/account-terms';
 import { createBiometricsConsentRouter } from './routes/biometrics-consent';
 import { createBiometricsSettingsRouter } from './routes/biometrics-settings';
@@ -68,7 +69,7 @@ import { trackAuthorization, trackTokenExchange, trackUniqueUser } from './analy
 import { configuredSocialProviderIds } from './social-providers';
 import { API_EXPOSED_HEADERS, corsOriginPolicy } from './origin-policy';
 import { readBuildInfo } from './build-info';
-import { readinessHandler } from './readiness';
+import { createCachedReadinessCheck, readinessHandler } from './readiness';
 import { createProviderInterceptors } from './services/native-delegation/interceptors';
 import { createRevokeDenylist } from './services/revoked-access-token';
 import { createAccessTokenVerifier } from './services/access-token-verifier';
@@ -184,9 +185,10 @@ app.use('*', (c, next) => {
   return registration ? registrationCors(c, next) : credentialedCors(c, next);
 });
 
-// Health check: traffic is accepted only when the database migration contract
-// required by this Prisma client is present and checksum-verified.
-app.get('/health', readinessHandler(undefined, readBuildInfo));
+// Health check: verify the required database migration contract once and cache
+// the verified result so steady-state probes do not query Postgres across regions.
+const apiReadiness = createCachedReadinessCheck();
+app.get('/health', readinessHandler(apiReadiness.check, readBuildInfo));
 
 app.use('/api/auth/*', requireAccountOriginForSensitiveAuth);
 app.use('/api/auth/oauth2/get-clients', async (c, next) => {
@@ -343,7 +345,8 @@ app.use('/api/auth/*', createProviderInterceptors({
   database: authPrisma,
   tokens: providerTokenOptions(auth),
   provider: (request) => auth.handler(request),
-  getSessionUserId: async (headers) => (await auth.api.getSession({ headers }))?.user.id ?? null,
+  // `disableRefresh`: interceptor reads must not silently advance DB session expiry without returning Set-Cookie.
+  getSessionUserId: async (headers) => (await auth.api.getSession({ headers, query: { disableRefresh: true } }))?.user.id ?? null,
   // `disableRefresh`: reading the age must not renew the session.
   getSessionCreatedAt: async (headers) => (await auth.api.getSession({ headers, query: { disableRefresh: true } }))?.session.createdAt ?? null,
   authorizationCodes: {
@@ -470,6 +473,8 @@ app.route(
 app.route('/api/account', accountRouter);
 // OpenKey's own account setup page: a session from an OpenKey origin only (a bearer token on its five setup routes).
 app.route('/api/account-setup', accountSetupRouter);
+// OpenKey's own space registration page: self-correcting location record registration for a named space.
+app.route('/api/space-registration', spaceRegistrationRouter);
 // Biometric consent ledger (TC-4605) & server guard release provider (TC-4606); new releases only with BIOMETRICS_ENABLED=true.
 setBiometricReleaseProvider({
   hasActiveBiometricRelease: async (userId) =>
@@ -588,19 +593,7 @@ try {
 await initializeReviewersAtBoot(authPrisma);
 
 // Persisted cleanup runs outside account transactions and survives restarts.
-if (process.env.NODE_ENV !== 'test') {
-  let running = false;
-  const tick = async () => {
-    if (running) return;
-    running = true;
-    try { await runReviewerCleanup(authPrisma, reviewerCleanupNode); }
-    catch { log('error', 'reviewer_cleanup'); }
-    finally { running = false; }
-  };
-  const timer = setInterval(() => { void tick(); }, 60_000);
-  timer.unref();
-  void tick();
-}
+if (process.env.NODE_ENV !== 'test') startReviewerCleanup(authPrisma, reviewerCleanupNode);
 
 // Start server
 const port = parseInt(process.env.API_PORT || '3001');
@@ -617,6 +610,8 @@ if (process.env.NODE_ENV !== 'test') startKeyExportSweep(keyExportDeps);
 // Biometric template retention and necessity review (TC-4609). Not behind BIOMETRICS_ENABLED: records already
 // written still expire on schedule. Kill switch OPENKEY_BIOMETRIC_RETENTION_SWEEP=off.
 if (process.env.NODE_ENV !== 'test') startBiometricRetentionSweep(authPrisma);
+// Prime the cached database migration-contract check in the background at boot.
+if (process.env.NODE_ENV !== 'test') void apiReadiness.warmup();
 
 export default {
   port,

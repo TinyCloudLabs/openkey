@@ -5,6 +5,19 @@
 import { test, expect, type BrowserContext, type Page, type Route } from '@playwright/test';
 import { ORIGIN } from './e2e-port';
 import { TERMS_ACCEPTED } from './terms-fixtures';
+import type { BiometricFamily } from '../../src/lib/biometrics-consent-link';
+import type { BiometricsOverview } from '../../src/lib/biometrics-settings';
+
+// Only the local SvelteKit server may receive traffic. Individual tests fulfil API and simulated app routes.
+test.beforeEach(async ({ context }) => {
+  await context.route((url) => url.origin !== ORIGIN, (route) => route.abort());
+});
+
+const FAMILY: BiometricFamily = {
+  scope: 'tinycloud-one/v1', name: 'TinyCloud One',
+  surfaces: ['Web', 'macOS', 'iOS', 'Android'], digest: 'c'.repeat(64),
+};
+const ACCOUNT = `did:pkh:eip155:1:0x${'a'.repeat(40)}`;
 
 const LINK_ID = 'bcl_TestLink-0123456789';
 const REQUESTER_RETURN = 'https://requester.example/consent/return';
@@ -28,6 +41,7 @@ type MockState = {
   status: 'pending' | 'approved' | 'declined';
   requests: Array<{ path: string; body: any }>;
   enrollAudio: boolean;
+  family?: BiometricFamily;
   appName?: string | null;
   appOrigins?: string[];
   callbackHost?: string | null;
@@ -37,7 +51,7 @@ type MockState = {
 
 const invite = (status: MockState['status'], state?: MockState) => ({
   linkId: LINK_ID,
-  requesterDid: 'did:key:z6MkRequesterExample',
+  ...(state?.family ? { family: state.family, requesterDid: ACCOUNT } : { requesterDid: 'did:key:z6MkRequesterExample' }),
   requesterName: 'Example Meetings',
   requesterLegalEntity: 'Example Meetings Ltd',
   purpose: 'voiceprint_peer_match',
@@ -46,7 +60,7 @@ const invite = (status: MockState['status'], state?: MockState) => ({
   durationSeconds: 7_776_000,
   meetingId: 'weekly-sync',
   groupName: null,
-  hasCallback: true,
+  hasCallback: state?.callbackHost !== null,
   capability: { space: 'biometrics', path: 'biometrics/voiceprint/v1', actions: ['tinycloud.biometrics.voiceprint/match'] },
   displayNameOnly: true,
   noAppInstall: true,
@@ -109,6 +123,9 @@ async function mockApi(page: Page | BrowserContext, state: MockState) {
     if (path === `/api/biometrics/consent-links/${LINK_ID}/storage` && state.storage) return route.fulfill({ json: state.storage });
     if (path === `/api/biometrics/consent-links/${LINK_ID}/passkey`) return route.fulfill({ json: { required: false } });
     if (path === `/api/biometrics/consent-links/${LINK_ID}/approve`) {
+      if (body.familyDigest !== state.family?.digest) {
+        return route.fulfill({ status: 409, json: { error: 'family_scope_changed' } });
+      }
       state.status = 'approved';
       const callback = {
         delegationCid: 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy',
@@ -120,6 +137,7 @@ async function mockApi(page: Page | BrowserContext, state: MockState) {
         biometricOnly: true,
         linkId: LINK_ID,
       };
+      if (state.callbackHost === null) return route.fulfill({ json: { callback, redirectUrl: null } });
       const fragment = Buffer.from(JSON.stringify(callback)).toString('base64url');
       return route.fulfill({ json: { callback, redirectUrl: `${REQUESTER_RETURN}?state=s1&linkId=${LINK_ID}#biometric_consent=${fragment}` } });
     }
@@ -214,7 +232,7 @@ test('a first-time guest signs in, releases, uses the voiceprint made on the dev
   // Step 2b: the app made the voiceprint on this device; OpenKey offers no recording or upload.
   const enroll = page.getByTestId('step-enroll');
   await expect(page.getByTestId('passphrase')).toContainText('My voice is my own');
-  await expect(enroll).toContainText('Example Notetaker makes your voiceprint on this device. OpenKey receives only a voiceprint, never audio.');
+  await expect(enroll).toContainText('Example Notetaker makes your voiceprint on this device. TinyCloud receives only a voiceprint, never audio.');
   await expect(enroll.getByRole('button', { name: 'Start Recording' })).toHaveCount(0);
   await expect(enroll.getByTestId('enroll-upload')).toHaveCount(0);
   await expect(page.getByTestId('enroll-handoff')).toContainText('Use the voiceprint Example Notetaker made on this device');
@@ -269,7 +287,7 @@ test('a first-time guest signs in, releases, uses the voiceprint made on the dev
 });
 
 test('a returning guest with a voiceprint in their TinyCloud skips enrollment straight to the permission', async ({ page }) => {
-  const state: MockState = { ...fresh(), signedIn: true, hasActiveRelease: true, hasEnrolledVoiceprint: true };
+  const state: MockState = { ...fresh(), signedIn: true, hasActiveRelease: true, hasEnrolledVoiceprint: true, appName: FAMILY.name };
   await mockApi(page, state);
   await page.goto(`/biometrics/consent-link/${LINK_ID}`);
   const signin = page.getByTestId('step-signin');
@@ -277,6 +295,8 @@ test('a returning guest with a voiceprint in their TinyCloud skips enrollment st
   await signin.getByRole('button', { name: 'Continue' }).click();
   await expect(page.getByText('Your voiceprint is already in your TinyCloud')).toBeVisible();
   await expect(page.getByTestId('step-permission')).toBeVisible();
+  await expect(page.getByTestId('family-scope')).toHaveCount(0);
+  await expect(page.getByTestId('step-permission')).toContainText('Only this app registration');
   await expect(page.getByTestId('step-enroll')).toHaveCount(0);
   await expect(page.getByTestId('step-release')).toHaveCount(0);
   await page.getByTestId('permission-checkbox').check();
@@ -287,7 +307,163 @@ test('a returning guest with a voiceprint in their TinyCloud skips enrollment st
   const approval = state.requests.find((r) => r.path.endsWith('/approve'))!.body;
   expect(approval.optionalDisplayName).toBeNull();
   expect(approval.expiresInSeconds).toBe(7_776_000);
+  expect(approval).not.toHaveProperty('familyDigest');
 });
+
+const familyRequest = (): MockState => ({
+  ...fresh(), signedIn: true, hasActiveRelease: true, hasEnrolledVoiceprint: true, family: FAMILY, callbackHost: null,
+});
+
+test('an enrolled owner explicitly approves the disclosed One apps without recording again', async ({ page }) => {
+  const state = familyRequest();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockApi(page, state);
+  await page.goto(`/a/${LINK_ID}`);
+  await expect(page.getByTestId('requester')).toContainText('Verified by OpenKey: TinyCloud One');
+  await expect(page.getByTestId('requester')).toContainText('Declining leaves existing permissions unchanged');
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByTestId('enrolled-badge')).toBeVisible();
+  const permission = page.getByTestId('step-permission');
+  const scope = permission.getByTestId('family-scope');
+  await expect(scope).toContainText('TinyCloud One · Verified by OpenKey');
+  await expect(scope).toContainText('Web · macOS · iOS · Android');
+  await expect(scope).toContainText(ACCOUNT);
+  await expect(permission).toContainText('Example Meetings · Example Meetings Ltd');
+  await expect(permission.getByTestId('who-unverified')).toContainText('not verified by OpenKey');
+  await expect(permission).toContainText('match only');
+  await expect(permission).toContainText('never gives them your voiceprint');
+  await expect(permission).toContainText('replaces any previous all-device approval');
+  await expect(permission).toContainText('Separate single-app permissions keep their original expiry');
+  await expect(permission).toContainText('Revoke in OpenKey Settings → Biometrics');
+  await expect(permission).toContainText('also ends this account’s separate voice matching permissions');
+  const allow = permission.getByRole('button', { name: 'Allow Biometric Access' });
+  const consent = permission.getByRole('checkbox', { name: /all four TinyCloud One apps/ });
+  await expect(consent).not.toBeChecked();
+  await expect(allow).toBeDisabled();
+  await consent.check();
+  await permission.getByLabel('For how long').selectOption({ label: '24 hours' });
+  await expect(permission).toContainText('Expires 24 hours after approval');
+  await expect(consent).not.toBeChecked();
+  await expect(allow).toBeDisabled();
+  await noSideways(page);
+  await page.screenshot({ fullPage: true, path: test.info().outputPath('family-approval.png') });
+  await consent.check();
+  await allow.click();
+  const done = page.getByTestId('step-done');
+  await expect(done).toContainText('TinyCloud One (Web, macOS, iOS, Android) until');
+  await expect(done.getByRole('link')).toHaveAttribute('href', '/dashboard/settings/biometrics');
+  expect(state.requests.some(({ path }) => /\/(enroll|release)$/.test(path))).toBe(false);
+  expect(state.requests.filter(({ path }) => path.endsWith('/approve')).map(({ body }) => body)).toEqual([{
+    consentConfirmed: true, ageAndExplicitConfirmed: true, expiresInSeconds: 86_400, optionalDisplayName: null,
+    familyDigest: FAMILY.digest,
+  }]);
+  await noBrowserStorage(page);
+});
+
+test('a changed family cannot reuse the previous disclosure or checkbox', async ({ page }) => {
+  const state = familyRequest();
+  await mockApi(page, state);
+  await page.goto(`/a/${LINK_ID}`);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByTestId('permission-checkbox').check();
+  state.family = { ...FAMILY, digest: 'd'.repeat(64) };
+  await page.getByRole('button', { name: 'Allow Biometric Access' }).click();
+  await expect(page.getByText(/apps covered by this request have changed/)).toBeVisible();
+  await expect(page.getByTestId('step-permission')).toHaveCount(0);
+  expect(state.status).toBe('pending');
+  await page.reload();
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByTestId('permission-checkbox')).not.toBeChecked();
+  await page.getByRole('button', { name: 'Deny' }).click();
+  await expect(page.getByTestId('declined')).toContainText('Existing permissions are unchanged');
+  expect(state.status).toBe('declined');
+  expect(state.requests.filter(({ path }) => path.endsWith('/approve'))).toHaveLength(1);
+  expect(state.requests.some(({ path }) => path.endsWith('/revoke'))).toBe(false);
+});
+
+test('an invite cannot lose its family disclosure on the signed-in refresh', async ({ page }) => {
+  const state = familyRequest();
+  await mockApi(page, state);
+  await page.goto(`/a/${LINK_ID}`);
+  await expect(page.getByTestId('requester')).toContainText('TinyCloud One');
+  delete state.family;
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect(page.getByText(/apps covered by this request have changed/)).toBeVisible();
+  await expect(page.getByTestId('step-permission')).toHaveCount(0);
+  expect(state.requests.some(({ path }) => path.endsWith('/approve'))).toBe(false);
+});
+
+for (const target of ['family', 'individual'] as const) {
+  test(`owner settings: revoke ${target} access in a mixed account`, async ({ page }) => {
+    await mockApi(page, familyRequest());
+    const grant = {
+      requesterDid: ACCOUNT, requesterName: 'Example Meetings', requesterLegalEntity: 'Example Meetings Ltd',
+      purpose: 'voiceprint_peer_match', processingSurface: 'attested_tee', webhookRegistered: false,
+      grantedAt: '2026-12-01T10:00:00Z', expiresAt: '2027-03-01T10:00:00Z',
+    };
+    const overview: BiometricsOverview = {
+      enabled: false, hasHistory: true,
+      status: {
+        voiceprint: 'active', hasActiveRelease: true, activeReleaseAt: grant.grantedAt, withdrawnAt: null, purgedAt: null,
+        templateStored: true, lastEventType: 'delegation_granted', activeDelegationCount: 2,
+      },
+      voiceprintMetadata: {
+        releaseId: 'release', biometricType: 'voiceprint', modelId: 'titanet-test', processingSurface: grant.processingSurface,
+        purpose: grant.purpose, createdAt: grant.grantedAt, expiresAt: null, lastUsedAt: null, channelType: 'close_talk',
+      },
+      delegations: [
+        { ...grant, family: FAMILY, delegationCid: 'family', recordId: 'one' },
+        { ...grant, delegationCid: 'individual', recordId: 'prior' },
+      ],
+      activityLog: [{
+        ...grant, family: FAMILY, id: 'one', eventType: 'delegation_granted', modelId: null, delegationCid: 'family',
+        signatureMethod: 'openkey_esign_checkbox', policyVersion: 'test', createdAt: grant.grantedAt,
+      }],
+      receipts: [],
+    };
+    const revoked: string[] = [];
+    await page.route('**/api/biometrics/manage/**', (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path.endsWith('/overview')) return route.fulfill({ json: overview });
+      const revoke = path.match(/\/delegations\/([^/]+)\/revoke$/);
+      if (!revoke || request.method() !== 'POST') return route.fulfill({ status: 404 });
+      revoked.push(revoke[1]!);
+      if (revoked.length === 1) return route.fulfill({ status: 503, json: { error: 'node_revocation_failed' } });
+      overview.delegations = overview.delegations.filter(({ family }) => revoke[1] === 'individual' && family);
+      overview.status.activeDelegationCount = overview.delegations.length;
+      return route.fulfill({ json: { overview, webhooks: [] } });
+    });
+    await page.goto('/dashboard/settings/biometrics');
+    const acrossDevices = page.getByRole('button', { name: 'Revoke on all devices: TinyCloud One for Example Meetings' });
+    const individual = page.getByRole('button', { name: 'Revoke voiceprint access for Example Meetings' });
+    await expect(acrossDevices).toBeVisible();
+    await expect(individual).toBeVisible();
+    await expect(page.getByText(/Removing a local contact/)).toBeVisible();
+    await expect(page.getByText('Web · macOS · iOS · Android')).toBeVisible();
+    await expect(page.getByText(ACCOUNT)).toBeVisible();
+    await expect(page.getByText(/name and legal entity not verified by OpenKey/)).toBeVisible();
+    await expect(page.getByText(/Individual permission · Not shared across apps/)).toBeVisible();
+    await expect(acrossDevices).toHaveAccessibleDescription(/also ends this account’s separate voice matching permissions/);
+    await expect(page.getByText(/TinyCloud One \(Web, macOS, iOS, Android\)/)).toBeVisible();
+    if (target === 'family') await page.screenshot({ fullPage: true, path: test.info().outputPath('family-settings.png') });
+    const button = target === 'family' ? acrossDevices : individual;
+    await button.click();
+    await expect(page.getByRole('alert')).toContainText('Could not revoke access');
+    await expect(acrossDevices).toBeVisible();
+    await expect(individual).toBeVisible();
+    await button.click();
+    await expect(individual).toHaveCount(0);
+    expect(revoked).toEqual([target, target]);
+    if (target === 'family') {
+      await expect(acrossDevices).toHaveCount(0);
+      await expect(page.getByText(/across all approved TinyCloud One apps, including separate permissions/)).toBeVisible();
+    } else {
+      await expect(acrossDevices).toBeVisible();
+      await expect(page.getByText(/Other permissions are unchanged/)).toBeVisible();
+    }
+  });
+}
 
 test.describe('at 390 px', () => {
   test.use({ viewport: { width: 390, height: 844 } });
@@ -348,7 +524,7 @@ test('the app that opened the page hands over a voiceprint it computed, after th
   expect(state.requests.some((r) => r.path.endsWith('/enroll'))).toBe(false);
   await enroll.getByRole('button', { name: 'Use this voiceprint' }).click();
   await expect(popup.getByTestId('step-permission')).toBeVisible();
-  await expect(popup.getByText('Voiceprint saved to your TinyCloud. OpenKey received only the voiceprint, never audio.')).toBeVisible();
+  await expect(popup.getByText('Voiceprint saved to your TinyCloud. TinyCloud received only the voiceprint, never audio.')).toBeVisible();
 
   expect(state.enrollTemplate).toEqual(TEMPLATE);
   const enrollBody = state.requests.find((r) => r.path.endsWith('/enroll'))!.body;
