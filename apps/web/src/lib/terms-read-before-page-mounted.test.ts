@@ -156,7 +156,7 @@ const PAGES = {
   },
   dashboard: {
     url: 'https://openkey.test/dashboard',
-    calls: ['GET /api/keys', 'GET /api/account/renewal-leases'],
+    calls: ['GET /api/keys', 'GET /api/account/renewal-leases', 'GET /api/org-keys'],
     Component: (await import(compileComponent(join(WEB_ROOT, 'src/routes/dashboard/+page.svelte')))).default,
   },
 } as const;

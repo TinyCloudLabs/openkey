@@ -1,6 +1,7 @@
 import { parseRecapFromSiwe } from '@tinycloud/node-sdk-wasm';
 import { SiweMessage } from 'siwe';
 import { getAddress } from 'viem';
+import { containsOrgIssuerAuthorizationPrefix, ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE } from './org-key-signing';
 
 export type TinyCloudManageKeyIdentity = {
   keyId: string;
@@ -33,6 +34,9 @@ export function validateTinyCloudManageKeyRequest(input: {
   }
   if (typeof input.message !== 'string' || input.message.length === 0) {
     return { allowed: false, reason: 'The signing message must be a non-empty SIWE string.' };
+  }
+  if (containsOrgIssuerAuthorizationPrefix(input.message)) {
+    return { allowed: false, reason: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE };
   }
 
   let parsed: SiweMessage;

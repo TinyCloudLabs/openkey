@@ -32,6 +32,51 @@
       }
     </script>
     <script>
+      // Invite tokens never reach an HTTP request, login URL or hydrated URL.
+      {
+        const path = '/org/invites/accept';
+        const key = 'openkey.org-invite.token.v1';
+        const ttlMs = 600000;
+        const maxBytes = 1024;
+        const tokenPattern = /^[A-Za-z0-9_-]{16,512}$/;
+        if (window.location.pathname === path) {
+          const root = document.documentElement;
+          const raw = window.location.hash ? window.location.hash.slice(1) : '';
+          let status = 'missing';
+          try {
+            if (raw) {
+              const params = raw.includes('?') ? [] : [...new URLSearchParams(raw).entries()];
+              if (params.length === 1 && params[0][0] === 'token') {
+                const token = params[0][1];
+                if (tokenPattern.test(token) && new TextEncoder().encode(token).length <= maxBytes) {
+                  const now = Date.now();
+                  sessionStorage.setItem(key, JSON.stringify({ token, capturedAt: now, expiresAt: now + ttlMs }));
+                  status = 'ready';
+                }
+              }
+            } else {
+              const stored = sessionStorage.getItem(key);
+              if (stored) {
+                const parsed = JSON.parse(stored);
+                if (parsed && typeof parsed.token === 'string' && typeof parsed.expiresAt === 'number' && Date.now() < parsed.expiresAt) {
+                  status = 'ready';
+                } else {
+                  sessionStorage.removeItem(key);
+                  status = 'expired';
+                }
+              }
+            }
+          } catch {
+            status = 'unavailable';
+          }
+          if (window.location.hash) {
+            try { history.replaceState(history.state, '', path); } catch {}
+          }
+          root.dataset.orgInvite = status;
+        }
+      }
+    </script>
+    <script>
       // Registration intents never reach an HTTP request, login URL or hydrated URL.
       {
         const path = '/org-registration/consent';

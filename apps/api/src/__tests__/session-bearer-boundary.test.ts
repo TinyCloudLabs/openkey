@@ -40,6 +40,7 @@ const tx = {
 
 const prisma = {
   $transaction: async (callback: (client: typeof tx) => Promise<unknown>) => callback(tx),
+  keyGrant: tx.keyGrant,
   // user_1 has a passkey that counts for step-up, so deletion takes the
   // passkey step-up (TC-689, TC-1198).
   passkey: {

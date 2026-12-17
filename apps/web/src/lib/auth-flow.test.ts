@@ -54,6 +54,11 @@ describe('normalizeAuthReturnTo', () => {
     // The bare segment and lookalikes are not under the /biometrics/ prefix.
     expect(normalizeAuthReturnTo('/biometrics', 'https://openkey.test')).toBeNull();
     expect(normalizeAuthReturnTo('/biometrics-evil/release', 'https://openkey.test')).toBeNull();
+    expect(normalizeAuthReturnTo('/org/invites/accept', 'https://openkey.test')).toBe('/org/invites/accept');
+    expect(normalizeAuthReturnTo('/org/invites/accept?token=bad', 'https://openkey.test')).toBeNull();
+    expect(normalizeRegisterReturnTo('/org/invites/accept', 'https://openkey.test')).toBe('/org/invites/accept');
+    expect(normalizeAuthReturnTo('/org-keys/key_123', 'https://openkey.test')).toBe('/org-keys/key_123');
+    expect(normalizeAuthReturnTo('/org-keys-evil/key_123', 'https://openkey.test')).toBeNull();
     // Cross-origin, protocol-relative and credentialed targets stay refused.
     expect(normalizeAuthReturnTo('https://evil.example/biometrics/release', 'https://openkey.test')).toBeNull();
     expect(normalizeAuthReturnTo('//evil.example/biometrics/release', 'https://openkey.test')).toBeNull();

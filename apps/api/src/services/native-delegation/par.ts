@@ -6,6 +6,7 @@ import { TINYCLOUD_DELEGATION_SCOPE } from '../../oauth-config';
 import { TINYCLOUD_DELEGATED_PATH, TINYCLOUD_DELEGATED_PATH_MAX_LENGTH, hasDotSegment } from '../tinycloud-path-policy';
 import { bindNativeRenewalAsk } from './standing-renewal';
 import { RenewalLeaseError } from '../renewal-lease';
+import { objectContainsOrgIssuerAuthorizationPrefix, ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE } from '../org-key-signing';
 import { log, logError, withScheduledLogContext } from '../../log';
 
 export const REQUEST_URI_PREFIX = 'urn:ietf:params:oauth:request_uri:';
@@ -191,6 +192,9 @@ export async function handlePar(request: Request, db: PrismaClient): Promise<Res
     if (scopes.includes('') || new Set(scopes).size !== scopes.length || !scopes.includes(TINYCLOUD_DELEGATION_SCOPE) || !scopes.includes('offline_access') || scopes.some(s => !client.scopes.includes(s) || (s !== TINYCLOUD_DELEGATION_SCOPE && s !== 'offline_access' && !OPTIONAL_SCOPES.has(s)))) invalid('invalid_scope', 'invalid native delegation scopes');
     let parsed: unknown;
     try { parsed = JSON.parse(params.get('authorization_details')!); } catch { invalid('invalid_authorization_details', 'invalid JSON'); }
+    if (objectContainsOrgIssuerAuthorizationPrefix(parsed)) {
+      invalid('invalid_authorization_details', ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE);
+    }
     if (!Array.isArray(parsed) || parsed.length !== 1) invalid('invalid_authorization_details', 'one detail is required');
     const detail = record((parsed as unknown[])[0], DETAIL_KEYS);
     if (detail.type !== 'tinycloud_delegation') invalid('invalid_authorization_details', 'unsupported detail type');

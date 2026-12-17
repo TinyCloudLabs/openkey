@@ -25,7 +25,7 @@ const CREATE_METHODS = new Set(['create', 'createMany']);
 export const ALLOWLIST: AllowEntry[] = [
   {
     file: 'routes/keys.ts',
-    includes: 'where: { address: body.address }',
+    includes: 'where: { address }',
     reason: 'global existence check on a candidate address before linking; an ORG row must also block re-linking an address',
   },
   {

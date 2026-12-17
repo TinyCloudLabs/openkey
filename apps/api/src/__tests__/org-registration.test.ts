@@ -605,4 +605,49 @@ describe('org registration authenticated intent contract', () => {
     expect(verified.payload.displayName).toBe(issued.claims.displayName);
     expect(await db.keyGrant.findUniqueOrThrow({ where: { id: binding.grantId } })).toMatchObject({ role: 'OWNER', granteeUserId: actor.userId });
   });
+
+  test('uses webauthn() env config instead of a hardcoded openkey.so fallback when deps.webauthn is omitted', async () => {
+    const prevRpId = process.env.WEBAUTHN_RP_ID;
+    const prevOrigin = process.env.WEBAUTHN_ORIGIN;
+    process.env.WEBAUTHN_RP_ID = 'staging.openkey.test';
+    process.env.WEBAUTHN_ORIGIN = 'https://staging.openkey.test';
+    try {
+      const router = createRouter({
+        prisma: db,
+        tee: fakeTee(),
+        sessionMiddleware: createMiddleware(async (c, next) => {
+          c.set('user', { id: actor.userId, email: `${actor.userId}@example.test` });
+          c.set('session', { id: actor.sessionId, userId: actor.userId, expiresAt: new Date(Date.now() + 3_600_000) });
+          await next();
+        }),
+        registration: {
+          fetch: async (url, init) => {
+            if (url === 'https://issuer.credentials.org/.well-known/did.json') return fetchResult();
+            return completion(url, init!);
+          },
+          signProof: (claims) => signProof(claims),
+        },
+      });
+      const issued = await intent();
+      const hardcodedOriginRes = await router.request('/', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://openkey.so' },
+        body: JSON.stringify(issued.body),
+      });
+      expect(hardcodedOriginRes.status).toBe(403);
+      expect((await hardcodedOriginRes.json() as { code: string }).code).toBe('registration_origin_invalid');
+
+      const configuredOriginRes = await router.request('/', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://staging.openkey.test' },
+        body: JSON.stringify(issued.body),
+      });
+      expect(configuredOriginRes.status).toBe(200);
+    } finally {
+      if (prevRpId === undefined) delete process.env.WEBAUTHN_RP_ID;
+      else process.env.WEBAUTHN_RP_ID = prevRpId;
+      if (prevOrigin === undefined) delete process.env.WEBAUTHN_ORIGIN;
+      else process.env.WEBAUTHN_ORIGIN = prevOrigin;
+    }
+  });
 });

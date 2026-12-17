@@ -16,6 +16,14 @@ import type {
   SpaceRegistrationState,
   SpaceRegistrationStepUp,
 } from './space-registration';
+import type {
+  OrgInviteAcceptResponse,
+  OrgInviteChallengeResponse,
+  OrgKeyGrantItem,
+  OrgKeyPickerItem,
+  OrgSignChallengeResponse,
+  OrgSignResponse,
+} from './org-keys';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
@@ -651,6 +659,73 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(input),
     });
+  },
+
+  orgKeys: {
+    async list(): Promise<{ keys: OrgKeyPickerItem[] }> {
+      return fetchAPI('/api/org-keys', {}, true);
+    },
+
+    async get(keyId: string): Promise<{ key: OrgKeyPickerItem }> {
+      return fetchAPI(`/api/org-keys/${encodeURIComponent(keyId)}`, {}, true);
+    },
+
+    async listGrants(keyId: string): Promise<{ grants: OrgKeyGrantItem[] }> {
+      return fetchAPI(`/api/org-keys/${encodeURIComponent(keyId)}/grants`, {}, true);
+    },
+
+    async inviteAdmin(keyId: string, email: string): Promise<{
+      grant: { id: string; keyId: string; role: 'ADMIN'; invitedEmail: string; invitedAt: string; acceptedAt: null };
+      invite: { id: string; grantId: string; expiresAt: string };
+    }> {
+      return fetchAPI(`/api/org-keys/${encodeURIComponent(keyId)}/invites`, {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      }, true);
+    },
+
+    async revokeGrant(keyId: string, grantId: string): Promise<{
+      grant: { id: string; keyId: string; role: 'ADMIN'; revokedAt: string };
+    }> {
+      return fetchAPI(`/api/org-keys/${encodeURIComponent(keyId)}/grants/${encodeURIComponent(grantId)}/revoke`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }, true);
+    },
+
+    async inviteAcceptChallenge(token: string): Promise<OrgInviteChallengeResponse> {
+      return fetchAPI('/api/org-keys/invites/accept-challenge', {
+        method: 'POST',
+        body: JSON.stringify({ token }),
+      }, true);
+    },
+
+    async acceptInvite(input: { token: string; challengeNonce: string; assertion: unknown }): Promise<OrgInviteAcceptResponse> {
+      return fetchAPI('/api/org-keys/invites/accept', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }, true);
+    },
+
+    async signChallenge(keyId: string, input: { message: string; requestOrigin: string }): Promise<OrgSignChallengeResponse> {
+      return fetchAPI(`/api/org-keys/${encodeURIComponent(keyId)}/sign-challenge`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }, true);
+    },
+
+    async sign(keyId: string, input: {
+      nonce: string;
+      message: string;
+      assertion: unknown;
+      requestOrigin: string;
+      approvedConsentDigest: string;
+    }): Promise<OrgSignResponse> {
+      return fetchAPI(`/api/org-keys/${encodeURIComponent(keyId)}/sign`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }, true);
+    },
   },
 
 };

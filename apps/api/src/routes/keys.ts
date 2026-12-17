@@ -5,7 +5,7 @@ import { createPrismaClient } from '@openkey/db';
 import { createTeeClient, seal, unseal, generatePrivateKey, getAddressFromPrivateKey, type TeeQuote } from '@openkey/tee';
 import { requireSession, type SessionContext } from '../middleware/session';
 import { requireAccountOriginForBearer } from '../middleware/bearer-origin';
-import { hashTypedData, validateTypedData, verifyMessage } from 'viem';
+import { getAddress, hashTypedData, validateTypedData, verifyMessage } from 'viem';
 import type { Hex, TypedDataDefinition } from 'viem';
 import {
   ensureTinyCloudBootstrapForApprovedSign,
@@ -23,6 +23,12 @@ import { listKeysForUser } from '../services/key-listing';
 import { checkSignableMessage } from '../services/siwe-origin';
 import { invalidSiweMessage } from '../services/siwe-message-refusal';
 import { BIOMETRIC_REFUSAL_STATUS, biometricRefusalBody, enforceBiometricGuards } from '../services/biometric-guards';
+import {
+  containsOrgIssuerAuthorizationPrefix,
+  objectContainsOrgIssuerAuthorizationPrefix,
+  ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE,
+  ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE,
+} from '../services/org-key-signing';
 import {
   appKeyRefusalBody,
   appKeyRefusalForMessage,
@@ -104,9 +110,16 @@ keysRouter.post('/link', async (c) => {
     return c.json({ error: 'address, signature, and message are required' }, 400);
   }
 
+  let address: `0x${string}`;
+  try {
+    address = getAddress(body.address);
+  } catch {
+    return c.json({ error: 'Invalid Ethereum address' }, 400);
+  }
+
   // Verify the signature matches the address
   const isValid = await verifyMessage({
-    address: body.address as `0x${string}`,
+    address,
     message: body.message,
     signature: body.signature as `0x${string}`,
   });
@@ -141,7 +154,7 @@ keysRouter.post('/link', async (c) => {
 
   // Check if address is already linked to any user
   const existingKey = await prisma.ethereumKey.findUnique({
-    where: { address: body.address },
+    where: { address },
   });
 
   if (existingKey) {
@@ -160,8 +173,8 @@ keysRouter.post('/link', async (c) => {
     data: {
       userId: user.id,
       custody: 'PERSONAL',
-      address: body.address,
-      publicKey: body.address,
+      address,
+      publicKey: address,
       keyType: 'EXTERNAL',
       sealedBlob: null,
       keyIndex,
@@ -314,6 +327,18 @@ function registryTypedDataRefusalResponse(body: { domain?: unknown; types?: unkn
   return { error: REGISTRY_RECORD_SIGN_REFUSED.apiMessage, code: REGISTRY_RECORD_SIGN_REFUSED.code };
 }
 
+function orgIssuerAuthorizationRefusal(value: unknown) {
+  if (!containsOrgIssuerAuthorizationPrefix(value)) return null;
+  return { error: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE };
+}
+
+function orgIssuerAuthorizationTypedDataRefusal(body: { domain?: unknown; types?: unknown; primaryType?: unknown; message?: unknown }) {
+  if (!objectContainsOrgIssuerAuthorizationPrefix({ domain: body.domain, types: body.types, primaryType: body.primaryType, message: body.message })) {
+    return null;
+  }
+  return { error: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE };
+}
+
 /** TC-3442: a passkey on a message signature confirms this key, format, message and requesting site. */
 function signPasskeyBinding(keyId: string, body: SignBody): ApprovalBinding {
   return {
@@ -352,6 +377,8 @@ keysRouter.post('/:keyId/sign/passkey', async (c) => {
   const keyId = c.req.param('keyId');
   const body = await c.req.json<SignBody>();
   if (typeof body.message !== 'string') return c.json({ error: 'message must be a string' }, 400);
+  const orgIssuerRefusal = orgIssuerAuthorizationRefusal(body.message);
+  if (orgIssuerRefusal) return c.json(orgIssuerRefusal, 403);
   const registryRefusal = registryRecordRefusalResponse(body);
   if (registryRefusal) return c.json(registryRefusal, 403);
   const key = await prisma.ethereumKey.findFirst({ where: { id: keyId, custody: 'PERSONAL', userId: user.id, archivedAt: null }, select: { keyType: true, address: true } });
@@ -370,6 +397,8 @@ keysRouter.post('/:keyId/sign-typed-data/passkey', async (c) => {
   const keyId = c.req.param('keyId');
   const typedBody = await c.req.json<{ domain?: unknown; types?: unknown; primaryType?: unknown; message?: unknown; requestOrigin?: unknown }>();
   if (typedBody === null || typeof typedBody !== 'object') return c.json({ error: 'Invalid typed data: body must be an object' }, 400);
+  const orgIssuerTypedRefusal = orgIssuerAuthorizationTypedDataRefusal(typedBody);
+  if (orgIssuerTypedRefusal) return c.json(orgIssuerTypedRefusal, 403);
   const registryRefusal = registryTypedDataRefusalResponse(typedBody);
   if (registryRefusal) return c.json(registryRefusal, 403);
   const checked = checkedTypedData(typedBody);
@@ -405,6 +434,8 @@ keysRouter.post('/:keyId/sign', async (c) => {
   if (body.format === 'raw' && !/^0x(?:[0-9a-fA-F]{2})*$/.test(body.message)) {
     return c.json({ error: 'raw message must be even-length 0x hex' }, 400);
   }
+  const orgIssuerRefusal = orgIssuerAuthorizationRefusal(body.message);
+  if (orgIssuerRefusal) return c.json(orgIssuerRefusal, 403);
   const registryRefusal = registryRecordRefusalResponse(body);
   if (registryRefusal) return c.json(registryRefusal, 403);
   const invalidSiwe = invalidSiweMessage(body.message);
@@ -539,6 +570,8 @@ keysRouter.post('/:keyId/sign-typed-data', async (c) => {
     requestOrigin?: string;
   }>();
   if (body === null || typeof body !== 'object') return c.json({ error: 'Invalid typed data: body must be an object' }, 400);
+  const orgIssuerTypedRefusal = orgIssuerAuthorizationTypedDataRefusal(body);
+  if (orgIssuerTypedRefusal) return c.json(orgIssuerTypedRefusal, 403);
   const registryRefusal = registryTypedDataRefusalResponse(body);
   if (registryRefusal) return c.json(registryRefusal, 403);
 

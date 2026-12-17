@@ -298,4 +298,23 @@ describe('org key signing service', () => {
     expect(ctx.state.passkeys[0]?.counter).toBe(0);
     expect(ctx.state.challenges[0]?.consumedAt).toBeNull();
   });
+
+  test('refuses signing with optimistic counter CAS if passkey counter changes concurrently', async () => {
+    const ctx = await setupOrgKey({ counter: 0 });
+    const input = await signInput(ctx, MESSAGE, { counter: 1 });
+    const originalTx = ctx.db.$transaction as (callback: (tx: typeof ctx.db) => Promise<unknown>) => Promise<unknown>;
+    ctx.db.$transaction = async (callback: (tx: typeof ctx.db) => Promise<unknown>) => {
+      // Simulate another committed transaction advancing the counter before our transaction updates it.
+      ctx.state.passkeys[0] = { ...ctx.state.passkeys[0], counter: 1 };
+      return originalTx(callback);
+    };
+    try {
+      await expectRefusal(sign(ctx, input), 403, 'passkey_invalid');
+      expect(ctx.state.audits).toHaveLength(0);
+      expect(ctx.state.challenges[0]?.consumedAt).toBeNull();
+      expect(ctx.state.passkeys[0]?.counter).toBe(1);
+    } finally {
+      ctx.db.$transaction = originalTx;
+    }
+  });
 });

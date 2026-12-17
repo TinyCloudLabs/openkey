@@ -2,6 +2,7 @@ import type { Hex } from 'viem';
 import { createTeeClient, unseal } from '@openkey/tee';
 import { deriveKeyForRecord } from './key-sealing';
 import { invalidSiweMessage } from './siwe-message-refusal';
+import { containsOrgIssuerAuthorizationPrefix } from './org-key-signing';
 
 const tee = createTeeClient();
 export async function unsealManagedKey(
@@ -18,6 +19,9 @@ export async function signManagedKey(
 ): Promise<Hex> {
   // TC-3826 backstop: every route refuses such a SIWE with a 400 first.
   if (invalidSiweMessage(message, 'characters')) throw new Error('refusing to sign a SIWE with a forbidden character');
+  if (containsOrgIssuerAuthorizationPrefix(message)) {
+    throw new Error('refusing to sign an org issuer authorization statement with a personal key');
+  }
   const privateKey = await unsealManagedKey(key, sealedBlob);
   const { createWalletFromPrivateKey } = await import('@openkey/tee');
   return createWalletFromPrivateKey(privateKey).signMessage({ message });

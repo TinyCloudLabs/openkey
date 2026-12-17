@@ -2,6 +2,7 @@
   import { goto } from '$app/navigation';
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
+  import type { OrgKeyPickerItem } from '$lib/org-keys';
   import { clearBootstrapKeys, takeBootstrapDashboard, takeBootstrapKeys } from '$lib/account-bootstrap';
   import { renewalLeaseCopy } from '$lib/renewal-leases';
   import { copyText } from '$lib/clipboard';
@@ -11,6 +12,7 @@
   const session = authClient.useSession();
 
   let keys = $state<EthereumKey[]>([]);
+  let orgKeys = $state<OrgKeyPickerItem[]>([]);
   let loading = $state(true);
   let generating = $state(false);
   let error = $state('');
@@ -62,6 +64,13 @@
       error = e.message || 'Failed to load keys';
     } finally {
       loading = false;
+    }
+    try {
+      const list = (await api.orgKeys.list())?.keys;
+      orgKeys = Array.isArray(list) ? list : [];
+    } catch {
+      // Hidden silently when organization key custody is disabled (404) or unavailable.
+      orgKeys = [];
     }
   }
 
@@ -195,6 +204,38 @@
       </div>
     {/if}
   </Card>
+
+  {#if orgKeys.length > 0}
+    <Card class="mt-6">
+      <div class="mb-4">
+        <h2 class="text-xl font-semibold text-surface-900">Organization Keys</h2>
+        <p class="text-sm text-surface-500 mt-1">
+          Organization keys you own or co-administer with passkey verification.
+        </p>
+      </div>
+      <div class="space-y-3">
+        {#each orgKeys as orgKey (orgKey.keyId)}
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200 p-4 hover:bg-surface-50 transition-colors">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-medium text-surface-900">{orgKey.orgName || orgKey.orgId}</span>
+                <span class="rounded-full border border-primary-200 bg-primary-50 px-2 py-0.5 text-xs font-medium text-primary-700">
+                  {orgKey.badge.text}
+                </span>
+                <span class="rounded-full bg-surface-100 px-2 py-0.5 text-xs font-medium text-surface-700">
+                  {orgKey.role === 'OWNER' ? 'Owner' : 'Admin'}
+                </span>
+              </div>
+              <p class="mt-1 font-mono text-sm text-surface-600 break-all">{orgKey.address}</p>
+            </div>
+            <Button variant="secondary" size="sm" href="/org-keys/{encodeURIComponent(orgKey.keyId)}">
+              Manage &amp; Sign
+            </Button>
+          </div>
+        {/each}
+      </div>
+    </Card>
+  {/if}
 
   <!-- Connected apps card -->
   <Card class="mt-6">
