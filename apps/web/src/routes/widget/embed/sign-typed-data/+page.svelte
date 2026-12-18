@@ -261,6 +261,11 @@
       if (version === requestVersion) {
         error = (e as Error).message;
         signing = false;
+        // The step-up dialog closed because the offer's challenge expired: replace the offer before the next tap.
+        if (isPasskeyApprovalRefusal(e)) {
+          passkeyOffer = null;
+          passkeyOfferRevision++;
+        }
       }
       return;
     }
