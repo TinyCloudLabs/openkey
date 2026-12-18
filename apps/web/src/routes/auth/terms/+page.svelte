@@ -49,7 +49,8 @@
       return;
     }
     const target = returnTo ?? '/dashboard';
-    if (new URL(target, $page.url.origin).origin === $page.url.origin) await goto(target);
+    if (target === '/org-registration/consent') window.location.replace(target);
+    else if (new URL(target, $page.url.origin).origin === $page.url.origin) await goto(target);
     else window.location.assign(target);
   }
 

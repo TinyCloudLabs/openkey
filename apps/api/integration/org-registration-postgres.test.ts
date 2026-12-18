@@ -31,7 +31,7 @@ let control: PrismaClient;
 let database: PrismaClient;
 let server: Server<undefined>;
 let cookie: string;
-let body: { intentJws: string; registrationId: string; orgId: string; nonce: string; handle: string; orgName: string };
+let body: { registrationId: string; orgId: string; nonce: string; handle: string; orgName: string };
 let credential: PasskeyFixture;
 let jwks: { keys: JWK[] };
 let oc: GenerateKeyPairResult;
@@ -70,7 +70,10 @@ beforeAll(async () => {
   const now = Math.floor(Date.now() / 1000);
   const claims = { iss: issuer, aud: 'https://api.openkey.so', registrationId: randomUUID(), orgId: `o${'c'.repeat(26)}`, nonce: randomBytes(32).toString('base64url'), handle: 'pg-registration', displayName: 'PostgreSQL registration', purpose: 'org-registration/v1', iat: now, exp: now + 600 };
   const intentJws = await new SignJWT(claims).setProtectedHeader({ alg: 'EdDSA', kid, typ: 'org-registration-intent+jwt' }).sign(oc.privateKey);
-  body = { intentJws, registrationId: claims.registrationId, orgId: claims.orgId, nonce: claims.nonce, handle: claims.handle, orgName: claims.displayName };
+  await database.orgRegistrationIntentRecord.create({
+    data: { registrationId: claims.registrationId, userId: owner, orgId: claims.orgId, nonce: claims.nonce, handle: claims.handle, displayName: claims.displayName, intentJws, expiresAt: new Date(claims.exp * 1000) },
+  });
+  body = { registrationId: claims.registrationId, orgId: claims.orgId, nonce: claims.nonce, handle: claims.handle, orgName: claims.displayName };
   const jwtApi = auth.api as typeof auth.api & {
     signJWT(input: { body: { payload: OrgRegistrationProof } }): Promise<{ token: string }>;
   };
@@ -169,7 +172,10 @@ test('one owner can approve beyond pool capacity without stalling unrelated same
       handle: `pg-burst-${index}`, displayName: `PostgreSQL burst ${index}`, purpose: 'org-registration/v1', iat: now, exp: now + 600,
     };
     const intentJws = await new SignJWT(claims).setProtectedHeader({ alg: 'EdDSA', kid: 'did:web:issuer.credentials.org#controller', typ: 'org-registration-intent+jwt' }).sign(oc.privateKey);
-    const input = { intentJws, registrationId: claims.registrationId, orgId: claims.orgId, nonce: claims.nonce, handle: claims.handle, orgName: claims.displayName };
+    await database.orgRegistrationIntentRecord.create({
+      data: { registrationId: claims.registrationId, userId: owner, orgId: claims.orgId, nonce: claims.nonce, handle: claims.handle, displayName: claims.displayName, intentJws, expiresAt: new Date(claims.exp * 1000) },
+    });
+    const input = { registrationId: claims.registrationId, orgId: claims.orgId, nonce: claims.nonce, handle: claims.handle, orgName: claims.displayName };
     const response = await post(input);
     expect(response.status).toBe(200);
     if (!('registrationChallenge' in response.body)) throw new Error('Producer did not issue burst consent');
@@ -227,3 +233,57 @@ test('one owner can approve beyond pool capacity without stalling unrelated same
     await control.$executeRawUnsafe('DROP FUNCTION s1b_key_insert_barrier()');
   }
 }, 20_000);
+
+test('a second user cannot complete an uncompleted registration intent owned by another user', async () => {
+  const victimAuth = await import('../src/auth');
+  const other = `other-${randomUUID()}`;
+  const otherSession = randomUUID();
+  const otherToken = randomBytes(32).toString('base64url');
+  await database.user.create({ data: { id: other, email: `${other}@example.test`, emailVerified: true } });
+  await database.session.create({ data: { id: otherSession, userId: other, token: otherToken, expiresAt: new Date(Date.now() + 3_600_000) } });
+  const ctx = await victimAuth.auth.$context;
+  const otherCookie = (await serializeSignedCookie(ctx.authCookies.sessionToken.name, otherToken, ctx.secret)).split(';')[0]!;
+
+  const now = Math.floor(Date.now() / 1000);
+  const claims = {
+    iss: 'did:web:issuer.credentials.org',
+    aud: 'https://api.openkey.so',
+    registrationId: randomUUID(),
+    orgId: `o${'e'.repeat(26)}`,
+    nonce: randomBytes(32).toString('base64url'),
+    handle: 'pg-other-user-check',
+    displayName: 'Owner isolation check',
+    purpose: 'org-registration/v1',
+    iat: now,
+    exp: now + 600,
+  };
+  const intentJws = await new SignJWT(claims)
+    .setProtectedHeader({ alg: 'EdDSA', kid: 'did:web:issuer.credentials.org#controller', typ: 'org-registration-intent+jwt' })
+    .sign(oc.privateKey);
+  await database.orgRegistrationIntentRecord.create({
+    data: {
+      registrationId: claims.registrationId,
+      userId: owner,
+      orgId: claims.orgId,
+      nonce: claims.nonce,
+      handle: claims.handle,
+      displayName: claims.displayName,
+      intentJws,
+      expiresAt: new Date(claims.exp * 1000),
+    },
+  });
+
+  const res = await fetch(`http://127.0.0.1:${server.port}/`, {
+    method: 'POST',
+    headers: { cookie: otherCookie, origin, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      registrationId: claims.registrationId,
+      orgId: claims.orgId,
+      nonce: claims.nonce,
+      handle: claims.handle,
+      orgName: claims.displayName,
+    }),
+  });
+  expect(res.status).toBe(403);
+  expect((await res.json() as { code: string }).code).toBe('registration_owner_mismatch');
+});

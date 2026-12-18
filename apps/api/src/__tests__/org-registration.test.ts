@@ -13,6 +13,8 @@ import { join, resolve } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { CompactSign, createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify, SignJWT, type GenerateKeyPairResult, type JWTPayload } from 'jose';
 import type * as OrgKeysRoutes from '../routes/org-keys';
+import type * as OrgRegistrationRoutes from '../routes/org-registration';
+import { completeOrgRegistration } from '../services/org-registration';
 import { addPasskey, assertionFor, fakeTee, type PasskeyFixture } from './org-keys-fixtures';
 
 const root = resolve(import.meta.dir, '../../../..');
@@ -24,9 +26,11 @@ const originalFlag = process.env.ORG_KEY_CUSTODY_ENABLED;
 const proofAuth = betterAuth({ baseURL: 'https://api.openkey.test', secret: 'registration-local-fixture-9Z1m5H3k7P4r8T2v6B0n', database: memoryAdapter({ user: [], session: [], account: [], verification: [], jwks: [] }), plugins: [jwt()] });
 interface IssuedIntent {
   claims: { iss: string; aud: string; registrationId: string; orgId: string; nonce: string; handle: string; displayName: string; purpose: string; iat: number; exp: number };
-  body: { intentJws: string; registrationId: string; orgId: string; nonce: string; handle: string; orgName: string };
+  intentJws: string;
+  body: { registrationId: string; orgId: string; nonce: string; handle: string; orgName: string };
 }
 let createRouter: typeof OrgKeysRoutes.createOrgKeysRouter;
+let createRegistrationRouter: typeof OrgRegistrationRoutes.createOrgRegistrationRouter;
 let migrationSql: string[];
 let directory: string;
 let db: PrismaClient;
@@ -36,6 +40,7 @@ let ocKeys: GenerateKeyPairResult;
 let didDocument: Record<string, unknown>;
 let fetchResult: () => Response;
 let signProof: (claims: JWTPayload) => Promise<string>;
+let witnessCreate: (url: string, init: RequestInit) => Promise<Response>;
 let completion: (url: string, init: RequestInit) => Promise<Response>;
 let completed: Map<string, Record<string, unknown>>;
 let deliveredProofs: string[];
@@ -46,6 +51,7 @@ beforeAll(async () => {
     readFile(join(root, 'packages/db/prisma/migrations', name, 'migration.sql'), 'utf8')));
   // A private route instance must capture real DB exports, not another file's scoped module fixture.
   ({ createOrgKeysRouter: createRouter } = await import('../routes/org-keys?org-registration-contract' as string));
+  ({ createOrgRegistrationRouter: createRegistrationRouter } = await import('../routes/org-registration?org-registration-contract' as string));
 });
 
 beforeEach(async () => {
@@ -76,6 +82,48 @@ beforeEach(async () => {
   signProof = async (claims) => (await proofAuth.api.signJWT({ body: { payload: claims } })).token;
   completed = new Map();
   deliveredProofs = [];
+  witnessCreate = async (url, init) => {
+    expect(url).toBe('https://witness.credentials.org/v1/org-registration-intents');
+    expect(init.method).toBe('POST');
+    expect(init.redirect).toBe('manual');
+    expect(init.body).toBe('{}');
+    const authz = new Headers(init.headers).get('authorization') ?? '';
+    expect(authz.startsWith('Bearer ')).toBe(true);
+    const reqToken = authz.slice('Bearer '.length);
+    const jwks = await proofAuth.api.getJwks();
+    const { payload, protectedHeader } = await jwtVerify(reqToken, createLocalJWKSet(jwks), {
+      issuer: 'https://api.openkey.so/api/auth',
+      audience: 'https://witness.credentials.org',
+    });
+    expect(protectedHeader).toEqual({ alg: 'EdDSA', kid: jwks.keys[0]!.kid });
+    expect(payload.sub).toBe(actor.userId);
+    expect(payload.purpose).toBe('org-registration-request/v1');
+    expect(payload.jti).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(Number(payload.exp) - Number(payload.iat)).toBe(60);
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      iss: issuer,
+      aud: 'https://api.openkey.so',
+      registrationId: randomUUID(),
+      orgId: `o${'a'.repeat(26)}`,
+      nonce: randomBytes(32).toString('base64url'),
+      handle: String(payload.handle),
+      displayName: String(payload.displayName),
+      purpose: 'org-registration/v1',
+      iat: now,
+      exp: now + 600,
+    };
+    const intentJws = await new SignJWT(claims).setProtectedHeader({ alg: 'EdDSA', kid, typ: 'org-registration-intent+jwt' }).sign(ocKeys.privateKey);
+    return new Response(JSON.stringify({
+      registrationId: claims.registrationId,
+      orgId: claims.orgId,
+      nonce: claims.nonce,
+      handle: claims.handle,
+      displayName: claims.displayName,
+      expiresAt: new Date(claims.exp * 1000).toISOString(),
+      intentJws,
+    }), { status: 201, headers: { 'content-type': 'application/json' } });
+  };
   completion = async (url, init) => {
     if (init.method !== 'POST') return new Response(null, { status: 405 });
     const { ownerProof } = JSON.parse(String(init.body));
@@ -121,15 +169,61 @@ function app(authenticated = true) {
   });
 }
 
-async function intent(overrides: Record<string, unknown> = {}, header: Record<string, unknown> = {}): Promise<IssuedIntent> {
-  const now = Math.floor(Date.now() / 1000);
-  const claims = { iss: issuer, aud: 'https://api.openkey.so', registrationId: randomUUID(), orgId: `o${'a'.repeat(26)}`, nonce: randomBytes(32).toString('base64url'), handle: 'registration-fixture', displayName: 'Exact org 🐙', purpose: 'org-registration/v1', iat: now, exp: now + 600, ...overrides };
-  const intentJws = await new SignJWT(claims).setProtectedHeader({ alg: 'EdDSA', kid, typ: 'org-registration-intent+jwt', ...header }).sign(ocKeys.privateKey);
-  return { claims, body: { intentJws, registrationId: claims.registrationId, orgId: claims.orgId, nonce: claims.nonce, handle: claims.handle, orgName: claims.displayName } };
+function intentApp(authenticated = true) {
+  return createRegistrationRouter({
+    prisma: db,
+    webauthn: () => ({ rpID, origin }),
+    sessionMiddleware: createMiddleware(async (c, next) => {
+      if (!authenticated) return c.json({ error: 'Unauthorized' }, 401);
+      c.set('user', { id: actor.userId, email: `${actor.userId}@example.test` });
+      c.set('session', { id: actor.sessionId, userId: actor.userId, expiresAt: new Date(Date.now() + 3_600_000) });
+      await next();
+    }),
+    registration: {
+      fetch: async (url, init) => {
+        if (url === 'https://issuer.credentials.org/.well-known/did.json') return fetchResult();
+        return witnessCreate(url, init!);
+      },
+      signProof: (claims) => signProof(claims),
+    },
+  });
 }
 
-function post(router: Hono<SessionContext>, body: unknown, requestOrigin = origin) {
-  return router.request('/', { method: 'POST', headers: { 'content-type': 'application/json', origin: requestOrigin }, body: JSON.stringify(body) });
+async function seedIntent(
+  claims: Record<string, unknown>,
+  intentJws: string,
+  ownerUserId = actor.userId,
+) {
+  await db.orgRegistrationIntentRecord.create({
+    data: {
+      registrationId: String(claims.registrationId),
+      userId: ownerUserId,
+      orgId: String(claims.orgId),
+      nonce: String(claims.nonce),
+      handle: String(claims.handle),
+      displayName: String(claims.displayName),
+      intentJws,
+      expiresAt: new Date(Number(claims.exp) * 1000),
+    },
+  });
+}
+
+async function intent(
+  overrides: Record<string, unknown> = {},
+  header: Record<string, unknown> = {},
+  options: { persist?: boolean; ownerUserId?: string; tokenOverride?: string } = {},
+): Promise<IssuedIntent> {
+  const now = Math.floor(Date.now() / 1000);
+  const claims = { iss: issuer, aud: 'https://api.openkey.so', registrationId: randomUUID(), orgId: `o${'a'.repeat(26)}`, nonce: randomBytes(32).toString('base64url'), handle: 'registration-fixture', displayName: 'Exact org 🐙', purpose: 'org-registration/v1', iat: now, exp: now + 600, ...overrides };
+  const intentJws = options.tokenOverride ?? await new SignJWT(claims).setProtectedHeader({ alg: 'EdDSA', kid, typ: 'org-registration-intent+jwt', ...header }).sign(ocKeys.privateKey);
+  if (options.persist !== false) {
+    await seedIntent(claims, intentJws, options.ownerUserId);
+  }
+  return { claims, intentJws, body: { registrationId: claims.registrationId, orgId: claims.orgId, nonce: claims.nonce, handle: claims.handle, orgName: claims.displayName } };
+}
+
+function post(router: Hono<SessionContext>, body: unknown, requestOrigin = origin, path = '/') {
+  return router.request(path, { method: 'POST', headers: { 'content-type': 'application/json', origin: requestOrigin }, body: JSON.stringify(body) });
 }
 
 async function consent(router: Hono<SessionContext>, issued: IssuedIntent, options: Parameters<typeof assertionFor>[2] = {}) {
@@ -144,9 +238,128 @@ async function complete(router: Hono<SessionContext>, issued: IssuedIntent) {
   return post(router, await consent(router, issued));
 }
 
+describe('org registration intent creation route (R12)', () => {
+  test('flag off returns 404, unauthenticated returns 401, Bearer and wrong origin return 403', async () => {
+    process.env.ORG_KEY_CUSTODY_ENABLED = 'false';
+    expect((await post(intentApp(), { handle: 'acme', displayName: 'Acme' }, origin, '/intents')).status).toBe(404);
+    process.env.ORG_KEY_CUSTODY_ENABLED = 'true';
+
+    expect((await post(intentApp(false), { handle: 'acme', displayName: 'Acme' }, origin, '/intents')).status).toBe(401);
+    const bearerRes = await intentApp().request('/intents', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin, authorization: 'Bearer leaked-token' },
+      body: JSON.stringify({ handle: 'acme', displayName: 'Acme' }),
+    });
+    expect(bearerRes.status).toBe(403);
+    expect((await bearerRes.json()).code).toBe('registration_auth_invalid');
+
+    const badOriginRes = await post(intentApp(), { handle: 'acme', displayName: 'Acme' }, 'https://other.test', '/intents');
+    expect(badOriginRes.status).toBe(403);
+    expect((await badOriginRes.json()).code).toBe('registration_origin_invalid');
+  });
+
+  test('validates input fields, RESERVED_HANDLES, and ORG_ID shape before calling witness', async () => {
+    let witnessCalled = false;
+    witnessCreate = async () => { witnessCalled = true; return new Response('{}', { status: 500 }); };
+    const router = intentApp();
+    for (const body of [
+      { handle: 'Acme', displayName: 'Acme' },
+      { handle: 'ab', displayName: 'Acme' },
+      { handle: 'xn--acme', displayName: 'Acme' },
+      { handle: 'acme', displayName: '' },
+      { handle: 'acme', displayName: 'x'.repeat(257) },
+      { handle: 'acme', displayName: 'bad\u202ename' },
+      { handle: 'acme', displayName: 'Acme', extra: 'no' },
+    ]) {
+      const res = await post(router, body, origin, '/intents');
+      expect(res.status).toBe(400);
+      expect((await res.json()).code).toBe('registration_invalid');
+    }
+    for (const reserved of ['issuer', 'admin', `o${'a'.repeat(26)}`]) {
+      const res = await post(router, { handle: reserved, displayName: 'Acme' }, origin, '/intents');
+      expect(res.status).toBe(400);
+      expect((await res.json()).code).toBe('handle_reserved');
+    }
+    expect(witnessCalled).toBe(false);
+  });
+
+  test('signs R1 request JWS with pinned kid, stores intentJws server-side, never returns intentJws to browser', async () => {
+    const expiredId = randomUUID();
+    await db.orgRegistrationIntentRecord.create({
+      data: { registrationId: expiredId, userId: actor.userId, orgId: `o${'b'.repeat(26)}`, nonce: randomBytes(32).toString('base64url'), handle: 'expired-old', displayName: 'Expired', intentJws: 'old.jws.sig', expiresAt: new Date(Date.now() - 1_000) },
+    });
+
+    const response = await post(intentApp(), { handle: 'acme-path-b', displayName: 'Acme Path B 🐙' }, origin, '/intents');
+    expect(response.status).toBe(201);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    const body = await response.json();
+    expect(body).not.toHaveProperty('intentJws');
+    expect(JSON.stringify(body)).not.toContain('org-registration-intent+jwt');
+    expect(Object.keys(body).sort()).toEqual(['displayName', 'expiresAt', 'handle', 'nonce', 'orgId', 'registrationId']);
+    expect(body.handle).toBe('acme-path-b');
+    expect(body.displayName).toBe('Acme Path B 🐙');
+
+    const saved = await db.orgRegistrationIntentRecord.findUniqueOrThrow({ where: { registrationId: body.registrationId } });
+    expect(saved.userId).toBe(actor.userId);
+    expect(saved.intentJws.split('.').length).toBe(3);
+    expect(await db.orgRegistrationIntentRecord.findUnique({ where: { registrationId: expiredId } })).toBeNull();
+  });
+
+  test('maps witness 409, 429, 400, redirects, and spoofed intentJws cleanly without storing rows', async () => {
+    const router = intentApp();
+    witnessCreate = async () => new Response(null, { status: 409 });
+    const r409 = await post(router, { handle: 'taken', displayName: 'Taken' }, origin, '/intents');
+    expect(r409.status).toBe(409);
+    expect((await r409.json()).code).toBe('handle_taken');
+
+    witnessCreate = async () => new Response(null, { status: 429 });
+    const r429 = await post(router, { handle: 'busy-org', displayName: 'Busy' }, origin, '/intents');
+    expect(r429.status).toBe(429);
+    expect((await r429.json()).code).toBe('registration_rate_limited');
+
+    witnessCreate = async () => new Response(null, { status: 400 });
+    const r400 = await post(router, { handle: 'ok-shape', displayName: 'Bad server' }, origin, '/intents');
+    expect(r400.status).toBe(400);
+    expect((await r400.json()).code).toBe('registration_invalid');
+
+    witnessCreate = async () => new Response(null, { status: 302, headers: { location: 'https://evil.example' } });
+    expect((await post(router, { handle: 'redir-org', displayName: 'Redir' }, origin, '/intents')).status).toBe(503);
+
+    witnessCreate = async () => new Response(JSON.stringify({ registrationId: randomUUID(), orgId: `o${'a'.repeat(26)}`, nonce: randomBytes(32).toString('base64url'), handle: 'spoof', displayName: 'Spoof', expiresAt: new Date(Date.now() + 600_000).toISOString(), intentJws: 'bad.jwt.sig' }), { status: 201 });
+    expect((await post(router, { handle: 'spoof', displayName: 'Spoof' }, origin, '/intents')).status).toBe(503);
+    expect(await db.orgRegistrationIntentRecord.count()).toBe(0);
+  });
+
+  test('end-to-end Path B flow creates org key from server-held intent without intentJws leaving OpenKey server', async () => {
+    const createRes = await post(intentApp(), { handle: 'path-b-e2e', displayName: 'Path B End To End' }, origin, '/intents');
+    expect(createRes.status).toBe(201);
+    const created = await createRes.json() as { registrationId: string; orgId: string; nonce: string; handle: string; displayName: string };
+
+    const keysRouter = app();
+    const challengeRes = await post(keysRouter, { registrationId: created.registrationId, orgId: created.orgId, nonce: created.nonce, handle: created.handle, orgName: created.displayName });
+    expect(challengeRes.status).toBe(200);
+    const { registrationChallenge } = await challengeRes.json();
+    const assertion = assertionFor(passkey, registrationChallenge.challenge, { origin, rpID });
+
+    const doneRes = await post(keysRouter, { registrationId: created.registrationId, orgId: created.orgId, nonce: created.nonce, handle: created.handle, orgName: created.displayName, challengeNonce: registrationChallenge.challengeNonce, assertion });
+    expect(doneRes.status).toBe(201);
+    const done = await doneRes.json();
+    expect(done.registration.handle).toBe('path-b-e2e');
+    expect(done.registration.displayName).toBe('Path B End To End');
+    expect(JSON.stringify(done)).not.toContain('intentJws');
+  });
+});
+
 describe('org registration authenticated intent contract', () => {
   test('missing signed intent cannot create a caller-selected org key', async () => {
     const response = await post(app(), { orgId: 'caller-org', orgName: 'Caller org' });
+    expect(response.status).toBe(400);
+    expect(await db.ethereumKey.count()).toBe(0);
+  });
+
+  test('client-supplied intentJws in POST /api/org-keys is rejected (#14)', async () => {
+    const issued = await intent();
+    const response = await post(app(), { ...issued.body, intentJws: issued.intentJws });
     expect(response.status).toBe(400);
     expect(await db.ethereumKey.count()).toBe(0);
   });
@@ -161,6 +374,26 @@ describe('org registration authenticated intent contract', () => {
   test('a valid intent still requires an authenticated actor', async () => {
     expect((await post(app(false), (await intent()).body)).status).toBe(401);
     expect(await db.ethereumKey.count()).toBe(0);
+  });
+
+  test('R13: another user cannot obtain challenge or complete first user intent', async () => {
+    const issued = await intent();
+    actor = { userId: 'another-owner', sessionId: 'another-owner-session' };
+    const challengeRes = await post(app(), issued.body);
+    expect(challengeRes.status).toBe(403);
+    expect((await challengeRes.json()).code).toBe('registration_owner_mismatch');
+    expect(await db.orgKeyRegistrationChallenge.count()).toBe(0);
+
+    actor = { userId: 'registration-owner', sessionId: 'registration-session' };
+    const keysRouter = app();
+    const consentBody = await consent(keysRouter, issued);
+    const done = await post(keysRouter, consentBody);
+    expect(done.status).toBe(201);
+    const { key } = await done.json();
+
+    await expect(completeOrgRegistration(db, key.keyId, 'another-owner', async () => {
+      throw new Error('Witness /complete must not be contacted for mismatched actor');
+    })).rejects.toMatchObject({ status: 403, code: 'registration_owner_mismatch' });
   });
 
   test('challenge is bound to the exact intent and does not create a key', async () => {
@@ -228,16 +461,16 @@ describe('org registration authenticated intent contract', () => {
   });
 
   test('the actual OC RegistrationService intent and DID vector creates its exact controller binding', async () => {
-    // Public synthetic output from RegistrationService::create/config::did_document; no fixture private key.
     setSystemTime(new Date(1_800_000_000_000));
     await db.session.updateMany({ data: { expiresAt: new Date(Date.now() + 3_600_000) } });
     didDocument = { id: issuer, assertionMethod: [kid], verificationMethod: [{ id: kid, controller: issuer, type: 'JsonWebKey2020', publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: '6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw' } }] };
+    const claims = { iss: issuer, aud: 'https://api.openkey.so', registrationId: '0ad181c0-5eea-4944-80ab-65ac5c68e53d', orgId: 'o7zcifkn2f3h2kareh6n3jxlvbq', nonce: 'Z8M4jtvo7k2rnPGn1hFpQwzyOYpjdREsucYvgd_HXWk', handle: 'synthetic-k2-org', displayName: 'Exact org 🐙', purpose: 'org-registration/v1', iat: 1_800_000_000, exp: 1_800_000_600 };
+    const intentJws = ['eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDp3ZWI6aXNzdWVyLmNyZWRlbnRpYWxzLm9yZyNjb250cm9sbGVyIiwidHlwIjoib3JnLXJlZ2lzdHJhdGlvbi1pbnRlbnQrand0In0', 'eyJhdWQiOiJodHRwczovL2FwaS5vcGVua2V5LnNvIiwiZGlzcGxheU5hbWUiOiJFeGFjdCBvcmcg8J-QmSIsImV4cCI6MTgwMDAwMDYwMCwiaGFuZGxlIjoic3ludGhldGljLWsyLW9yZyIsImlhdCI6MTgwMDAwMDAwMCwiaXNzIjoiZGlkOndlYjppc3N1ZXIuY3JlZGVudGlhbHMub3JnIiwibm9uY2UiOiJaOE00anR2bzdrMnJuUEduMWhGcFF3enlPWXBqZFJFc3VjWXZnZF9IWFdrIiwib3JnSWQiOiJvN3pjaWZrbjJmM2gya2FyZWg2bjNqeGx2YnEiLCJwdXJwb3NlIjoib3JnLXJlZ2lzdHJhdGlvbi92MSIsInJlZ2lzdHJhdGlvbklkIjoiMGFkMTgxYzAtNWVlYS00OTQ0LTgwYWItNjVhYzVjNjhlNTNkIn0', '4Yz0CbpnEOdPCozUtPvOsrUCw3HN4cKeDIOzIF-k5TG4nrFdg7jZHoxj19z4FiosJxGznwQt2Es3mbX9WTiwBg'].join('.');
+    await seedIntent(claims, intentJws);
     const issued: IssuedIntent = {
-      claims: { iss: issuer, aud: 'https://api.openkey.so', registrationId: '0ad181c0-5eea-4944-80ab-65ac5c68e53d', orgId: 'o7zcifkn2f3h2kareh6n3jxlvbq', nonce: 'Z8M4jtvo7k2rnPGn1hFpQwzyOYpjdREsucYvgd_HXWk', handle: 'synthetic-k2-org', displayName: 'Exact org 🐙', purpose: 'org-registration/v1', iat: 1_800_000_000, exp: 1_800_000_600 },
-      body: {
-        intentJws: ['eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDp3ZWI6aXNzdWVyLmNyZWRlbnRpYWxzLm9yZyNjb250cm9sbGVyIiwidHlwIjoib3JnLXJlZ2lzdHJhdGlvbi1pbnRlbnQrand0In0', 'eyJhdWQiOiJodHRwczovL2FwaS5vcGVua2V5LnNvIiwiZGlzcGxheU5hbWUiOiJFeGFjdCBvcmcg8J-QmSIsImV4cCI6MTgwMDAwMDYwMCwiaGFuZGxlIjoic3ludGhldGljLWsyLW9yZyIsImlhdCI6MTgwMDAwMDAwMCwiaXNzIjoiZGlkOndlYjppc3N1ZXIuY3JlZGVudGlhbHMub3JnIiwibm9uY2UiOiJaOE00anR2bzdrMnJuUEduMWhGcFF3enlPWXBqZFJFc3VjWXZnZF9IWFdrIiwib3JnSWQiOiJvN3pjaWZrbjJmM2gya2FyZWg2bjNqeGx2YnEiLCJwdXJwb3NlIjoib3JnLXJlZ2lzdHJhdGlvbi92MSIsInJlZ2lzdHJhdGlvbklkIjoiMGFkMTgxYzAtNWVlYS00OTQ0LTgwYWItNjVhYzVjNjhlNTNkIn0', '4Yz0CbpnEOdPCozUtPvOsrUCw3HN4cKeDIOzIF-k5TG4nrFdg7jZHoxj19z4FiosJxGznwQt2Es3mbX9WTiwBg'].join('.'),
-        registrationId: '0ad181c0-5eea-4944-80ab-65ac5c68e53d', orgId: 'o7zcifkn2f3h2kareh6n3jxlvbq', nonce: 'Z8M4jtvo7k2rnPGn1hFpQwzyOYpjdREsucYvgd_HXWk', handle: 'synthetic-k2-org', orgName: 'Exact org 🐙',
-      },
+      claims,
+      intentJws,
+      body: { registrationId: claims.registrationId, orgId: claims.orgId, nonce: claims.nonce, handle: claims.handle, orgName: claims.displayName },
     };
     const response = await complete(app(), issued);
     expect(response.status).toBe(201);
@@ -262,7 +495,7 @@ describe('org registration authenticated intent contract', () => {
     expect(await replay.json()).toEqual(first);
     expect(await db.ethereumKey.count()).toBe(1);
     expect(await db.keyGrant.count()).toBe(1);
-    expect(deliveredProofs.every(proof => proof === original.proof)).toBe(true);
+    expect(deliveredProofs.every((proof) => proof === original.proof)).toBe(true);
     const stored = await db.orgKeyRegistration.findUniqueOrThrow({ where: { registrationId: issued.claims.registrationId } });
     expect(stored.jti).toBe(original.jti);
     expect(stored.proof === original.proof).toBe(true);
@@ -280,7 +513,7 @@ describe('org registration authenticated intent contract', () => {
   test('a newly signed conflicting tuple cannot reuse an existing registrationId', async () => {
     const issued = await intent();
     expect((await complete(app(), issued)).status).toBe(201);
-    const changed = await intent({ ...issued.claims, displayName: 'Different org' });
+    const changed = await intent({ ...issued.claims, displayName: 'Different org' }, {}, { persist: false });
     expect((await post(app(), changed.body)).status).toBe(409);
     expect(await db.ethereumKey.count()).toBe(1);
   });
@@ -340,25 +573,27 @@ describe('org registration authenticated intent contract', () => {
     expect(await db.ethereumKey.count()).toBe(0);
   });
 
-  test('an escaped duplicate signed claim cannot bypass exact intent verification', async () => {
-    const issued = await intent();
-    const raw = `${JSON.stringify(issued.claims).slice(0, -1)},"\\u0061ud":"https://api.openkey.so"}`;
+  test('an escaped duplicate signed claim in stored intent fails closed', async () => {
+    const draft = await intent({}, {}, { persist: false });
+    const raw = `${JSON.stringify(draft.claims).slice(0, -1)},"\\u0061ud":"https://api.openkey.so"}`;
     const token = await new CompactSign(Buffer.from(raw)).setProtectedHeader({ alg: 'EdDSA', kid, typ: 'org-registration-intent+jwt' }).sign(ocKeys.privateKey);
-    expect((await post(app(), { ...issued.body, intentJws: token })).status).toBe(400);
+    await seedIntent(draft.claims, token);
+    expect((await post(app(), draft.body)).status).toBe(400);
     expect(await db.ethereumKey.count()).toBe(0);
   });
 
-  test('duplicate protected-header members cannot authorize a signed intent', async () => {
-    const issued = await intent();
+  test('duplicate protected-header members in stored intent fail closed', async () => {
+    const draft = await intent({}, {}, { persist: false });
     const header = Buffer.from(`{"alg":"EdDSA","kid":${JSON.stringify(kid)},"typ":"org-registration-intent+jwt","\\u0061lg":"EdDSA"}`).toString('base64url');
-    const payload = Buffer.from(JSON.stringify(issued.claims)).toString('base64url');
+    const payload = Buffer.from(JSON.stringify(draft.claims)).toString('base64url');
     const signed = `${header}.${payload}`;
     const signature = Buffer.from(await crypto.subtle.sign('Ed25519', ocKeys.privateKey, Buffer.from(signed))).toString('base64url');
-    expect((await post(app(), { ...issued.body, intentJws: `${signed}.${signature}` })).status).toBe(400);
+    await seedIntent(draft.claims, `${signed}.${signature}`);
+    expect((await post(app(), draft.body)).status).toBe(400);
     expect(await db.ethereumKey.count()).toBe(0);
   });
 
-  test('a caller-supplied controllerDid in the signed intent is refused without a key', async () => {
+  test('a caller-supplied controllerDid in the stored intent is refused without a key', async () => {
     const issued = await intent({ controllerDid: 'did:pkh:eip155:1:0x0000000000000000000000000000000000000001' });
     expect((await post(app(), issued.body)).status).toBe(400);
     expect(await db.ethereumKey.count()).toBe(0);
@@ -413,7 +648,7 @@ describe('org registration authenticated intent contract', () => {
     const retried = await post(router, issued.body);
     expect(retried.status).toBe(200);
     expect((await retried.json()).registrationProof).toBeUndefined();
-    expect(deliveredProofs.every(proof => proof === original.proof)).toBe(true);
+    expect(deliveredProofs.every((proof) => proof === original.proof)).toBe(true);
     expect(await db.ethereumKey.count()).toBe(1);
     expect(await db.keyGrant.count()).toBe(1);
     expect(await db.orgKeyRegistration.count()).toBe(1);
@@ -497,7 +732,7 @@ describe('org registration authenticated intent contract', () => {
   });
 
   for (const field of ['registrationId', 'orgId', 'nonce', 'handle', 'orgName'] as const) {
-    test(`unsigned ${field} substitution cannot change the signed intent`, async () => {
+    test(`unsigned ${field} substitution cannot change the stored intent`, async () => {
       const issued = await intent();
       expect((await post(app(), { ...issued.body, [field]: `${issued.body[field]}changed` })).status).toBe(400);
       expect(await db.ethereumKey.count()).toBe(0);
@@ -515,18 +750,19 @@ describe('org registration authenticated intent contract', () => {
     { displayName: 'a\u202eb' },
     { displayName: '\ud800' },
   ]) {
-    test(`invalid signed intent ${JSON.stringify(change)} cannot start registration`, async () => {
+    test(`invalid stored intent ${JSON.stringify(change)} cannot start registration`, async () => {
       const issued = await intent(change);
       expect((await post(app(), issued.body)).status).toBe(400);
       expect(await db.ethereumKey.count()).toBe(0);
     });
   }
 
-  test('a signature from another key cannot authorize an otherwise exact intent', async () => {
-    const issued = await intent();
+  test('a signature from another key in stored intent cannot authorize registration', async () => {
+    const draft = await intent({}, {}, { persist: false });
     const other = await generateKeyPair('EdDSA');
-    const token = await new SignJWT(issued.claims).setProtectedHeader({ alg: 'EdDSA', kid, typ: 'org-registration-intent+jwt' }).sign(other.privateKey);
-    expect((await post(app(), { ...issued.body, intentJws: token })).status).toBe(403);
+    const token = await new SignJWT(draft.claims).setProtectedHeader({ alg: 'EdDSA', kid, typ: 'org-registration-intent+jwt' }).sign(other.privateKey);
+    await seedIntent(draft.claims, token);
+    expect((await post(app(), draft.body)).status).toBe(403);
     expect(await db.ethereumKey.count()).toBe(0);
   });
 
@@ -544,7 +780,7 @@ describe('org registration authenticated intent contract', () => {
     const router = app();
     expect((await post(router, issued.body)).status).toBe(403);
     expect((await post(router, issued.body)).status).toBe(403);
-    expect(fetches).toBe(2); // Initial resolution plus one forced refresh, not a refresh per request.
+    expect(fetches).toBe(2);
     setSystemTime(new Date(Date.now() + 10_001));
     expect((await post(router, issued.body)).status).toBe(403);
     expect(fetches).toBe(3);
@@ -582,7 +818,7 @@ describe('org registration authenticated intent contract', () => {
     expect(await db.ethereumKey.count()).toBe(0);
   });
 
-  test('signed display names with separators or invisible formatting cannot start owner consent', async () => {
+  test('stored display names with separators or invisible formatting cannot start owner consent', async () => {
     const router = app();
     for (const character of ['\u2028', '\u2029', '\u200e', '\u200f', '\u061c', '\u202e', '\u2066', '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\u00ad', '\u034f', '\u3164', '\ufe0f']) {
       const issued = await intent({ displayName: `Visible${character}(@another-handle)` });

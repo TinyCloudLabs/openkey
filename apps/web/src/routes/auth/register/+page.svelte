@@ -259,7 +259,11 @@
 
       const returnTo = takeReturnTo();
       if (returnTo) {
-        await goto(returnTo);
+        if (returnTo === '/org-registration/consent') {
+          window.location.replace(returnTo);
+        } else {
+          await goto(returnTo);
+        }
         return;
       }
 
@@ -282,6 +286,8 @@
     const returnTo = takeReturnTo() || '/widget/embed/connect';
     if (isEmbedPopup) {
       window.close();
+    } else if (returnTo === '/org-registration/consent') {
+      window.location.replace(returnTo);
     } else {
       await goto(returnTo);
     }
