@@ -16,6 +16,7 @@ name: Pre-release security
 
 on:
   pull_request:
+  merge_group:
   push:
     branches:
       - main
@@ -46,10 +47,10 @@ jobs:
       # it scans a worktree checked out at the base commit; the history (BASE..HEAD) is shared.
       # Fallbacks: an empty ignore file, and the default rules as an explicit config.
       - name: Scan the pull request's commits
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::missing base/head SHA" >&2; exit 1; }
@@ -69,7 +70,7 @@ jobs:
 
       # --ignore-gitleaks-allow: an inline `gitleaks:allow` comment must not hide a finding.
       - name: Scan the history of the pushed commit
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         # The pushed commit's history only: a fixture on another open branch can't turn main red, and each
         # pull request's own scan covers that branch's commits.
         run: gitleaks git --config .gitleaks.toml --ignore-gitleaks-allow --log-opts="--full-history ${GITHUB_SHA}" --redact --no-banner --exit-code 1 .
@@ -86,9 +87,9 @@ jobs:
       # A PR can't loosen its own audit: use the base commit's .gitleaks.toml. Until the base has
       # one (the PR that adds it), the PR's copy stays.
       - name: Use the base commit's gitleaks config
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
@@ -145,9 +146,9 @@ jobs:
       # A PR can't widen its own baseline: use the base commit's .trivyignore.yaml. Until the base
       # has one (the PR that adds it), the PR's copy stays.
       - name: Use the base commit's trivy baseline
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
