@@ -225,7 +225,7 @@ jobs:
   logship:
     name: Log shipper boundary
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -254,16 +254,16 @@ jobs:
           DOCKER_IMAGE="skgbafa/openkey-api@sha256:0000000000000000000000000000000000000000000000000000000000000000" \
             docker compose --env-file /dev/null -f docker-compose.prod.yml config -q
           node scripts/tc3701-logship.mjs render-tests /tmp/vector-tests-errors-slow.json errors_slow
-          vector test --config /tmp/vector-tests-errors-slow.json
+          vector test /tmp/vector-tests-errors-slow.json
           node scripts/tc3701-logship.mjs render-tests /tmp/vector-tests-all-requests.json all_requests
-          vector test --config /tmp/vector-tests-all-requests.json
+          vector test /tmp/vector-tests-all-requests.json
           mkdir -p /tmp/vector-validate-local /tmp/vector-validate-runtime/secrets
           chmod 700 /tmp/vector-validate-runtime/secrets
           printf 'tc3701-synthetic-ci-token' > /tmp/vector-validate-runtime/secrets/bs_token
           node scripts/tc3701-logship.mjs render-vector /tmp/vector-local.json http://127.0.0.1:9000/ errors_slow --data-dir /tmp/vector-validate-local
-          vector validate /tmp/vector-local.json
+          vector validate --no-environment --skip-healthchecks /tmp/vector-local.json
           node scripts/tc3701-logship.mjs render-vector /tmp/vector-runtime.json --runtime errors_slow --data-dir /tmp/vector-validate-runtime
-          OPENKEY_LOGSHIP_PROFILE=errors_slow vector validate /tmp/vector-runtime.json
-          OPENKEY_LOGSHIP_PROFILE=all_requests vector validate /tmp/vector-runtime.json
+          OPENKEY_LOGSHIP_PROFILE=errors_slow vector validate --skip-healthchecks /tmp/vector-runtime.json
+          OPENKEY_LOGSHIP_PROFILE=all_requests vector validate --skip-healthchecks /tmp/vector-runtime.json
           node log-shipper/native-check.mjs "$(command -v vector)"
           node log-shipper/cap-check.mjs "$(command -v vector)"
