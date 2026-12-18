@@ -1,3 +1,5 @@
 import { installFatalHandlers } from './log';
 
-installFatalHandlers();
+if (process.env.NODE_ENV !== 'test') {
+  installFatalHandlers();
+}

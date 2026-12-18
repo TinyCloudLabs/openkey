@@ -66,14 +66,15 @@ export const representativeEvents = Object.freeze({
   request: Object.freeze({
     ...common, level: 'info', event: 'openkey_request', svc: 'api',
     method: worstMethod, route: worstRoute, status: schema.fields.status.max, ms: schema.fields.ms.max,
-    request_id: worstUuid, request_id_replaced: true,
+    request_id: worstUuid, request_id_replaced: false,
   }),
   apiError: Object.freeze({
     ...common, level: 'error', event: 'openkey_api_error', svc: 'api',
     route: worstRoute, request_id: worstUuid, error_name: worstErrorName, error_code: worstErrorCode,
   }),
+  // Synthetic worst-case upper bound across all PASSKEY_EVENTS with 5-char "error" level headroom.
   passkey: Object.freeze({
-    ...common, level: 'info', event: longest(PASSKEY_INFO_EVENTS), svc: 'api',
+    ...common, level: 'error', event: longest(PASSKEY_EVENTS), svc: 'api',
     request_id: worstUuid, error_name: worstErrorName, error_code: worstErrorCode,
   }),
   diagnostic: Object.freeze({

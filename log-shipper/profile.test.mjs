@@ -6,7 +6,14 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CAPPED_CLASSES, CAP_WINDOW_SECONDS, GLOBAL_CAP_PER_MINUTE } from './budget.mjs';
-import { buildConfig, checkComposeParity } from '../scripts/tc3701-logship.mjs';
+import {
+  DRAFT_PLACEHOLDER_SINK_URI,
+  SINK_URI,
+  assertPinnedSinkUri,
+  buildConfig,
+  checkComposeParity,
+  composeVectorConfigJson,
+} from '../scripts/tc3701-logship.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -74,6 +81,71 @@ test('compose parity passes without env interpolation', () => {
   checkComposeParity();
 });
 
+test('assertPinnedSinkUri and checkComposeParity --require-pinned enforce a real non-placeholder Better Stack URI', async () => {
+  for (const bad of [
+    '',
+    null,
+    123,
+    DRAFT_PLACEHOLDER_SINK_URI,
+    'https://s0.us-west-2a.betterstackdata.com/',
+    'https://s0123.us-west-2a.betterstackdata.com/',
+    'https://${BETTERSTACK_HOST}/',
+    'http://s2795437.us-west-2a.betterstackdata.com/',
+    'https://s2795437.us-west-2a.betterstackdata.com/ingest',
+    'https://s2795437.evil.example/',
+  ]) {
+    assert.throws(() => assertPinnedSinkUri(bad));
+  }
+  for (const good of [
+    'https://s2795437.us-west-2a.betterstackdata.com/',
+    'https://s42.eu-nbg-2.betterstackdata.com/',
+    'https://s9.betterstackdata.com/',
+  ]) {
+    assert.doesNotThrow(() => assertPinnedSinkUri(good));
+  }
+
+  const cliDefault = spawnSync('node', [resolve(root, 'scripts/tc3701-logship.mjs'), 'check'], { encoding: 'utf8' });
+  assert.equal(cliDefault.status, 0, cliDefault.stderr);
+
+  const cliBadFlag = spawnSync('node', [resolve(root, 'scripts/tc3701-logship.mjs'), 'check', '--bogus'], { encoding: 'utf8' });
+  assert.notEqual(cliBadFlag.status, 0);
+
+  const cliPinned = spawnSync('node', [resolve(root, 'scripts/tc3701-logship.mjs'), 'check', '--require-pinned'], { encoding: 'utf8' });
+  if (SINK_URI === DRAFT_PLACEHOLDER_SINK_URI) {
+    assert.notEqual(cliPinned.status, 0);
+  } else {
+    assert.equal(cliPinned.status, 0, cliPinned.stderr);
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'tc3701-pinned-compose-'));
+  try {
+    const composeSrc = await readFile(resolve(root, 'docker-compose.prod.yml'), 'utf8');
+    const draftPath = join(dir, 'docker-compose.draft.yml');
+    const draftJson = JSON.stringify(composeVectorConfigJson({ sinkUri: DRAFT_PLACEHOLDER_SINK_URI }));
+    const currentJson = JSON.stringify(composeVectorConfigJson());
+    assert.equal(composeSrc.includes(currentJson), true);
+    await writeFile(draftPath, composeSrc.replace(currentJson, () => draftJson));
+    assert.throws(() => checkComposeParity({ requirePinned: true, sinkUri: DRAFT_PLACEHOLDER_SINK_URI, composePath: draftPath }));
+
+    const realUri = 'https://s2795437.us-west-2a.betterstackdata.com/';
+    const pinnedPath = join(dir, 'docker-compose.pinned.yml');
+    const pinnedJson = JSON.stringify(composeVectorConfigJson({ sinkUri: realUri }));
+    await writeFile(pinnedPath, composeSrc.replace(currentJson, () => pinnedJson));
+    assert.throws(() => checkComposeParity({ requirePinned: true, sinkUri: DRAFT_PLACEHOLDER_SINK_URI, composePath: pinnedPath }));
+    assert.throws(() => checkComposeParity({ requirePinned: true, sinkUri: realUri, composePath: draftPath }));
+    assert.doesNotThrow(() => checkComposeParity({ requirePinned: true, sinkUri: realUri, composePath: pinnedPath }));
+
+    for (const badNodeEnv of ['NODE_ENV=test', 'NODE_ENV=${NODE_ENV}']) {
+      const badEnvPath = join(dir, 'docker-compose.bad-env.yml');
+      assert.equal(composeSrc.includes('NODE_ENV=production'), true);
+      await writeFile(badEnvPath, composeSrc.replace('NODE_ENV=production', badNodeEnv));
+      assert.throws(() => checkComposeParity({ composePath: badEnvPath }));
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('vector compose entrypoint fails closed (exit 78) on bad profile or missing token and scrubs env before exec', async () => {
   const rendered = spawnSync(
     'docker',
@@ -110,6 +182,13 @@ test('vector compose entrypoint fails closed (exit 78) on bad profile or missing
 
     const unsetToken = run({ OPENKEY_LOGSHIP_PROFILE: 'errors_slow', VECTOR_CONFIG_JSON: '{}' });
     assert.equal(unsetToken.status, 78);
+
+    for (const blankToken of [' ', '   ', '\t\n\r ']) {
+      const blank = run({ OPENKEY_LOGSHIP_PROFILE: 'errors_slow', BETTERSTACK_SOURCE_TOKEN: blankToken, VECTOR_CONFIG_JSON: '{}' });
+      assert.equal(blank.status, 78);
+    }
+    await assert.rejects(() => stat(join(dataDir, 'secrets/bs_token')));
+    await assert.rejects(() => stat(argsDump));
 
     const valid = run({ OPENKEY_LOGSHIP_PROFILE: 'errors_slow', BETTERSTACK_SOURCE_TOKEN: 'tc3701-test-token', VECTOR_CONFIG_JSON: '{"ok":true}' });
     assert.equal(valid.status, 0, valid.stderr);

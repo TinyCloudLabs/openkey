@@ -188,6 +188,7 @@ export const vectorTests = [
     check(`request drops invalid request_id #${idx}`, envelope(apiRequest({ request_id: badId })), '.event == "openkey_request" && !exists(.request_id)'),
   ),
   ...['TRACE', 'CONNECT'].map(method => check(`request maps ${method} to <other>`, envelope(apiRequest({ method, route: '<unmatched>', status: 404 })), '.event == "openkey_request" && .method == "<other>" && .route == "<unmatched>"')),
+  check('request accepts <other> method directly', envelope(apiRequest({ method: '<other>', route: '<unmatched>', status: 405 })), '.event == "openkey_request" && .method == "<other>" && .route == "<unmatched>"'),
   check('request accepts /api/auth/* and <unmatched>', envelope(apiRequest({ method: 'GET', route: '/api/auth/*', status: 302, ms: 4 })), '.event == "openkey_request" && .route == "/api/auth/*"'),
   rejectFor('request rejects off-enum route /api/*', envelope(apiRequest({ route: '/api/*' })), 'invalid_fields'),
   rejectFor('request rejects raw URI with query parameter', envelope(apiRequest({ route: `/api/keys/abc?token=${canary}` })), 'invalid_fields'),

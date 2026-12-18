@@ -19,9 +19,39 @@ const load = name => JSON.parse(readFileSync(resolve(root, 'log-shipper', name),
 
 export const vectorImage = 'timberio/vector:0.59.0-alpine@sha256:0e36bc2a290039e9b6a5e92f04bd2f133223506f72d09682c1df16c015172b7a';
 export const DRAFT_PLACEHOLDER_SINK_URI = 'https://s0000000.us-west-2a.betterstackdata.com/';
+export const SINK_URI = DRAFT_PLACEHOLDER_SINK_URI;
 
-const BETTERSTACK_SINK_URI = /^https:\/\/s\d+\.us-west-2a\.betterstackdata\.com\/$/;
+export const PINNED_BETTERSTACK_SINK_URI = /^https:\/\/s[1-9]\d*\.(?:[a-z0-9-]+\.)*betterstackdata\.com\/$/;
 const LOCAL_TEST_SINK_URI = /^http:\/\/127\.0\.0\.1(?::\d+)?\/$/;
+
+export const VECTOR_ENTRYPOINT = Object.freeze([
+  '/bin/sh',
+  '-ec',
+  [
+    'umask 077',
+    'mkdir -p /var/lib/vector/secrets',
+    'case "$$OPENKEY_LOGSHIP_PROFILE" in',
+    '  errors_slow|all_requests) ;;',
+    "  *) printf '%s\\n' 'logship profile invalid' >&2; exit 78 ;;",
+    'esac',
+    'case "$$BETTERSTACK_SOURCE_TOKEN" in',
+    '  *[![:space:]]*) ;;',
+    "  *) printf '%s\\n' 'logship source token missing' >&2; exit 78 ;;",
+    'esac',
+    'printf \'%s\' "$$BETTERSTACK_SOURCE_TOKEN" > /var/lib/vector/secrets/bs_token',
+    'printf \'%s\' "$$VECTOR_CONFIG_JSON" > /var/lib/vector/runtime.json',
+    'unset BETTERSTACK_SOURCE_TOKEN VECTOR_CONFIG_JSON',
+    'exec vector --config /var/lib/vector/runtime.json',
+    '',
+  ].join('\n'),
+]);
+
+export function assertPinnedSinkUri(uri, label = 'Better Stack sink URI') {
+  assert.equal(typeof uri, 'string', `${label} must be a string`);
+  assert.notEqual(uri, DRAFT_PLACEHOLDER_SINK_URI, `${label} must not use Draft placeholder ${DRAFT_PLACEHOLDER_SINK_URI}`);
+  assert.equal(uri.includes('${'), false, `${label} must be a literal URI without interpolation`);
+  assert.match(uri, PINNED_BETTERSTACK_SINK_URI, `${label} must match ${PINNED_BETTERSTACK_SINK_URI}`);
+}
 
 const remap = (inputs, source, options = {}) => ({ type: 'remap', inputs, source, drop_on_error: true, drop_on_abort: true, ...options });
 const status4xx = '((int(.status) ?? 0) >= 400 && (int(.status) ?? 0) < 500)';
@@ -98,7 +128,7 @@ end`,
 
 /** Compile one hardened Vector boundary for native tests, compose checks, and production. */
 export function buildConfig({
-  sinkUri = DRAFT_PLACEHOLDER_SINK_URI,
+  sinkUri = SINK_URI,
   dataDir = '/var/lib/vector',
   sourceAddress = '0.0.0.0:12201',
   token,
@@ -109,7 +139,11 @@ export function buildConfig({
   if (!['errors_slow', 'all_requests'].includes(profile)) throw new TypeError('invalid logship profile');
   if (!Number.isSafeInteger(slowThresholdMs) || slowThresholdMs < 0) throw new TypeError('invalid logship slow threshold');
   if (typeof runtimeProfile !== 'boolean') throw new TypeError('invalid runtime profile choice');
-  if (typeof sinkUri !== 'string' || sinkUri.includes('${') || (!BETTERSTACK_SINK_URI.test(sinkUri) && !LOCAL_TEST_SINK_URI.test(sinkUri))) {
+  if (
+    typeof sinkUri !== 'string' ||
+    sinkUri.includes('${') ||
+    (sinkUri !== DRAFT_PLACEHOLDER_SINK_URI && !PINNED_BETTERSTACK_SINK_URI.test(sinkUri) && !LOCAL_TEST_SINK_URI.test(sinkUri))
+  ) {
     throw new TypeError('invalid Better Stack sink URI');
   }
 
@@ -376,14 +410,22 @@ export function hasUdpListener(table, port) {
   });
 }
 
-export function composeVectorConfigJson() {
-  return JSON.stringify(buildConfig({ runtimeProfile: true })).replaceAll(
+export function composeVectorConfigJson(options = {}) {
+  return JSON.stringify(buildConfig({ ...options, runtimeProfile: true })).replaceAll(
     '${OPENKEY_LOGSHIP_PROFILE}',
     () => '$${OPENKEY_LOGSHIP_PROFILE}',
   );
 }
 
-export function checkComposeParity() {
+export function checkComposeParity({
+  requirePinned = false,
+  sinkUri = SINK_URI,
+  composePath = resolve(root, 'docker-compose.prod.yml'),
+} = {}) {
+  if (requirePinned) {
+    assertPinnedSinkUri(sinkUri, 'tc3701-logship.mjs SINK_URI');
+  }
+
   const schema = load('fields.json').services['openkey-api'];
   assert.ok(schema.fields.event_code.values.includes('errors_dropped'));
   assert.ok(schema.fields.event_code.values.includes('unlisted_event'));
@@ -394,7 +436,7 @@ export function checkComposeParity() {
 
   const result = spawnSync(
     'docker',
-    ['compose', '--env-file', '/dev/null', '-f', resolve(root, 'docker-compose.prod.yml'), 'config', '--no-interpolate', '--no-env-resolution', '--format', 'json'],
+    ['compose', '--env-file', '/dev/null', '-f', composePath, 'config', '--no-interpolate', '--no-env-resolution', '--format', 'json'],
     { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
   );
   assert.equal(result.status, 0, `compose config failed: ${result.stderr}`);
@@ -402,6 +444,11 @@ export function checkComposeParity() {
   const services = compose.services;
 
   const api = services.api;
+  const apiEnvEntries = Array.isArray(api.environment)
+    ? api.environment
+    : Object.entries(api.environment ?? {}).map(([k, v]) => `${k}=${v ?? ''}`);
+  const nodeEnvEntries = apiEnvEntries.filter(entry => typeof entry === 'string' && entry.startsWith('NODE_ENV='));
+  assert.deepEqual(nodeEnvEntries, ['NODE_ENV=production'], 'api service must pin NODE_ENV=production');
   assert.equal(api.labels['tc.logship'], 'openkey-api');
   assert.equal(api.logging.driver, 'gelf');
   assert.equal(api.logging.options['gelf-address'], 'udp://127.0.0.1:12201');
@@ -443,6 +490,7 @@ export function checkComposeParity() {
   assert.equal(String(vector.logging.options['max-file']), '3');
   assert.equal(vector.environment.OPENKEY_LOGSHIP_PROFILE, '${OPENKEY_LOGSHIP_PROFILE:-errors_slow}');
   assert.equal(vector.environment.BETTERSTACK_SOURCE_TOKEN, '${BETTERSTACK_SOURCE_TOKEN}');
+  assert.deepEqual(vector.entrypoint, [...VECTOR_ENTRYPOINT], 'vector entrypoint must match VECTOR_ENTRYPOINT');
   assert.doesNotMatch(
     vector.environment.VECTOR_CONFIG_JSON,
     /(^|[^$])\$\{/,
@@ -452,7 +500,11 @@ export function checkComposeParity() {
     '$${OPENKEY_LOGSHIP_PROFILE}',
     () => '${OPENKEY_LOGSHIP_PROFILE}',
   );
-  assert.ok(isDeepStrictEqual(JSON.parse(embedded), buildConfig({ runtimeProfile: true })), 'embedded VECTOR_CONFIG_JSON differs from tc3701-logship.mjs');
+  const parsedEmbedded = JSON.parse(embedded);
+  if (requirePinned) {
+    assertPinnedSinkUri(parsedEmbedded?.sinks?.betterstack?.uri, 'docker-compose.prod.yml vector sink URI');
+  }
+  assert.ok(isDeepStrictEqual(parsedEmbedded, buildConfig({ sinkUri, runtimeProfile: true })), 'embedded VECTOR_CONFIG_JSON differs from tc3701-logship.mjs');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -460,8 +512,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (command === 'print-compose-json') {
     process.stdout.write(`${composeVectorConfigJson()}\n`);
   } else if (command === 'check') {
-    checkComposeParity();
-    console.log('TC-3701 schema, compose isolation, image pins and embedded Vector parity passed');
+    const unknown = rest.filter(arg => arg !== '--require-pinned');
+    if (unknown.length > 0) throw new Error(`unknown option(s) for check: ${unknown.join(', ')}`);
+    const requirePinned = rest.includes('--require-pinned');
+    checkComposeParity({ requirePinned });
+    console.log(
+      requirePinned
+        ? 'TC-3701 schema, compose isolation, image pins, pinned sink URI and embedded Vector parity passed'
+        : 'TC-3701 schema, compose isolation, image pins and embedded Vector parity passed',
+    );
   } else if (command === 'render-tests') {
     const [output, profile = 'errors_slow'] = rest;
     if (!output) throw new Error('usage: tc3701-logship.mjs render-tests OUTPUT [PROFILE]');
