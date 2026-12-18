@@ -1,0 +1,107 @@
+# Build, verify, and publish the OpenSSL 3.5+ nginx ingress image (TC-2518).
+name: Ingress image
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/ingress/**'
+      - '.github/workflows/ingress-image.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'deploy/ingress/**'
+      - '.github/workflows/ingress-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ingress:
+    name: Build and test ingress image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ghcr.io/tinycloudlabs/openkey-ingress
+          tags: |
+            type=sha,prefix=
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build ingress image for verification
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: deploy/ingress
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: openkey-ingress:test
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=openkey-ingress-image
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=openkey-ingress-image' || '' }}
+
+      - name: Test PQ TLS and ingress entrypoint wrapper
+        env:
+          IMAGE: openkey-ingress:test
+        run: deploy/ingress/test-pq-tls.sh
+
+      - name: Log in to GHCR
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push ingress image to GHCR
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: deploy/ingress
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=openkey-ingress-image
+
+      - name: Attest ingress image build provenance
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/tinycloudlabs/openkey-ingress
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Record ingress image digest
+        if: steps.push.outputs.digest != ''
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected digest format: ${IMAGE_DIGEST}" >&2; exit 1; }
+          {
+            echo "### Ingress image published"
+            echo
+            echo "\`ghcr.io/tinycloudlabs/openkey-ingress@${IMAGE_DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
