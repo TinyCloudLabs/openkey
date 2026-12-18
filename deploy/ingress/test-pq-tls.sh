@@ -269,7 +269,7 @@ wait_bootstrapped() {
 assert_pid1_nginx() {
     local container="$1"
     local expected_pid="${2:-}"
-    local state running restarts pid cmdline
+    local state running restarts pid comm cmdline
     state=$($DOCKER inspect -f '{{.State.Running}} {{.RestartCount}} {{.State.Pid}}' "$container")
     read -r running restarts pid <<<"$state"
     [ "$running" = "true" ] || { $DOCKER logs "$container" >&2 || true; fail "$container is not running ($state)"; }
@@ -277,10 +277,12 @@ assert_pid1_nginx() {
     if [ -n "$expected_pid" ]; then
         [ "$pid" = "$expected_pid" ] || fail "$container PID changed ($expected_pid -> $pid)"
     fi
-    cmdline=$($DOCKER exec "$container" tr '\0' ' ' </proc/1/cmdline || true)
+    comm=$($DOCKER exec "$container" cat /proc/1/comm 2>/dev/null || true)
+    [ "$comm" = "nginx" ] || fail "$container PID 1 comm is '$comm' (expected nginx)"
+    cmdline=$($DOCKER exec "$container" cat /proc/1/cmdline 2>/dev/null | tr '\0' ' ' || true)
     case "$cmdline" in
-        "nginx: master process nginx -g daemon off;"*) ;;
-        *) fail "$container PID 1 is not nginx master ($cmdline)" ;;
+        *"nginx"*"daemon off;"*) ;;
+        *) fail "$container PID 1 is not nginx daemon off ($cmdline)" ;;
     esac
 }
 
