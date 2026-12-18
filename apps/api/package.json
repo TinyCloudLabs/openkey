@@ -24,7 +24,7 @@
     "@tinycloud/node-sdk-wasm": "1.7.6",
     "@tinycloud/sdk-core": "3.12.0-beta.22",
     "@tinycloud/sdk-core-credentials": "npm:@tinycloud/sdk-core@3.31.1",
-    "@tinycloud/share-envelope": "1.7.0",
+    "@tinycloud/share-envelope": "1.8.0",
     "better-auth": "1.7.29",
     "ethers": "^6.16.0",
     "hono": "^4.11.3",

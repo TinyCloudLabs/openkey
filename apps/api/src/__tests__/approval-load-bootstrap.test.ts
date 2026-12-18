@@ -236,7 +236,7 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
     return { userId, email, keys, cookie };
   }
 
-  async function makeSignedRequest(opts: { ownerAddress?: string; purpose?: 'standing' | 'task'; withRenewal?: boolean; nodeOrigin?: string } = {}) {
+  async function makeSignedRequest(opts: { ownerAddress?: string; purpose?: 'standing' | 'task'; withRenewal?: boolean; nodeOrigin?: string; resultDelivery?: 'code' } = {}) {
     const pair = generateKeyPairSync('ed25519');
     const jwk = pair.publicKey.export({ format: 'jwk' }) as { kty: 'OKP'; crv: 'Ed25519'; x: string; d: string };
     const issuer = signerFromJwk(pair.privateKey.export({ format: 'jwk' }) as { kty: 'OKP'; crv: 'Ed25519'; x: string; d: string });
@@ -260,6 +260,7 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
         resultEncryptionPublicJwk: { kty: 'EC', crv: 'P-256', x: relay.x!, y: relay.y! },
         ...(opts.purpose ? { purpose: opts.purpose } : {}),
         ...(opts.withRenewal === false ? {} : { renewal: { version: 1, leaseLifetimeSeconds: 365 * DAY } }),
+        ...(opts.resultDelivery ? { resultDelivery: opts.resultDelivery } : {}),
       },
     });
     const url = new URL(created.link);
@@ -430,6 +431,84 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
       const leased = await prepare({ choice: 'leased', leaseLifetimeSeconds: 90 * DAY });
       expect(leased.status).toBe(400);
       expect(await leased.json()).toMatchObject({ code: 'renewal_disabled' });
+    });
+
+    test('a real signed resultDelivery: "code" link flows through /load and approves with an approval code', async () => {
+      const user = await seedUser({ acceptTerms: true, keys: 1 });
+      const req = await makeSignedRequest({
+        ownerAddress: user.keys[0]!.address,
+        purpose: 'standing',
+        withRenewal: false,
+        resultDelivery: 'code',
+      });
+      const headers = { 'content-type': 'application/json', origin: WEB_ORIGIN, cookie: user.cookie };
+      const res = await app.fetch(new Request(`${API_ORIGIN}/api/approval-requests/${req.id}/load`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ reference: req.reference }),
+      }));
+      expect(res.status).toBe(200);
+      const data = await res.json() as {
+        request: { nodeOrigin: string; permissions: unknown[]; resultDelivery?: unknown };
+        bootstrap?: {
+          preparedKeyId?: string | null;
+          prepared?: {
+            prepared: { siwe: string; spaceId: string; jwk: unknown };
+            authorizationContext: { token: string };
+            selectedActionKeys: string[];
+          } | null;
+        };
+      };
+      expect(data.request.resultDelivery).toBe('code');
+      expect(data.bootstrap?.preparedKeyId).toBe(user.keys[0]!.id);
+      expect(typeof data.bootstrap?.prepared?.prepared.siwe).toBe('string');
+      expect(typeof data.bootstrap?.prepared?.authorizationContext.token).toBe('string');
+
+      const stored = await prisma.approvalRequest.findUniqueOrThrow({ where: { id: req.id } });
+      expect((stored.request as { resultDelivery?: unknown }).resultDelivery).toBe('code');
+
+      const reloadRes = await app.fetch(new Request(`${API_ORIGIN}/api/approval-requests/${req.id}/load`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ reference: req.reference }),
+      }));
+      expect(reloadRes.status).toBe(200);
+      const reloaded = await reloadRes.json() as { request: { resultDelivery?: unknown } };
+      expect(reloaded.request.resultDelivery).toBe('code');
+
+      const approveRes = await app.fetch(new Request(`${API_ORIGIN}/api/delegate`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          keyId: data.bootstrap!.preparedKeyId,
+          jwk: req.targetJwk,
+          host: data.request.nodeOrigin,
+          permissions: data.request.permissions,
+          approvalRequestId: req.id,
+          protocolVersion: 1,
+          prepared: data.bootstrap!.prepared!.prepared,
+          authorizationContextToken: data.bootstrap!.prepared!.authorizationContext.token,
+          selectedActionIds: data.bootstrap!.prepared!.selectedActionKeys,
+        }),
+      }));
+      expect(approveRes.status, await approveRes.clone().text()).toBe(200);
+      const approved = await approveRes.json() as { approvalCode?: { code: string; expiresAt: string } };
+      expect(approved.approvalCode?.code).toMatch(/^[A-Z2-7]{4}-[A-Z2-7]{4}$/);
+      expect(Number.isFinite(Date.parse(approved.approvalCode!.expiresAt))).toBe(true);
+
+      const plainReq = await makeSignedRequest({
+        ownerAddress: user.keys[0]!.address,
+        purpose: 'task',
+        withRenewal: false,
+      });
+      const plainRes = await app.fetch(new Request(`${API_ORIGIN}/api/approval-requests/${plainReq.id}/load`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ reference: plainReq.reference }),
+      }));
+      expect(plainRes.status).toBe(200);
+      const plainData = await plainRes.json() as { request: Record<string, unknown> };
+      expect('resultDelivery' in plainData.request).toBe(false);
     });
 
     test('2 keys without pinned owner returns keys and prepared: null', async () => {
