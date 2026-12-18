@@ -12,7 +12,9 @@ const credentialId = randomBytes(16);
 
 type Patch = { mode: string; passkeyAssertion?: { challengeToken: string; response: { id: string } } };
 
-async function setup(page: Page, initial: { mode: string; stepUpPasskeys: number }, refusePatch?: { error: string; code: string }) {
+type Setting = { mode: string; stepUpPasskeys: number; passkeys?: { id: string; countsForStepUp: boolean }[] };
+
+async function setup(page: Page, initial: Setting, refusePatch?: { error: string; code: string }) {
   const state = { ...initial, effectiveMode: initial.stepUpPasskeys > 0 ? initial.mode : 'NEVER' };
   const calls = { options: [] as unknown[], patches: [] as Patch[] };
   await page.context().addCookies([{ name: 'better-auth.session_token', value: 'cookie-session', url: ORIGIN }]);
@@ -67,14 +69,19 @@ test('asking on more approvals saves at once; asking on fewer sends a passkey as
   const card = page.locator('#passkey-approvals');
   await expect(card.getByRole('radio', { name: 'Only for sensitive access' })).toBeChecked();
 
+  // The passkey offer for a lower choice is fetched before the tap, so the prompt can open straight from it.
+  await expect.poll(() => calls.options).toEqual([{ mode: 'NEVER' }]);
+
   await card.getByRole('radio', { name: 'Every approval' }).check();
   await expect.poll(() => calls.patches.length).toBe(1);
   expect(calls.patches[0]).toEqual({ mode: 'ALWAYS' });
-  expect(calls.options).toEqual([]);
+  // Asking on more approvals needs no offer; the offers for the new lower choices are fetched ahead again.
+  await expect.poll(() => calls.options.length).toBe(3);
+  expect(calls.options.slice(1)).toEqual(expect.arrayContaining([{ mode: 'SENSITIVE' }, { mode: 'NEVER' }]));
 
   await card.getByRole('radio', { name: 'Never' }).check();
   await expect(card.getByText('Anyone signed in as you can approve without your passkey.')).toBeVisible();
-  expect(calls.options).toEqual([{ mode: 'NEVER' }]);
+  expect(calls.options).not.toContainEqual({ mode: 'ALWAYS' });
   expect(calls.patches[1]).toMatchObject({
     mode: 'NEVER', passkeyAssertion: { challengeToken: 'token-1', response: { id: credentialId.toString('base64url') } },
   });
@@ -103,4 +110,17 @@ test('a passkey the API does not accept leaves the choice where it was, with the
   await expect(card.getByRole('alert')).toHaveText("Your passkey didn't confirm this. Try again.");
   await expect(card.getByRole('radio', { name: 'Every approval' })).toBeChecked();
   await expect(card.getByRole('radio', { name: 'Never' })).not.toBeChecked();
+});
+
+test('each passkey says whether it signs in and approves, or signs in only', async ({ page }) => {
+  await setup(page, { mode: 'SENSITIVE', stepUpPasskeys: 1, passkeys: [
+    { id: 'pk-1', countsForStepUp: true }, { id: 'pk-2', countsForStepUp: false },
+  ] });
+  await page.route('**/passkey/list-user-passkeys', (route) => json(route, [
+    { id: 'pk-1', name: 'Laptop', deviceType: 'singleDevice', createdAt: new Date().toISOString() },
+    { id: 'pk-2', name: 'Phone', deviceType: 'multiDevice', createdAt: new Date().toISOString() },
+  ]));
+  await page.goto('/dashboard/settings');
+  await expect(page.getByTestId('passkey-role')).toHaveText(['Signs in and approves', 'Signs in only']);
+  await expect(page.getByText('A passkey that signs in only can’t confirm approvals.', { exact: false })).toBeVisible();
 });

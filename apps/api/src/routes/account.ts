@@ -387,9 +387,14 @@ const PASSKEY_APPROVAL_MODE_PURPOSE = 'passkey_approval_mode';
 const PASSKEY_APPROVAL_NEEDS_PASSKEY = { error: 'Add a passkey to use this.', code: 'passkey_approval_needs_passkey' } as const;
 
 accountRouter.get('/passkey-approval', async (c) => {
-  const modes = await passkeyApprovalModes(prisma, c.get('user').id);
+  const userId = c.get('user').id;
+  const modes = await passkeyApprovalModes(prisma, userId);
   if (!modes) return c.json({ error: 'User not found' }, 404);
-  return c.json(modes);
+  // Which of the account's passkeys can confirm approvals, so Settings can label each one.
+  const passkeys = await prisma.passkey.findMany({
+    where: { userId }, select: { id: true, countsForStepUp: true }, orderBy: { createdAt: 'asc' },
+  });
+  return c.json({ ...modes, passkeys });
 });
 
 accountRouter.post('/passkey-approval/options', async (c) => {

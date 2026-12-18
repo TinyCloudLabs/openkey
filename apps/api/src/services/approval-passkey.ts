@@ -128,13 +128,23 @@ const sessionPrefix = (sessionId: string) => `${CHALLENGE_PREFIX}:${sessionId}:`
 
 export type ApprovalPasskeyOffer = { challengeToken: string; options: PublicKeyCredentialRequestOptionsJSON };
 
+/**
+ * The credential list for a passkey prompt: credential IDs only. The transports a browser reported when the passkey
+ * was registered describe that registration, not every device the passkey reaches later (a synced passkey added
+ * through a phone reports `hybrid`), so they are left out and the browser picks the transport itself. Callers choose
+ * which passkeys are listed.
+ */
+export function passkeyAllowCredentials(passkeys: readonly { credentialID: string }[]): { id: string }[] {
+  return passkeys.map((passkey) => ({ id: passkey.credentialID }));
+}
+
 /** A challenge for one request, or null when the account has no passkey that counts for step-up. */
 export async function createApprovalPasskeyChallenge(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, rp = relyingParty(), now = new Date(),
 ): Promise<ApprovalPasskeyOffer | null> {
   if (subject.sessionId === null) return null;
   const passkeys = await db.passkey.findMany({
-    where: { userId: subject.userId, countsForStepUp: true }, select: { credentialID: true, transports: true },
+    where: { userId: subject.userId, countsForStepUp: true }, select: { credentialID: true },
   });
   if (passkeys.length === 0) return null;
   const challenge = createHash('sha256');
@@ -146,10 +156,7 @@ export async function createApprovalPasskeyChallenge(
     rpID: rp.rpID,
     userVerification: 'required',
     challenge: new Uint8Array(challenge.digest()),
-    allowCredentials: passkeys.map((passkey) => ({
-      id: passkey.credentialID,
-      transports: passkey.transports ? passkey.transports.split(',') as AuthenticatorTransportFuture[] : undefined,
-    })),
+    allowCredentials: passkeyAllowCredentials(passkeys),
   });
   const challengeToken = randomBytes(32).toString('base64url');
   const prefix = sessionPrefix(subject.sessionId);
@@ -221,9 +228,10 @@ export const PASSKEY_APPROVAL_INVALID = {
   error: "Your passkey didn't confirm this. Tap Approve to try again.",
   code: 'passkey_approval_invalid',
 } as const;
-// A passkey enrolled without step-up gets the same words as any assertion that did not confirm; the code tells them apart.
+// A passkey that signs in but does not approve. Settings shows which passkeys approve, and a passkey added there
+// while confirming with one that approves can approve too.
 export const PASSKEY_APPROVAL_NOT_STEP_UP = {
-  error: PASSKEY_APPROVAL_INVALID.error,
+  error: "This passkey can sign in but can't approve. In Settings, add a passkey and confirm it with one that can approve, then try again.",
   code: 'passkey_not_step_up_capable',
 } as const;
 

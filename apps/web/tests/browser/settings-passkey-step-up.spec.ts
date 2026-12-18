@@ -105,7 +105,8 @@ test('removing a passkey that counts for step-up offers only a passkey verificat
   await expect(dialog.getByRole('button', { name: 'Email me a code' })).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Use an existing passkey' }).click();
   await expect(dialog.getByRole('alert')).toContainText('No passkey on this account can confirm this change');
-  expect(calls.passkeyOptions).toBe(1);
+  // Fetched once when the dialog opens and once more on the tap, since the first fetch was refused.
+  expect(calls.passkeyOptions).toBe(2);
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(dialog).toHaveCount(0);
   expect(calls.deletes).toBe(1);

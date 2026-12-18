@@ -5,7 +5,7 @@
 // hands over only the voiceprint. Nothing here touches localStorage, sessionStorage, IndexedDB or the Cache API.
 // Details: TC-4610
 
-import type { ApprovalPasskeyAssertion, ApprovalPasskeyNeed } from './approval-passkey';
+import { passkeyRoleCopy, type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed } from './approval-passkey';
 
 const API_URL = import.meta.env?.VITE_API_URL || '';
 
@@ -416,8 +416,8 @@ export function consentLinkErrorMessage(error: unknown): string {
     case 'storage_host_fixed': return 'Your voiceprint is already stored on another node. Withdraw it first to move it.';
     case 'invalid_template': return 'That voice sample could not be used. Nothing was kept. Please try again.';
     case 'passkey_approval_required': return 'This approval needs your passkey. Tap Allow Biometric Access to try again.';
-    case 'passkey_approval_invalid':
-    case 'passkey_not_step_up_capable': return "Your passkey didn't confirm this. Tap Allow Biometric Access to try again.";
+    case 'passkey_approval_invalid': return "Your passkey didn't confirm this. Tap Allow Biometric Access to try again.";
+    case 'passkey_not_step_up_capable': return passkeyRoleCopy.signsInOnlyRefusal;
     case 'user_exclusive': return 'Your OpenKey key is in exclusive mode, so OpenKey cannot sign this for you. Change it in Settings to continue.';
     default: return error instanceof Error && error.message && !/^[a-z_]+$/.test(error.message)
       ? error.message

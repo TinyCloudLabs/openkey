@@ -257,7 +257,9 @@ describe('passkey approval', () => {
     expect(message('invalid_template')).toBe('That voice sample could not be used. Nothing was kept. Please try again.');
     expect(message('passkey_approval_required')).toBe('This approval needs your passkey. Tap Allow Biometric Access to try again.');
     expect(message('passkey_approval_invalid')).toBe("Your passkey didn't confirm this. Tap Allow Biometric Access to try again.");
-    expect(message('passkey_not_step_up_capable')).toBe("Your passkey didn't confirm this. Tap Allow Biometric Access to try again.");
+    expect(message('passkey_not_step_up_capable')).toBe(
+      "This passkey can sign in but can't approve. In Settings, add a passkey and confirm it with one that can approve, then try again.",
+    );
     expect(message('user_exclusive')).toContain('exclusive mode');
   });
 });

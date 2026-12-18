@@ -4,12 +4,15 @@
   import { onMount } from 'svelte';
   import Button from '$lib/components/ui/button.svelte';
   import {
+    fetchPasskeyStepUpOptions,
     sendPasskeyStepUpCode,
     verifyPasskeyStepUpCode,
     verifyWithExistingPasskey,
     type PasskeyStepUpMethod,
+    type PasskeyStepUpOptions,
     type PasskeyStepUpPurpose,
   } from '$lib/passkey-step-up';
+  import { approvalPasskeyOfferFresh, passkeyPromptCopy, tapStillCounts } from '$lib/approval-passkey';
 
   interface Props {
     purpose: PasskeyStepUpPurpose;
@@ -25,16 +28,43 @@
   let code = $state('');
   let busy = $state(false);
   let error = $state('');
+  let notice = $state('');
 
   const adding = $derived(purpose === 'passkey_register');
   const offersPasskey = $derived(methods.includes('passkey'));
   const offersEmail = $derived(methods.includes('email'));
 
-  onMount(() => dialog?.focus());
+  // Fetched when the dialog opens, so tapping "Use an existing passkey" opens the prompt straight from the tap.
+  let passkeyOptions = $state.raw<PasskeyStepUpOptions | null>(null);
+  let passkeyOptionsPending: Promise<PasskeyStepUpOptions | null> | null = null;
+
+  function prefetchPasskeyOptions(): Promise<PasskeyStepUpOptions | null> {
+    passkeyOptions = null;
+    const pending = fetchPasskeyStepUpOptions().then(
+      (options) => { if (passkeyOptionsPending === pending) passkeyOptions = options; return options; },
+      () => null,
+    );
+    passkeyOptionsPending = pending;
+    return pending;
+  }
+
+  onMount(() => {
+    dialog?.focus();
+    if (offersPasskey) void prefetchPasskeyOptions();
+  });
+
+  function takeFreshOptions(): PasskeyStepUpOptions | null {
+    const options = passkeyOptions && approvalPasskeyOfferFresh(passkeyOptions.fetchedAt) ? passkeyOptions : null;
+    // Each set of options answers one prompt.
+    passkeyOptions = null;
+    passkeyOptionsPending = null;
+    return options;
+  }
 
   async function run(action: () => Promise<void>) {
     busy = true;
     error = '';
+    notice = '';
     try {
       await action();
     } catch (cause) {
@@ -45,7 +75,25 @@
   }
 
   const usePasskey = () => run(async () => {
-    await verifyWithExistingPasskey();
+    const pending = passkeyOptionsPending;
+    let options = takeFreshOptions();
+    if (!options) {
+      // The options are not here yet: get them, and open the prompt only if the browser still counts this tap.
+      options = (pending ? await pending : null) ?? await fetchPasskeyStepUpOptions();
+      if (!tapStillCounts()) {
+        passkeyOptions = options;
+        notice = passkeyPromptCopy.tapAgain;
+        return;
+      }
+      passkeyOptions = null;
+      passkeyOptionsPending = null;
+    }
+    try {
+      await verifyWithExistingPasskey(options);
+    } catch (cause) {
+      void prefetchPasskeyOptions();
+      throw cause;
+    }
     onverified();
   });
 
@@ -79,6 +127,7 @@
         Your OpenKey email can't receive codes. If you use Hide My Email, turn forwarding back on in your Apple ID settings, then try again.
       {/if}
     </p>
+    {#if notice}<p class="mt-4 text-sm text-surface-700" role="status">{notice}</p>{/if}
     {#if error}<p class="mt-4 text-sm text-red-700" role="alert">{error}</p>{/if}
 
     {#if codeSent}

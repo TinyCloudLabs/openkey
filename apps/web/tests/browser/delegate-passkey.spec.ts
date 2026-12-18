@@ -134,3 +134,34 @@ test('a passkey refusal shows the API\'s words, and the next Approve answers a n
     authorizationContextToken: `context-${preparesBefore + 1}`, passkeyAssertion: { challengeToken: 'token-2' },
   });
 });
+
+test('when the request is prepared again after Approve, the page asks for one more tap before the passkey prompt', async ({ page }) => {
+  await virtualAuthenticator(page);
+  const calls = await open(page, [offer('token-1'), offer('token-2')], [
+    { status: 400, body: { error: 'Authorization context expired.', code: 'context-expired' } },
+  ]);
+  const preparesBefore = calls.prepares;
+  await approve(page).click();
+  await expect(page.getByText('Your passkey is ready. Tap again to confirm.')).toBeVisible();
+  await expect.poll(() => calls.prepares).toBe(preparesBefore + 1);
+  expect(calls.delegates).toHaveLength(1);
+  await expect(approve(page)).toBeFocused();
+
+  await approve(page).click();
+  await expect.poll(() => calls.delegates.length).toBe(2);
+  expect(calls.delegates[1]).toMatchObject({
+    authorizationContextToken: `context-${preparesBefore + 1}`, passkeyAssertion: { challengeToken: 'token-2' },
+  });
+});
+
+test('when the request is prepared again and no passkey is asked, Approve carries on by itself', async ({ page }) => {
+  const calls = await open(page, [{ required: false }], [
+    { status: 400, body: { error: 'Authorization context expired.', code: 'context-expired' } },
+  ]);
+  const preparesBefore = calls.prepares;
+  await approve(page).click();
+  await expect.poll(() => calls.delegates.length).toBe(2);
+  expect(calls.prepares).toBe(preparesBefore + 1);
+  expect(calls.delegates[1]).toMatchObject({ authorizationContextToken: `context-${preparesBefore + 1}` });
+  expect(calls.delegates[1]).not.toHaveProperty('passkeyAssertion');
+});

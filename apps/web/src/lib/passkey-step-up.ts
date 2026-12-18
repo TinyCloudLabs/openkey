@@ -3,7 +3,8 @@
 // counts for step-up. The API refuses a session-only change with a typed 403
 // that lists the methods it accepts; an API without TC-1198 never sends it, so
 // the prompt appears only where the server supports it.
-import { startAuthentication, type PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
+import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
+import { confirmApprovalPasskey } from './approval-passkey';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
@@ -37,14 +38,31 @@ export async function verifyPasskeyStepUpCode(purpose: PasskeyStepUpPurpose, cod
   if (!response.ok) throw new Error('Incorrect or expired code. Check the email and try again.');
 }
 
-export async function verifyWithExistingPasskey(): Promise<void> {
+export interface PasskeyStepUpOptions {
+  challengeToken: string;
+  options: PublicKeyCredentialRequestOptionsJSON;
+  /** When this page received the options (ms), so a stale set is fetched again. */
+  fetchedAt: number;
+}
+
+/** Fetches the passkey prompt for a step-up. A dialog fetches it when it opens, so the tap goes straight to the prompt. */
+export async function fetchPasskeyStepUpOptions(): Promise<PasskeyStepUpOptions> {
   const options = await stepUpRequest('passkey/options', {});
   if (!options.ok) throw new Error('No passkey on this account can confirm this change. Use an email code instead.');
   const { challengeToken, options: optionsJSON } = await options.json() as {
     challengeToken: string;
     options: PublicKeyCredentialRequestOptionsJSON;
   };
-  const response = await startAuthentication({ optionsJSON });
+  return { challengeToken, options: optionsJSON, fetchedAt: Date.now() };
+}
+
+/**
+ * Confirms with an existing passkey. With `prefetched` options the prompt opens before any other await, which some
+ * browsers need to still see the tap; without them the options are fetched first.
+ */
+export async function verifyWithExistingPasskey(prefetched?: PasskeyStepUpOptions | null): Promise<void> {
+  // A prompt that does not finish throws `PasskeyPromptError`, whose message is the text to show.
+  const { challengeToken, response } = await confirmApprovalPasskey(prefetched ?? await fetchPasskeyStepUpOptions());
   const verified = await stepUpRequest('passkey/verify', { challengeToken, response });
   if (verified.ok) return;
   const body = await verified.json().catch(() => null) as { code?: string } | null;

@@ -16,13 +16,20 @@
   import { passkeyStepUpMethods, type PasskeyStepUpMethod, type PasskeyStepUpPurpose } from '$lib/passkey-step-up';
   import {
     answerApprovalPasskey,
-    confirmWithPasskey,
+    approvalPasskeyOfferFresh,
+    confirmApprovalPasskey,
     isPasskeyApprovalRefusal,
     lowersPasskeyApprovalMode,
     passkeyApprovalCopy,
     passkeyApprovalSettingError,
+    passkeyPromptCopy,
+    passkeyRoleCopy,
+    passkeyRoleLabel,
+    PasskeyPromptError,
+    tapStillCounts,
     type ApprovalPasskeyAssertion,
     type ApprovalPasskeyNeed,
+    type ApprovalPasskeyOffer,
     type PasskeyApprovalMode,
     type PasskeyApprovalSetting,
   } from '$lib/approval-passkey';
@@ -56,6 +63,17 @@
   let loadingPasskeyApproval = $state(false);
   let savingPasskeyApproval = $state(false);
   let passkeyApprovalError = $state('');
+  let passkeyApprovalNotice = $state('');
+  // Offers for the choices that ask for the passkey on fewer approvals, fetched ahead so the tap opens the prompt.
+  type HeldOffer = { offer: ApprovalPasskeyOffer; fetchedAt: number };
+  let passkeyApprovalOffers: Partial<Record<PasskeyApprovalMode, HeldOffer>> = {};
+  let passkeyApprovalOffersRequest = 0;
+  // Offers for turning on a TinyCloud app, kept when the tap no longer counted by the time one arrived.
+  let tinyCloudAppOffers: Record<string, { need: ApprovalPasskeyNeed; fetchedAt: number }> = {};
+  // Shown only while some passkey can approve: that is the passkey that confirms adding another one that can.
+  const signsInOnlyPasskeys = $derived(passkeyApproval?.stepUpPasskeys
+    ? passkeys.filter((passkey) => passkeyApproval?.passkeys?.some((entry) => entry.id === passkey.id && !entry.countsForStepUp)).length
+    : 0);
   let tinyCloudManageKeyEnabled = $state(true);
   let tinyCloudManageKeyMode = $state<TinyCloudManageKeyPreference['mode']>('APP_MANAGED');
   let tinyCloudManageKeyPolicyEpoch = $state(0);
@@ -202,11 +220,31 @@
     try {
       passkeyApproval = await api.getPasskeyApprovalSetting();
       passkeyApprovalChoice = passkeyApproval.mode;
+      prefetchPasskeyApprovalOffers(passkeyApproval);
     } catch {
       passkeyApprovalError = passkeyApprovalCopy.loadFailed;
     } finally {
       loadingPasskeyApproval = false;
     }
+  }
+
+  /** Fetches an offer for each choice below the current one, so choosing it opens the passkey prompt from the tap. */
+  function prefetchPasskeyApprovalOffers(setting: PasskeyApprovalSetting) {
+    const request = ++passkeyApprovalOffersRequest;
+    passkeyApprovalOffers = {};
+    if (setting.stepUpPasskeys === 0) return;
+    for (const { mode } of passkeyApprovalCopy.choices) {
+      if (!lowersPasskeyApprovalMode(setting.mode, mode)) continue;
+      api.passkeyApprovalSettingOffer(mode).then((offer) => {
+        if (request === passkeyApprovalOffersRequest) passkeyApprovalOffers[mode] = { offer, fetchedAt: Date.now() };
+      }, () => {});
+    }
+  }
+
+  function takePasskeyApprovalOffer(mode: PasskeyApprovalMode): ApprovalPasskeyOffer | null {
+    const held = passkeyApprovalOffers[mode];
+    delete passkeyApprovalOffers[mode];
+    return held && approvalPasskeyOfferFresh(held.fetchedAt) ? held.offer : null;
   }
 
   // Asking for the passkey on fewer approvals needs the passkey itself, bound to the new choice (TC-3442).
@@ -215,12 +253,34 @@
     if (!current || savingPasskeyApproval || mode === current.mode) return;
     savingPasskeyApproval = true;
     passkeyApprovalError = '';
+    passkeyApprovalNotice = '';
+    let offer: ApprovalPasskeyOffer | null = null;
     try {
-      const assertion = lowersPasskeyApprovalMode(current.mode, mode)
-        ? await confirmWithPasskey(await api.passkeyApprovalSettingOffer(mode))
-        : undefined;
-      passkeyApproval = await api.updatePasskeyApprovalSetting(mode, assertion);
+      let assertion: ApprovalPasskeyAssertion | undefined;
+      if (lowersPasskeyApprovalMode(current.mode, mode)) {
+        offer = takePasskeyApprovalOffer(mode);
+        if (!offer) {
+          offer = await api.passkeyApprovalSettingOffer(mode);
+          if (!tapStillCounts()) {
+            // The fetch outlasted the tap: keep the offer and ask for one more tap.
+            passkeyApprovalOffers[mode] = { offer, fetchedAt: Date.now() };
+            passkeyApprovalNotice = passkeyPromptCopy.tapAgain;
+            return;
+          }
+        }
+        assertion = await confirmApprovalPasskey(offer);
+      }
+      const updated = await api.updatePasskeyApprovalSetting(mode, assertion);
+      passkeyApproval = { ...updated, passkeys: updated.passkeys ?? current.passkeys };
+      prefetchPasskeyApprovalOffers(passkeyApproval);
     } catch (e) {
+      if (e instanceof PasskeyPromptError && offer) {
+        // Nothing reached the API, so the same offer answers the next tap.
+        passkeyApprovalOffers[mode] = { offer, fetchedAt: Date.now() };
+      } else if (isPasskeyApprovalRefusal(e) && passkeyApproval) {
+        // The API spent the offer: fetch new ones.
+        prefetchPasskeyApprovalOffers(passkeyApproval);
+      }
       // A dismissed passkey prompt has no code; a refusal from the API has one.
       passkeyApprovalError = passkeyApprovalSettingError(e);
     } finally {
@@ -279,7 +339,7 @@
 
   /** The API's passkey refusals speak of an Approve button; Settings has none, so it shows its own line for them. */
   function tinyCloudChangeError(e: any, fallback: string): string {
-    return isPasskeyApprovalRefusal(e) ? passkeyApprovalCopy.cancelled : e?.message || fallback;
+    return isPasskeyApprovalRefusal(e) ? passkeyApprovalSettingError(e) : e?.message || fallback;
   }
 
   function handleTinyCloudConfirmationKeydown(event: KeyboardEvent) {
@@ -358,7 +418,19 @@
     try {
       let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
       if (enabled) {
-        const need = await api.tinyCloudManageKeyAppPasskey(app.clientId, true, tinyCloudManageKeyPolicyEpoch);
+        const offerKey = `${app.clientId}\0${tinyCloudManageKeyPolicyEpoch}`;
+        const held = tinyCloudAppOffers[offerKey];
+        delete tinyCloudAppOffers[offerKey];
+        let need = held && approvalPasskeyOfferFresh(held.fetchedAt) ? held.need : null;
+        if (!need) {
+          need = await api.tinyCloudManageKeyAppPasskey(app.clientId, true, tinyCloudManageKeyPolicyEpoch);
+          if (need.required && !tapStillCounts()) {
+            // The fetch outlasted the tap: keep the offer and ask for one more tap.
+            tinyCloudAppOffers[offerKey] = { need, fetchedAt: Date.now() };
+            tinyCloudAppSaveError = passkeyPromptCopy.tapAgain;
+            return;
+          }
+        }
         passkeyAssertion = await answerApprovalPasskey(need);
       }
       tinyCloudApps = tinyCloudApps.map((candidate) => candidate.clientId === app.clientId
@@ -591,6 +663,11 @@
                     <div class="text-sm text-surface-500">
                       Added {formatDate(passkey.createdAt)} · {getDeviceLabel(passkey.deviceType)}
                     </div>
+                    {#if passkeyRoleLabel(passkey.id, passkeyApproval?.passkeys)}
+                      <div class="text-sm text-surface-500" data-testid="passkey-role">
+                        {passkeyRoleLabel(passkey.id, passkeyApproval?.passkeys)}
+                      </div>
+                    {/if}
                   </div>
                 </div>
               {/if}
@@ -617,6 +694,9 @@
         {/each}
       </div>
 
+      {#if signsInOnlyPasskeys > 0}
+        <p class="mt-4 text-sm text-surface-500">{passkeyRoleCopy.signsInOnlyHelp}</p>
+      {/if}
       {#if passkeys.length === 1}
         <p class="mt-4 text-sm text-surface-500">
           Tip: Add multiple passkeys on different devices so you always have a backup way to sign in.
@@ -653,6 +733,9 @@
       <p class="mt-3 text-sm text-surface-500">{passkeyApprovalCopy.needsPasskey}</p>
     {:else if passkeyApproval?.mode === 'NEVER'}
       <p class="mt-3 text-sm text-amber-700">{passkeyApprovalCopy.neverWarning}</p>
+    {/if}
+    {#if passkeyApprovalNotice}
+      <p class="mt-3 text-sm text-surface-700" role="status">{passkeyApprovalNotice}</p>
     {/if}
     {#if passkeyApprovalError}
       <p class="mt-3 text-sm text-red-600" role="alert">{passkeyApprovalError}</p>
