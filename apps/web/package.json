@@ -16,7 +16,7 @@
   "dependencies": {
     "@better-auth/oauth-provider": "1.7.29",
     "@better-auth/passkey": "1.7.29",
-    "@noble/hashes": "^2.0.1",
+    "@noble/hashes": "2.4.0",
     "@openkey/capability-review": "workspace:*",
     "@openkey/delegation-code-fields": "workspace:*",
     "better-auth": "1.7.29"

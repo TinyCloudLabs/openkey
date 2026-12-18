@@ -1,6 +1,6 @@
 import './tc1777-test-env';
 import { describe, expect, test } from 'bun:test';
-import { heldPrefix, heldRecordKey } from '@tinycloud/sdk-core-credentials/held-credentials';
+import { HELD_RECORD_MAX_BYTES, heldPrefix, heldRecordKey, readValidHeldRecords } from '@tinycloud/sdk-core-credentials/held-credentials';
 import type { LocationRecordV2 } from '@tinycloud/sdk-core';
 import { accountSpaceUri } from '../services/account-setup';
 import {
@@ -12,7 +12,8 @@ import {
   putHeldRecord,
   type CreateCredentialsNode,
 } from '../services/credentials-space-client';
-import { newAccount } from './present-credential-fixtures';
+import { PRESENT_CREDENTIAL_DID_METHODS } from '../services/present-credential';
+import { ISSUER, newAccount, testIssuerSet } from './present-credential-fixtures';
 
 const TINYCLOUD = 'https://node.tinycloud.xyz';
 
@@ -85,6 +86,37 @@ describe('credentials space sessions', () => {
     ]);
   });
 
+  test('the reader passes the per-record size cap through to the node read', async () => {
+    const owner = newAccount();
+    const { calls, createNode } = recordingNode();
+    const reader = await openHeldReader({ host: TINYCLOUD, privateKey: owner.privateKey, ownerDid: owner.did, userNode: false, createNode });
+    const key = `${heldPrefix(owner.did)}${'A'.repeat(43)}`;
+    await reader.get(key, { maxResponseBytes: HELD_RECORD_MAX_BYTES });
+    expect(calls.slice(1)).toEqual([{ op: 'get', args: [key, { prefix: '', maxResponseBytes: HELD_RECORD_MAX_BYTES }] }]);
+  });
+
+  test('a full read sends the size cap on every record read', async () => {
+    const owner = newAccount();
+    const prefix = heldPrefix(owner.did);
+    const keys = [`${prefix}${'A'.repeat(43)}`, `${prefix}${'B'.repeat(43)}`];
+    const gets: unknown[][] = [];
+    const createNode: CreateCredentialsNode = () => ({
+      signIn: async () => undefined,
+      kv: {
+        get: async (...args) => { gets.push(args); return { ok: true, data: { data: null } }; },
+        list: async () => ({ ok: true, data: { keys } }),
+        put: async () => ({ ok: true }),
+      },
+    });
+    const reader = await openHeldReader({ host: TINYCLOUD, privateKey: owner.privateKey, ownerDid: owner.did, userNode: false, createNode });
+    await readValidHeldRecords({
+      kv: reader, ownerDid: owner.did, now: new Date(), issuerSet: testIssuerSet(),
+      acceptedIssuers: [{ issuerDid: ISSUER.issuerDid }], didMethods: PRESENT_CREDENTIAL_DID_METHODS,
+    });
+    expect(gets.length).toBe(keys.length);
+    for (const args of gets) expect(args[1]).toEqual({ prefix: '', maxResponseBytes: HELD_RECORD_MAX_BYTES });
+  });
+
   test('a write goes to the exact key alone', async () => {
     const owner = newAccount();
     const { calls, created, createNode } = recordingNode();
@@ -93,6 +125,19 @@ describe('credentials space sessions', () => {
     expect(created[0]!.manifest).toEqual(heldWriteManifest(key));
     expect(created[0]!.userNode).toBe(false);
     expect(calls).toEqual([{ op: 'signIn', args: [] }, { op: 'put', args: [key, { r: 1 }, { prefix: '' }] }]);
+  });
+
+  test('a write to the owner own node talks to that node alone', async () => {
+    const owner = newAccount();
+    const { calls, created, createNode } = recordingNode();
+    const key = heldRecordKey(owner.did, 'C'.repeat(43));
+    expect(await putHeldRecord({
+      host: 'https://node.alex.example', privateKey: owner.privateKey, exactKey: key, record: { r: 2 }, userNode: true, createNode,
+    })).toBe(true);
+    expect(created[0]!.host).toBe('https://node.alex.example');
+    expect(created[0]!.userNode).toBe(true);
+    expect(created[0]!.manifest).toEqual(heldWriteManifest(key));
+    expect(calls.map((call) => call.op)).toEqual(['signIn', 'put']);
   });
 });
 

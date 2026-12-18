@@ -51,7 +51,7 @@ type KvResult<T> = { ok: boolean; data?: T; error?: unknown };
 export interface CredentialsNodeSession {
   signIn(): Promise<unknown>;
   readonly kv: {
-    get(key: string, options?: { prefix?: string }): Promise<KvResult<{ data?: unknown }>>;
+    get(key: string, options?: { prefix?: string; maxResponseBytes?: number }): Promise<KvResult<{ data?: unknown }>>;
     list(options?: { prefix?: string; limit?: number }): Promise<KvResult<{ keys?: string[] }>>;
     put(key: string, value: unknown, options?: { prefix?: string }): Promise<KvResult<unknown>>;
   };
@@ -105,27 +105,34 @@ export async function openHeldReader(input: {
       if (options?.prefix !== prefix) return refused;
       return await node.kv.list({ prefix, ...(options.limit !== undefined ? { limit: options.limit } : {}) });
     },
-    get: async (key: string) => {
+    get: async (key: string, options?: { maxResponseBytes?: number }) => {
       if (typeof key !== 'string' || !key.startsWith(prefix) || key.length === prefix.length) return refused;
-      return await node.kv.get(key, { prefix: '' });
+      return await node.kv.get(key, {
+        prefix: '',
+        ...(options?.maxResponseBytes !== undefined ? { maxResponseBytes: options.maxResponseBytes } : {}),
+      });
     },
   };
   return reader as unknown as HeldStoreReader;
 }
 
-/** Writes one record under its exact key in a put-only session. True when the node accepted the write. */
+/**
+ * Writes one record under its exact key in a put-only session. True when the node accepted the write. `userNode` is the
+ * owner's own node, reached only inside a node egress session.
+ */
 export async function putHeldRecord(input: {
   host: string;
   privateKey: string;
   exactKey: string;
   record: unknown;
+  userNode?: boolean;
   createNode?: CreateCredentialsNode;
 }): Promise<boolean> {
   const node = (input.createNode ?? createCredentialsNode)({
     host: input.host,
     privateKey: stripHexPrefix(input.privateKey),
     manifest: heldWriteManifest(input.exactKey),
-    userNode: false,
+    userNode: input.userNode === true,
   });
   await node.signIn();
   const result = await node.kv.put(input.exactKey, input.record, { prefix: '' });
