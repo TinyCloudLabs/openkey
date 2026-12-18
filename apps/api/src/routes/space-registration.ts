@@ -231,7 +231,7 @@ spaceRegistrationRouter.post('/prepare', async (c) => {
     return c.json({ state: 'present' });
   }
 
-  const autoSignAllowed = spaceRegistrationAutoSignAllowed() && (await isAutoSignEnabled(user.id));
+  const autoSignAllowed = await spaceAutoRegistrationEnabled(user.id);
 
   if (plan.state === 'choose_host') {
     const stepUp = (await hasStepUpPasskey(user.id))
@@ -253,10 +253,33 @@ spaceRegistrationRouter.post('/prepare', async (c) => {
     });
   }
 
-  const canAutoSign =
-    autoSignAllowed
-    && plan.host.placement === ACCOUNT_SETUP_PLACEMENT
-    && (plan.targetSequence > 0 || !(await ownerChoseOwnNode(db(), key.id)));
+  const canAutoSign = autoSignAllowed && (await autoRegistrationPlanAllowed(plan, key.id));
+
+  // Auto-sign on TinyCloud's trusted node (node.tinycloud.xyz / tee.node.tinycloud.xyz):
+  // host the space and publish the v2 location record right away with no confirmation screen
+  // and no passkey/email signature request (mirrors TC-4593 account setup auto-sign).
+  if (canAutoSign) {
+    const { id, outcome } = await autoRegisterSpace({
+      userId: user.id,
+      sessionId: session.id,
+      key,
+      plan,
+      requestOrigin: exactOrigin(input.requestOrigin),
+    });
+    if (outcome.state === 'failed') {
+      return c.json({
+        state: 'failed',
+        id,
+        code: outcome.code,
+        error: outcome.error,
+        retry: outcome.retry,
+      });
+    }
+    if (outcome.state === 'working') {
+      return c.json({ state: 'working', id });
+    }
+    return c.json({ state: outcome.state });
+  }
 
   const now = new Date();
   const leaseStart = new Date(now.getTime() - ACCOUNT_SETUP_APPROVING_LEASE_MS);
@@ -267,96 +290,6 @@ spaceRegistrationRouter.post('/prepare', async (c) => {
   const spaceName = plan.spaceName;
   const targetSequence = plan.targetSequence;
   const current = plan.current;
-
-  // Auto-sign on TinyCloud's trusted node (node.tinycloud.xyz / tee.node.tinycloud.xyz):
-  // host the space and publish the v2 location record right away with no confirmation screen
-  // and no passkey/email signature request (mirrors TC-4593 account setup auto-sign).
-  if (canAutoSign) {
-    const windowStart = new Date(now.getTime() - ACCOUNT_SETUP_RECORD_WINDOW_MS);
-    const row = await db().$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "ethereum_keys" WHERE id = ${key.id} FOR UPDATE`;
-      const pending = await tx.spaceRegistrationRequest.findFirst({
-        where: {
-          keyId: key.id,
-          userId: user.id,
-          sessionId: session.id,
-          spaceName,
-          placement,
-          nodeUrl,
-          nodeDid,
-          targetSequence,
-          consumedAt: { not: null },
-          outcome: 'pending',
-          createdAt: { gt: windowStart },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (pending) return pending;
-
-      await tx.spaceRegistrationRequest.deleteMany({
-        where: {
-          keyId: key.id,
-          consumedAt: null,
-          OR: [{ supersededAt: { not: null } }, { expiresAt: { lte: now } }],
-          AND: [{ OR: [{ approvingAt: null }, { approvingAt: { lt: leaseStart } }] }],
-        },
-      });
-      await tx.spaceRegistrationRequest.updateMany({
-        where: {
-          keyId: key.id,
-          consumedAt: null,
-          supersededAt: null,
-          OR: [{ approvingAt: null }, { approvingAt: { lt: leaseStart } }],
-        },
-        data: { supersededAt: now },
-      });
-
-      const built = spaceRegistrationPayload({
-        current,
-        address: key.address,
-        spaceName,
-        nodeUrl,
-        nodeDid,
-        at: now,
-      });
-      return tx.spaceRegistrationRequest.create({
-        data: {
-          id: randomUUID(),
-          userId: user.id,
-          sessionId: session.id,
-          keyId: key.id,
-          spaceName,
-          chainId: SPACE_REGISTRATION_CHAIN_ID,
-          requestOrigin,
-          placement,
-          nodeUrl,
-          nodeDid,
-          targetSequence: built.targetSequence,
-          payload: built.payload,
-          payloadDigest: built.payloadDigest,
-          expiresAt: new Date(now.getTime() + ACCOUNT_SETUP_TTL_MS),
-          consumedAt: now,
-          outcome: 'pending',
-          createdAt: now,
-        },
-      });
-    });
-
-    const outcome = await advance(row.id, user.id, session.id, 'openkey-account');
-    if (outcome.state === 'failed') {
-      return c.json({
-        state: 'failed',
-        id: row.id,
-        code: outcome.code,
-        error: outcome.error,
-        retry: outcome.retry,
-      });
-    }
-    if (outcome.state === 'working') {
-      return c.json({ state: 'working', id: row.id });
-    }
-    return c.json({ state: outcome.state });
-  }
 
   const stepUp = (await hasStepUpPasskey(user.id))
     ? 'passkey'
@@ -584,7 +517,7 @@ spaceRegistrationRouter.post('/:id/finish', async (c) => {
   return c.json(await advance(row.id, c.get('user').id, c.get('session').id));
 });
 
-type SpaceRegistrationRunOutput =
+export type SpaceRegistrationRunOutput =
   | { state: 'published' | 'present' | 'working' }
   | { state: 'failed'; code: string; error: string; retry: boolean };
 
@@ -603,6 +536,123 @@ function failureMessage(code: string | null): string {
     default:
       return WINDOW_PASSED.error;
   }
+}
+
+export type ReadySpaceRegistrationPlan = Extract<Awaited<ReturnType<typeof resolveSpaceRegistrationPlan>>, { state: 'ready' }>;
+type RegistrationKey = { id: string; address: string };
+
+/**
+ * Whether OpenKey registers spaces for this owner without a confirmation screen: auto-sign is on for OpenKey's own
+ * pages and the owner turned auto-sign on.
+ */
+export async function spaceAutoRegistrationEnabled(userId: string): Promise<boolean> {
+  return spaceRegistrationAutoSignAllowed() && (await isAutoSignEnabled(userId));
+}
+
+/**
+ * Whether this plan may be registered without a confirmation screen: it hosts the space on TinyCloud's node, and the
+ * owner did not choose their own node for the account (a later registration on an existing record is always fine).
+ */
+export async function autoRegistrationPlanAllowed(plan: ReadySpaceRegistrationPlan, keyId: string): Promise<boolean> {
+  return plan.host.placement === ACCOUNT_SETUP_PLACEMENT
+    && (plan.targetSequence > 0 || !(await ownerChoseOwnNode(db(), keyId)));
+}
+
+/**
+ * Hosts the space on TinyCloud's node and publishes the location record right away. Callers check
+ * `spaceAutoRegistrationEnabled` and `autoRegistrationPlanAllowed` first.
+ */
+export async function autoRegisterSpace(input: {
+  userId: string;
+  sessionId: string;
+  key: RegistrationKey;
+  plan: ReadySpaceRegistrationPlan;
+  requestOrigin: string | null;
+}): Promise<{ id: string; outcome: SpaceRegistrationRunOutput }> {
+  const { key, plan, requestOrigin } = input;
+  const user = { id: input.userId };
+  const session = { id: input.sessionId };
+  const now = new Date();
+  const leaseStart = new Date(now.getTime() - ACCOUNT_SETUP_APPROVING_LEASE_MS);
+  const placement = plan.host.placement;
+  const nodeUrl = plan.host.nodeUrl;
+  const nodeDid = plan.host.nodeDid;
+  const spaceName = plan.spaceName;
+  const targetSequence = plan.targetSequence;
+  const current = plan.current;
+
+  const windowStart = new Date(now.getTime() - ACCOUNT_SETUP_RECORD_WINDOW_MS);
+  const row = await db().$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "ethereum_keys" WHERE id = ${key.id} FOR UPDATE`;
+    const pending = await tx.spaceRegistrationRequest.findFirst({
+      where: {
+        keyId: key.id,
+        userId: user.id,
+        sessionId: session.id,
+        spaceName,
+        placement,
+        nodeUrl,
+        nodeDid,
+        targetSequence,
+        consumedAt: { not: null },
+        outcome: 'pending',
+        createdAt: { gt: windowStart },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (pending) return pending;
+
+    await tx.spaceRegistrationRequest.deleteMany({
+      where: {
+        keyId: key.id,
+        consumedAt: null,
+        OR: [{ supersededAt: { not: null } }, { expiresAt: { lte: now } }],
+        AND: [{ OR: [{ approvingAt: null }, { approvingAt: { lt: leaseStart } }] }],
+      },
+    });
+    await tx.spaceRegistrationRequest.updateMany({
+      where: {
+        keyId: key.id,
+        consumedAt: null,
+        supersededAt: null,
+        OR: [{ approvingAt: null }, { approvingAt: { lt: leaseStart } }],
+      },
+      data: { supersededAt: now },
+    });
+
+    const built = spaceRegistrationPayload({
+      current,
+      address: key.address,
+      spaceName,
+      nodeUrl,
+      nodeDid,
+      at: now,
+    });
+    return tx.spaceRegistrationRequest.create({
+      data: {
+        id: randomUUID(),
+        userId: user.id,
+        sessionId: session.id,
+        keyId: key.id,
+        spaceName,
+        chainId: SPACE_REGISTRATION_CHAIN_ID,
+        requestOrigin,
+        placement,
+        nodeUrl,
+        nodeDid,
+        targetSequence: built.targetSequence,
+        payload: built.payload,
+        payloadDigest: built.payloadDigest,
+        expiresAt: new Date(now.getTime() + ACCOUNT_SETUP_TTL_MS),
+        consumedAt: now,
+        outcome: 'pending',
+        createdAt: now,
+      },
+    });
+  });
+
+  const outcome = await advance(row.id, user.id, session.id, 'openkey-account');
+  return { id: row.id, outcome };
 }
 
 async function advance(
