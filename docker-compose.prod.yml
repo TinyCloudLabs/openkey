@@ -210,10 +210,10 @@ services:
           errors_slow|all_requests) ;;
           *) printf '%s\n' 'logship profile invalid' >&2; exit 78 ;;
         esac
-        if [ -z "$$BETTERSTACK_SOURCE_TOKEN" ]; then
-          printf '%s\n' 'logship source token missing' >&2
-          exit 78
-        fi
+        case "$$BETTERSTACK_SOURCE_TOKEN" in
+          *[![:space:]]*) ;;
+          *) printf '%s\n' 'logship source token missing' >&2; exit 78 ;;
+        esac
         printf '%s' "$$BETTERSTACK_SOURCE_TOKEN" > /var/lib/vector/secrets/bs_token
         printf '%s' "$$VECTOR_CONFIG_JSON" > /var/lib/vector/runtime.json
         unset BETTERSTACK_SOURCE_TOKEN VECTOR_CONFIG_JSON

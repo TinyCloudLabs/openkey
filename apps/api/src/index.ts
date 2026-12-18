@@ -1,5 +1,5 @@
 import './log'; // Keep first: patches dependency console output before any dependency module runs.
-import './install-process-handlers'; // Install fatal handlers before dependency startup.
+import './install-process-handlers'; // Install fatal handlers before dependency startup (skipped under NODE_ENV=test).
 import { appleReviewEnabled } from './services/reviewer-apple-policy';
 import { startReviewerCleanup } from './services/reviewer-cleanup';
 import { reviewerCleanupNode } from './services/reviewer-cleanup-node';

@@ -556,7 +556,7 @@ export const requestLogger: MiddlewareHandler<ApiEnv> = async (c, next) => {
     await next();
     emit('info', 'request', {
       request_id_replaced: incoming !== undefined && !validIncoming,
-      method: Object.hasOwn(METHODS, c.req.method) ? c.req.method : 'GET',
+      method: Object.hasOwn(METHODS, c.req.method) ? c.req.method : '<other>',
       route: matchedRouteTemplate(c),
       status: Number.isInteger(c.res.status) && c.res.status >= 100 && c.res.status <= 599 ? c.res.status : 500,
       ms: Math.max(0, Math.min(86_400_000, Math.round(performance.now() - startedAt))),

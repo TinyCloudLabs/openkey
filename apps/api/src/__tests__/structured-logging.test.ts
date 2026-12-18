@@ -632,4 +632,22 @@ describe('matchedRouteTemplate across requestLogger and apiErrorHandler', () => 
     expect(unmatchedErr?.route).toBe('<unmatched>');
     expect(unmatchedReq?.route).toBe('<unmatched>');
   });
+
+  test('maps unknown HTTP methods to <other> instead of GET', async () => {
+    const mini = new Hono<ApiEnv>();
+    mini.use('*', requestLogger);
+    mini.get('/known', (c) => c.json({ ok: true }));
+    mini.post('/known', (c) => c.json({ ok: true }));
+
+    await mini.request('/known', { method: 'GET' });
+    await mini.request('/known', { method: 'POST' });
+    await mini.request('/unknown-method', { method: 'PROPFIND' });
+
+    const reqLogs = parsedOutput().filter((entry) => entry.event === 'request');
+    expect(reqLogs).toHaveLength(3);
+    expect(reqLogs[0]?.method).toBe('GET');
+    expect(reqLogs[1]?.method).toBe('POST');
+    expect(reqLogs[2]?.method).toBe('<other>');
+    expect(output.join('\n')).not.toContain('PROPFIND');
+  });
 });

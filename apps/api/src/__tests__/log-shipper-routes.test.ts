@@ -55,13 +55,22 @@ describe('openkey-api log-shipper closed-set schema parity', () => {
       .services['openkey-api'] as OpenKeySchema;
 
     const evalScript = `
-      import { app } from './src/index.ts';
+      const before = {
+        uncaughtException: process.listenerCount('uncaughtException'),
+        unhandledRejection: process.listenerCount('unhandledRejection'),
+      };
+      const { app } = await import('./src/index.ts');
+      const after = {
+        uncaughtException: process.listenerCount('uncaughtException'),
+        unhandledRejection: process.listenerCount('unhandledRejection'),
+      };
       const routes = [...new Set(
         app.routes
           .filter((route) => route.method !== 'ALL')
           .map((route) => (route.path === '*' || route.path === '/*' ? '<unmatched>' : route.path))
           .concat(['<unmatched>'])
       )].sort();
+      process.stdout.write('__TC3701_LISTENERS__=' + JSON.stringify({ before, after }) + '\\n');
       process.stdout.write('__TC3701_ROUTES__=' + JSON.stringify(routes) + '\\n');
     `;
 
@@ -84,10 +93,18 @@ describe('openkey-api log-shipper closed-set schema parity', () => {
     expect(child.exitCode, `child failed:\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`).toBe(0);
 
     const lines = stdout.split('\n').filter(Boolean);
+    const listenerLine = lines.find((line) => line.startsWith('__TC3701_LISTENERS__='));
+    expect(listenerLine).toBeDefined();
+    const listeners = JSON.parse(listenerLine!.slice('__TC3701_LISTENERS__='.length)) as {
+      before: { uncaughtException: number; unhandledRejection: number };
+      after: { uncaughtException: number; unhandledRejection: number };
+    };
+    expect(listeners.after).toEqual(listeners.before);
+
     const markerLine = lines.find((line) => line.startsWith('__TC3701_ROUTES__='));
     expect(markerLine).toBeDefined();
 
-    const preMarkerLines = lines.filter((line) => line !== markerLine);
+    const preMarkerLines = lines.filter((line) => line !== markerLine && line !== listenerLine);
     for (const line of preMarkerLines) {
       let parsed: Record<string, unknown> | null = null;
       try {
@@ -125,5 +142,37 @@ describe('openkey-api log-shipper closed-set schema parity', () => {
     const runtimeErrorNames = extractSafeErrorNames(logSource);
     const expectedErrorNames = [...new Set([...runtimeErrorNames, 'Unknown', 'other', ...providerErrorNames])].sort();
     expect(expectedErrorNames).toEqual([...schema.fields.error_name.values].sort());
+  });
+
+  test('install-process-handlers installs fatal handlers in production and skips them in test mode', () => {
+    const script = `
+      const before = {
+        uncaughtException: process.listenerCount('uncaughtException'),
+        unhandledRejection: process.listenerCount('unhandledRejection'),
+      };
+      await import('./src/install-process-handlers.ts');
+      const after = {
+        uncaughtException: process.listenerCount('uncaughtException'),
+        unhandledRejection: process.listenerCount('unhandledRejection'),
+      };
+      process.stdout.write(JSON.stringify({
+        deltaUncaught: after.uncaughtException - before.uncaughtException,
+        deltaUnhandled: after.unhandledRejection - before.unhandledRejection,
+      }) + '\\n');
+    `;
+
+    for (const [nodeEnv, expectedDelta] of [['test', 0], ['production', 1]] as const) {
+      const child = Bun.spawnSync([process.execPath, '-e', script], {
+        cwd: apiRoot,
+        env: { ...process.env, NODE_ENV: nodeEnv },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const stdout = new TextDecoder().decode(child.stdout).trim();
+      const stderr = new TextDecoder().decode(child.stderr).trim();
+      expect(child.exitCode, `NODE_ENV=${nodeEnv} failed: ${stderr}`).toBe(0);
+      const result = JSON.parse(stdout) as { deltaUncaught: number; deltaUnhandled: number };
+      expect(result).toEqual({ deltaUncaught: expectedDelta, deltaUnhandled: expectedDelta });
+    }
   });
 });

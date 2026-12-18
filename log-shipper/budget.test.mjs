@@ -31,6 +31,7 @@ test('representative events match openkey-api closed schemas and maximum bounds'
   assert.match(representativeEvents.request.request_id, new RegExp(schema.fields.request_id.regex));
   assert.equal(representativeEvents.request.status, schema.fields.status.max);
   assert.equal(representativeEvents.request.ms, schema.fields.ms.max);
+  assert.equal(representativeEvents.request.request_id_replaced, false);
   assert.equal(representativeEvents.request.ts.length, 24);
 
   assert.ok(routes.includes(representativeEvents.apiError.route));
@@ -39,6 +40,11 @@ test('representative events match openkey-api closed schemas and maximum bounds'
   assert.match(representativeEvents.apiError.request_id, new RegExp(schema.fields.request_id.regex));
 
   assert.ok(PASSKEY_EVENTS.includes(representativeEvents.passkey.event));
+  assert.equal(representativeEvents.passkey.level, 'error');
+  assert.equal(
+    Buffer.byteLength(representativeEvents.passkey.event),
+    Math.max(...PASSKEY_EVENTS.map(v => Buffer.byteLength(v))),
+  );
   assert.ok(schema.fields.error_name.values.includes(representativeEvents.passkey.error_name));
   assert.ok(schema.fields.error_code.values.includes(representativeEvents.passkey.error_code));
 
@@ -92,6 +98,20 @@ test('exact serialized bytes account for NDJSON newline vs singleton json-array 
   for (const row of Object.values(representativeEvents)) {
     assert.equal(serializedEventBytes(row, 'ndjson'), Buffer.byteLength(`${JSON.stringify(row)}\n`));
     assert.equal(serializedEventBytes(row, 'json-array'), Buffer.byteLength(JSON.stringify([row])));
+  }
+  for (const framing of ['ndjson', 'json-array']) {
+    for (const event of PASSKEY_EVENTS) {
+      const level = event === 'approval_passkey_flow_record_failed'
+        ? 'warn'
+        : event === 'auth_passkey_enrolment_failed'
+          ? 'error'
+          : 'info';
+      const actual = { ...representativeEvents.passkey, level, event };
+      assert.ok(
+        serializedEventBytes(actual, framing) <= serializedEventBytes(representativeEvents.passkey, framing),
+        `${framing} representative passkey failed to bound ${event}`,
+      );
+    }
   }
   assert.throws(() => serializedEventBytes({}, 'raw'), /framing/);
   assert.throws(() => calculateBudget({ gateEventsPerMinute: -1 }), /finite non-negative/);

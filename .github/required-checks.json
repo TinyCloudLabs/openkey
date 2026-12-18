@@ -3,6 +3,7 @@
   "checks": [
     "API test suite",
     "Renewal lease tests on Postgres",
+    "Log shipper boundary",
     "Web browser specs",
     "dstack key-derivation known answer",
     "TEE mode fails closed",

@@ -79,6 +79,12 @@ function installStubBun(binDir: string, scriptBody: string) {
   chmodSync(path, 0o755);
 }
 
+function installStubNode(binDir: string, scriptBody: string) {
+  const path = resolve(binDir, 'node');
+  writeFileSync(path, `#!/usr/bin/env bash\nset -euo pipefail\n${scriptBody}\n`);
+  chmodSync(path, 0o755);
+}
+
 function runStepScript(
   cwd: string,
   script: string,
@@ -843,6 +849,133 @@ exit 1
       expect(failRes.exitCode).not.toBe(0);
       expect(failRes.stdout.toString()).toContain(`Waiting for CVM ${UUID_2} on ${OS_PIN}: unreadable, attempt 3/3`);
       expect(failRes.stderr.toString()).toContain('Last state: unreadable');
+    } finally {
+      rmSync(tmp.dir, { recursive: true, force: true });
+    }
+  });
+
+  test('TC-3701 pre-flight orders pinned-URI and allowed_envs check before migrations and Phala deploy, and passes on pinned multi-CVM fleet', () => {
+    const names = workflow.jobs.deploy?.steps.map((s) => s.name) ?? [];
+    const osIdx = names.indexOf('Require production OS image on every CVM');
+    const logshipIdx = names.indexOf('Require pinned log shipper URI and CVM allowed_envs');
+    const migrateIdx = names.indexOf('Deploy and verify production migrations');
+    const deployIdx = names.indexOf('Deploy to Phala Cloud');
+    expect(osIdx).toBeGreaterThanOrEqual(0);
+    expect(logshipIdx).toBeGreaterThan(osIdx);
+    expect(migrateIdx).toBeGreaterThan(logshipIdx);
+    expect(deployIdx).toBeGreaterThan(migrateIdx);
+
+    const tmp = makeStubEnv();
+    try {
+      const logFile = resolve(tmp.dir, 'calls.log');
+      writeFileSync(logFile, '');
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-target-vm-uuids.txt'), `${UUID_1}\n${UUID_2}\n`);
+      installStubNode(
+        tmp.binDir,
+        `echo "node $*" >> ${JSON.stringify(logFile)}\nexit 0`,
+      );
+      installStubPhala(
+        tmp.binDir,
+        `
+echo "phala $*" >> ${JSON.stringify(logFile)}
+if [[ "$1" == "api" && ( "$2" == "/cvms/${UUID_1}/compose_file" || "$2" == "/cvms/${UUID_2}/compose_file" ) ]]; then
+  printf '%s\\n' '{"allowed_envs":["DATABASE_URL","BETTERSTACK_SOURCE_TOKEN"]}'
+  exit 0
+fi
+exit 1
+`,
+      );
+
+      const res = runStepScript(
+        tmp.dir,
+        getDeployStepScript('Require pinned log shipper URI and CVM allowed_envs'),
+        {
+          RUNNER_TEMP: tmp.runnerTemp,
+          GITHUB_ENV: tmp.githubEnv,
+          GITHUB_OUTPUT: tmp.githubOutput,
+          GITHUB_STEP_SUMMARY: tmp.githubSummary,
+        },
+        tmp.binDir,
+      );
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const calls = readFileSync(logFile, 'utf8').trim().split('\n');
+      expect(calls[0]).toBe('node scripts/tc3701-logship.mjs check --require-pinned');
+      expect(calls).toContain(
+        `phala api /cvms/${UUID_1}/compose_file --api-token test-phala-token --api-version 2026-11-11`,
+      );
+      expect(calls).toContain(
+        `phala api /cvms/${UUID_2}/compose_file --api-token test-phala-token --api-version 2026-11-11`,
+      );
+      expect(res.stdout.toString()).toContain(`CVM ${UUID_1} allows BETTERSTACK_SOURCE_TOKEN.`);
+      expect(res.stdout.toString()).toContain(`CVM ${UUID_2} allows BETTERSTACK_SOURCE_TOKEN.`);
+    } finally {
+      rmSync(tmp.dir, { recursive: true, force: true });
+    }
+  });
+
+  test('TC-3701 pre-flight fails closed on unpinned URI, missing or malformed allowed_envs, phala API failure, or empty fleet without echoing responses', () => {
+    const tmp = makeStubEnv();
+    try {
+      const commonEnv = {
+        RUNNER_TEMP: tmp.runnerTemp,
+        GITHUB_ENV: tmp.githubEnv,
+        GITHUB_OUTPUT: tmp.githubOutput,
+        GITHUB_STEP_SUMMARY: tmp.githubSummary,
+      };
+      const stepScript = getDeployStepScript('Require pinned log shipper URI and CVM allowed_envs');
+      const logFile = resolve(tmp.dir, 'calls.log');
+
+      // 1. Pinned-URI check failure blocks before calling phala
+      writeFileSync(logFile, '');
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-target-vm-uuids.txt'), `${UUID_1}\n`);
+      installStubNode(tmp.binDir, 'echo "draft sink URI refused" >&2; exit 1');
+      installStubPhala(tmp.binDir, `echo "phala $*" >> ${JSON.stringify(logFile)}; exit 0`);
+      let res = runStepScript(tmp.dir, stepScript, commonEnv, tmp.binDir);
+      expect(res.exitCode).not.toBe(0);
+      expect(readFileSync(logFile, 'utf8')).toBe('');
+
+      // 2. Empty target UUID list fails closed
+      installStubNode(tmp.binDir, 'exit 0');
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-target-vm-uuids.txt'), '');
+      res = runStepScript(tmp.dir, stepScript, commonEnv, tmp.binDir);
+      expect(res.exitCode).not.toBe(0);
+
+      // 3. CVM 2 omits BETTERSTACK_SOURCE_TOKEN from allowed_envs
+      writeFileSync(resolve(tmp.runnerTemp, 'phala-target-vm-uuids.txt'), `${UUID_1}\n${UUID_2}\n`);
+      installStubPhala(
+        tmp.binDir,
+        `
+if [[ "$2" == "/cvms/${UUID_1}/compose_file" ]]; then
+  printf '%s\\n' '{"allowed_envs":["DATABASE_URL","BETTERSTACK_SOURCE_TOKEN"]}'
+  exit 0
+fi
+printf '%s\\n' '{"allowed_envs":["DATABASE_URL"],"canary":"RAW_RESPONSE_CANARY"}'
+exit 0
+`,
+      );
+      res = runStepScript(tmp.dir, stepScript, commonEnv, tmp.binDir);
+      expect(res.exitCode).not.toBe(0);
+      expect(res.stderr.toString()).toContain(`CVM ${UUID_2} is missing BETTERSTACK_SOURCE_TOKEN in allowed_envs`);
+      expect(`${res.stdout.toString()}${res.stderr.toString()}`).not.toContain('RAW_RESPONSE_CANARY');
+
+      // 4. Malformed / non-array allowed_envs or invalid env names fail closed without echoing response
+      for (const payload of [
+        '{"allowed_envs":"BETTERSTACK_SOURCE_TOKEN","canary":"RAW_RESPONSE_CANARY"}',
+        '{"allowed_envs":["BETTERSTACK_SOURCE_TOKEN","BAD-NAME"],"canary":"RAW_RESPONSE_CANARY"}',
+        'not-json-RAW_RESPONSE_CANARY',
+      ]) {
+        installStubPhala(tmp.binDir, `printf '%s\\n' ${JSON.stringify(payload)}`);
+        res = runStepScript(tmp.dir, stepScript, commonEnv, tmp.binDir);
+        expect(res.exitCode).not.toBe(0);
+        expect(`${res.stdout.toString()}${res.stderr.toString()}`).not.toContain('RAW_RESPONSE_CANARY');
+      }
+
+      // 5. phala api failure fails closed without leaking stderr payload
+      installStubPhala(tmp.binDir, 'echo "RAW_RESPONSE_CANARY" >&2; exit 1');
+      res = runStepScript(tmp.dir, stepScript, commonEnv, tmp.binDir);
+      expect(res.exitCode).not.toBe(0);
+      expect(res.stderr.toString()).toContain(`Failed to inspect compose_file allowed_envs for CVM ${UUID_1}`);
+      expect(`${res.stdout.toString()}${res.stderr.toString()}`).not.toContain('RAW_RESPONSE_CANARY');
     } finally {
       rmSync(tmp.dir, { recursive: true, force: true });
     }
