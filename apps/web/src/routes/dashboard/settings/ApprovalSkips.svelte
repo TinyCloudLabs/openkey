@@ -13,7 +13,8 @@
   async function load() {
     loadError = '';
     try {
-      trusts = (await api.approvalStepUp.listTrusts()).trusts;
+      const result = await api.approvalStepUp.listTrusts();
+      trusts = Array.isArray(result?.trusts) ? result.trusts : [];
     } catch {
       loadError = text.loadFailed;
     }
