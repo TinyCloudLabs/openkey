@@ -19,7 +19,7 @@ const load = name => JSON.parse(readFileSync(resolve(root, 'log-shipper', name),
 
 export const vectorImage = 'timberio/vector:0.59.0-alpine@sha256:0e36bc2a290039e9b6a5e92f04bd2f133223506f72d09682c1df16c015172b7a';
 export const DRAFT_PLACEHOLDER_SINK_URI = 'https://s0000000.us-west-2a.betterstackdata.com/';
-export const SINK_URI = DRAFT_PLACEHOLDER_SINK_URI;
+export const SINK_URI = 'https://s2991150.us-west-2a.betterstackdata.com/';
 
 export const PINNED_BETTERSTACK_SINK_URI = /^https:\/\/s[1-9]\d*\.(?:[a-z0-9-]+\.)*betterstackdata\.com\/$/;
 const LOCAL_TEST_SINK_URI = /^http:\/\/127\.0\.0\.1(?::\d+)?\/$/;
