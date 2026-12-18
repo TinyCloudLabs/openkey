@@ -178,6 +178,7 @@ import { admitApprovalDelegation, approvalResultService, bindApprovalRenewal, ch
 import { ApprovalResultError, type ApprovalRequestRecord } from '../services/approval-results';
 import { bindSignInRenewalRequest, recordedSignInLease, setUpSignInLease, signInRenewalFailure, takePendingSignInLease, type SignInLease } from '../services/signin-renewal';
 import type { SignInRenewalRequest } from '../services/authorization-signing';
+import { isTinyCloudSpaceId, spaceActivationHosts } from '../services/tinycloud-registry-placement';
 import { assertLeaseableGrant, leaseNeedsSensitiveConfirm, MAX_LEASE_SECONDS, offeredLeaseSeconds, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled, renewalUnavailableMessage, signLease } from '../services/renewal-lease';
 import {
   approvalPasskeyOffer,
@@ -1699,6 +1700,22 @@ delegateRouter.post('/sign', async (c) => {
     approved: true,
     signature,
   });
+});
+
+/**
+ * GET /api/delegate/activation-hosts?space=<space id>
+ *
+ * The nodes the space owner's signed location record (registry v2) lists read-write for the space, verified by the
+ * SDK. The delegate page activates a new delegation on each (an owner may list TinyCloud hosting and their own node,
+ * which sync). `hosts` is empty when the owner has no record, the record does not place the space, or the registry
+ * gives no answer: the page then activates on the requested host, as before.
+ */
+delegateRouter.get('/activation-hosts', async (c) => {
+  const space = c.req.query('space');
+  if (!isTinyCloudSpaceId(space)) {
+    return c.json({ error: 'A TinyCloud space id is required.', code: 'invalid_space' }, 400);
+  }
+  return c.json({ hosts: await spaceActivationHosts(space) });
 });
 
 /**

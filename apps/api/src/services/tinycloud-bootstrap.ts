@@ -36,6 +36,7 @@ import { hostRequestedSpaceWithinBudget, SWEEP_RETRYABLE_CODES } from './tinyclo
 import { isTinyCloudSiweForSigner, parseTinyCloudSiwe, requestedOwnSpaceForSiwe } from './tinycloud-siwe';
 import { mayProvision, retryableStoredAuthorities, storedProvisionAuthority, type ProvisionAuthority, type StoredProvisionAuthority } from './provision-authority';
 import { autoBootstrapRegistryPublisher, scheduleAutoBootstrapLocationRecord } from './tinycloud-bootstrap-registry';
+import { lookupAccountSpacePlacement, type AccountSpacePlacement } from './tinycloud-registry-placement';
 
 // The SIWE reading lives in tinycloud-siwe.ts (the signing route reads it without loading this module).
 export { isTinyCloudSiweForSigner, parseTinyCloudSiwe };
@@ -246,6 +247,30 @@ export function bootstrapExecutorOverridden(): boolean {
 
 export function setTinyCloudBootstrapProbeForTests(probe?: TinyCloudBootstrapProbe): void {
   bootstrapProbe = probe ?? probeTinyCloudBootstrap;
+}
+
+type AccountSpacePlacementLookup = (address: string, configuredHost: string) => Promise<AccountSpacePlacement>;
+let placementLookupForTests: AccountSpacePlacementLookup | undefined;
+
+/**
+ * Test seam. Tests that replace the bootstrap executor (or run under `bun test`) read no live registry: with no lookup
+ * set here, every owner counts as having no record, as before.
+ */
+export function setTinyCloudBootstrapPlacementLookupForTests(lookup?: AccountSpacePlacementLookup): void {
+  placementLookupForTests = lookup;
+}
+
+/** True only when the owner's verified record places the account spaces on nodes other than `configuredHost`. */
+async function accountSpacesPlacedElsewhere(address: string, configuredHost: string): Promise<boolean> {
+  if (process.env.TINYCLOUD_REGISTRY_PLACEMENT === 'off') return false;
+  let lookup: AccountSpacePlacementLookup | undefined = placementLookupForTests;
+  if (!lookup && !bootstrapExecutorOverridden() && process.env.NODE_ENV !== 'test') lookup = lookupAccountSpacePlacement;
+  if (!lookup) return false;
+  try {
+    return await lookup(address, configuredHost) === 'elsewhere';
+  } catch {
+    return false;
+  }
 }
 
 export function trustedTinyCloudBootstrapHost(): string {
@@ -506,6 +531,14 @@ export async function ensureTinyCloudBootstrap(
       }, { executorOverridden: bootstrapExecutorOverridden() });
     }
     return { status: 'complete' };
+  }
+
+  // The owner's signed location record decides where their spaces live. When it places the account spaces only on
+  // other nodes (the owner's own node, say), nothing is set up on TinyCloud hosting. No record, a record that places
+  // none of them, or no registry answer: as before. Before the lock, so neither a sign-in nor the sweep claims a row.
+  if (!input.ownNode && await accountSpacesPlacedElsewhere(input.key.address, tinycloudHost)) {
+    log('info', 'tinycloud_bootstrap_skipped_registry_placement');
+    return { status: 'skipped' };
   }
 
   // A run that takes over a `complete` row (the node said the space is not hosted), or a row an earlier such run

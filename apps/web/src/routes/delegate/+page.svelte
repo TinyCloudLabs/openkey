@@ -77,6 +77,7 @@
   import { requesterRefusalLine } from '$lib/requester-refusal-line';
   import { preparedMatchesSelection, reviewSelectionToActionKeys, selectedServerActionIds } from '$lib/delegate-review-selection';
   import { expectedSigner } from '$lib/delegate-expected-signer';
+  import { delegateActivationPlan } from '$lib/delegate-activation-hosts';
   import { activeKeys, autoSelectKey } from '$lib/delegate-key-selection';
   import DelegateSigningHint from '$lib/components/signing/delegate-signing-hint.svelte';
   import { shouldShowLoopbackHint } from '$lib/delegate-signing-hint';
@@ -1759,9 +1760,7 @@
       if (!res.ok) throw await readDelegateFailure(res);
 
       const data = await readDelegateSuccess(res, (body) => body.hostActivated === true || typeof body.delegationHeader?.Authorization === 'string');
-      if (!data.hostActivated) {
-        await activateWithHost(host, data.delegationHeader);
-      }
+      await activateDelegation(data);
       await finishDelegate(data);
     } catch (cause) {
       const classification = delegateErrorClassification(cause, refreshAttempted);
@@ -1938,9 +1937,7 @@
         if (!leaseRes.ok) throw new OwnerMessageError(RENEWAL_NOT_SET_UP);
         data = await leaseRes.json();
       }
-      if (!data.hostActivated) {
-        await activateWithHost(host, data.delegationHeader);
-      }
+      await activateDelegation(data);
       await finishDelegate(data);
     } catch (cause) {
       const classification = delegateErrorClassification(cause, refreshAttempted);
@@ -2115,6 +2112,25 @@
     } finally {
       signingIn = false;
     }
+  }
+
+  // Activates on the nodes the owner's signed location record lists read-write for the requested space (both, when
+  // the owner's own node and TinyCloud hosting sync); with no record, the requested host as before.
+  async function activateDelegation(data: { hostActivated?: boolean; spaceId?: unknown; delegationHeader?: { Authorization: string } }): Promise<void> {
+    const hostActivated = data.hostActivated === true;
+    const plan = await delegateActivationPlan({
+      spaceId: typeof data.spaceId === 'string' ? data.spaceId : preparedData?.spaceId,
+      requestedHost: host,
+      hostActivated,
+      apiUrl: import.meta.env.VITE_API_URL || '',
+    });
+    if (plan.hosts.length === 0) return;
+    if (!data.delegationHeader) {
+      console.warn('[Delegate] Browser activation skipped: no delegation header');
+      return;
+    }
+    const delegationHeader = data.delegationHeader;
+    await Promise.all(plan.hosts.map((target) => activateWithHost(target, delegationHeader)));
   }
 
   async function activateWithHost(
