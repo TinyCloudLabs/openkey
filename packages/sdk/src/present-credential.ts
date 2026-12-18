@@ -124,7 +124,9 @@ export function presentCredentialError(
 export const PRESENT_CREDENTIAL_NONCE = /^[0-9A-Za-z]{22,}$/;
 export const PRESENT_CREDENTIAL_CHALLENGE_ID = /^[A-Za-z0-9_-]{16,64}$/;
 const OWNER_HINT = /^[A-Za-z0-9_-]{43}$/;
-const DOMAIN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+/** A lowercase DNS name of two or more labels whose last label starts with a letter. The widget and the API use the same rule. */
+export const PRESENT_CREDENTIAL_DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
+const DOMAIN = PRESENT_CREDENTIAL_DOMAIN;
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const DID = /^did:([a-z0-9]+):[A-Za-z0-9._:%-]+$/;
 const KEY_ID = /^[A-Za-z0-9_:.-]{1,128}$/;
@@ -332,15 +334,20 @@ export function validatePresentCredentialChallenge(challenge: unknown): PresentC
   }
 }
 
-/** Checks the widget's result against the challenge the site issued. Returns null when it does not match. */
+/**
+ * Checks the widget's result against the challenge the site issued, and against the account and key the challenge
+ * was issued for when given. Returns null when it does not match.
+ */
 export function checkPresentCredentialResult(
   result: unknown,
   challenge: PresentCredentialChallengeV1 | null,
+  issuedFor?: { accountDid: string; keyId: string } | null,
 ): PresentCredentialResultV1 | null {
   if (!isRecord(result) || challenge === null) return null;
   const { accountDid, keyId } = result;
   if (typeof accountDid !== 'string' || !PKH_DID.test(accountDid)) return null;
   if (typeof keyId !== 'string' || keyId.length === 0 || keyId.length > 128) return null;
+  if (issuedFor && (accountDid !== issuedFor.accountDid || keyId !== issuedFor.keyId)) return null;
   if (result.kind === 'owner') {
     if (challenge.kind !== 'owner') return null;
     const { signature, challengeId, nonce } = result;
@@ -427,6 +434,7 @@ export function createPresentCredentialSession(options: PresentCredentialSession
   let asked = false;
   let finished = false;
   let challenge: PresentCredentialChallengeV1 | null = null;
+  let issuedFor: { accountDid: string; keyId: string } | null = null;
 
   const finish = (outcome: PresentCredentialOutcome) => {
     if (finished) return;
@@ -450,6 +458,7 @@ export function createPresentCredentialSession(options: PresentCredentialSession
     }
     if (finished) return;
     challenge = issued;
+    issuedFor = ctx;
     post({ type: PRESENT_CREDENTIAL_MESSAGES.challengeResponse, ...envelope, challenge: issued });
   }
 
@@ -488,7 +497,7 @@ export function createPresentCredentialSession(options: PresentCredentialSession
       }
       if (data.type === PRESENT_CREDENTIAL_MESSAGES.response) {
         if (data.success === true) {
-          const result = checkPresentCredentialResult(data.result, challenge);
+          const result = checkPresentCredentialResult(data.result, challenge, issuedFor);
           finish(result
             ? { ok: true, result }
             : { ok: false, error: presentCredentialError('NOT_PRESENTED') });

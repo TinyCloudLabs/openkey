@@ -1566,7 +1566,9 @@ export class OpenKey {
 
       const startIframe = () => {
         const requestId = crypto.randomUUID();
-        const url = `${this.host}/widget/embed/present-credential?origin=${origin}&requestId=${encodeURIComponent(requestId)}&protocolVersion=1${passkeysFlag}`;
+        // An in-app browser can't open a new window: the widget says to open the site in a browser instead.
+        const windowFlag = isEmbeddedAppWebView() ? '&newWindow=false' : '';
+        const url = `${this.host}/widget/embed/present-credential?origin=${origin}&requestId=${encodeURIComponent(requestId)}&protocolVersion=1${passkeysFlag}${windowFlag}`;
         let modal: IframeModal | null = null;
         let ready = false;
         const toWindow = () => {
@@ -1586,6 +1588,7 @@ export class OpenKey {
         }, IFRAME_LOADING_TIMEOUT);
         const driver = session(requestId, (message) => modal?.postMessage(message), offerWindow, () => {
           ready = true;
+          modal?.withdrawNewWindowOffer();
           modal?.revealLegacy();
         });
         modal = new IframeModal({

@@ -2,6 +2,8 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { OpenKey } from './index';
 import {
+  PRESENT_CREDENTIAL_DOMAIN,
+  checkPresentCredentialResult,
   createPresentCredentialSession,
   validatePresentCredentialChallenge,
   validatePresentCredentialRequest,
@@ -35,31 +37,37 @@ afterEach(() => {
   (globalThis as any).document = previous.document;
 });
 
-function harness(options: { protocol?: string; userActivationActive?: boolean } = {}) {
+function harness(options: { protocol?: string; userActivationActive?: boolean; userAgent?: string } = {}) {
   const listeners = new Set<(event: any) => void>();
   const posted: any[] = [];
   const opened: string[] = [];
   const frames: string[] = [];
+  const created: any[] = [];
   const source = { closed: false, close() { this.closed = true; }, postMessage(value: any) { posted.push(value); } };
-  const element = (): any => ({
-    style: {},
-    contentWindow: source,
-    children: [],
-    classList: { add() {} },
-    set src(value: string) { frames.push(value); },
-    set innerHTML(_value: string) {},
-    setAttribute() {},
-    addEventListener() {},
-    remove() {},
-    querySelector() { return null; },
-    appendChild(child: any) { this.children.push(child); return child; },
-    attachShadow: element,
-  });
+  const element = (): any => {
+    const node: any = {
+      style: {},
+      contentWindow: source,
+      children: [],
+      removed: false,
+      classList: { add() {} },
+      set src(value: string) { frames.push(value); },
+      set innerHTML(_value: string) {},
+      setAttribute() {},
+      addEventListener() {},
+      remove() { this.removed = true; },
+      querySelector() { return null; },
+      appendChild(child: any) { this.children.push(child); return child; },
+      attachShadow: element,
+    };
+    created.push(node);
+    return node;
+  };
   (globalThis as any).document = { createElement: element, body: element() };
   (globalThis as any).window = {
     location: { origin: `${options.protocol ?? 'https:'}//app.test`, hostname: 'app.test', protocol: options.protocol ?? 'https:' },
     navigator: {
-      userAgent: 'test',
+      userAgent: options.userAgent ?? 'test',
       ...(options.userActivationActive !== undefined ? { userActivation: { isActive: options.userActivationActive } } : {}),
     },
     screenX: 0,
@@ -79,6 +87,8 @@ function harness(options: { protocol?: string; userActivationActive?: boolean } 
     opened,
     frames,
     source,
+    /** The new-window offers the modal has shown, as elements. */
+    offers: () => created.filter((node) => node.className === 'ok-new-window'),
     send(data: any, overrides: { origin?: string; source?: any } = {}) {
       for (const callback of [...listeners]) callback({ origin: overrides.origin ?? HOST, source: overrides.source ?? source, data });
     },
@@ -146,6 +156,18 @@ describe('validatePresentCredentialRequest', () => {
       } catch (error) {
         expect((error as any).code).toBe('ISSUER_NOT_ALLOWED');
       }
+    }
+  });
+
+  test('domains follow the DNS name rule the widget and the API share', () => {
+    const withDomains = (domains: string[]) => ({ ...domainRequest(), requirements: [{ ...domainRequest().requirements[0], domains }] });
+    for (const domain of ['acme.com', 'mail.acme.co.uk', 'xn--bcher-kva.example', 'a1.b2.io']) {
+      expect(PRESENT_CREDENTIAL_DOMAIN.test(domain)).toBe(true);
+      expect(() => validatePresentCredentialRequest(withDomains([domain]))).not.toThrow();
+    }
+    for (const domain of ['acme', 'acme.123', 'acme.c', 'Acme.com', '-acme.com', 'acme-.com', 'acme..com', '.acme.com', 'acme.com.', `${'a'.repeat(64)}.com`]) {
+      expect(PRESENT_CREDENTIAL_DOMAIN.test(domain)).toBe(false);
+      expect(() => validatePresentCredentialRequest(withDomains([domain]))).toThrow();
     }
   });
 
@@ -248,6 +270,29 @@ describe('createPresentCredentialSession', () => {
     expect(outcomes[0].error.code).toBe('NOT_PRESENTED');
   });
 
+  test('refuses a result for another account or key than the challenge was issued for', async () => {
+    const message = `app.test wants you to sign in with your Ethereum account:\n0x52908400098527886E0F7030069857D2E4169EE7\n\nPresent a TinyCloud held credential\n\nURI: https://app.test\nVersion: 1\nChain ID: 1\nNonce: ${NONCE}\nIssued At: 2026-12-18T10:00:00Z`;
+    const result = (accountDid: string, keyId: string) => ({
+      kind: 'held', accountDid, keyId, presentation: { sdJwt: 'a~b~', siwe: { message, signature: SIGNATURE } },
+    });
+    const OTHER = 'did:pkh:eip155:1:0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
+    const challenge = { kind: 'held' as const, nonce: NONCE };
+    const issuedFor = { accountDid: ACCOUNT, keyId: 'key_1' };
+    expect(checkPresentCredentialResult(result(ACCOUNT, 'key_1'), challenge, issuedFor)).toMatchObject({ accountDid: ACCOUNT, keyId: 'key_1' });
+    expect(checkPresentCredentialResult(result(OTHER, 'key_1'), challenge, issuedFor)).toBeNull();
+    expect(checkPresentCredentialResult(result(ACCOUNT, 'key_2'), challenge, issuedFor)).toBeNull();
+
+    for (const [accountDid, keyId] of [[OTHER, 'key_1'], [ACCOUNT, 'key_2']] as const) {
+      const { session, outcomes } = driver(domainRequest());
+      session.handle({ type: 'openkey:ready', ...envelope });
+      session.handle({ type: 'openkey:present-credential:challenge-request', ...envelope, accountDid: ACCOUNT, keyId: 'key_1' });
+      await Promise.resolve();
+      await Promise.resolve();
+      session.handle({ type: 'openkey:present-credential:response', ...envelope, success: true, result: result(accountDid, keyId) });
+      expect(outcomes).toEqual([{ ok: false, error: { code: 'NOT_PRESENTED', message: 'No credential was presented' } }]);
+    }
+  });
+
   test('passes the wallet account only with EXTERNAL_WALLET_UNSUPPORTED, and maps other errors to NOT_PRESENTED', () => {
     const external = driver(domainRequest());
     external.session.handle({ type: 'openkey:ready', ...envelope });
@@ -310,6 +355,50 @@ describe('OpenKey.presentCredential', () => {
     expect(frames[0]).toStartWith(`${HOST}/widget/embed/present-credential?origin=https%3A%2F%2Fapp.test&requestId=`);
     const requestId = requestIdOf(frames[0]!);
     send({ type: 'openkey:ready', requestId, protocolVersion: 1 });
+    send({ type: 'openkey:close', requestId, protocolVersion: 1 });
+    await expect(pending).rejects.toMatchObject({ code: 'NOT_PRESENTED' });
+  });
+
+  test('iframe mode: a new-window offer made while the frame loads is withdrawn once the widget is ready', async () => {
+    const { client, frames, send, offers } = harness();
+    const realSetTimeout = globalThis.setTimeout;
+    const loading: (() => void)[] = [];
+    (globalThis as any).setTimeout = (callback: () => void, delay?: number) => {
+      if (delay === 15000) loading.push(callback);
+      return realSetTimeout(() => {}, 0);
+    };
+    let pending: Promise<unknown>;
+    try {
+      pending = client.presentCredential(domainRequest(), { mode: 'iframe' });
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+    pending.catch(() => {});
+    expect(frames[0]).not.toContain('newWindow=');
+    expect(loading).toHaveLength(1);
+    loading[0]!();
+    expect(offers()).toHaveLength(1);
+    expect(offers()[0].removed).toBe(false);
+    const requestId = requestIdOf(frames[0]!);
+    send({ type: 'openkey:ready', requestId, protocolVersion: 1 });
+    expect(offers()[0].removed).toBe(true);
+    send({ type: 'openkey:present-credential:reopen', requestId, protocolVersion: 1 });
+    expect(offers()).toHaveLength(2);
+    expect(offers()[1].removed).toBe(false);
+    send({ type: 'openkey:close', requestId, protocolVersion: 1 });
+    await expect(pending!).rejects.toMatchObject({ code: 'NOT_PRESENTED' });
+  });
+
+  test('iframe mode in an in-app browser: the widget is told no window can open, and none is offered', async () => {
+    const { client, frames, send, offers } = harness({
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0 Mobile Safari/537.36',
+    });
+    const pending = client.presentCredential(domainRequest(), { mode: 'iframe' });
+    expect(new URL(frames[0]!).searchParams.get('newWindow')).toBe('false');
+    const requestId = requestIdOf(frames[0]!);
+    send({ type: 'openkey:ready', requestId, protocolVersion: 1 });
+    send({ type: 'openkey:present-credential:reopen', requestId, protocolVersion: 1 });
+    expect(offers()).toEqual([]);
     send({ type: 'openkey:close', requestId, protocolVersion: 1 });
     await expect(pending).rejects.toMatchObject({ code: 'NOT_PRESENTED' });
   });
