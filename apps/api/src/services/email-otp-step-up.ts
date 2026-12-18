@@ -120,6 +120,38 @@ export async function sendAccountStepUpCode(
   return 'sent';
 }
 
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (char) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!
+));
+
+/**
+ * Mails a code that confirms one approval. The email names what is being approved and who asked, and says so when
+ * confirming also lets that app skip the check on this device. The code is stored by the caller before this is sent.
+ */
+export async function sendApprovalStepUpCode(
+  email: string, code: string, about: { summary: string; callerLabel: string | null; trustRequested: boolean },
+): Promise<'sent' | 'unavailable'> {
+  if (!resend) return isDev ? 'sent' : 'unavailable';
+  const request = about.callerLabel
+    ? `${escapeHtml(about.summary)}, for ${escapeHtml(about.callerLabel)}`
+    : escapeHtml(about.summary);
+  const skip = about.trustRequested && about.callerLabel
+    ? ' and lets this app skip this check on this device for up to 8 hours (or after 30 minutes of inactivity)'
+    : '';
+  try {
+    const result = await resend.emails.send({
+      from: 'OpenKey <noreply@openkey.so>',
+      to: email,
+      subject: 'Your code to confirm an OpenKey request',
+      html: `<p>Use this code to confirm this request on your OpenKey account:</p><p><strong>${request}</strong></p><p>${code}</p><p>Entering it approves this request${skip}. It expires in 5 minutes. If you didn't ask for this, don't share the code and ignore this email.</p>`,
+    });
+    if (result.error) throw result.error;
+    return 'sent';
+  } catch {
+    return 'unavailable';
+  }
+}
+
 export async function verifyAccountStepUpCode(
   database: PrismaClient, sessionId: string, email: string, code: unknown, purpose: StepUpPurpose = 'link',
 ): Promise<boolean> {

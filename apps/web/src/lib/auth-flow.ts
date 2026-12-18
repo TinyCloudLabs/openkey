@@ -43,6 +43,7 @@ export function normalizeRegisterReturnTo(returnTo: string | null, origin: strin
   if (!returnTo) return null;
   if (returnTo === '/org-registration/consent') return returnTo;
   if (returnTo === '/org/invites/accept') return returnTo;
+  if (returnTo === '/approve/x') return returnTo;
 
   try {
     const url = new URL(returnTo, origin);
@@ -72,6 +73,7 @@ export function normalizeAuthReturnTo(
   if (!value) return null;
   if (value === '/org-registration/consent') return value;
   if (value === '/org/invites/accept') return value;
+  if (value === '/approve/x') return value;
 
   try {
     const url = new URL(value, origin);

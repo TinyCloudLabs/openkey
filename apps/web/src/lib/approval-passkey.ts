@@ -7,7 +7,8 @@ import {
   type AuthenticationResponseJSON,
   type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
-import { isIosInAppBrowser } from './passkey-support';
+import { isIosInAppBrowser, passkeysSupportedInRuntime } from './passkey-support';
+import { requestApprovalStepUp } from './approval-step-up';
 
 export type PasskeyApprovalMode = 'ALWAYS' | 'SENSITIVE' | 'NEVER';
 
@@ -64,11 +65,38 @@ export async function confirmWithPasskey(offer: ApprovalPasskeyOffer): Promise<A
   return { challengeToken: offer.challengeToken, response };
 }
 
+/** The other ways to confirm a request in a window that can't show a passkey prompt. */
+export type ApprovalStepUpMethod = 'email' | 'qr_passkey';
+
+export interface ApprovalStepUpDescriptor {
+  methods: ApprovalStepUpMethod[];
+  /** True when the screen may offer "Don't ask again for {callerLabel} this session". */
+  sessionSkipEligible: boolean;
+  callerLabel: string | null;
+  /** Message signing with an OpenKey-held key: only a passkey (on a phone) confirms it. */
+  managedSigning: boolean;
+}
+
+/** This session is not asking again for the caller: Approve sends no passkey. */
+export interface ApprovalSessionTrust {
+  id: string;
+  callerLabel: string;
+  idleExpiresAt: string;
+  absoluteExpiresAt: string;
+}
+
+export type RequiredApprovalPasskeyNeed = { required: true } & ApprovalPasskeyOffer & {
+  stepUp?: ApprovalStepUpDescriptor;
+  sessionTrust?: ApprovalSessionTrust;
+};
+
 /**
  * What an approval screen gets from the API before Approve: whether the tap needs the passkey, with its challenge.
- * `flowCover` marks an offer that asks for none because this sign flow's own passkey sign-in covers it.
+ * `flowCover` marks an offer that asks for none because this sign flow's own passkey sign-in covers it. `stepUp` lists
+ * the other ways to confirm when this window can't show a passkey prompt; `sessionTrust` means this session is not
+ * asking again for the caller.
  */
-export type ApprovalPasskeyNeed = { required: false; flowCover?: true } | ({ required: true } & ApprovalPasskeyOffer);
+export type ApprovalPasskeyNeed = { required: false; flowCover?: true } | RequiredApprovalPasskeyNeed;
 
 /**
  * Why a passkey prompt did not finish, as far as the page can tell:
@@ -83,8 +111,8 @@ export type PasskeyPromptFailure = 'needs-tap' | 'in-app-browser' | 'blocked' | 
 export class PasskeyPromptError extends Error {
   readonly kind: PasskeyPromptFailure;
 
-  constructor(cause: unknown, kind: PasskeyPromptFailure = 'cancelled') {
-    super(passkeyPromptFailureMessage(kind), { cause });
+  constructor(cause: unknown, kind: PasskeyPromptFailure = 'cancelled', message?: string) {
+    super(message ?? passkeyPromptFailureMessage(kind), { cause });
     this.name = 'PasskeyPromptError';
     this.kind = kind;
   }
@@ -253,37 +281,61 @@ export function isPasskeyNotSupportedError(error: unknown): boolean {
 
 export interface ApprovalPasskeyResolution {
   passkeyAssertion?: ApprovalPasskeyAssertion;
-  /**
-   * Intentional behavior: true when the client runtime does not support WebAuthn
-   * passkeys (such as Electron or embedded desktop webviews), so authorization
-   * approvals proceed using the authenticated session without an extra passkey prompt.
-   */
-  passkeyUnsupported?: true;
+  /** The step-up this request was confirmed with, by email code or on a phone. */
+  approvalStepUpId?: string;
+}
+
+/** Opens the step-up dialog for this request and resolves with the confirmed step-up's id; rejects when cancelled. */
+export type ApprovalStepUpPrompt = (
+  need: RequiredApprovalPasskeyNeed & { stepUp: ApprovalStepUpDescriptor },
+) => Promise<string>;
+
+/** Asks for one more tap after the step-up dialog was closed without confirming. */
+export const approvalStepUpCancelledMessage = 'Not confirmed yet. Tap Approve to try again.';
+
+async function confirmWithStepUp(
+  need: RequiredApprovalPasskeyNeed & { stepUp: ApprovalStepUpDescriptor }, prompt: ApprovalStepUpPrompt,
+): Promise<ApprovalPasskeyResolution> {
+  try {
+    return { approvalStepUpId: await prompt(need) };
+  } catch (error) {
+    throw error instanceof PasskeyPromptError ? error : new PasskeyPromptError(error, 'cancelled', approvalStepUpCancelledMessage);
+  }
+}
+
+/** True when Approve opens the passkey prompt itself (the request needs one, the session isn't skipping, the window can). */
+export function approvalNeedsPasskeyPrompt(
+  need: ApprovalPasskeyNeed | null | undefined, passkeysSupported = passkeysSupportedInRuntime(),
+): boolean {
+  return !!need?.required && !need.sessionTrust && passkeysSupported;
 }
 
 /**
- * Resolves the passkey fields an authorization approval sends.
+ * Resolves what an approval sends for its passkey check: `{ passkeyAssertion }` from the passkey prompt,
+ * `{ approvalStepUpId }` when the request was confirmed with an email code or a phone, or `{}` when none is needed
+ * (the setting doesn't ask, or this session is not asking again for the caller).
  *
- * Intentional behavior: when the client runtime does not support WebAuthn passkeys
- * (`passkeysSupported === false`, or `startAuthentication` fails with `NotSupportedError`),
- * skips the passkey prompt and returns `{ passkeyUnsupported: true }` so the API can
- * approve the request using the authenticated session. User cancellations
- * (`NotAllowedError` / `AbortError`) still throw `PasskeyPromptError` as before.
+ * A window that can't show a passkey prompt (or whose prompt fails with `NotSupportedError`) opens the step-up dialog
+ * when the offer lists other ways to confirm. Call it straight from the Approve tap, before any other await, so the
+ * browser still sees the gesture. A dismissed prompt or dialog throws `PasskeyPromptError`.
  */
 export async function resolveApprovalPasskey(
   need: ApprovalPasskeyNeed | null | undefined,
-  options: { passkeysSupported: boolean; answer?: typeof answerApprovalPasskey },
+  options: { passkeysSupported?: boolean; answer?: typeof answerApprovalPasskey; stepUp?: ApprovalStepUpPrompt } = {},
 ): Promise<ApprovalPasskeyResolution> {
-  if (!options.passkeysSupported) {
-    return { passkeyUnsupported: true };
-  }
+  if (need?.required && need.sessionTrust) return {};
+  const prompt = options.stepUp ?? requestApprovalStepUp;
+  const withStepUp = need?.required && need.stepUp ? { ...need, stepUp: need.stepUp } : null;
+  const passkeysSupported = options.passkeysSupported ?? passkeysSupportedInRuntime();
+  if (!passkeysSupported && withStepUp) return confirmWithStepUp(withStepUp, prompt);
   const answer = options.answer ?? answerApprovalPasskey;
   try {
     const passkeyAssertion = await answer(need);
     return passkeyAssertion ? { passkeyAssertion } : {};
   } catch (error) {
     if (isPasskeyNotSupportedError(error)) {
-      return { passkeyUnsupported: true };
+      if (withStepUp) return confirmWithStepUp(withStepUp, prompt);
+      throw new PasskeyPromptError(error, 'blocked');
     }
     throw error instanceof PasskeyPromptError ? error : new PasskeyPromptError(error);
   }
@@ -321,6 +373,7 @@ const PASSKEY_REFUSAL_CODES: Record<string, true> = {
   passkey_approval_required: true,
   passkey_approval_invalid: true,
   passkey_not_step_up_capable: true,
+  approval_step_up_invalid: true,
 };
 
 /**

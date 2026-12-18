@@ -192,10 +192,7 @@ class NostrFrame {
  * instance from `OpenKey#nostr` rather than constructing this directly.
  */
 export class OpenKeyNostr {
-  constructor(
-    private host: string,
-    private passkeysSupported: boolean = true,
-  ) {}
+  constructor(private host: string) {}
 
   /**
    * Get-or-create the user's OpenKey-custodied Nostr identity. Always shows
@@ -240,8 +237,7 @@ export class OpenKeyNostr {
 
   private widgetUrl(): string {
     const origin = encodeURIComponent(window.location.origin);
-    const passkeysFlag = this.passkeysSupported ? '' : '&passkeys=false';
-    return `${this.host}/widget/embed/nostr/approve?origin=${origin}${passkeysFlag}`;
+    return `${this.host}/widget/embed/nostr/approve?origin=${origin}`;
   }
 
   private run<T>(

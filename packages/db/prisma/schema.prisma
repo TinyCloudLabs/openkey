@@ -26,6 +26,11 @@ model User {
   // TC-3442: ALWAYS, SENSITIVE or NEVER: which approvals need a passkey assertion bound to the request. New accounts
   // start at NEVER (Sam, 2026-12-04); existing accounts keep their stored mode.
   passkeyApprovalMode String @default("NEVER")
+  // Rises whenever the account's sign-in or approval credentials change (passkey added, removed or its approval
+  // role changed, the approval setting, the email address, the authenticator app, a lock or reviewer hold, or
+  // "Sign out other devices"). Database triggers keep it; a session's skip of repeat approval checks holds only
+  // while the epoch it was granted under is current.
+  credentialEpoch Int      @default(0)
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
@@ -66,6 +71,8 @@ model User {
   keyExportAuditEvents           KeyExportAuditEvent[]
   // TC-4605: append-only biometric consent ledger
   biometricConsentRecords        BiometricConsentRecord[]
+  approvalStepUps                ApprovalStepUp[]
+  approvalSessionTrusts          ApprovalSessionTrust[]
 
   @@map("user")
 }
@@ -347,6 +354,8 @@ model Session {
   orgRegistrationChallenges OrgKeyRegistrationChallenge[]
   accountSetupRequests      AccountSetupRequest[]
   spaceRegistrationRequests SpaceRegistrationRequest[]
+  approvalStepUps           ApprovalStepUp[]
+  approvalSessionTrusts     ApprovalSessionTrust[]
 
   @@map("session")
 }
@@ -423,6 +432,72 @@ model AppleNotification {
 }
 
 // better-auth Passkey credentials
+// One confirmation of one approval made away from the approving screen: an email code, or a passkey on a phone or
+// another browser. Bound to the account, the session that asked, the request digest and the caller, lives five
+// minutes and is consumed once by that approval.
+model ApprovalStepUp {
+  id             String    @id
+  userId         String
+  sessionId      String
+  purpose        String
+  requestDigest  String
+  callerKey      String
+  // Plain words the server chose for the caller (a verified site host or a registered app name); null when none.
+  callerLabel    String?
+  summary        String
+  // The "Don't ask again" choice, fixed when the code or link was issued.
+  trustRequested Boolean   @default(false)
+  // 'email_code' | 'cross_device_passkey'
+  method         String
+  // SHA-256 of the link secret (cross-device only); the secret itself is only ever in the link's fragment.
+  secretHash     String?
+  // The WebAuthn challenge issued to the other device; spent before its assertion is checked.
+  challenge      String?
+  // 'pending' | 'opened' | 'verified' | 'declined' | 'consumed'
+  status         String    @default("pending")
+  managedSigning Boolean   @default(false)
+  verifiedAt     DateTime?
+  consumedAt     DateTime?
+  expiresAt      DateTime
+  createdAt      DateTime  @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  trust   ApprovalSessionTrust?
+
+  @@index([userId, createdAt])
+  @@index([sessionId])
+  @@map("approval_step_up")
+}
+
+// "Don't ask again for <app> this session": after a confirmed step-up the user opted into, approvals for the same
+// caller on the same session skip the repeat check until 30 minutes idle, 8 hours, the session's end or any
+// credential change (credentialEpoch), whichever comes first.
+model ApprovalSessionTrust {
+  id                String   @id @default(uuid()) @db.Uuid
+  userId            String   @map("user_id")
+  sessionId         String   @map("session_id")
+  callerKey         String   @map("caller_key")
+  callerLabel       String   @map("caller_label")
+  // 'email_code' | 'cross_device_passkey'
+  method            String
+  stepUpId          String   @unique @map("step_up_id")
+  userAgentHash     String   @map("user_agent_hash")
+  credentialEpoch   Int      @map("credential_epoch")
+  createdAt         DateTime @default(now()) @map("created_at")
+  lastUsedAt        DateTime @default(now()) @map("last_used_at")
+  idleExpiresAt     DateTime @map("idle_expires_at")
+  absoluteExpiresAt DateTime @map("absolute_expires_at")
+
+  user    User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session Session        @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  stepUp  ApprovalStepUp @relation(fields: [stepUpId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, callerKey])
+  @@index([userId])
+  @@map("approval_session_trust")
+}
+
 model Passkey {
   id           String   @id
   userId       String
@@ -1171,8 +1246,10 @@ model TinyCloudNativeRequest {
   grantId                 String?
   appId                   String?
   // TC-3596: which gate let the approval through: NOT_REQUIRED, FLOW_PASSKEY (the passkey sign-in made for this
-  // request), REQUEST_PASSKEY (a passkey assertion bound to this request's revision), or UNSUPPORTED_RUNTIME
-  // (intentional fallback when the client runtime does not support WebAuthn passkeys). Null until approved.
+  // request), REQUEST_PASSKEY (a passkey assertion bound to this request's revision), EMAIL_CODE or
+  // CROSS_DEVICE_PASSKEY (a step-up confirmed by an email code or by a passkey on another device, bound to this
+  // request), or SESSION_TRUST (the user chose to skip repeat checks for this app on this device). Null until
+  // approved.
   approvalPasskeyMethod   String?
 
   client OauthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)

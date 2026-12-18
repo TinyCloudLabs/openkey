@@ -13,7 +13,7 @@
   import Card from '$lib/components/ui/card.svelte';
   import Button from '$lib/components/ui/button.svelte';
   import AccountSetupFlow from '$lib/components/signing/account-setup-flow.svelte';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import { isFromWidgetCounterparty, resolveWidgetOrigin } from '$lib/widget-transport';
   import {
     accountSetupFailure,
@@ -29,7 +29,7 @@
 
   const session = authClient.useSession();
   const relayed = $page.url.searchParams.get('via') === 'embed';
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime();
   // The one window this page talks to and its exact origin: the app's window, or the OpenKey window that relays.
   const origin = relayed
     ? resolveWidgetOrigin(typeof window === 'undefined' ? null : window.location.origin)
@@ -49,10 +49,7 @@
   let keyFailure = $state<string | null>(null);
 
   const loginHref = $derived(
-    withPasskeysFlag(
-      `/auth/login?redirect=${encodeURIComponent(`${$page.url.pathname}${$page.url.search}`)}`,
-      passkeysSupported,
-    ),
+    `/auth/login?redirect=${encodeURIComponent(`${$page.url.pathname}${$page.url.search}`)}`,
   );
 
   $effect(() => {

@@ -9,6 +9,11 @@
 // request and a random nonce. The challenge is stored in `verification`, lives five minutes, and is spent before the
 // assertion is checked, so it can confirm one request once. The assertion does not stamp the session: it approves
 // this request only.
+//
+// Where a route says who asked and what is being approved (`stepUp`), the same request can also be confirmed away
+// from this screen, with an email code or a passkey on a phone or another browser, and the user can choose to skip
+// repeat checks for that caller on this session (approval-step-up.ts). An assertion that is sent is always checked
+// on its own: a wrong one is refused whatever else the session holds.
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -22,6 +27,21 @@ import { decodeHexUtf8, parseCapabilityReview, parseSiweChainId } from '@openkey
 import type { PrismaClient } from '@openkey/db';
 import { log } from '../log';
 import { issuedSession } from './passkey-freshness';
+import {
+  approvalStepUpDescriptor,
+  consumeApprovalStepUp,
+  peekSessionTrust,
+  resolveApprovalCaller,
+  resolveApprovalSummary,
+  storedStepUp,
+  useSessionTrust,
+  type ApprovalChallengeRow,
+  type ApprovalStepUpContext,
+  type ApprovalStepUpDescriptor,
+  type SessionTrustView,
+  type StepUpDatabase,
+  type StoredStepUp,
+} from './approval-step-up';
 
 export const PASSKEY_APPROVAL_MODES = ['ALWAYS', 'SENSITIVE', 'NEVER'] as const;
 export type PasskeyApprovalMode = (typeof PASSKEY_APPROVAL_MODES)[number];
@@ -138,9 +158,13 @@ export function passkeyAllowCredentials(passkeys: readonly { credentialID: strin
   return passkeys.map((passkey) => ({ id: passkey.credentialID }));
 }
 
-/** A challenge for one request, or null when the account has no passkey that counts for step-up. */
+/**
+ * A challenge for one request, or null when the account has no passkey that counts for step-up. `stepUp` keeps who
+ * asked and what is approved with the challenge, so a step-up started from it copies them from server state.
+ */
 export async function createApprovalPasskeyChallenge(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, rp = relyingParty(), now = new Date(),
+  stepUp?: StoredStepUp,
 ): Promise<ApprovalPasskeyOffer | null> {
   if (subject.sessionId === null) return null;
   const passkeys = await db.passkey.findMany({
@@ -171,11 +195,25 @@ export async function createApprovalPasskeyChallenge(
       id: randomUUID(),
       identifier: `${prefix}${sha256(challengeToken)}`,
       userId: subject.userId,
-      value: JSON.stringify({ challenge: options.challenge, ...binding }),
+      value: JSON.stringify({ challenge: options.challenge, ...binding, ...(stepUp ? { stepUp } : {}) }),
       expiresAt: new Date(now.getTime() + APPROVAL_PASSKEY_TTL_MS),
     } });
   });
   return { challengeToken, options };
+}
+
+/** The unexpired challenge row a screen was offered, read without spending it. */
+export async function readApprovalChallenge(
+  db: Pick<PrismaClient, 'verification'>, subject: { userId: string; sessionId: string }, challengeToken: unknown, now = new Date(),
+): Promise<ApprovalChallengeRow | null> {
+  if (typeof challengeToken !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(challengeToken)) return null;
+  const row = await db.verification.findFirst({
+    where: { identifier: `${sessionPrefix(subject.sessionId)}${sha256(challengeToken)}`, userId: subject.userId, expiresAt: { gt: now } },
+    select: { value: true },
+  });
+  if (!row) return null;
+  const stored = JSON.parse(row.value) as ApprovalChallengeRow;
+  return typeof stored.purpose === 'string' && typeof stored.requestDigest === 'string' ? stored : null;
 }
 
 export type ApprovalPasskeyResult = 'verified' | 'invalid' | 'not_step_up';
@@ -235,8 +273,15 @@ export const PASSKEY_APPROVAL_NOT_STEP_UP = {
   code: 'passkey_not_step_up_capable',
 } as const;
 
+// A step-up named by the approval that is not verified for exactly this request, session and caller, or was used.
+export const APPROVAL_STEP_UP_INVALID = {
+  error: "That confirmation didn't go through or was already used. Tap Approve to try again.",
+  code: 'approval_step_up_invalid',
+} as const;
+
 export type ApprovalPasskeyRefusal =
-  | typeof PASSKEY_APPROVAL_REQUIRED | typeof PASSKEY_APPROVAL_INVALID | typeof PASSKEY_APPROVAL_NOT_STEP_UP;
+  | (typeof PASSKEY_APPROVAL_REQUIRED & { stepUp?: ApprovalStepUpDescriptor })
+  | typeof PASSKEY_APPROVAL_INVALID | typeof PASSKEY_APPROVAL_NOT_STEP_UP | typeof APPROVAL_STEP_UP_INVALID;
 
 /** Does this approval need a passkey under the account's mode in force? */
 export async function approvalNeedsPasskey(
@@ -252,13 +297,56 @@ export async function approvalNeedsPasskey(
 
 export type ApprovalPasskeyOptions = {
   /**
-   * Intentional behavior: when the client runtime does not support WebAuthn passkeys
-   * (such as Electron or embedded desktop webviews), authorization approvals proceed
-   * using the authenticated session without an extra passkey prompt. Only authorization
-   * and signing routes pass this option; account-management routes omit it.
+   * Who asked and what is approved. Given only by approval and signing routes: the request can then also be confirmed
+   * with a step-up (`stepUp.stepUpId`) or pass on the session's skip for this caller. Account-management routes, key
+   * export and every other passkey check omit it, and only a passkey assertion passes them.
    */
-  passkeyUnsupported?: boolean;
+  stepUp?: ApprovalStepUpContext;
 };
+
+type GateResult = { refusal: ApprovalPasskeyRefusal } | { refusal: null; method: ApprovalPasskeyMethod };
+
+/**
+ * The gate once the account's setting asks for the passkey: the request's own assertion when one is sent (checked on
+ * its own, never set aside); else the step-up the approval names; else the session's skip for this caller; else a
+ * refusal that lists the other ways to confirm.
+ */
+async function passkeyGate(
+  db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, assertion: unknown,
+  rp: RelyingParty, now: Date, options: ApprovalPasskeyOptions | undefined,
+): Promise<GateResult> {
+  if (assertion !== undefined && assertion !== null) {
+    const result = await verifyApprovalPasskey(db, subject, binding, assertion, rp, now);
+    if (result === 'verified') {
+      log('info', 'approval_passkey_verified');
+      return { refusal: null, method: 'REQUEST_PASSKEY' };
+    }
+    const refusal = result === 'not_step_up' ? PASSKEY_APPROVAL_NOT_STEP_UP : PASSKEY_APPROVAL_INVALID;
+    log('info', 'approval_passkey_refused', refusal.code);
+    return { refusal };
+  }
+  const stepUp = options?.stepUp;
+  if (stepUp) {
+    // Routes that pass `stepUp` pass the full client.
+    const stepUpDb = db as unknown as StepUpDatabase;
+    const caller = await resolveApprovalCaller(stepUp);
+    if (stepUp.stepUpId !== undefined && stepUp.stepUpId !== null) {
+      const consumed = await consumeApprovalStepUp(stepUpDb, subject, binding, caller, stepUp.stepUpId, stepUp.userAgent, now)
+        .catch(() => null);
+      if (consumed) return { refusal: null, method: consumed };
+      log('info', 'approval_step_up_refused', APPROVAL_STEP_UP_INVALID.code);
+      return { refusal: APPROVAL_STEP_UP_INVALID };
+    }
+    if (await useSessionTrust(stepUpDb, subject, caller, stepUp.userAgent, now).catch(() => false)) {
+      return { refusal: null, method: 'SESSION_TRUST' };
+    }
+    log('info', 'approval_passkey_refused', PASSKEY_APPROVAL_REQUIRED.code);
+    const descriptor = await approvalStepUpDescriptor(stepUpDb, subject, caller).catch(() => null);
+    return { refusal: descriptor ? { ...PASSKEY_APPROVAL_REQUIRED, stepUp: descriptor } : PASSKEY_APPROVAL_REQUIRED };
+  }
+  log('info', 'approval_passkey_refused', PASSKEY_APPROVAL_REQUIRED.code);
+  return { refusal: PASSKEY_APPROVAL_REQUIRED };
+}
 
 /**
  * The gate a route runs before it unseals a key: null when the approval may go ahead, else the refusal body (403).
@@ -268,40 +356,53 @@ export async function checkApprovalPasskey(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,
   assertion: unknown, rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
 ): Promise<ApprovalPasskeyRefusal | null> {
-  if (!await approvalNeedsPasskey(db, subject.userId, sensitivity)) return null;
-  if (options?.passkeyUnsupported === true && subject.sessionId !== null && (assertion === undefined || assertion === null)) {
-    // Intentional behavior: when the client runtime does not support WebAuthn passkeys,
-    // authorization approvals proceed using the authenticated session without a passkey prompt.
-    log('info', 'approval_passkey_unsupported_runtime');
-    return null;
-  }
-  if (assertion === undefined || assertion === null) {
-    log('info', 'approval_passkey_refused', PASSKEY_APPROVAL_REQUIRED.code);
-    return PASSKEY_APPROVAL_REQUIRED;
-  }
-  const result = await verifyApprovalPasskey(db, subject, binding, assertion, rp, now);
-  if (result === 'verified') {
-    log('info', 'approval_passkey_verified');
-    return null;
-  }
-  const refusal = result === 'not_step_up' ? PASSKEY_APPROVAL_NOT_STEP_UP : PASSKEY_APPROVAL_INVALID;
-  log('info', 'approval_passkey_refused', refusal.code);
-  return refusal;
+  return (await checkApprovalPasskeyWithMethod(db, subject, binding, sensitivity, assertion, rp, now, options)).refusal;
+}
+
+/** `checkApprovalPasskey`, saying which way the approval was confirmed. */
+export async function checkApprovalPasskeyWithMethod(
+  db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,
+  assertion: unknown, rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
+): Promise<GateResult> {
+  if (!await approvalNeedsPasskey(db, subject.userId, sensitivity)) return { refusal: null, method: 'NOT_REQUIRED' };
+  return passkeyGate(db, subject, binding, assertion, rp, now, options);
 }
 
 /**
  * What an approval screen receives with its preview: whether Approve needs the passkey and, when it does, the
  * challenge for this request, so the tap goes straight to the passkey prompt.
  */
+export type RequiredApprovalPasskeyOffer = { required: true } & ApprovalPasskeyOffer & {
+  /** The other ways to confirm this request, when the route says who asked. */
+  stepUp?: ApprovalStepUpDescriptor;
+  /** Present while this session skips repeat checks for the caller: Approve then sends no assertion. */
+  sessionTrust?: SessionTrustView;
+};
+
 export async function approvalPasskeyOffer(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,
-  rp = relyingParty(), now = new Date(),
-): Promise<{ required: false } | ({ required: true } & ApprovalPasskeyOffer)> {
+  rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
+): Promise<{ required: false } | RequiredApprovalPasskeyOffer> {
   if (!await approvalNeedsPasskey(db, subject.userId, sensitivity)) return { required: false };
-  const offer = await createApprovalPasskeyChallenge(db, subject, binding, rp, now);
+  const stepUp = options?.stepUp;
+  const caller = stepUp ? await resolveApprovalCaller(stepUp) : null;
+  const offer = await createApprovalPasskeyChallenge(
+    db, subject, binding, rp, now, stepUp && caller ? storedStepUp(caller, resolveApprovalSummary(stepUp)) : undefined,
+  );
   // No offer means the passkey that counts was removed since the mode was read, or there is no session; the route
   // then refuses the approval without an assertion, failing closed.
-  return offer ? { required: true, ...offer } : { required: false };
+  if (!offer) return { required: false };
+  if (!stepUp || !caller) return { required: true, ...offer };
+  const stepUpDb = db as unknown as StepUpDatabase;
+  const [descriptor, sessionTrust] = await Promise.all([
+    approvalStepUpDescriptor(stepUpDb, subject, caller).catch(() => null),
+    peekSessionTrust(stepUpDb, subject, caller, stepUp.userAgent, now).catch(() => null),
+  ]);
+  return {
+    required: true, ...offer,
+    ...(descriptor ? { stepUp: descriptor } : {}),
+    ...(sessionTrust ? { sessionTrust } : {}),
+  };
 }
 
 /** How long a passkey sign-in made for one request covers that request's Approve. */
@@ -330,11 +431,12 @@ export function webFlowIdFromHeader(value: string | null | undefined): string | 
 }
 
 /**
- * Which gate let an approval through, recorded on the approval for audit.
- * `UNSUPPORTED_RUNTIME` is intentional: when the client runtime does not support WebAuthn passkeys,
- * authorization approvals proceed using the authenticated session without an extra passkey prompt.
+ * Which gate let an approval through, recorded on the approval for audit: no passkey needed, the flow's passkey
+ * sign-in, the request's own passkey, the session's skip for this caller, an email code, or a passkey on another
+ * device.
  */
-export type ApprovalPasskeyMethod = 'NOT_REQUIRED' | 'FLOW_PASSKEY' | 'REQUEST_PASSKEY' | 'UNSUPPORTED_RUNTIME';
+export type ApprovalPasskeyMethod =
+  | 'NOT_REQUIRED' | 'FLOW_PASSKEY' | 'REQUEST_PASSKEY' | 'SESSION_TRUST' | 'EMAIL_CODE' | 'CROSS_DEVICE_PASSKEY';
 
 /** The user-verified flag (bit 2) of a WebAuthn authenticatorData, base64url. The signature covers it. */
 function authenticatorDataVerified(authenticatorData: unknown): boolean {
@@ -441,20 +543,13 @@ export async function releaseFlowPasskey(
 export async function checkApprovalPasskeyInFlow(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,
   assertion: unknown, flowId: string | null, rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
-): Promise<{ refusal: ApprovalPasskeyRefusal } | { refusal: null; method: ApprovalPasskeyMethod }> {
+): Promise<GateResult> {
   if (!await approvalNeedsPasskey(db, subject.userId, sensitivity)) return { refusal: null, method: 'NOT_REQUIRED' };
   if (await flowPasskeyCovers(db, subject, flowId, now)) {
     log('info', 'approval_passkey_flow_covered');
     return { refusal: null, method: 'FLOW_PASSKEY' };
   }
-  if (options?.passkeyUnsupported === true && subject.sessionId !== null && (assertion === undefined || assertion === null)) {
-    // Intentional behavior: when the client runtime does not support WebAuthn passkeys,
-    // authorization approvals proceed using the authenticated session without a passkey prompt.
-    log('info', 'approval_passkey_unsupported_runtime');
-    return { refusal: null, method: 'UNSUPPORTED_RUNTIME' };
-  }
-  const refusal = await checkApprovalPasskey(db, subject, binding, sensitivity, assertion, rp, now);
-  return refusal ? { refusal } : { refusal: null, method: 'REQUEST_PASSKEY' };
+  return passkeyGate(db, subject, binding, assertion, rp, now, options);
 }
 
 /**
@@ -466,7 +561,7 @@ export async function checkApprovalPasskeyInFlow(
 export async function checkApprovalPasskeySpendingFlow(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,
   assertion: unknown, flowId: string | null, rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
-): Promise<{ refusal: ApprovalPasskeyRefusal } | { refusal: null; method: ApprovalPasskeyMethod }> {
+): Promise<GateResult> {
   if (!await approvalNeedsPasskey(db, subject.userId, sensitivity)) return { refusal: null, method: 'NOT_REQUIRED' };
   if (subject.sessionId !== null && flowId !== null && isFlowId(flowId)) {
     const spent = await db.verification.deleteMany({
@@ -477,14 +572,7 @@ export async function checkApprovalPasskeySpendingFlow(
       return { refusal: null, method: 'FLOW_PASSKEY' };
     }
   }
-  if (options?.passkeyUnsupported === true && subject.sessionId !== null && (assertion === undefined || assertion === null)) {
-    // Intentional behavior: when the client runtime does not support WebAuthn passkeys,
-    // authorization approvals proceed using the authenticated session without a passkey prompt.
-    log('info', 'approval_passkey_unsupported_runtime');
-    return { refusal: null, method: 'UNSUPPORTED_RUNTIME' };
-  }
-  const refusal = await checkApprovalPasskey(db, subject, binding, sensitivity, assertion, rp, now);
-  return refusal ? { refusal } : { refusal: null, method: 'REQUEST_PASSKEY' };
+  return passkeyGate(db, subject, binding, assertion, rp, now, options);
 }
 
 /**
@@ -494,10 +582,10 @@ export async function checkApprovalPasskeySpendingFlow(
  */
 export async function approvalPasskeyOfferInFlow(
   db: ApprovalDatabase, subject: ApprovalSubject, binding: ApprovalBinding, sensitivity: ApprovalSensitivity,
-  flowId: string | null, rp = relyingParty(), now = new Date(),
-): Promise<{ required: false; flowCover?: true } | ({ required: true } & ApprovalPasskeyOffer)> {
+  flowId: string | null, rp = relyingParty(), now = new Date(), options?: ApprovalPasskeyOptions,
+): Promise<{ required: false; flowCover?: true } | RequiredApprovalPasskeyOffer> {
   if (await approvalNeedsPasskey(db, subject.userId, sensitivity) && await flowPasskeyCovers(db, subject, flowId, now)) {
     return flowId !== null && WEB_FLOW_ID.test(flowId) ? { required: false, flowCover: true } : { required: false };
   }
-  return approvalPasskeyOffer(db, subject, binding, sensitivity, rp, now);
+  return approvalPasskeyOffer(db, subject, binding, sensitivity, rp, now, options);
 }

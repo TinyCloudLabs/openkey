@@ -1,7 +1,7 @@
 // Mounts the production sign widgets (widget/sign and widget/embed/sign) and standalone account setup page
 // (widget/account-setup) with the real AccountSetupCard and AccountSetupFlow components. Verifies that:
 // - Host-signing refusals with `accountSetup: 'required'` run one-screen account setup inline without spawning a
-//   nested popup window (passkey confirmation, email code, `present` fast-path, and `passkeyUnsupported` fallback).
+//   nested popup window (passkey confirmation, email code, `present` fast-path, and the window-without-passkeys notice).
 // - An account OpenKey's default sets up (prepare answers `published`, Auto-Sign on) completes with no screen and no tap.
 // - Neither sign widget ever opens a second window (no second OpenKey sign-in), even when WebAuthn needs a top-level
 //   context in an iframe: the step stays in the same view with a notice, and Skip goes on (ACCOUNT_SETUP_SKIPPED once,
@@ -161,9 +161,10 @@ function compileSource(source: string, name: string): string {
 
 const REAL_PASSKEY_MODULE = pathToFileURL(join(WEB_ROOT, 'src/lib/approval-passkey.ts')).href;
 const REAL_ACCOUNT_SETUP_MODULE = pathToFileURL(join(WEB_ROOT, 'src/lib/account-setup.ts')).href;
+const REAL_PASSKEY_SUPPORT_MODULE = pathToFileURL(join(WEB_ROOT, 'src/lib/passkey-support.ts')).href;
 const emptyUrl = compileSource(EMPTY_SOURCE, 'empty');
 
-function baseStubs(pageUrl: string, embedded: boolean, signedIn = true): Record<string, string> {
+function baseStubs(pageUrl: string, embedded: boolean, signedIn = true, passkeys = true): Record<string, string> {
   const sessionData = signedIn ? `{ user: { id: 'user_1' }, session: { id: 'session_1' } }` : 'null';
   return {
     '$app/stores': `export const page = { subscribe(run) { run({ url: new URL(${JSON.stringify(pageUrl)}) }); return () => {}; } };`,
@@ -235,6 +236,11 @@ function baseStubs(pageUrl: string, embedded: boolean, signedIn = true): Record<
         origin !== null && counterparty !== null && event.origin === origin && event.source === counterparty;`,
     '$lib/components/auth/embedded-sign-in.svelte': `export { default } from '${emptyUrl}';`,
     ...termsAcceptedStubs(emptyUrl),
+    // A window without passkeys (for example a desktop app window).
+    ...(passkeys ? {} : {
+      '$lib/passkey-support': `export * from ${JSON.stringify(REAL_PASSKEY_SUPPORT_MODULE)};
+        export const passkeysSupportedInRuntime = () => false;`,
+    }),
   };
 }
 
@@ -294,7 +300,7 @@ for (const page of SIGN_PAGES) {
     compileComponent(page.file, page.name, baseStubs(page.url, page.embedded))
   )).default;
   CompiledUnsupportedSignPages[page.name] = (await import(
-    compileComponent(page.file, `${page.name}-unsupported`, baseStubs(`${page.url}&passkeys=false`, page.embedded))
+    compileComponent(page.file, `${page.name}-unsupported`, baseStubs(page.url, page.embedded, true, false))
   )).default;
 }
 
@@ -487,8 +493,8 @@ for (const { name } of SIGN_PAGES) {
       });
     });
 
-    test('honors passkeys=false by skipping WebAuthn and sending passkeyUnsupported: true inline', async () => {
-      await withSignPage(name, { passkeysFalse: true }, async ({ target, signPrepareCalls }) => {
+    test('a window without passkeys says so on Approve and keeps Skip, sending nothing', async () => {
+      await withSignPage(name, { passkeysFalse: true }, async ({ target }) => {
         const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
         await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'unsupported-runtime set-up button');
 
@@ -496,15 +502,18 @@ for (const { name } of SIGN_PAGES) {
         expect(shared().stepUpCalls).toEqual([]);
 
         setUpButton()!.click();
-        await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after passkeyUnsupported');
+        await until(
+          () => (target.textContent ?? '').includes("Passkeys can't open in this window. Choose Skip to continue."),
+          'passkeys unavailable notice',
+        );
 
         expect(shared().passkeyPrompts).toEqual([]);
         expect(shared().popupCalls).toEqual([]);
-        expect(shared().approveCalls).toEqual([{ id: 'setup-1', proof: { passkeyUnsupported: true } }]);
+        expect(shared().approveCalls).toEqual([]);
       });
     });
 
-    test('falls back inline to passkeyUnsupported: true when confirmWithPasskey throws NotSupportedError', async () => {
+    test('says passkeys are unavailable when confirmWithPasskey throws NotSupportedError, sending nothing', async () => {
       await withSignPage(name, {
         overrides: {
           onPasskey: async () => {
@@ -516,10 +525,14 @@ for (const { name } of SIGN_PAGES) {
         await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline passkey button');
 
         setUpButton()!.click();
-        await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after NotSupportedError');
+        await until(
+          () => (target.textContent ?? '').includes("Passkeys can't open in this window. Choose Skip to continue."),
+          'passkeys unavailable notice after NotSupportedError',
+        );
 
+        expect(signPrepareCalls()).toBe(1);
         expect(shared().popupCalls).toEqual([]);
-        expect(shared().approveCalls).toEqual([{ id: 'setup-1', proof: { passkeyUnsupported: true } }]);
+        expect(shared().approveCalls).toEqual([]);
       });
     });
 

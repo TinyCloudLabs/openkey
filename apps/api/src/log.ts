@@ -94,7 +94,12 @@ const EVENTS = {
   account_origin_refused: true,
   legacy_reseal_done: true, legacy_reseal_failed: true, legacy_reseal_progress: true, legacy_reseal_quarantined: true,
   sign_origin_refused: true,
-  approval_passkey_verified: true, approval_passkey_refused: true, approval_passkey_flow_covered: true, approval_passkey_flow_record_failed: true, approval_passkey_unsupported_runtime: true,
+  approval_passkey_verified: true, approval_passkey_refused: true, approval_passkey_flow_covered: true, approval_passkey_flow_record_failed: true,
+  // Approval step-up and session skips. Outcome and method only: never codes, links, secrets, emails or callers.
+  approval_step_up_started: true, approval_step_up_verified: true, approval_step_up_declined: true,
+  approval_step_up_consumed: true, approval_step_up_refused: true,
+  approval_session_trust_created: true, approval_session_trust_used: true, approval_session_trust_ended: true,
+  approval_session_trust_stopped: true,
   // TC-1441 key export. Outcome and reason code only: never keys, tokens, codes, emails or IPs.
   key_export_requested: true, key_export_2fa_failed: true, key_export_claimed: true, key_export_cancelled: true,
   key_export_panic_locked: true, key_export_expired: true, key_export_receipt_tampered: true,
@@ -124,6 +129,8 @@ const ERROR_CODES: Record<string, true> = {
   signup_account_exists: true, quote_report_data_mismatch: true, quote_key_custody_mismatch: true,
   quote_format_invalid: true, TERMS_RELEASE: true,
   passkey_approval_required: true, passkey_approval_invalid: true, passkey_not_step_up_capable: true,
+  approval_step_up_invalid: true, approval_update_required: true, email_code: true, cross_device_passkey: true,
+  browser_changed: true, credentials_changed: true, expired: true,
   config_invalid: true, epoch_mismatch: true, response_invalid: true, signature_invalid: true, kms_refused: true,
   canary_failed: true, reseal_config: true, reseal_canary_missing: true, reseal_canary_mismatch: true,
   reseal_canary_not_pending: true, reseal_row_unreadable: true, reseal_row_mismatch: true,

@@ -463,7 +463,11 @@ export const auth = betterAuth({
           use: [sensitiveSessionMiddleware],
         }, async (ctx) => {
           const session = ctx.context.session;
-          await prisma.session.deleteMany({ where: { userId: session.user.id, token: { not: session.session.token } } });
+          // Signing out other devices also ends every skip of repeat approval checks, this session's included.
+          await prisma.$transaction([
+            prisma.session.deleteMany({ where: { userId: session.user.id, token: { not: session.session.token } } }),
+            prisma.user.update({ where: { id: session.user.id }, data: { credentialEpoch: { increment: 1 } } }),
+          ]);
           return ctx.json({ status: true });
         }),
       },

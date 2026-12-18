@@ -1,7 +1,10 @@
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { describe, expect, test } from 'bun:test';
+import { ApprovalStepUpCancelled } from './approval-step-up';
 import {
   PasskeyPromptError,
+  approvalNeedsPasskeyPrompt,
+  approvalStepUpCancelledMessage,
   isPasskeyNotSupportedError,
   resolveApprovalPasskey,
   type ApprovalPasskeyAssertion,
@@ -35,18 +38,14 @@ describe('isPasskeyNotSupportedError', () => {
 });
 
 describe('resolveApprovalPasskey', () => {
-  test('skips the passkey prompt and returns passkeyUnsupported when runtime does not support passkeys', async () => {
-    let called = false;
-    const result = await resolveApprovalPasskey(REQUIRED, {
-      passkeysSupported: false,
-      answer: async () => {
-        called = true;
-        return ASSERTION;
-      },
-    });
-    expect(called).toBe(false);
-    expect(result).toEqual({ passkeyUnsupported: true });
-  });
+  const STEP_UP = {
+    methods: ['email', 'qr_passkey'],
+    sessionSkipEligible: true,
+    callerLabel: 'Example Desktop',
+    managedSigning: false,
+  } as const;
+  const WITH_STEP_UP = { ...REQUIRED, stepUp: STEP_UP } as unknown as ApprovalPasskeyNeed;
+  const notSupported = () => new PasskeyPromptError(Object.assign(new Error('not supported'), { name: 'NotSupportedError' }));
 
   test('returns the passkey assertion when runtime supports passkeys and passkey is required', async () => {
     const result = await resolveApprovalPasskey(REQUIRED, {
@@ -72,22 +71,86 @@ describe('resolveApprovalPasskey', () => {
     expect(result).toEqual({});
   });
 
-  test('falls back to passkeyUnsupported when startAuthentication fails with NotSupportedError', async () => {
-    const result = await resolveApprovalPasskey(REQUIRED, {
-      passkeysSupported: true,
+  test('returns empty object without prompting while this session skips checks for the app', async () => {
+    let called = false;
+    const need = {
+      ...WITH_STEP_UP,
+      sessionTrust: { id: 'trust-1', callerLabel: 'Example Desktop', idleExpiresAt: 'x', absoluteExpiresAt: 'y' },
+    } as unknown as ApprovalPasskeyNeed;
+    const result = await resolveApprovalPasskey(need, {
+      passkeysSupported: false,
       answer: async () => {
-        throw new PasskeyPromptError(Object.assign(new Error('not supported'), { name: 'NotSupportedError' }));
+        called = true;
+        return ASSERTION;
+      },
+      stepUp: async () => {
+        called = true;
+        return 'step-up-1';
       },
     });
-    expect(result).toEqual({ passkeyUnsupported: true });
+    expect(called).toBe(false);
+    expect(result).toEqual({});
+  });
+
+  test('opens the step-up dialog instead of the passkey prompt when the window has no passkeys', async () => {
+    let prompted = false;
+    let asked: unknown = null;
+    const result = await resolveApprovalPasskey(WITH_STEP_UP, {
+      passkeysSupported: false,
+      answer: async () => {
+        prompted = true;
+        return ASSERTION;
+      },
+      stepUp: async (need) => {
+        asked = need;
+        return 'step-up-1';
+      },
+    });
+    expect(prompted).toBe(false);
+    expect(result).toEqual({ approvalStepUpId: 'step-up-1' });
+    expect((asked as { stepUp: unknown; challengeToken: string }).stepUp).toEqual(STEP_UP);
+    expect((asked as { challengeToken: string }).challengeToken).toBe('tok-1');
+  });
+
+  test('opens the step-up dialog when the passkey prompt fails with NotSupportedError', async () => {
+    const result = await resolveApprovalPasskey(WITH_STEP_UP, {
+      passkeysSupported: true,
+      answer: async () => { throw notSupported(); },
+      stepUp: async () => 'step-up-2',
+    });
+    expect(result).toEqual({ approvalStepUpId: 'step-up-2' });
+  });
+
+  test('a NotSupportedError without other ways to confirm stays a passkey error', async () => {
+    let asked = false;
+    const failure = resolveApprovalPasskey(REQUIRED, {
+      passkeysSupported: true,
+      answer: async () => { throw notSupported(); },
+      stepUp: async () => {
+        asked = true;
+        return 'step-up-3';
+      },
+    });
+    await expect(failure).rejects.toBeInstanceOf(PasskeyPromptError);
+    expect(asked).toBe(false);
+  });
+
+  test('closing the step-up dialog is a cancelled prompt that asks for another tap', async () => {
+    const failure = resolveApprovalPasskey(WITH_STEP_UP, {
+      passkeysSupported: false,
+      stepUp: async () => { throw new ApprovalStepUpCancelled(); },
+    });
+    await expect(failure).rejects.toBeInstanceOf(PasskeyPromptError);
+    await expect(failure).rejects.toMatchObject({ kind: 'cancelled', message: approvalStepUpCancelledMessage });
   });
 
   test('throws PasskeyPromptError when user cancels with NotAllowedError or AbortError', async () => {
-    await expect(resolveApprovalPasskey(REQUIRED, {
+    await expect(resolveApprovalPasskey(WITH_STEP_UP, {
       passkeysSupported: true,
       answer: async () => {
         throw new PasskeyPromptError(Object.assign(new Error('cancelled'), { name: 'NotAllowedError' }));
       },
+      stepUp: async () => 'never',
     })).rejects.toBeInstanceOf(PasskeyPromptError);
 
     await expect(resolveApprovalPasskey(REQUIRED, {
@@ -96,5 +159,18 @@ describe('resolveApprovalPasskey', () => {
         throw new PasskeyPromptError(Object.assign(new Error('aborted'), { name: 'AbortError' }));
       },
     })).rejects.toBeInstanceOf(PasskeyPromptError);
+  });
+});
+
+describe('approvalNeedsPasskeyPrompt', () => {
+  test('only a required offer without a session skip, in a window with passkeys, needs the prompt', () => {
+    expect(approvalNeedsPasskeyPrompt(REQUIRED, true)).toBe(true);
+    expect(approvalNeedsPasskeyPrompt(REQUIRED, false)).toBe(false);
+    expect(approvalNeedsPasskeyPrompt({ required: false } as ApprovalPasskeyNeed, true)).toBe(false);
+    expect(approvalNeedsPasskeyPrompt(null, true)).toBe(false);
+    expect(approvalNeedsPasskeyPrompt({
+      ...REQUIRED,
+      sessionTrust: { id: 't', callerLabel: 'App', idleExpiresAt: 'x', absoluteExpiresAt: 'y' },
+    } as unknown as ApprovalPasskeyNeed, true)).toBe(false);
   });
 });

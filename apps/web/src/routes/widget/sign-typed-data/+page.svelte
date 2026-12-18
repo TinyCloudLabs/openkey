@@ -4,9 +4,10 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy,
+    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
     type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
+  import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
   import { activeKeys, ARCHIVED_KEY_MESSAGE } from '$lib/delegate-key-selection';
   import Button from '$lib/components/ui/button.svelte';
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
@@ -15,7 +16,6 @@
   import { registryTypedDataSignRefusal } from '@openkey/capability-review';
   import RegistryRecordRefusal from '$lib/components/signing/registry-record-refusal.svelte';
   import Card from '$lib/components/ui/card.svelte';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
   import { isFromWidgetCounterparty, resolveWidgetOrigin } from '$lib/widget-transport';
 
   const session = authClient.useSession();
@@ -37,7 +37,6 @@
 
   // Exact requesting origin; never '*' (TC-690).
   const origin = resolveWidgetOrigin($page.url.searchParams.get('origin'));
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
   const requester = originAuthority(origin ?? '');
   const reconnectHint = `Go back to ${requester || 'the requesting app'} and connect again to choose a key.`;
   const refusalMessage = $derived(archivedKey ? ARCHIVED_KEY_MESSAGE :
@@ -188,10 +187,11 @@
     error = '';
 
     // TC-3442: the passkey prompt comes first, straight from the tap. A dismissed prompt reached nothing: the same offer
-    // stays for the next tap.
+    // stays for the next tap. A window without passkeys confirms with an email code or a phone.
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
+    let approvalStepUpId: string | undefined;
     try {
-      passkeyAssertion = await answerApprovalPasskey(passkeyNeed);
+      ({ passkeyAssertion, approvalStepUpId } = await resolveApprovalPasskey(passkeyNeed, { answer: answerApprovalPasskey }));
     } catch (e: unknown) {
       if (version === requestVersion) {
         error = (e as Error).message;
@@ -201,7 +201,7 @@
     }
 
     try {
-      const result = await api.signTypedData(key.id, typedData, passkeyAssertion, origin ?? undefined);
+      const result = await api.signTypedData(key.id, typedData, passkeyAssertion, origin ?? undefined, approvalStepUpId);
       if (version !== requestVersion) return;
       sendResponse({
         type: 'openkey:signTypedData:response',
@@ -272,7 +272,7 @@
   {:else if !$session.data}
     <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
       <p class="mb-4">Sign in to sign data</p>
-      <Button href={withPasskeysFlag(`/auth/login?redirect=/widget/sign-typed-data?origin=${encodeURIComponent(origin ?? '')}`, passkeysSupported)}>Sign In</Button>
+      <Button href={`/auth/login?redirect=/widget/sign-typed-data?origin=${encodeURIComponent(origin ?? '')}`}>Sign In</Button>
     </div>
   {:else if loading}
     <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
@@ -320,6 +320,8 @@
           {error || offerFailure}
         </Card>
       {/if}
+
+      <ApprovalSkipStatus need={passkeyOffer?.need} onstopped={() => { passkeyOffer = null; passkeyOfferRevision++; }} />
 
       <div class="flex gap-3 mt-auto">
         <Button variant="secondary" class="flex-1" onclick={cancel}>Cancel</Button>

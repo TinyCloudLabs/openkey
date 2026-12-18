@@ -362,6 +362,60 @@ if (process.env.OPENKEY_SPACE_HOST_CHILD !== '1') {
       await refusal(act(link, owner, 'approve', { passkeyAssertion: await answer(link) }), 200);
     });
 
+    test('a desktop app confirms it with an email code, and no skip is offered for a link', async () => {
+      const owner = await managedOwner();
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      await createSoftPasskey(prisma, owner.userId, true, WEB_ORIGIN);
+      const link = await makeLink(owner.address);
+      await loadedMessage(link, owner);
+
+      // A client that says it cannot show a passkey is still asked.
+      expect(await refusal(act(link, owner, 'approve', { passkeyUnsupported: true }), 403))
+        .toMatchObject({ code: 'passkey_approval_required' });
+      const offer = await refusal(act(link, owner, 'passkey'), 200) as {
+        required: boolean; challengeToken: string; stepUp: { methods: string[]; sessionSkipEligible: boolean; callerLabel: string | null };
+        sessionTrust?: unknown;
+      };
+      expect(offer.required).toBe(true);
+      expect(offer.stepUp).toMatchObject({ sessionSkipEligible: false, callerLabel: null });
+      expect([...offer.stepUp.methods].sort()).toEqual(['email', 'qr_passkey']);
+      expect(offer.sessionTrust).toBeUndefined();
+
+      const started = await refusal(post('/api/approval-step-up', { challengeToken: offer.challengeToken, method: 'email', trustRequested: true }, owner.cookie), 200) as {
+        stepUpId: string; trustRequested: boolean;
+      };
+      expect(started.trustRequested).toBe(false);
+      const { approvalCodeIdentifier } = await import('../services/approval-step-up');
+      const { stepUpCodeDigest } = await import('../services/email-code-storage');
+      const session = await prisma.session.findFirstOrThrow({ where: { userId: owner.userId } });
+      const identifier = approvalCodeIdentifier(session.id, started.stepUpId);
+      await prisma.verification.updateMany({ where: { identifier }, data: { value: `${stepUpCodeDigest(identifier, '123456')}:0` } });
+      await refusal(post(`/api/approval-step-up/${started.stepUpId}/email-code`, { code: '123456' }, owner.cookie), 200);
+
+      expect(await refusal(act(link, owner, 'approve', { approvalStepUpId: started.stepUpId }), 200)).toMatchObject({ approved: true });
+      expect((await collect(link)).status).not.toBe('deadline');
+      expect(await prisma.approvalSessionTrust.count({ where: { userId: owner.userId } })).toBe(0);
+    });
+
+    test('a storage-settings link asks for the passkey even when the client says it cannot show one', async () => {
+      const owner = await managedOwner();
+      await prisma.user.update({ where: { id: owner.userId }, data: { passkeyApprovalMode: 'ALWAYS' } });
+      await createSoftPasskey(prisma, owner.userId, true, WEB_ORIGIN);
+      const payload = {
+        version: 2, subject: `did:pkh:eip155:1:${owner.address}`, nodes: [{ did: NODE_DID, url: NODE_ORIGIN }],
+        spaces: [{ space: `tinycloud:pkh:eip155:1:${owner.address.toLowerCase()}:default`, nodes: [{ did: NODE_DID, mode: 'read-write' }] }],
+        encryptionNode: NODE_DID, updated_at: '2026-12-14T12:00:00.000Z', sequence: 1,
+      };
+      const link = await makeLink(owner.address, { request: { context: { kind: 'registry-publish', version: 1, payload } } });
+      expect((await load(link, owner.cookie)).status).toBe(200);
+      const publish = (body: Record<string, unknown>) =>
+        post(`/api/approval-requests/${link.id}/registry-publish/approve`, { keyId: owner.keyId, ...body }, owner.cookie);
+      expect(await refusal(publish({}), 403)).toMatchObject({ code: 'passkey_approval_required' });
+      expect(await refusal(publish({ passkeyUnsupported: true }), 403)).toMatchObject({ code: 'passkey_approval_required' });
+      expect(await refusal(publish({ approvalStepUpId: randomUUID() }), 403)).toMatchObject({ code: 'approval_step_up_invalid' });
+      await noResult(link);
+    });
+
     test('the delegation route does not answer a space-host request', async () => {
       const owner = await managedOwner();
       const link = await makeLink(owner.address);

@@ -225,8 +225,7 @@ export type AccountSetupPhase =
 /** Proof sent to `POST /api/account-setup/:id/approve`. */
 export type AccountSetupApprovalProof =
   | { passkeyAssertion: ApprovalPasskeyAssertion }
-  | { emailCode: string }
-  | { passkeyUnsupported: true };
+  | { emailCode: string };
 
 /** How the owner confirms this request: the passkey offer, or the masked email a code goes to. */
 export type AccountSetupStepUp =
@@ -251,8 +250,8 @@ const TOP_LEVEL_WEBAUTHN_CODES = new Set([
 /**
  * True when passkey confirmation in an embedded frame cannot run in-place and
  * needs OpenKey's top-level account setup window instead. Always returns false
- * outside an embedded frame and for unsupported-runtime errors (which use the
- * `passkeyUnsupported` fallback instead of a popup).
+ * outside an embedded frame and for unsupported-runtime errors (a new window
+ * would not have passkeys either).
  */
 export function passkeyNeedsTopLevelContext(
   error: unknown,

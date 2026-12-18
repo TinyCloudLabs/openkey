@@ -3,8 +3,8 @@
   import { authClient, authErrorMessage } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import { activeKeys } from '$lib/delegate-key-selection';
-  import { answerApprovalPasskey, isPasskeyApprovalRefusal, PasskeyPromptError, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
-  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { isPasskeyApprovalRefusal, PasskeyPromptError, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
   import Button from '$lib/components/ui/button.svelte';
   import CloseTabButton from '$lib/components/ui/close-tab-button.svelte';
   import DonePage from '$lib/components/approval/done-page.svelte';
@@ -207,12 +207,10 @@
           params: [canonicalMessage, activeAccount],
         });
       } else {
-        const supported = passkeysSupportedInRuntime();
-        if (!supported) {
-          payload.passkeyUnsupported = true;
-        } else if (passkeyOffer?.required) {
-          payload.passkeyAssertion = await answerApprovalPasskey(passkeyOffer);
-        }
+        // The passkey prompt, or in a window without passkeys an email code or a phone; nothing while the session skips.
+        const { passkeyAssertion, approvalStepUpId } = await resolveApprovalPasskey(passkeyOffer);
+        if (passkeyAssertion) payload.passkeyAssertion = passkeyAssertion;
+        if (approvalStepUpId) payload.approvalStepUpId = approvalStepUpId;
       }
 
       const response = await fetch(`${API_URL}/api/approval-requests/${request.requestId}/registry-publish/approve`, {
@@ -386,6 +384,7 @@
             <Button variant="ghost" class="w-full" disabled={busy} onclick={decline}>Decline</Button>
           </div>
         {:else}
+          <ApprovalSkipStatus class="mb-3" need={passkeyOffer} onstopped={() => fetchPasskeyOffer(matchedKey.id)} />
           <div class="grid w-full gap-2.5">
             <Button class="w-full" disabled={busy} onclick={approve}>
               {busy ? 'Signing...' : 'Approve and sign'}

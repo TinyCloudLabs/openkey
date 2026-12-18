@@ -28,10 +28,7 @@
     type CapabilityGrant,
   } from '@openkey/capability-review';
   import { DEVICE } from '@openkey/sdk/approval-copy';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
   import Delegate from '../delegate/+page.svelte';
-
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
 
   const session = authClient.useSession();
   let userCode = $state($page.url.searchParams.get('user_code') ?? $page.url.searchParams.get('code') ?? '');
@@ -107,7 +104,7 @@
       // /delegate re-reads the request by code and refuses a mismatched link.
       deviceUserCode: formatDeviceUserCode(request.userCode),
     });
-    return withPasskeysFlag(`/delegate?${params.toString()}`, passkeysSupported);
+    return `/delegate?${params.toString()}`;
   });
 
   async function findRequest() {

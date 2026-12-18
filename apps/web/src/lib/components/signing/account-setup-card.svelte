@@ -20,7 +20,7 @@
     key: Pick<EthereumKey, 'id' | 'address' | 'keyType'>;
     /** The app this widget verified; named to the owner on the inline setup screen. */
     requestOrigin: string;
-    /** False when this runtime lacks WebAuthn passkey support (e.g., Electron or `passkeys=false`). */
+    /** False when this runtime lacks WebAuthn passkey support (e.g., an Electron window). */
     passkeysSupported?: boolean;
     /** True in an embedded iframe where cross-origin WebAuthn restrictions may require a top-level setup window. */
     allowPopupFallback?: boolean;

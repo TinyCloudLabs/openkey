@@ -13,7 +13,7 @@
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { termsGate } from '$lib/terms-gate';
   import { SIGN_IN_AGAIN_TO_AGREE } from '$lib/terms';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import { createApproveVisibility } from '$lib/approve-visibility';
   import {
     answerApprovalPasskey,
@@ -60,7 +60,7 @@
   const origin = resolveWidgetOrigin($page.url.searchParams.get('origin'));
   const requestId = $page.url.searchParams.get('requestId');
   const versionOk = $page.url.searchParams.get('protocolVersion') === String(PRESENT_CREDENTIAL_PROTOCOL_VERSION);
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime();
   // The SDK says when it cannot open a window from this page (an in-app browser): the frame then points to a browser.
   const windowOffered = $page.url.searchParams.get('newWindow') !== 'false';
   const counterparty: Window | null = typeof window === 'undefined'
@@ -453,7 +453,7 @@
   }
 
   function signInWindow() {
-    window.location.href = withPasskeysFlag(`/auth/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`, passkeysSupported);
+    window.location.href = `/auth/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`;
   }
 
   // A disabled button keeps full opacity: the browser reports a faded button as not in plain view.

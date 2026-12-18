@@ -7,11 +7,11 @@
   // OpenKey's default and answers `published`; both complete immediately with nothing shown (TC-4593).
   // Any other account sees one screen ("Register where your TinyCloud lives") whose primary button,
   // Approve, confirms that record with a passkey (or starts the email code flow when the account has no
-  // step-up passkey), with a working Skip under it: the owner is never trapped (`onskip`). When the runtime lacks
-  // WebAuthn passkey support, confirmation proceeds with `{ passkeyUnsupported: true }` using the
-  // authenticated session. In an embedded iframe, if passkey confirmation requires a top-level
-  // browser context, it falls back to opening OpenKey's account setup window only when the caller allows
-  // it (the sign widgets never do: the step stays in the same OpenKey view, and Skip is the way on).
+  // step-up passkey), with a working Skip under it: the owner is never trapped (`onskip`). When this window can't
+  // show a passkey prompt, the screen says so and Skip goes on without the record. In an embedded iframe, if passkey
+  // confirmation requires a top-level browser context, it falls back to opening OpenKey's account setup window only
+  // when the caller allows it (the sign widgets never do: the step stays in the same OpenKey view, and Skip is the
+  // way on).
   // Under "More options", the owner may type a node of their own (TC-4436), which keeps its own confirm screen.
   import { untrack } from 'svelte';
   import { api, type EthereumKey } from '$lib/api';
@@ -57,7 +57,7 @@
     requestOrigin: string | null;
     /** Optional context appended in parentheses after the requesting host. */
     requesterNote?: string | null;
-    /** False when the runtime lacks WebAuthn passkey support (e.g., Electron or `passkeys=false`). */
+    /** False when the runtime lacks WebAuthn passkey support (e.g., an Electron window). */
     passkeysSupported?: boolean;
     /** True in an embedded iframe where cross-origin WebAuthn restrictions may require a top-level window. */
     allowPopupFallback?: boolean;
@@ -209,8 +209,7 @@
       email = null;
       offer = null;
       detailsOpen = false;
-      // When the runtime lacks WebAuthn passkeys and the account uses passkey step-up, skip minting
-      // a WebAuthn challenge and proceed with the unsupported-runtime approval proof on tap. Email-only
+      // A window without passkeys needs no passkey challenge: Approve says so and Skip goes on. Email-only
       // accounts still query step-up to obtain the masked email address.
       if (result.stepUp === 'email' || passkeysSupported) {
         await loadStepUp();
@@ -321,10 +320,14 @@
     }
   }
 
+  function passkeyUnavailableNotice(): string {
+    return onskip ? "Passkeys can't open in this window. Choose Skip to continue." : "Passkeys can't open in this window.";
+  }
+
   async function confirmPasskey() {
     if (!prepared || (passkeysSupported && !offer) || phase === 'approving' || popupOpen) return;
     if (!passkeysSupported) {
-      await approveWithProof({ passkeyUnsupported: true });
+      notice = passkeyUnavailableNotice();
       return;
     }
     const current = offer;
@@ -342,8 +345,8 @@
     } catch (error) {
       if (destroyed) return;
       if (isPasskeyNotSupportedError(error)) {
-        offer = null;
-        await approveWithProof({ passkeyUnsupported: true });
+        notice = passkeyUnavailableNotice();
+        phase = 'confirm';
         return;
       }
       if (passkeyNeedsTopLevelContext(error, context)) {

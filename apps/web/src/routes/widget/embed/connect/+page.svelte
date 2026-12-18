@@ -56,7 +56,7 @@
   // Every message goes to the exact embedding origin; never '*' (TC-688).
   const origin = resolveWidgetOrigin($page.url.searchParams.get('origin'));
   const hasEoa = $page.url.searchParams.get('hasEoa') === 'true';
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime();
   const requestId = $page.url.searchParams.get('requestId');
   const protocolVersion = $page.url.searchParams.get('protocolVersion') === '2' && requestId ? 2 : null;
   const phase = protocolVersion === 2 && requestId ? { requestId, protocolVersion } : {};

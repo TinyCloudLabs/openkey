@@ -6,15 +6,16 @@
   import { api, type EthereumKey } from '$lib/api';
   import { activeKeys } from '$lib/delegate-key-selection';
   import {
-    answerApprovalPasskey,
+    approvalNeedsPasskeyPrompt,
     approvalPasskeyOfferFresh,
     isPasskeyApprovalRefusal,
     passkeyPromptCopy,
     PasskeyPromptError,
+    resolveApprovalPasskey,
     tapStillCounts,
     type ApprovalPasskeyNeed,
   } from '$lib/approval-passkey';
-  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
   import { probeOriginsFor, watchHostPeer, type PeerRecognitionState } from '$lib/host-peer-recognition';
   import { shortWallet } from '$lib/approval-stop';
   import { formatEndDay } from '$lib/approval-expiry';
@@ -304,7 +305,6 @@
     try {
       const payload: Record<string, unknown> = { keyId: matchedKey.id };
       if (matchedKey.keyType === 'EXTERNAL') payload.externalSignature = await externalSignature(matchedKey);
-      else if (!passkeysSupportedInRuntime()) payload.passkeyUnsupported = true;
       else {
         let need = passkeyOffer && (!passkeyOffer.required || approvalPasskeyOfferFresh(passkeyOfferFetchedAt)) ? passkeyOffer : null;
         if (!need) {
@@ -313,13 +313,16 @@
           await fetchPasskeyOffer(matchedKey);
           need = passkeyOffer;
           if (!need) return;
-          if (need.required && !tapStillCounts()) {
+          if (approvalNeedsPasskeyPrompt(need) && !tapStillCounts()) {
             notice = passkeyPromptCopy.tapAgain;
             refocusApprove = true;
             return;
           }
         }
-        if (need.required) payload.passkeyAssertion = await answerApprovalPasskey(need);
+        // The passkey prompt, or in a window without passkeys an email code or a phone; nothing while the session skips.
+        const { passkeyAssertion, approvalStepUpId } = await resolveApprovalPasskey(need);
+        if (passkeyAssertion) payload.passkeyAssertion = passkeyAssertion;
+        if (approvalStepUpId) payload.approvalStepUpId = approvalStepUpId;
       }
       const result = await post('space-host/approve', payload);
       if (result.ok) {
@@ -411,7 +414,7 @@
           error={error || null}
           approveBlockedReason={blockedReason}
           {peerRecognition}
-          passkeyRequired={passkeyOffer?.required === true}
+          passkeyRequired={approvalNeedsPasskeyPrompt(passkeyOffer)}
           previewPending={passkeyOffer === null && !error}
           context={server}
           showSigner={keys.length > 1}
@@ -423,6 +426,7 @@
           onSelectionChange={() => {}}
           onEditingChange={() => {}}
         />
+        <ApprovalSkipStatus class="mt-3" need={passkeyOffer} onstopped={() => fetchPasskeyOffer(matchedKey)} />
         {#if passkeyInAppBrowser && error}
           <div class="mt-3 flex flex-wrap items-center gap-3 text-sm text-surface-600" data-testid="passkey-copy-link">
             <Button variant="secondary" onclick={() => void copyPageLink()} class="rounded-xl">{passkeyPromptCopy.copyLink}</Button>

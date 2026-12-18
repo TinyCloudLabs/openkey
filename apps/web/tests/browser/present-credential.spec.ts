@@ -151,6 +151,13 @@ async function openEmbed(page: Page, request: Message | null, challenge: unknown
   return page.frameLocator('#w');
 }
 
+/** Every frame of this page starts without WebAuthn, as in a desktop app window. */
+async function withoutPasskeys(page: Page) {
+  await page.context().addInitScript(() => {
+    delete (window as { PublicKeyCredential?: unknown }).PublicKeyCredential;
+  });
+}
+
 /**
  * Clicks a button inside the frame. Just after the frame first paints, Chromium can still deliver a click to the
  * site's page instead, so the click is repeated until the frame itself has taken the pointer press.
@@ -532,8 +539,9 @@ test.describe('framed on a site', () => {
   });
 
   test('a passkey the setting asks for, on a browser without passkeys: the line says where to confirm, and Close is the only button', async ({ page }) => {
+    await withoutPasskeys(page);
     const api = await mockApi(page, { replies: { prepare: { ...prepared([NEWER]), passkey: PASSKEY_NEEDED } } });
-    const frame = await openEmbed(page, domainRequest, HELD_CHALLENGE, '&passkeys=false');
+    const frame = await openEmbed(page, domainRequest);
     await expect(frame.getByTestId('present-passkeys-unavailable')).toHaveText(
       `This browser can't use passkeys. Open ${SITE_HOST} in a browser that supports passkeys to confirm.`,
     );
@@ -550,7 +558,8 @@ test.describe('framed on a site', () => {
     const api = await mockApi(page, {
       replies: { prepare: prepared([]), 'acquire-start': { passkey: PASSKEY_NEEDED, savePlan: 'registered', needsSetup: false } },
     });
-    const frame = await openEmbed(page, { ...domainRequest, emailHint: 'alex@acme.com' }, HELD_CHALLENGE, '&passkeys=false');
+    await withoutPasskeys(page);
+    const frame = await openEmbed(page, { ...domainRequest, emailHint: 'alex@acme.com' });
     await press(frame, frame.getByRole('button', { name: 'Send code' }));
     await expect(frame.getByTestId('present-passkeys-unavailable')).toHaveText(
       `This browser can't use passkeys. Open ${SITE_HOST} in a browser that supports passkeys to confirm.`,
