@@ -218,6 +218,8 @@ export const CODE = {
   headingShort: 'Paste this code into your {destination}',
   headingFull: 'Paste this into your {destination}',
   line: '{requester} is waiting for it.',
+  /** In place of `line` when OpenKey can't name who asked. */
+  lineUnnamed: 'Your {destination} is waiting for it.',
   lineNotReached: 'OpenKey couldn’t reach your {destination} by itself. Paste this code there instead.',
   lineNoShortCode: 'OpenKey couldn’t make a short code, so here is the full one. It works the same way.',
   lineRevoke: 'Your {destination} needs it to finish revoking the permission.',
@@ -242,10 +244,14 @@ export const CODE = {
     lineNewCode: 'Code expired. Get a new code, or start again in the CLI.',
     /** The approval has ended too: no new code can be made. */
     lineApprovalEnded: 'Code expired, and so has this approval. Start again in the CLI.',
+    /** An approval request keeps its own saved answer: the command that made it collects that without a code. */
+    lineSavedApproval: 'Code expired. Your approval is still saved. Re-run the command in your terminal to pick it up.',
     box: 'Expired',
     newCode: 'Get a new code',
     newCodeFailed: 'Couldn’t get a new code. Try once more, or start over in the CLI.',
   },
+  /** An approved request that hands its answer over by code, on a page with no code to show: in place of `DONE.approved.line`. */
+  savedLine: 'Your approval is saved. If your terminal is still waiting, re-run the command there to pick it up.',
   /** Read out once, when a minute is left. */
   oneMinuteLeft: '1 minute left to use this code.',
 } as const;

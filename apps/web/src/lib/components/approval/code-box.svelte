@@ -13,11 +13,7 @@
   import type { SpaceReadiness } from '$lib/delegate-space-setup';
   import { CODE, STOP_PARTS, codeDestinationWord, fill, type CodeDestination } from '@openkey/sdk/approval-copy';
 
-  interface Props {
-    /** The short code. Empty when OpenKey could not make one: the full code is then the only code. */
-    shortCode?: string;
-    /** The full code, always there. */
-    fullCode: string;
+  interface CommonProps {
     /** The small line above the heading. */
     eyebrow: string;
     /** The line under the heading. */
@@ -29,6 +25,18 @@
     announcement?: string;
     /** The short code ran out: the page says so and nothing can be copied. */
     expired?: boolean;
+    /** Status and code of the reply that went wrong, for support. */
+    support?: string;
+    spaceNote?: SpaceReadiness | null;
+  }
+
+  /** A delegation the page holds: its full code is always there, and a new short code can be made for it. */
+  interface DelegationCodeProps extends CommonProps {
+    savedApproval?: false;
+    /** The short code. Empty when OpenKey could not make one: the full code is then the only code. */
+    shortCode?: string;
+    /** The full code, always there. */
+    fullCode: string;
     /** The approval has ended too, so no new code can be made. */
     approvalEnded?: boolean;
     /** Asks for a new short code for the same approval. */
@@ -39,14 +47,29 @@
     newCodeFailed?: boolean;
     /** The full code is shown in place of the short one. */
     showFull?: boolean;
-    /** Status and code of the reply that went wrong, for support. */
-    support?: string;
-    spaceNote?: SpaceReadiness | null;
   }
 
+  /**
+   * An approval request's own code. Its answer is saved with the request, so there is one short code and nothing
+   * else to copy or ask for: when the code runs out, the command collects the saved answer.
+   */
+  interface SavedApprovalCodeProps extends CommonProps {
+    savedApproval: true;
+    shortCode: string;
+    fullCode?: never;
+    approvalEnded?: never;
+    onNewCode?: never;
+    newCodeBusy?: never;
+    newCodeFailed?: never;
+    showFull?: never;
+  }
+
+  type Props = DelegationCodeProps | SavedApprovalCodeProps;
+
   let {
+    savedApproval = false,
     shortCode = '',
-    fullCode,
+    fullCode = '',
     eyebrow,
     line,
     destination = 'terminal',
@@ -66,7 +89,7 @@
   const COPIED_MS = 2000;
 
   const where = $derived(codeDestinationWord(destination));
-  const full = $derived(!shortCode || showFull);
+  const full = $derived(!savedApproval && (!shortCode || showFull));
   const code = $derived(full ? fullCode : shortCode);
   let copied = $state(false);
   let copyFailed = $state(false);
@@ -109,9 +132,9 @@
 </script>
 
 {#if expired}
-  <p class={eyebrowClass}>{CODE.expired.eyebrow}</p>
+  <p class={eyebrowClass}>{savedApproval ? eyebrow : CODE.expired.eyebrow}</p>
   <h1 use:focusHeading class={headingClass}>{CODE.expired.heading}</h1>
-  <p role="timer" aria-live="off" class="m-0 mb-3.5 text-pretty">{approvalEnded ? CODE.expired.lineApprovalEnded : CODE.expired.lineNewCode}</p>
+  <p role="timer" aria-live="off" class="m-0 mb-3.5 text-pretty">{savedApproval ? CODE.expired.lineSavedApproval : approvalEnded ? CODE.expired.lineApprovalEnded : CODE.expired.lineNewCode}</p>
   <div class="mt-2 mb-3 grid w-full justify-items-center gap-2.5 rounded-2xl border border-dashed border-surface-300 bg-surface-50 px-3.5 pt-[26px] pb-4" data-code-box>
     <span class="{shortCodeClass} text-surface-400 line-through">{shortCode}</span>
     <span class="text-[12.5px] text-surface-500">{CODE.expired.box}</span>
@@ -183,17 +206,19 @@
     </Button>
     <p class="sr-only" role="status" aria-live="polite">{copied ? CODE.copied : ''}</p>
 
-    <p class="mt-3.5 mb-0 grid grid-cols-[16px_1fr] gap-[9px] text-left text-[13px] leading-[1.45] text-surface-500">
-      <Icon name="alert" class="mt-px h-4 w-4" />
-      <span>{fill(full ? CODE.warningShort : CODE.warning, { destination: where })}</span>
-    </p>
+    {#if !savedApproval}
+      <p class="mt-3.5 mb-0 grid grid-cols-[16px_1fr] gap-[9px] text-left text-[13px] leading-[1.45] text-surface-500">
+        <Icon name="alert" class="mt-px h-4 w-4" />
+        <span>{fill(full ? CODE.warningShort : CODE.warning, { destination: where })}</span>
+      </p>
+    {/if}
 
     {#if spaceNote}
       <SpaceNote note={spaceNote} />
     {/if}
 
     <div class="mt-3.5 flex flex-wrap items-center justify-center gap-x-1.5 text-[13px] leading-normal text-surface-500">
-      {#if !full}
+      {#if !full && !savedApproval}
         <button type="button" class="cursor-pointer border-0 bg-transparent p-0 font-semibold text-surface-950 underline decoration-surface-300 underline-offset-[3px]" onclick={openFull}>{CODE.useFull}</button>
         <span aria-hidden="true">·</span>
       {/if}
