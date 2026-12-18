@@ -267,7 +267,7 @@ Production API logs flow from `api` (`tc.logship: openkey-api`) over loopback GE
 - **Follow-up ops alignment (`TinyCloudLabs/tinycloud-dev-sam`):** Sync `openkey-api` into `ops/logging/fields.json`, `ops/betterstack/sources.json`, and `ops/logging/vendors.json` (`pending` -> `active`), and unpark `roci-logs` (`tools/roci-logs/config.json` and `skills/roci-logs/SKILL.md`).
 - **Post-deploy verification & rollback:**
   - **Verify:** Confirm the `vector` container is running cleanly on each serving CVM, verify initial `openkey_api` rows appear via `roci-logs`, and confirm post-ingest Better Stack metering against day-1 usage.
-  - **Rollback:** Revert the log-shipper additions in `docker-compose.prod.yml` and redeploy via `.github/workflows/deploy-api.yml` to restore standard Docker logging on `api`.
+  - **Rollback:** For immediate emergency rollback of a live deploy, rerun the last known-good deploy workflow (`gh run rerun <last good run>`, per `.github/workflows/deploy-api.yml`). For a source rollback on `main`, revert the full log-shipper PR merge commit (`docker-compose.prod.yml`, `scripts/tc3701-logship.mjs`, the `.github/workflows/deploy-api.yml` pre-flight step, and the `Log shipper boundary` entry in `.github/required-checks.json` together, since reverting `docker-compose.prod.yml` alone fails both `check --require-pinned` and the required `Log shipper boundary` check) and redeploy via `.github/workflows/deploy-api.yml` to restore standard Docker logging on `api`.
 
 The exporter normalizes `did_pkh` rows to their lowercase EVM address, merges them with
 `address` rows, and emits each normalized identity once as compact JSON with only `kind`
