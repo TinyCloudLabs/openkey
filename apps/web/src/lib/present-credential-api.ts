@@ -14,6 +14,8 @@ export type PreparedHeld = {
   accountDid: string;
   matches: SavedEmail[];
   savePlan: SavePlan;
+  /** True only when the account's credentials space is not registered anywhere OpenKey can save to. */
+  needsSetup: boolean;
   passkey: ApprovalPasskeyNeed;
 };
 
@@ -69,7 +71,7 @@ export const presentCredentialApi = {
     return call<PreparedOwner | ExternalAccount>('/offer', input);
   },
   acquireStart(input: { intentId: string; email: string }) {
-    return call<{ passkey: ApprovalPasskeyNeed; savePlan: SavePlan }>('/acquire-start', input);
+    return call<{ passkey: ApprovalPasskeyNeed; savePlan: SavePlan; needsSetup: boolean }>('/acquire-start', input);
   },
   acquireComplete(input: { intentId: string; code: string; passkeyAssertion?: ApprovalPasskeyAssertion }) {
     return call<{ acquiredAndSaved: boolean; savePromised: boolean }>('/acquire-complete', input);

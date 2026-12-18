@@ -6,8 +6,10 @@ import {
   PRESENT_CREDENTIAL_PROFILE,
   PRESENT_CREDENTIAL_VCT,
   accountDidOf,
+  PRESENT_CREDENTIAL_DOMAIN,
   answeringKey,
   checkEmail,
+  checkPresentRequest,
   checkedPresentRequest,
   checksumAddress,
   cleanCode,
@@ -17,6 +19,9 @@ import {
   heldScreen,
   ownerHintFor,
   ownsSite,
+  passkeyOutOfReach,
+  passkeyRefusalLine,
+  passkeyRetryButton,
   presentCredentialCopy,
   sharingLabel,
   shortAddress,
@@ -26,7 +31,7 @@ import {
   type SavedEmail,
 } from './present-credential';
 
-const ISSUERS = [{ issuerDid: 'did:web:issuer.example' }];
+const ISSUERS = [{ issuerDid: 'did:web:issuer.credentials.org' }];
 const DOMAIN_RULE: PresentRequirement = {
   kind: 'emailDomain', profile: PRESENT_CREDENTIAL_PROFILE, vct: PRESENT_CREDENTIAL_VCT,
   domains: ['acme.com'], discloseClaims: ['emailDomain'], acceptedIssuers: ISSUERS,
@@ -110,6 +115,38 @@ describe('checkedPresentRequest', () => {
     expect(checkedPresentRequest({ ...base, keyId: 'bad key' })).toBeNull();
     expect(checkedPresentRequest({ ...base, allowAcquire: 'yes' })).toBeNull();
   });
+
+  test('an issuer outside the accepted set is refused by name, before anything is looked up', () => {
+    const elsewhere = { ...DOMAIN_RULE, acceptedIssuers: [{ issuerDid: 'did:web:issuer.example' }] };
+    expect(checkPresentRequest({ ...base, requirements: [elsewhere] })).toEqual({ ok: false, code: 'ISSUER_NOT_ALLOWED' });
+    const otherKid = { ...EXACT_RULE, acceptedIssuers: [{ issuerDid: 'did:web:issuer.credentials.org', kid: 'did:web:issuer.credentials.org#other' }] };
+    expect(checkPresentRequest({ ...base, requirements: [otherKid] })).toEqual({ ok: false, code: 'ISSUER_NOT_ALLOWED' });
+    const mixed = { ...DOMAIN_RULE, acceptedIssuers: [...ISSUERS, { issuerDid: 'did:web:issuer.example' }] };
+    expect(checkPresentRequest({ ...base, requirements: [mixed] })).toEqual({ ok: false, code: 'ISSUER_NOT_ALLOWED' });
+    expect(checkedPresentRequest({ ...base, requirements: [elsewhere] })).toBeNull();
+  });
+
+  test('a malformed request stays invalid whatever issuer it names', () => {
+    const elsewhere = [{ issuerDid: 'did:web:issuer.example' }];
+    expect(checkPresentRequest({ ...base, requirements: [{ ...DOMAIN_RULE, domains: [], acceptedIssuers: elsewhere }] }))
+      .toEqual({ ok: false, code: 'INVALID_REQUEST' });
+    expect(checkPresentRequest({ ...base, requirements: [{ ...DOMAIN_RULE, acceptedIssuers: elsewhere }], keyId: 'bad key' }))
+      .toEqual({ ok: false, code: 'INVALID_REQUEST' });
+  });
+
+  test('the accepted issuer, with or without its key, is kept', () => {
+    const withKid = { ...EXACT_RULE, acceptedIssuers: [{ issuerDid: 'did:web:issuer.credentials.org', kid: 'did:web:issuer.credentials.org#controller' }] };
+    const checked = checkPresentRequest({ ...base, requirements: [withKid] });
+    expect(checked.ok && checked.request.requirement).toEqual(withKid);
+  });
+
+  test('domains follow the shared DNS name rule', () => {
+    for (const domain of ['acme.com', 'mail.acme.co.uk', 'xn--bcher-kva.example', 'a1.b2.io'])
+      expect(PRESENT_CREDENTIAL_DOMAIN.test(domain)).toBe(true);
+    for (const domain of ['acme', 'acme.123', 'acme.c', 'Acme.com', '-acme.com', 'acme-.com', 'acme..com', '.acme.com', 'acme.com.', `${'a'.repeat(64)}.com`])
+      expect(PRESENT_CREDENTIAL_DOMAIN.test(domain)).toBe(false);
+    expect(checkedPresentRequest({ ...base, requirements: [{ ...DOMAIN_RULE, domains: ['acme.123'] }] })).toBeNull();
+  });
 });
 
 describe('addresses and owner hints', () => {
@@ -148,6 +185,57 @@ describe('answeringKey', () => {
     expect(answeringKey([primary, other], 'unknown')?.id).toBe('primary');
     expect(answeringKey([primary, archived], 'archived')?.id).toBe('primary');
     expect(answeringKey([other], undefined)).toBeNull();
+  });
+
+  test('with no primary key, the oldest active wallet answers, whether the key id is missing or unknown', () => {
+    const newer = key({ id: 'wallet-b', keyType: 'EXTERNAL', createdAt: '2026-05-01T00:00:00.000Z' } as Partial<EthereumKey>);
+    const older = key({ id: 'wallet-a', keyType: 'EXTERNAL', createdAt: '2026-02-01T00:00:00.000Z' } as Partial<EthereumKey>);
+    const retired = key({
+      id: 'wallet-0', keyType: 'EXTERNAL', createdAt: '2025-01-01T00:00:00.000Z', archivedAt: '2026-01-02T00:00:00.000Z',
+    } as Partial<EthereumKey>);
+    expect(answeringKey([newer, older, retired], undefined)?.id).toBe('wallet-a');
+    expect(answeringKey([newer, older, retired], 'unknown')?.id).toBe('wallet-a');
+    expect(answeringKey([newer, older], 'wallet-b')?.id).toBe('wallet-b');
+    expect(answeringKey([newer, primary], undefined)?.id).toBe('primary');
+    const twin = key({ id: 'wallet-c', keyType: 'EXTERNAL', createdAt: '2026-02-01T00:00:00.000Z' } as Partial<EthereumKey>);
+    expect(answeringKey([twin, older], undefined)?.id).toBe('wallet-a');
+    expect(answeringKey([retired], undefined)).toBeNull();
+  });
+});
+
+describe('passkeys', () => {
+  const required = { required: true };
+
+  test('a passkey the setting asks for, on a browser without passkeys, leaves only Close', () => {
+    const base = { passkeysSupported: false, signPasskey: required, acquirePasskey: null, unavailable: false };
+    for (const screen of ['owner', 'confirm', 'verify']) expect(passkeyOutOfReach({ ...base, screen })).toBe(true);
+    expect(passkeyOutOfReach({ ...base, screen: 'code' })).toBe(false);
+    expect(passkeyOutOfReach({ ...base, screen: 'code', acquirePasskey: required })).toBe(true);
+    expect(passkeyOutOfReach({ ...base, screen: 'working' })).toBe(false);
+    expect(passkeyOutOfReach({ ...base, screen: 'failed' })).toBe(false);
+  });
+
+  test('no passkey asked for, or a browser with passkeys, goes on as usual', () => {
+    expect(passkeyOutOfReach({ screen: 'confirm', passkeysSupported: false, signPasskey: null, acquirePasskey: null, unavailable: false })).toBe(false);
+    expect(passkeyOutOfReach({ screen: 'confirm', passkeysSupported: false, signPasskey: { required: false }, acquirePasskey: null, unavailable: false })).toBe(false);
+    expect(passkeyOutOfReach({ screen: 'confirm', passkeysSupported: true, signPasskey: required, acquirePasskey: null, unavailable: false })).toBe(false);
+  });
+
+  test('a browser that turned the passkey down as unsupported leaves only Close', () => {
+    expect(passkeyOutOfReach({ screen: 'confirm', passkeysSupported: true, signPasskey: required, acquirePasskey: null, unavailable: true })).toBe(true);
+  });
+
+  test('a passkey refusal names the button on screen', () => {
+    expect(passkeyRetryButton('owner')).toBe('Open your own site as its owner');
+    expect(passkeyRetryButton('confirm')).toBe('Confirm');
+    expect(passkeyRetryButton('verify')).toBe('Send code');
+    expect(passkeyRetryButton('code')).toBe('Verify');
+    expect(passkeyRefusalLine('passkey_approval_required', 'confirm')).toBe('This needs your passkey. Tap Confirm to try again.');
+    expect(passkeyRefusalLine('passkey_approval_failed', 'code')).toBe("Your passkey didn't confirm this. Tap Verify to try again.");
+    for (const screen of ['owner', 'confirm', 'verify', 'code'] as const) {
+      expect(passkeyRefusalLine('passkey_approval_required', screen)).not.toContain('Approve');
+      expect(passkeyRefusalLine(undefined, screen)).not.toContain('Approve');
+    }
   });
 });
 
@@ -220,6 +308,12 @@ describe('copy', () => {
     expect(presentCredentialCopy.sharedWith('shop.example.com')).toBe('Shared with shop.example.com');
     expect(presentCredentialCopy.noAccountAccess).toBe('No account access');
     expect(presentCredentialCopy.externalButton('shop.example.com', ADDRESS)).toBe('Continue to shop.example.com as 0x5a…ed');
-    expect(presentCredentialCopy.notSaved).toBe('Shared for this visit — couldn’t save to your TinyCloud right now.');
+    expect(presentCredentialCopy.notSaved).toBe("Shared for this visit — couldn't save to your TinyCloud right now.");
+  });
+
+  test('the lines for a browser that cannot confirm here', () => {
+    expect(presentCredentialCopy.passkeysUnavailable('shop.example.com'))
+      .toBe("This browser can't use passkeys. Open shop.example.com in a browser that supports passkeys to confirm.");
+    expect(presentCredentialCopy.openInBrowser('shop.example.com')).toBe('Open shop.example.com in a browser to confirm.');
   });
 });

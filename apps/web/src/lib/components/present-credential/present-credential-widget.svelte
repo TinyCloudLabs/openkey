@@ -15,7 +15,14 @@
   import { SIGN_IN_AGAIN_TO_AGREE } from '$lib/terms';
   import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
   import { createApproveVisibility } from '$lib/approve-visibility';
-  import { answerApprovalPasskey, PasskeyPromptError, type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import {
+    answerApprovalPasskey,
+    isPasskeyApprovalRefusal,
+    isPasskeyNotSupportedError,
+    PasskeyPromptError,
+    type ApprovalPasskeyAssertion,
+    type ApprovalPasskeyNeed,
+  } from '$lib/approval-passkey';
   import { resolveWidgetOrigin } from '$lib/widget-transport';
   import {
     PRESENT_CREDENTIAL_FRAME_HEIGHT,
@@ -24,18 +31,21 @@
     accountDidOf,
     answeringKey,
     checkEmail,
-    checkedPresentRequest,
+    checkPresentRequest,
     cleanCode,
     codeComplete,
     consentLine,
     fromCounterparty,
     heldScreen,
     ownsSite,
+    passkeyOutOfReach,
+    passkeyRefusalLine,
     presentCredentialCopy as copy,
     savesToTinyCloud,
     sharingLabel,
     verifiedHost,
     type PresentChallenge,
+    type PasskeyScreen,
     type PresentRequest,
     type SavedEmail,
     type SavePlan,
@@ -51,6 +61,8 @@
   const requestId = $page.url.searchParams.get('requestId');
   const versionOk = $page.url.searchParams.get('protocolVersion') === String(PRESENT_CREDENTIAL_PROTOCOL_VERSION);
   const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  // The SDK says when it cannot open a window from this page (an in-app browser): the frame then points to a browser.
+  const windowOffered = $page.url.searchParams.get('newWindow') !== 'false';
   const counterparty: Window | null = typeof window === 'undefined'
     ? null
     : inFrame ? (window.parent !== window ? window.parent : null) : window.opener ?? null;
@@ -69,6 +81,10 @@
   let signPasskey = $state<ApprovalPasskeyNeed | null>(null);
   let acquirePasskey = $state<ApprovalPasskeyNeed | null>(null);
   let savePlan = $state<SavePlan>('present-once');
+  let needsSetup = $state(false);
+  /** The account and key the API answered for: what the challenge request names. */
+  let answer = $state<{ keyId: string; accountDid: string } | null>(null);
+  let passkeyUnavailable = $state(false);
   let choices = $state<SavedEmail[]>([]);
   let chosenId = $state<string | null>(null);
   let email = $state('');
@@ -92,6 +108,10 @@
 
   const chosen = $derived(choices.find((choice) => choice.recordId === chosenId) ?? null);
   const gatedScreen = $derived(screen === 'owner' || screen === 'external' || screen === 'confirm' || screen === 'verify');
+  const noPasskeyHere = $derived(passkeyOutOfReach({
+    screen, passkeysSupported, signPasskey, acquirePasskey, unavailable: passkeyUnavailable,
+  }));
+  const noWindowHere = $derived(inFrame && !visibility.coverUsable && !windowOffered && gatedScreen);
 
   function post(message: Record<string, unknown>) {
     if (origin && counterparty) counterparty.postMessage({ ...message, ...envelope }, origin);
@@ -105,7 +125,7 @@
       : { type: 'openkey:present-credential:response', success: false, error: outcome.error });
   }
 
-  function refuse(code: 'INVALID_ORIGIN' | 'INVALID_REQUEST') {
+  function refuse(code: 'INVALID_ORIGIN' | 'INVALID_REQUEST' | 'ISSUER_NOT_ALLOWED') {
     problem = copy.invalidRequest;
     screen = 'failed';
     respond({ error: { code } });
@@ -161,10 +181,10 @@
       if (request || finished) return;
       const verified = verifiedHost(event.origin);
       if (!verified) return refuse('INVALID_ORIGIN');
-      const checked = checkedPresentRequest(data.request);
-      if (!checked) return refuse('INVALID_REQUEST');
+      const checked = checkPresentRequest(data.request);
+      if (!checked.ok) return refuse(checked.code);
       host = verified;
-      request = checked;
+      request = checked.request;
       screen = 'loading';
       return;
     }
@@ -220,6 +240,7 @@
           return;
         }
         intentId = offer.intentId;
+        answer = { keyId: offer.keyId, accountDid: offer.accountDid };
         signPasskey = offer.passkey;
         screen = 'owner';
         return;
@@ -234,8 +255,10 @@
         return;
       }
       intentId = prepared.intentId;
+      answer = { keyId: prepared.keyId, accountDid: prepared.accountDid };
       signPasskey = prepared.passkey;
       savePlan = prepared.savePlan;
+      needsSetup = prepared.needsSetup === true;
       const next = heldScreen(current, prepared.matches);
       if (next.screen === 'confirm') {
         choices = next.choices;
@@ -272,38 +295,57 @@
     return !busy && !finished && visibility.honoursCover();
   }
 
+  /**
+   * The passkey answer for `need`, or null when there is none to send. A passkey the setting asks for is never skipped:
+   * a browser without passkeys gets the plain line and Close instead.
+   */
   async function passkeyFor(need: ApprovalPasskeyNeed | null): Promise<ApprovalPasskeyAssertion | undefined | null> {
     if (!passkeysSupported && need?.required) {
-      problem = copy.failed;
+      passkeyUnavailable = true;
       return null;
     }
     try {
       return await answerApprovalPasskey(need);
     } catch (error) {
+      if (isPasskeyNotSupportedError(error)) {
+        passkeyUnavailable = true;
+        return null;
+      }
       problem = error instanceof PasskeyPromptError ? error.message : copy.failed;
       return null;
     }
   }
 
-  /** Signs for the site with the challenge it issues after this click. A passkey refusal keeps the screen. */
-  async function present(options: { recordId?: string; assertion?: ApprovalPasskeyAssertion; back: Screen }) {
-    if (!key || !intentId) return;
-    const before = screen;
+  /** What a refused call says: a passkey refusal names the button on this screen. */
+  function refusalLine(error: unknown, on: PasskeyScreen): string {
+    if (!(error instanceof PresentCredentialApiError)) return copy.failed;
+    return isPasskeyApprovalRefusal(error) ? passkeyRefusalLine(error.code, on) : error.message;
+  }
+
+  /**
+   * Signs for the site with the challenge it issues after this click. A passkey refusal keeps the screen. `unsaved`
+   * says a new email was shared without being saved: once the site's answer is signed, that line shows before it goes.
+   */
+  async function present(options: { recordId?: string; assertion?: ApprovalPasskeyAssertion; back: PasskeyScreen; unsaved?: boolean }) {
+    if (!answer || !intentId) return;
     screen = 'working';
     try {
-      const issued = await siteChallenge(accountDidOf(key.address), key.id);
+      const issued = await siteChallenge(answer.accountDid, answer.keyId);
       const result = await presentCredentialApi.sign({
         intentId,
         challenge: issued,
         ...(options.recordId && issued.kind === 'held' ? { recordId: options.recordId } : {}),
         ...(options.assertion ? { passkeyAssertion: options.assertion } : {}),
       });
-      if (notSaved) await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (options.unsaved) {
+        notSaved = true;
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
       respond({ result });
     } catch (error) {
       if (error instanceof PresentCredentialApiError && error.passkey) signPasskey = error.passkey;
-      problem = error instanceof PresentCredentialApiError ? error.message : copy.failed;
-      screen = options.back === 'working' ? before : options.back;
+      problem = refusalLine(error, options.back);
+      screen = options.back;
       visibility.restart();
     }
   }
@@ -347,6 +389,7 @@
       email = checked.email;
       acquirePasskey = started.passkey;
       savePlan = started.savePlan;
+      needsSetup = started.needsSetup === true;
       code = '';
       screen = 'code';
       if (again) note = copy.newCodeSent;
@@ -369,11 +412,10 @@
     }
     try {
       const done = await presentCredentialApi.acquireComplete({ intentId, code, ...(assertion ? { passkeyAssertion: assertion } : {}) });
-      notSaved = done.savePromised && !done.acquiredAndSaved;
-      await present({ back: 'code' });
+      await present({ back: 'code', unsaved: done.savePromised && !done.acquiredAndSaved });
     } catch (error) {
       if (error instanceof PresentCredentialApiError && error.passkey) acquirePasskey = error.passkey;
-      problem = error instanceof PresentCredentialApiError ? error.message : copy.failed;
+      problem = refusalLine(error, 'code');
       if (error instanceof PresentCredentialApiError && error.code === 'code_rejected') code = '';
     } finally {
       busy = false;
@@ -503,7 +545,7 @@
         </label>
         <p class="text-sm text-surface-900" data-testid="present-consent">
           {consentLine({ requirement: request.requirement, email, host, plan: savePlan })}
-          {#if !savesToTinyCloud(savePlan)}
+          {#if needsSetup && !savesToTinyCloud(savePlan)}
             <a class="underline underline-offset-4" href={TINYCLOUD_ONE_SETUP_URL} target="_blank" rel="noopener noreferrer" data-testid="present-setup-link">{copy.setupLink}</a>
           {/if}
         </p>
@@ -522,7 +564,7 @@
             value={code}
             oninput={onCodeInput}
             onpaste={onCodePaste}
-            disabled={busy}
+            disabled={busy || noPasskeyHere}
             data-testid="present-code"
           />
         </label>
@@ -532,24 +574,29 @@
         </div>
       </div>
     {:else if screen === 'working'}
-      <p class="py-6 text-center text-sm text-surface-500">{copy.sharingNow}</p>
-    {/if}
-    {#if notSaved}
-      <p class="py-2 text-sm text-surface-700" data-testid="present-not-saved">{copy.notSaved}</p>
+      {#if notSaved}
+        <p class="py-6 text-center text-sm text-surface-700" role="status" data-testid="present-not-saved">{copy.notSaved}</p>
+      {:else}
+        <p class="py-6 text-center text-sm text-surface-500">{copy.sharingNow}</p>
+      {/if}
     {/if}
     {#if note}
       <p class="py-1 text-sm text-surface-600" role="status">{note}</p>
     {/if}
-    {#if problem && screen !== 'failed'}
+    {#if noPasskeyHere && host}
+      <p class="py-1 text-sm text-surface-700" role="alert" data-testid="present-passkeys-unavailable">{copy.passkeysUnavailable(host)}</p>
+    {:else if problem && screen !== 'failed'}
       <p class="py-1 text-sm text-red-700" role="alert" data-testid="present-problem">{problem}</p>
     {/if}
-    {#if inFrame && !visibility.coverUsable}
+    {#if noWindowHere && host}
+      <p class="py-1 text-sm text-surface-700" data-testid="present-open-in-browser">{copy.openInBrowser(host)}</p>
+    {:else if inFrame && !visibility.coverUsable}
       <p class="py-1 text-xs text-surface-500">{copy.reopenInWindow}</p>
     {/if}
   </main>
 
   <footer class="flex flex-col gap-2 px-5 pt-3 pb-5">
-    {#if screen === 'failed'}
+    {#if screen === 'failed' || noPasskeyHere || noWindowHere}
       <button type="button" class={secondaryClass} onclick={cancel}>{copy.close}</button>
     {:else if host && !signedIn && !inFrame}
       <button type="button" class={primaryClass} onclick={signInWindow}>{copy.signIn}</button>

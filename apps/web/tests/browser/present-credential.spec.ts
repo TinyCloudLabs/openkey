@@ -15,7 +15,7 @@ const SITE = 'https://shop.example.test';
 const SITE_HOST = 'shop.example.test';
 const ADDRESS = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
 const ACCOUNT_DID = `did:pkh:eip155:1:${ADDRESS}`;
-const ISSUERS = [{ issuerDid: 'did:web:issuer.example' }];
+const ISSUERS = [{ issuerDid: 'did:web:issuer.credentials.org' }];
 const DOMAIN_RULE = {
   kind: 'emailDomain', profile: 'tinycloud.email-held/v1', vct: 'opencredentials.email/v1',
   domains: ['acme.com'], discloseClaims: ['emailDomain'], acceptedIssuers: ISSUERS,
@@ -44,24 +44,29 @@ const saved = (recordId: string, email: string, issuedAt: string) => ({ recordId
 const OLDER = saved('r-old', 'alex@acme.com', '2026-01-01T00:00:00.000Z');
 const NEWER = saved('r-new', 'sam@acme.com', '2026-06-01T00:00:00.000Z');
 const NO_PASSKEY = { required: false };
+const PASSKEY_NEEDED = {
+  required: true, challengeToken: 'passkey-challenge-token',
+  options: { challenge: 'AAAAAAAAAAAAAAAAAAAAAA', timeout: 60_000, userVerification: 'preferred', allowCredentials: [] },
+};
 
 type Call = { path: string; body: Record<string, unknown> | null };
 type Message = Record<string, unknown>;
-type Replies = Partial<Record<'prepare' | 'offer' | 'acquire-start' | 'acquire-complete' | 'sign', unknown>>;
+type CallName = 'prepare' | 'offer' | 'acquire-start' | 'acquire-complete' | 'sign';
+type Replies = Partial<Record<CallName, unknown>>;
 
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
-function prepared(matches: unknown[], savePlan = 'registered') {
-  return { kind: 'managed', intentId: 'intent-1', keyId: 'key-1', accountDid: ACCOUNT_DID, matches, savePlan, passkey: NO_PASSKEY };
+function prepared(matches: unknown[], savePlan = 'registered', needsSetup = false) {
+  return { kind: 'managed', intentId: 'intent-1', keyId: 'key-1', accountDid: ACCOUNT_DID, matches, savePlan, needsSetup, passkey: NO_PASSKEY };
 }
 
 /** Answers the API: the session, the account's keys and the five present-credential calls, recording each one. */
-async function mockApi(page: Page, options: { keys?: unknown[]; replies?: Replies; signedIn?: boolean } = {}) {
+async function mockApi(page: Page, options: { keys?: unknown[]; replies?: Replies; signedIn?: boolean; hold?: Partial<Record<CallName, Promise<void>>> } = {}) {
   const calls: Call[] = [];
   const replies: Replies = {
     prepare: prepared([NEWER]),
     offer: { kind: 'managed', intentId: 'intent-1', keyId: 'key-1', accountDid: ACCOUNT_DID, passkey: NO_PASSKEY },
-    'acquire-start': { passkey: NO_PASSKEY, savePlan: 'registered' },
+    'acquire-start': { passkey: NO_PASSKEY, savePlan: 'registered', needsSetup: false },
     'acquire-complete': { acquiredAndSaved: true, savePromised: true },
     sign: HELD_RESULT,
     ...options.replies,
@@ -84,6 +89,7 @@ async function mockApi(page: Page, options: { keys?: unknown[]; replies?: Replie
     const name = path.match(/^\/api\/present-credential\/([a-z-]+)$/)?.[1] as keyof Replies | undefined;
     if (name) {
       calls.push({ path: name, body: request.postDataJSON() as Record<string, unknown> | null });
+      await options.hold?.[name];
       const reply = replies[name];
       if (reply && typeof reply === 'object' && 'status' in (reply as object) && 'body' in (reply as object)) {
         const { status, body } = reply as { status: number; body: unknown };
@@ -97,9 +103,9 @@ async function mockApi(page: Page, options: { keys?: unknown[]; replies?: Replie
 }
 
 /** The site's page: frames the widget (or opens it in a window), records what it posts, answers its challenge. */
-function sitePage(surface: 'embed' | 'window', challenge: unknown): string {
+function sitePage(surface: 'embed' | 'window', challenge: unknown, query = ''): string {
   const path = surface === 'embed' ? '/widget/embed/present-credential' : '/widget/present-credential';
-  const src = `${ORIGIN}${path}?origin=${encodeURIComponent(SITE)}&requestId=r1&protocolVersion=1`;
+  const src = `${ORIGIN}${path}?origin=${encodeURIComponent(SITE)}&requestId=r1&protocolVersion=1${query}`;
   return `<!doctype html><html><head><title>Shop</title></head><body style="margin:0">
 <script>
   window.received = [];
@@ -126,8 +132,8 @@ function sitePage(surface: 'embed' | 'window', challenge: unknown): string {
 </script></body></html>`;
 }
 
-async function serveSite(page: Page, surface: 'embed' | 'window', challenge: unknown) {
-  await page.route(`${SITE}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html', body: sitePage(surface, challenge) }));
+async function serveSite(page: Page, surface: 'embed' | 'window', challenge: unknown, query = '') {
+  await page.route(`${SITE}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html', body: sitePage(surface, challenge, query) }));
   await page.goto(`${SITE}/`);
 }
 
@@ -137,9 +143,9 @@ const ofType = async (page: Page, type: string) => (await received(page)).filter
 const presentRequest = (request: Message) => ({ type: 'openkey:present-credential:request', request: { protocolVersion: 1, ...request } });
 const response = async (page: Page) => (await ofType(page, 'openkey:present-credential:response'))[0];
 
-/** Frames the widget on the site, waits for ready and sends the request. */
-async function openEmbed(page: Page, request: Message | null, challenge: unknown = HELD_CHALLENGE): Promise<FrameLocator> {
-  await serveSite(page, 'embed', challenge);
+/** Frames the widget on the site, waits for ready and sends the request. `query` is added to the frame's address. */
+async function openEmbed(page: Page, request: Message | null, challenge: unknown = HELD_CHALLENGE, query = ''): Promise<FrameLocator> {
+  await serveSite(page, 'embed', challenge, query);
   await expect.poll(async () => (await ofType(page, 'openkey:ready')).length).toBe(1);
   if (request) await send(page, presentRequest(request));
   return page.frameLocator('#w');
@@ -352,7 +358,7 @@ test.describe('framed on a site', () => {
   });
 
   test('an account whose TinyCloud is not set up shares for this visit, with a link to finish the setup', async ({ page }) => {
-    await mockApi(page, { replies: { prepare: prepared([], 'present-once'), 'acquire-start': { passkey: NO_PASSKEY, savePlan: 'present-once' } } });
+    await mockApi(page, { replies: { prepare: prepared([], 'present-once', true), 'acquire-start': { passkey: NO_PASSKEY, savePlan: 'present-once', needsSetup: true } } });
     const frame = await openEmbed(page, domainRequest);
     await frame.getByTestId('present-email').fill('alex@acme.com');
     await expect(frame.getByTestId('present-consent')).toContainText(
@@ -363,16 +369,68 @@ test.describe('framed on a site', () => {
     await expect(link).toHaveAttribute('target', '_blank');
     await expect(link).toHaveAttribute('rel', /noopener/);
     await expect(link).toHaveAttribute('href', 'https://tinycloud.one/?finish-setup=registry');
+    await press(frame, frame.getByRole('button', { name: 'Send code' }));
+    await expect(frame.getByTestId('present-code')).toBeVisible();
+    await press(frame, frame.getByRole('button', { name: 'Change email' }));
+    await expect(frame.getByTestId('present-setup-link')).toBeVisible();
   });
 
-  test('a save that does not go through still shares for this visit, and says so', async ({ page }) => {
-    await mockApi(page, { replies: { prepare: prepared([]), 'acquire-complete': { acquiredAndSaved: false, savePromised: true } } });
+  test('a TinyCloud that is set up but shares for this visit shows no setup link', async ({ page }) => {
+    await mockApi(page, { replies: { prepare: prepared([], 'present-once', false), 'acquire-start': { passkey: NO_PASSKEY, savePlan: 'present-once', needsSetup: false } } });
+    const frame = await openEmbed(page, domainRequest);
+    await frame.getByTestId('present-email').fill('alex@acme.com');
+    await expect(frame.getByTestId('present-consent')).toHaveText(
+      `Verify alex@acme.com and share only @acme.com with ${SITE_HOST} for this visit (not saved to your TinyCloud).`,
+    );
+    await expect(frame.getByTestId('present-setup-link')).toHaveCount(0);
+    await press(frame, frame.getByRole('button', { name: 'Send code' }));
+    await expect(frame.getByTestId('present-code')).toBeVisible();
+    await press(frame, frame.getByRole('button', { name: 'Change email' }));
+    await expect(frame.getByTestId('present-consent')).toContainText('for this visit');
+    await expect(frame.getByTestId('present-setup-link')).toHaveCount(0);
+  });
+
+  test('a save that does not go through still shares for this visit, and says so once the share is signed', async ({ page }) => {
+    let release: () => void = () => {};
+    const signed = new Promise<void>((resolve) => { release = resolve; });
+    const api = await mockApi(page, {
+      replies: { prepare: prepared([]), 'acquire-complete': { acquiredAndSaved: false, savePromised: true } },
+      hold: { sign: signed },
+    });
     const frame = await openEmbed(page, domainRequest);
     await frame.getByTestId('present-email').fill('alex@acme.com');
     await press(frame, frame.getByRole('button', { name: 'Send code' }));
     await frame.getByTestId('present-code').fill('12345678');
-    await expect(frame.getByTestId('present-not-saved')).toHaveText('Shared for this visit — couldn’t save to your TinyCloud right now.');
-    await expect.poll(() => response(page)).toMatchObject({ success: true });
+    await expect.poll(() => api.paths()).toEqual(['prepare', 'acquire-start', 'acquire-complete', 'sign']);
+    await expect(frame.getByText('Sharing…')).toBeVisible();
+    await page.waitForTimeout(500);
+    await expect(frame.getByTestId('present-not-saved')).toHaveCount(0);
+    release();
+    const notSaved = frame.getByTestId('present-not-saved');
+    await expect(notSaved).toHaveText("Shared for this visit — couldn't save to your TinyCloud right now.");
+    await expect(notSaved).toHaveAttribute('role', 'status');
+    await expect(frame.getByText('Sharing…')).toHaveCount(0);
+    expect(await response(page)).toBeUndefined();
+    await expect.poll(() => response(page)).toMatchObject({ success: true, result: HELD_RESULT });
+  });
+
+  test('a save that does not go through and a share that is refused: no not-saved line, the refusal shows', async ({ page }) => {
+    await mockApi(page, {
+      replies: {
+        prepare: prepared([]),
+        'acquire-complete': { acquiredAndSaved: false, savePromised: true },
+        sign: { status: 410, body: { error: 'This request ended. Start again from the site.', code: 'request_ended' } },
+      },
+    });
+    const frame = await openEmbed(page, domainRequest);
+    await frame.getByTestId('present-email').fill('alex@acme.com');
+    await press(frame, frame.getByRole('button', { name: 'Send code' }));
+    await frame.getByTestId('present-code').fill('12345678');
+    await expect(frame.getByTestId('present-problem')).toHaveText('This request ended. Start again from the site.');
+    await page.waitForTimeout(1800);
+    await expect(frame.getByTestId('present-not-saved')).toHaveCount(0);
+    await expect(frame.getByText("couldn't save to your TinyCloud")).toHaveCount(0);
+    expect(await response(page)).toBeUndefined();
   });
 
   test('an email at another domain is refused before any code is sent', async ({ page }) => {
@@ -412,6 +470,114 @@ test.describe('framed on a site', () => {
     expect(api.paths()).toEqual(['prepare', 'acquire-start', 'acquire-start', 'acquire-start', 'acquire-complete', 'sign']);
     expect(api.calls[3]!.body).toEqual({ intentId: 'intent-1', email: 'sam@acme.com' });
     expect(api.calls[4]!.body).toEqual({ intentId: 'intent-1', code: '12345678' });
+  });
+
+  test('an account with only a wallet, asked with no key id or one it does not hold, continues as that wallet', async ({ page }) => {
+    const api = await mockApi(page, { keys: [EXTERNAL_KEY] });
+    const frame = await openEmbed(page, domainRequest);
+    await expect(frame.getByTestId('present-credential')).toHaveAttribute('data-screen', 'external');
+    await press(frame, frame.getByRole('button', { name: `Continue to ${SITE_HOST} as 0x5a…ed` }));
+    await expect.poll(() => response(page)).toMatchObject({
+      success: false, error: { code: 'EXTERNAL_WALLET_UNSUPPORTED', accountDid: ACCOUNT_DID, keyId: 'wallet-1' },
+    });
+    expect(api.paths()).toEqual([]);
+
+    const second = await page.context().browser()!.newContext();
+    const tab = await second.newPage();
+    await mockApi(tab, { keys: [EXTERNAL_KEY] });
+    const frame2 = await openEmbed(tab, { ...domainRequest, keyId: 'key-not-held' });
+    await expect(frame2.getByRole('button', { name: `Continue to ${SITE_HOST} as 0x5a…ed` })).toBeVisible();
+    await expect(frame2.getByText('This OpenKey account has no key to use here.')).toHaveCount(0);
+    await second.close();
+  });
+
+  test('the site is asked for its challenge for the account and key OpenKey prepared', async ({ page }) => {
+    const other = '0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359';
+    const otherDid = `did:pkh:eip155:1:${other}`;
+    const result = { ...HELD_RESULT, accountDid: otherDid, keyId: 'key-2' };
+    await mockApi(page, { replies: { prepare: { ...prepared([NEWER]), keyId: 'key-2', accountDid: otherDid }, sign: result } });
+    const frame = await openEmbed(page, domainRequest);
+    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
+    await expect.poll(() => response(page)).toMatchObject({ success: true, result });
+    expect(await ofType(page, 'openkey:present-credential:challenge-request')).toEqual([
+      { type: 'openkey:present-credential:challenge-request', accountDid: otherDid, keyId: 'key-2', requestId: 'r1', protocolVersion: 1 },
+    ]);
+  });
+
+  test('an issuer OpenKey does not accept is refused before anything is looked up', async ({ page }) => {
+    const api = await mockApi(page);
+    const frame = await openEmbed(page, { requirements: [{ ...DOMAIN_RULE, acceptedIssuers: [{ issuerDid: 'did:web:issuer.example' }] }] });
+    await expect.poll(() => response(page)).toMatchObject({ success: false, error: { code: 'ISSUER_NOT_ALLOWED' } });
+    await expect(frame.getByText("This site's request can't be shown.")).toBeVisible();
+    await expect(frame.getByRole('button', { name: 'Confirm', exact: true })).toHaveCount(0);
+    await page.waitForTimeout(500);
+    expect(api.paths()).toEqual([]);
+  });
+
+  test('a share the passkey setting turns back names Confirm, the button on screen', async ({ page }) => {
+    await mockApi(page, {
+      replies: {
+        sign: {
+          status: 403,
+          body: { error: 'This approval needs your passkey. Tap Approve to try again.', code: 'passkey_approval_required', passkey: NO_PASSKEY },
+        },
+      },
+    });
+    const frame = await openEmbed(page, domainRequest);
+    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
+    await expect(frame.getByTestId('present-problem')).toHaveText('This needs your passkey. Tap Confirm to try again.');
+    await expect(frame.getByTestId('present-credential')).toHaveAttribute('data-screen', 'confirm');
+    await expect(frame.getByText(/Approve/)).toHaveCount(0);
+    expect(await response(page)).toBeUndefined();
+  });
+
+  test('a passkey the setting asks for, on a browser without passkeys: the line says where to confirm, and Close is the only button', async ({ page }) => {
+    const api = await mockApi(page, { replies: { prepare: { ...prepared([NEWER]), passkey: PASSKEY_NEEDED } } });
+    const frame = await openEmbed(page, domainRequest, HELD_CHALLENGE, '&passkeys=false');
+    await expect(frame.getByTestId('present-passkeys-unavailable')).toHaveText(
+      `This browser can't use passkeys. Open ${SITE_HOST} in a browser that supports passkeys to confirm.`,
+    );
+    await expect(frame.getByRole('button', { name: 'Confirm', exact: true })).toHaveCount(0);
+    await expect(frame.getByRole('button')).toHaveText(['Close']);
+    await expect(frame.getByText('OpenKey could not finish this. Try again.')).toHaveCount(0);
+    await press(frame, frame.getByRole('button', { name: 'Close' }));
+    await expect.poll(async () => (await ofType(page, 'openkey:close')).length).toBe(1);
+    expect(api.paths()).toEqual(['prepare']);
+    expect(await response(page)).toBeUndefined();
+  });
+
+  test('a passkey the setting asks for before a code, on a browser without passkeys: the code screen offers only Close', async ({ page }) => {
+    const api = await mockApi(page, {
+      replies: { prepare: prepared([]), 'acquire-start': { passkey: PASSKEY_NEEDED, savePlan: 'registered', needsSetup: false } },
+    });
+    const frame = await openEmbed(page, { ...domainRequest, emailHint: 'alex@acme.com' }, HELD_CHALLENGE, '&passkeys=false');
+    await press(frame, frame.getByRole('button', { name: 'Send code' }));
+    await expect(frame.getByTestId('present-passkeys-unavailable')).toHaveText(
+      `This browser can't use passkeys. Open ${SITE_HOST} in a browser that supports passkeys to confirm.`,
+    );
+    await expect(frame.getByTestId('present-code')).toBeDisabled();
+    await expect(frame.getByRole('button', { name: 'Verify', exact: true })).toHaveCount(0);
+    await expect(frame.getByRole('button', { name: 'Close' })).toBeVisible();
+    expect(api.paths()).toEqual(['prepare', 'acquire-start']);
+  });
+
+  test('a browser that turns the passkey down as unsupported: the same line and Close, with no retry', async ({ page }) => {
+    await page.context().addInitScript(() => {
+      Object.defineProperty(navigator.credentials, 'get', {
+        configurable: true,
+        value: () => Promise.reject(new DOMException('Passkeys are not supported here.', 'NotSupportedError')),
+      });
+    });
+    const api = await mockApi(page, { replies: { prepare: { ...prepared([NEWER]), passkey: PASSKEY_NEEDED } } });
+    const frame = await openEmbed(page, domainRequest);
+    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
+    await expect(frame.getByTestId('present-passkeys-unavailable')).toHaveText(
+      `This browser can't use passkeys. Open ${SITE_HOST} in a browser that supports passkeys to confirm.`,
+    );
+    await expect(frame.getByRole('button')).toHaveText(['Close']);
+    await expect(frame.getByText('OpenKey could not finish this. Try again.')).toHaveCount(0);
+    expect(api.paths()).toEqual(['prepare']);
+    expect(await ofType(page, 'openkey:present-credential:challenge-request')).toEqual([]);
   });
 
   test('Cancel ends the request silently', async ({ page }) => {
@@ -461,14 +627,27 @@ test.describe('framed on a site', () => {
     await expect(confirm).toBeDisabled();
   });
 
+  test('a browser that cannot tell whether the buttons are in view, where no window can open, says to open the site in a browser', async ({ page }) => {
+    await page.context().addInitScript(() => {
+      if (typeof IntersectionObserverEntry !== 'undefined') delete (IntersectionObserverEntry.prototype as unknown as { isVisible?: boolean }).isVisible;
+    });
+    await mockApi(page);
+    const frame = await openEmbed(page, domainRequest, HELD_CHALLENGE, '&newWindow=false');
+    await expect(frame.getByTestId('present-open-in-browser')).toHaveText(`Open ${SITE_HOST} in a browser to confirm.`);
+    await expect(frame.getByText('Continue in a new window to confirm.')).toHaveCount(0);
+    await expect(frame.getByRole('button')).toHaveText(['Close']);
+    await press(frame, frame.getByRole('button', { name: 'Close' }));
+    await expect.poll(async () => (await ofType(page, 'openkey:close')).length).toBe(1);
+  });
+
   test('a request from a page that is not https is refused', async ({ page }) => {
     await mockApi(page);
-    const insecure = 'http://shop.example.test';
-    await page.route(`${insecure}/**`, (route) => route.fulfill({
+    const plainHttpSite = 'http://shop.example.test';
+    await page.route(`${plainHttpSite}/**`, (route) => route.fulfill({
       status: 200, contentType: 'text/html',
-      body: sitePage('embed', HELD_CHALLENGE).replaceAll(encodeURIComponent(SITE), encodeURIComponent(insecure)),
+      body: sitePage('embed', HELD_CHALLENGE).replaceAll(encodeURIComponent(SITE), encodeURIComponent(plainHttpSite)),
     }));
-    await page.goto(`${insecure}/`);
+    await page.goto(`${plainHttpSite}/`);
     await expect.poll(async () => (await ofType(page, 'openkey:ready')).length).toBe(1);
     await send(page, presentRequest(domainRequest));
     await expect.poll(() => response(page)).toMatchObject({ success: false, error: { code: 'INVALID_ORIGIN' } });

@@ -14,8 +14,15 @@ export const TINYCLOUD_ONE_SETUP_URL = 'https://tinycloud.one/?finish-setup=regi
 export const PRESENT_CREDENTIAL_PROFILE = 'tinycloud.email-held/v1';
 export const PRESENT_CREDENTIAL_VCT = 'opencredentials.email/v1';
 
+/** The credential issuers OpenKey accepts, with their keys. A request may narrow this set, never widen it. */
+export const PRESENT_CREDENTIAL_ISSUERS: readonly { issuerDid: string; kids: readonly string[] }[] = [
+  { issuerDid: 'did:web:issuer.credentials.org', kids: ['did:web:issuer.credentials.org#controller'] },
+];
+
 const OWNER_HINT = /^[A-Za-z0-9_-]{43}$/;
-const DOMAIN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+/** A lowercase DNS name of two or more labels whose last label starts with a letter. The SDK and the API use the same rule. */
+export const PRESENT_CREDENTIAL_DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
+const DOMAIN = PRESENT_CREDENTIAL_DOMAIN;
 const KEY_ID = /^[A-Za-z0-9_:.-]{1,128}$/;
 const AUDIENCE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::([1-9][0-9]{0,4}))?$/;
 const EMAIL = /^[^\s@]{1,64}@([^\s@]{1,253})$/;
@@ -103,7 +110,10 @@ export function fromCounterparty(
   return origin !== null && counterparty !== null && event.origin === origin && event.source === counterparty;
 }
 
-function checkedIssuers(value: unknown): AcceptedIssuer[] | null {
+const NOT_ALLOWED = 'ISSUER_NOT_ALLOWED' as const;
+
+/** The accepted issuers: null when malformed, `ISSUER_NOT_ALLOWED` when one is outside the pinned set. */
+function checkedIssuers(value: unknown): AcceptedIssuer[] | typeof NOT_ALLOWED | null {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_ISSUERS) return null;
   const issuers: AcceptedIssuer[] = [];
   for (const entry of value) {
@@ -111,64 +121,86 @@ function checkedIssuers(value: unknown): AcceptedIssuer[] | null {
     if (entry.kid !== undefined && typeof entry.kid !== 'string') return null;
     issuers.push(entry.kid === undefined ? { issuerDid: entry.issuerDid } : { issuerDid: entry.issuerDid, kid: entry.kid });
   }
-  return issuers;
+  const pinned = issuers.every((issuer) => PRESENT_CREDENTIAL_ISSUERS.some((known) => known.issuerDid === issuer.issuerDid
+    && (issuer.kid === undefined || known.kids.includes(issuer.kid))));
+  return pinned ? issuers : NOT_ALLOWED;
 }
 
-function checkedRequirement(value: unknown): PresentRequirement | null {
+function checkedRequirement(value: unknown): PresentRequirement | typeof NOT_ALLOWED | null {
   if (!isRecord(value) || value.profile !== PRESENT_CREDENTIAL_PROFILE || value.vct !== PRESENT_CREDENTIAL_VCT) return null;
   const claims = value.discloseClaims;
   const acceptedIssuers = checkedIssuers(value.acceptedIssuers);
   if (!acceptedIssuers) return null;
+  let requirement: PresentRequirement | null = null;
   if (value.kind === 'emailDomain') {
     if (!onlyKeys(value, ['kind', 'profile', 'vct', 'domains', 'discloseClaims', 'acceptedIssuers'])) return null;
     const domains = value.domains;
     if (!Array.isArray(domains) || domains.length === 0 || domains.length > MAX_DOMAINS) return null;
     if (!domains.every((domain) => typeof domain === 'string' && DOMAIN.test(domain))) return null;
     if (!Array.isArray(claims) || claims.length !== 1 || claims[0] !== 'emailDomain') return null;
-    return {
+    requirement = {
       kind: 'emailDomain', profile: PRESENT_CREDENTIAL_PROFILE, vct: PRESENT_CREDENTIAL_VCT,
-      domains: [...new Set(domains as string[])], discloseClaims: ['emailDomain'], acceptedIssuers,
+      domains: [...new Set(domains as string[])], discloseClaims: ['emailDomain'], acceptedIssuers: [],
     };
-  }
-  if (value.kind === 'exactEmail') {
+  } else if (value.kind === 'exactEmail') {
     if (!onlyKeys(value, ['kind', 'profile', 'vct', 'discloseClaims', 'acceptedIssuers'])) return null;
     if (!Array.isArray(claims) || claims.length !== 1 || claims[0] !== 'email') return null;
-    return {
+    requirement = {
       kind: 'exactEmail', profile: PRESENT_CREDENTIAL_PROFILE, vct: PRESENT_CREDENTIAL_VCT,
-      discloseClaims: ['email'], acceptedIssuers,
+      discloseClaims: ['email'], acceptedIssuers: [],
     };
   }
-  return null;
+  if (!requirement) return null;
+  if (acceptedIssuers === NOT_ALLOWED) return NOT_ALLOWED;
+  return { ...requirement, acceptedIssuers };
 }
 
-/** Checks the request the SDK forwarded. Null when it is not one the widget can show. */
-export function checkedPresentRequest(value: unknown): PresentRequest | null {
-  if (!isRecord(value) || value.protocolVersion !== PRESENT_CREDENTIAL_PROTOCOL_VERSION) return null;
+export type PresentRequestCheck =
+  | { ok: true; request: PresentRequest }
+  | { ok: false; code: 'INVALID_REQUEST' | 'ISSUER_NOT_ALLOWED' };
+
+/**
+ * Checks the request the SDK forwarded, before anything is looked up: a malformed request is `INVALID_REQUEST`; a
+ * well-formed one naming an issuer outside the pinned set is `ISSUER_NOT_ALLOWED`.
+ */
+export function checkPresentRequest(value: unknown): PresentRequestCheck {
+  const invalid = { ok: false, code: 'INVALID_REQUEST' } as const;
+  if (!isRecord(value) || value.protocolVersion !== PRESENT_CREDENTIAL_PROTOCOL_VERSION) return invalid;
   if (!onlyKeys(value, [
     'protocolVersion', 'requirements', 'ownerHint', 'emailHint', 'allowAcquire', 'keyId', 'displayName', 'challengeExpiresAt',
-  ])) return null;
-  if (!Array.isArray(value.requirements) || value.requirements.length > 1) return null;
-  const requirement = value.requirements.length === 1 ? checkedRequirement(value.requirements[0]) : null;
-  if (value.requirements.length === 1 && !requirement) return null;
+  ])) return invalid;
+  if (!Array.isArray(value.requirements) || value.requirements.length > 1) return invalid;
+  const checked = value.requirements.length === 1 ? checkedRequirement(value.requirements[0]) : null;
+  if (value.requirements.length === 1 && !checked) return invalid;
   const { ownerHint, emailHint, allowAcquire, keyId, displayName } = value;
-  if (ownerHint !== undefined && (typeof ownerHint !== 'string' || !OWNER_HINT.test(ownerHint))) return null;
-  if (!requirement && ownerHint === undefined) return null;
-  if (emailHint !== undefined && (typeof emailHint !== 'string' || emailHint.length > MAX_EMAIL)) return null;
-  if (allowAcquire !== undefined && typeof allowAcquire !== 'boolean') return null;
-  if (keyId !== undefined && (typeof keyId !== 'string' || !KEY_ID.test(keyId))) return null;
-  if (displayName !== undefined && typeof displayName !== 'string') return null;
+  if (ownerHint !== undefined && (typeof ownerHint !== 'string' || !OWNER_HINT.test(ownerHint))) return invalid;
+  if (!checked && ownerHint === undefined) return invalid;
+  if (emailHint !== undefined && (typeof emailHint !== 'string' || emailHint.length > MAX_EMAIL)) return invalid;
+  if (allowAcquire !== undefined && typeof allowAcquire !== 'boolean') return invalid;
+  if (keyId !== undefined && (typeof keyId !== 'string' || !KEY_ID.test(keyId))) return invalid;
+  if (displayName !== undefined && typeof displayName !== 'string') return invalid;
+  if (checked === NOT_ALLOWED) return { ok: false, code: NOT_ALLOWED };
   const label = typeof displayName === 'string'
     ? displayName.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, MAX_DISPLAY_NAME)
     : '';
   const hint = typeof emailHint === 'string' ? emailHint.trim().toLowerCase() : '';
   return {
-    requirement,
-    ...(ownerHint !== undefined ? { ownerHint: ownerHint as string } : {}),
-    ...(hint !== '' ? { emailHint: hint } : {}),
-    allowAcquire: allowAcquire !== false,
-    ...(keyId !== undefined ? { keyId: keyId as string } : {}),
-    ...(label !== '' ? { displayName: label } : {}),
+    ok: true,
+    request: {
+      requirement: checked,
+      ...(ownerHint !== undefined ? { ownerHint: ownerHint as string } : {}),
+      ...(hint !== '' ? { emailHint: hint } : {}),
+      allowAcquire: allowAcquire !== false,
+      ...(keyId !== undefined ? { keyId: keyId as string } : {}),
+      ...(label !== '' ? { displayName: label } : {}),
+    },
   };
+}
+
+/** Checks the request the SDK forwarded. Null when it is not one the widget can show. */
+export function checkedPresentRequest(value: unknown): PresentRequest | null {
+  const checked = checkPresentRequest(value);
+  return checked.ok ? checked.request : null;
 }
 
 /** EIP-55 form of an Ethereum address. */
@@ -213,14 +245,19 @@ export async function ownsSite(host: string, address: string, ownerHint: string 
   return (await ownerHintFor(host, accountDidOf(address))) === ownerHint;
 }
 
+const oldestFirst = (a: EthereumKey, b: EthereumKey) =>
+  (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
 /**
  * The key that answers: the request's key when the account holds it (an unknown key is passed over without a word),
- * else the account's primary key. The same choice the API makes.
+ * else the account's primary key, else its oldest active wallet. The same choice the API makes.
  */
 export function answeringKey(keys: readonly EthereumKey[], keyId: string | undefined): EthereumKey | null {
   const live = keys.filter((key) => !key.archivedAt);
   const named = keyId ? live.find((key) => key.id === keyId) : undefined;
-  return named ?? live.find((key) => key.isPrimary && key.keyType === 'MANAGED') ?? null;
+  const primary = live.find((key) => key.isPrimary && key.keyType === 'MANAGED');
+  const wallet = live.filter((key) => key.keyType === 'EXTERNAL').sort(oldestFirst)[0];
+  return named ?? primary ?? wallet ?? null;
 }
 
 /** `0xAB…12`: the start and end of an address, as the external-wallet button names it. */
@@ -311,6 +348,44 @@ export function savesToTinyCloud(plan: SavePlan): boolean {
   return plan !== 'present-once';
 }
 
+/** The screens whose next step needs the account's passkey when the passkey setting asks for one. */
+export type PasskeyScreen = 'owner' | 'confirm' | 'verify' | 'code';
+
+/**
+ * Whether this browser leaves the user no way to finish: the passkey setting asks for a passkey and the browser has
+ * none to give. A passkey the setting asks for is never skipped, so the screen offers Close instead.
+ */
+export function passkeyOutOfReach(options: {
+  screen: string;
+  passkeysSupported: boolean;
+  signPasskey: { required?: boolean } | null;
+  acquirePasskey: { required?: boolean } | null;
+  unavailable: boolean;
+}): boolean {
+  const { screen } = options;
+  if (screen !== 'owner' && screen !== 'confirm' && screen !== 'verify' && screen !== 'code') return false;
+  if (options.unavailable) return true;
+  if (options.passkeysSupported) return false;
+  const need = screen === 'code' ? options.acquirePasskey : options.signPasskey;
+  return need?.required === true;
+}
+
+/** The button a passkey refusal sends the user back to, by screen. */
+export function passkeyRetryButton(screen: PasskeyScreen): string {
+  if (screen === 'owner') return presentCredentialCopy.ownerButton;
+  if (screen === 'confirm') return presentCredentialCopy.confirm;
+  if (screen === 'verify') return presentCredentialCopy.sendCode;
+  return presentCredentialCopy.verify;
+}
+
+/** The line for a passkey refusal, naming the button on screen. */
+export function passkeyRefusalLine(code: string | undefined, screen: PasskeyScreen): string {
+  const button = passkeyRetryButton(screen);
+  return code === 'passkey_approval_required'
+    ? `This needs your passkey. Tap ${button} to try again.`
+    : `Your passkey didn't confirm this. Tap ${button} to try again.`;
+}
+
 /** The one consent line of the first-time screen. */
 export function consentLine(options: { requirement: PresentRequirement; email: string; host: string; plan: SavePlan }): string {
   const { requirement, host, plan } = options;
@@ -357,7 +432,7 @@ export const presentCredentialCopy = {
   changeEmail: 'Change email',
   sendNewCode: 'Send a new code',
   newCodeSent: 'We sent a new code.',
-  notSaved: 'Shared for this visit — couldn’t save to your TinyCloud right now.',
+  notSaved: "Shared for this visit — couldn't save to your TinyCloud right now.",
   sharingNow: 'Sharing…',
   loading: 'Loading…',
   signInPrompt: (host: string) => `Sign in to OpenKey to continue to ${host}.`,
@@ -366,4 +441,6 @@ export const presentCredentialCopy = {
   failed: 'OpenKey could not finish this. Try again.',
   invalidRequest: "This site's request can't be shown.",
   reopenInWindow: 'Continue in a new window to confirm.',
+  openInBrowser: (host: string) => `Open ${host} in a browser to confirm.`,
+  passkeysUnavailable: (host: string) => `This browser can't use passkeys. Open ${host} in a browser that supports passkeys to confirm.`,
 } as const;
