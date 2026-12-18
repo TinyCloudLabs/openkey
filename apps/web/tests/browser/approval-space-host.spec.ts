@@ -1,6 +1,7 @@
 // TC-4651: the review page for a command's request to host one space on one server. Every API call is answered by
 // `page.route`; no API server and no storage node runs.
 import { test, expect, type Page, type Route } from '@playwright/test';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { makeRecapResource } from '../../../../packages/capability-review/test/fixtures/index';
 import { TERMS_ACCEPTED } from './terms-fixtures';
 
@@ -313,3 +314,142 @@ for (const [name, viewport] of [['390', { width: 390, height: 844 }], ['1280', {
     });
   }
 }
+
+test('when refreshing a stale passkey offer loses the tap, Approve shows a calm status and keeps focus for one more tap', async ({ page }) => {
+  await page.addInitScript(() => {
+    const realNow = Date.now.bind(Date);
+    (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 0;
+    Date.now = () => realNow() + ((window as unknown as { __clockOffsetMs: number }).__clockOffsetMs || 0);
+    Object.defineProperty(navigator, 'userActivation', {
+      get: () => ({ isActive: (window as unknown as { __tapActive?: boolean }).__tapActive ?? true }),
+      configurable: true,
+    });
+  });
+  const credentialId = randomBytes(16);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true,
+  } });
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  await cdp.send('WebAuthn.addCredential', { authenticatorId, credential: {
+    credentialId: credentialId.toString('base64'), isResidentCredential: true, rpId: 'localhost',
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+    userHandle: Buffer.from('u').toString('base64'), signCount: 0,
+  } });
+
+  let passkeySeq = 0;
+  const approvedBodies: unknown[] = [];
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/auth/get-session') {
+      return json(route, 200, { session: { id: 's', userId: 'u', expiresAt: new Date(Date.now() + 3_600_000).toISOString() }, user: { id: 'u', email: 'owner@example.test' } });
+    }
+    if (url.pathname === '/api/keys') {
+      return json(route, 200, { keys: [{ id: 'key_0', address, publicKey: '0x', keyIndex: 0, label: null, keyType: 'MANAGED', isPrimary: true, createdAt: new Date().toISOString() }] });
+    }
+    if (url.pathname === `/api/approval-requests/${id}/load`) {
+      return json(route, 200, {
+        requestId: id, expiresAt: new Date(Date.now() + 3_600_000).toISOString(), approved: false, denied: false,
+        request: {
+          issuer: OTHER_DID, targetDid: OTHER_DID, targetPublicJwk: { kty: 'OKP', crv: 'Ed25519', x: 'A'.repeat(43) }, nodeOrigin: OWN_SERVER, permissions: [],
+          grantLifetimeSeconds: 600, context: { kind: 'space-host', version: 1, payload: { spaceId: spaceOf('notes'), nodeOrigin: OWN_SERVER, nodeDid: NODE_DID } },
+        },
+        spaceHost: { message: hostMessage(spaceOf('notes'), NODE_DID, 1) },
+      });
+    }
+    if (url.pathname === `/api/approval-requests/${id}/space-host/passkey`) {
+      passkeySeq += 1;
+      return json(route, 200, {
+        required: true,
+        challengeToken: `token-${passkeySeq}`,
+        options: {
+          challenge: randomBytes(32).toString('base64url'),
+          rpId: 'localhost',
+          userVerification: 'required',
+          timeout: 60000,
+          allowCredentials: [{ id: credentialId.toString('base64url'), type: 'public-key' }],
+        },
+      });
+    }
+    if (url.pathname === `/api/approval-requests/${id}/space-host/approve`) {
+      approvedBodies.push(route.request().postDataJSON());
+      return json(route, 200, { approved: true, ownerDid: `did:pkh:eip155:1:${address}` });
+    }
+    return json(route, 404, { error: `unmocked ${url.pathname}` });
+  });
+  await page.route('**/api/account/terms', (route) => route.fulfill({ json: TERMS_ACCEPTED }));
+  await page.goto(path + fragment);
+  await expect(approve(page)).toBeEnabled();
+  expect(passkeySeq).toBe(1);
+
+  await page.evaluate(() => {
+    (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 245_000;
+    (window as unknown as { __tapActive: boolean }).__tapActive = false;
+  });
+  await approve(page).click();
+  await expect(page.locator('.notice[role="status"]')).toHaveText('Your passkey is ready. Tap again to confirm.');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(approve(page)).toBeFocused();
+  expect(passkeySeq).toBe(2);
+  expect(approvedBodies).toHaveLength(0);
+
+  await page.evaluate(() => { (window as unknown as { __tapActive: boolean }).__tapActive = true; });
+  await approve(page).click();
+  await expect(page.getByTestId('approved')).toBeVisible();
+  expect(approvedBodies).toEqual([expect.objectContaining({ passkeyAssertion: expect.objectContaining({ challengeToken: 'token-2' }) })]);
+});
+
+test('in an iOS in-app browser, SpaceHostApproval shows Copy link with copied and clipboard-failure statuses', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)',
+      configurable: true,
+    });
+    Object.defineProperty(navigator.credentials, 'get', {
+      value: () => Promise.reject(new DOMException('Not allowed', 'NotAllowedError')),
+      configurable: true,
+    });
+    (window as unknown as { __clipboardFails: boolean }).__clipboardFails = false;
+    (window as unknown as { __copiedText: string | null }).__copiedText = null;
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText: (text: string) => {
+          if ((window as unknown as { __clipboardFails: boolean }).__clipboardFails) {
+            return Promise.reject(new Error('Clipboard unavailable'));
+          }
+          (window as unknown as { __copiedText: string | null }).__copiedText = text;
+          return Promise.resolve();
+        },
+      },
+      configurable: true,
+    });
+  });
+
+  await open(page, {
+    offer: {
+      status: 200,
+      body: {
+        required: true,
+        challengeToken: 'token-1',
+        options: {
+          challenge: randomBytes(32).toString('base64url'),
+          rpId: 'localhost',
+          userVerification: 'required',
+          timeout: 60000,
+          allowCredentials: [{ id: randomBytes(16).toString('base64url'), type: 'public-key' }],
+        },
+      },
+    },
+  });
+  await expect(approve(page)).toBeEnabled();
+  await approve(page).click();
+  await expect(page.getByRole('alert')).toHaveText("Passkeys may not work in this app's built-in browser. Open this page in Safari, then try again.");
+  const copySection = page.getByTestId('passkey-copy-link');
+  await copySection.getByRole('button', { name: 'Copy link' }).click();
+  await expect(copySection.getByRole('status')).toHaveText('Link copied. Paste it into Safari.');
+
+  await page.evaluate(() => { (window as unknown as { __clipboardFails: boolean }).__clipboardFails = true; });
+  await copySection.getByRole('button', { name: 'Copy link' }).click();
+  await expect(copySection.getByRole('status')).toHaveText("Couldn't copy automatically. Copy the link from the address bar above.");
+});

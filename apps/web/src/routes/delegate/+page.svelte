@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { afterNavigate } from '$app/navigation';
   import { page } from '$app/stores';
   import { authClient, authErrorMessage } from '$lib/auth-client';
@@ -30,7 +30,7 @@
     isBiometricRefusalCode,
   } from '$lib/delegate-failure-text';
   import { apiBusyOrEndedMessage } from '$lib/api-busy-or-ended';
-  import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { PasskeyPromptError, answerApprovalPasskey, approvalPasskeyOfferFresh, isPasskeyApprovalRefusal, passkeyPromptCopy, resolveApprovalPasskey, tapStillCounts, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
   import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import SiweMessage from '$lib/components/ui/siwe-message.svelte';
@@ -191,7 +191,10 @@
       return deviceRelayFailureText(cause.status, cause.code);
     }
     // TC-3442: a dismissed passkey prompt and the API's passkey refusals each carry the words to show.
-    if (cause instanceof PasskeyPromptError) return cause.message;
+    if (cause instanceof PasskeyPromptError) {
+      passkeyInAppBrowser = cause.kind === 'in-app-browser';
+      return cause.message;
+    }
     if (cause instanceof DelegateResponseError && isPasskeyApprovalRefusal(cause)) return cause.message;
     // TC-4607: a biometric guard refusal (403 `biometric_*`) is the request's answer, not a crash: it is shown
     // inline (on the biometric screen when there is one), and a missing release links to the release page.
@@ -243,6 +246,7 @@
   let loading = $state(true);
   let selectedKey = $state<EthereumKey | null>(null);
   let error = $state('');
+  let passkeyNotice = $state('');
   let failure = $state<{ view: StopView; retry?: () => void | Promise<void>; wantedWallet?: string } | null>(null);
   // TC-4607: the last biometric guard refusal; its notice shows while its words are the error on screen.
   let biometricRefusal = $state<{ code: string; message: string } | null>(null);
@@ -269,6 +273,11 @@
   let preparedData = $state<any>(null);
   // TC-3442: from the latest /prepare, whether Approve needs the passkey, with the challenge for that preview.
   let passkeyNeed = $state<ApprovalPasskeyNeed | null>(null);
+  // When `passkeyNeed` was prepared (ms), so an offer kept on screen too long is fetched again before the tap.
+  let passkeyNeedFetchedAt = 0;
+  // Set when the passkey prompt could not open in this app's built-in browser, to offer a copy of the link.
+  let passkeyInAppBrowser = $state(false);
+  let passkeyLinkCopyState = $state<'idle' | 'copied' | 'failed'>('idle');
   let siweMessage = $state('');
   let preparing = $state(false);
   let permissionOptions = $state<DelegatePermission[]>([]);
@@ -542,6 +551,7 @@
     }
     updatingPermissions = true;
     error = '';
+    passkeyNotice = '';
     try {
       const data = await prepareDelegation(selectedKey, permissionsEdited ? selectedActionKeys : undefined);
       applyPreparedDelegation(data);
@@ -567,6 +577,7 @@
     expiryParam = ms === null ? requestedExpiryParam : `${Math.round(ms / 1000)}s`;
     updatingPermissions = true;
     error = '';
+    passkeyNotice = '';
     try {
       const data = await prepareDelegation(selectedKey, permissionsEdited ? selectedActionKeys : undefined);
       applyPreparedDelegation(data);
@@ -1269,6 +1280,7 @@
       : [];
     preparedData = data.prepared;
     passkeyNeed = data.passkey && typeof data.passkey === 'object' ? data.passkey as ApprovalPasskeyNeed : null;
+    passkeyNeedFetchedAt = Date.now();
 
     siweMessage = data.prepared?.siwe || '';
     spaceSetup = parseSpaceSetup(data.spaceSetup);
@@ -1372,11 +1384,15 @@
     // The next key starts the renewal box afresh (its default tick included).
     renewalDefaulted = false;
     renewalLeaseMs = null;
+    passkeyNotice = '';
+    passkeyInAppBrowser = false;
+    passkeyLinkCopyState = 'idle';
   }
 
   function showLinkWallet() {
     step = 'link-wallet';
     error = '';
+    passkeyNotice = '';
     selectedWallet = null;
   }
 
@@ -1384,6 +1400,7 @@
     selectedKey = null;
     step = 'select-key';
     error = '';
+    passkeyNotice = '';
     resetDelegationState();
   }
 
@@ -1392,6 +1409,7 @@
     if (declining || declined || !approvalRequestMode || !approvalReference) return;
     declining = true;
     error = '';
+    passkeyNotice = '';
     try {
       const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/deny`, {
         method: 'POST',
@@ -1490,9 +1508,12 @@
   // TC-4607: Allow on the biometric screen. Renewal is turned off and the chosen length is prepared into the
   // message before it is signed, so what is signed is exactly what was shown.
   async function allowBiometricAccess(durationMs: number) {
+    passkeyNotice = '';
+    let waited = false;
     if (renewalLeaseMs !== null) {
       await changeRenewal(null);
       if (error || renewalLeaseMs !== null) return;
+      waited = true;
     }
     // A fixed plain link already carries the requested length: picking that same length is not a change, and
     // must not re-prepare it as an owner's pick (`expiryChosen`).
@@ -1500,11 +1521,52 @@
     if (biometricExpiryNeedsPrepare({ durationMs, expiryChoiceMs, immutableRequestedMs, fixedPlainLink })) {
       await changeApprovalExpiry(durationMs);
       if (error || expiryChoiceMs !== durationMs) return;
+      waited = true;
+    }
+    // The passkey prompt needs the tap that started it. If preparing took that tap away, ask for one more.
+    if (waited && passkeyPromptNeeded() && !tapStillCounts()) {
+      askForOneMoreTap();
+      return;
     }
     approveDelegate();
   }
 
+  // True when Approve will open the passkey prompt.
+  function passkeyPromptNeeded() {
+    return Boolean(passkeyNeed?.required) && passkeysSupportedInRuntime($page.url.searchParams);
+  }
+
+  // Keeps the request on screen and moves focus back to Approve, so the next tap opens the passkey prompt.
+  function askForOneMoreTap() {
+    error = '';
+    passkeyNotice = passkeyPromptCopy.tapAgain;
+    void focusApproveControl();
+  }
+
+  async function focusApproveControl() {
+    await tick();
+    if (!actionRow) return;
+    const approve = actionRow.querySelector<HTMLButtonElement>('[data-testid="biometric-allow"], button.approve')
+      ?? [...actionRow.querySelectorAll<HTMLButtonElement>('button')].at(-1)
+      ?? null;
+    approve?.focus();
+  }
+
+  async function copyPageLink() {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        passkeyLinkCopyState = 'failed';
+        return;
+      }
+      await navigator.clipboard.writeText(window.location.href);
+      passkeyLinkCopyState = 'copied';
+    } catch {
+      passkeyLinkCopyState = 'failed';
+    }
+  }
+
   function approveDelegate() {
+    passkeyNotice = '';
     if (approveBlockedByFailure) return;
     if (hostNeedsAcknowledgment && !hostAcknowledged) {
       error = 'Confirm that you run or trust this TinyCloud node.';
@@ -1619,6 +1681,7 @@
 
     updatingPermissions = true;
     error = '';
+    passkeyNotice = '';
 
     try {
       const data = await prepareDelegation(selectedKey, nextKeys, forceFinite);
@@ -1642,6 +1705,7 @@
 
     updatingPermissions = true;
     error = '';
+    passkeyNotice = '';
 
     try {
       const data = await prepareDelegation(selectedKey);
@@ -1689,6 +1753,9 @@
   async function doManagedDelegate(refreshAttempted = false) {
     delegating = true;
     error = '';
+    passkeyNotice = '';
+    passkeyInAppBrowser = false;
+    passkeyLinkCopyState = 'idle';
     const key = selectedKey;
     const actions = [...selectedActionKeys];
 
@@ -1706,6 +1773,15 @@
       }
       if (!authorizationContextToken) {
         throw new OwnerMessageError('Missing authorization context token from /prepare. Please restart the delegation.');
+      }
+
+      // An offer kept on screen too long is prepared again before the prompt opens.
+      if (key && passkeyPromptNeeded() && !approvalPasskeyOfferFresh(passkeyNeedFetchedAt)) {
+        await refreshAuthorizationContext(key, actions);
+        if (passkeyPromptNeeded() && !tapStillCounts()) {
+          askForOneMoreTap();
+          return;
+        }
       }
 
       const API_URL = import.meta.env.VITE_API_URL || '';
@@ -1779,6 +1855,11 @@
           else error = delegateErrorMessage(refreshCause, () => doManagedDelegate());
           return;
         }
+        // The passkey prompt needs a fresh tap: keep the refreshed request on screen and ask for one.
+        if (passkeyPromptNeeded()) {
+          askForOneMoreTap();
+          return;
+        }
         await doManagedDelegate(true);
       } else {
         error = delegateErrorMessage(cause, () => doManagedDelegate());
@@ -1814,6 +1895,7 @@
 
     delegating = true;
     error = '';
+    passkeyNotice = '';
 
     try {
       const provider = getSigningProvider();
@@ -2573,6 +2655,7 @@
               maxDurationMs={biometricDurations.maxMs}
               approving={delegating || updatingPermissions}
               {declining}
+              notice={passkeyNotice || null}
               error={error || null}
               releaseHref={biometricReleaseLink}
               onallow={(choice) => void allowBiometricAccess(choice.durationMs)}
@@ -2603,6 +2686,7 @@
               signInApp={requester?.displayName ?? null}
               transport={{
                 approving: delegating || updatingPermissions,
+                notice: passkeyNotice || null,
                 error,
                 approveBlockedReason,
                 approveBlockedByFailure,
@@ -2684,6 +2768,12 @@
           <p class="text-surface-500 text-sm mt-1">Review what the CLI will be able to do</p>
         </header>
 
+        {#if passkeyNotice}
+          <div class="w-full bg-surface-50 border border-surface-200 text-surface-700 px-4 py-3 rounded-xl mb-4 text-sm" role="status">
+            {passkeyNotice}
+          </div>
+        {/if}
+
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
@@ -2746,6 +2836,17 @@
             </div>
           {/if}
         </div>
+        {/if}
+
+        {#if passkeyInAppBrowser && error}
+          <div class="mt-3 flex flex-wrap items-center gap-3 text-sm text-surface-600" data-testid="passkey-copy-link">
+            <Button variant="secondary" onclick={() => void copyPageLink()} class="rounded-xl">{passkeyPromptCopy.copyLink}</Button>
+            {#if passkeyLinkCopyState === 'copied'}
+              <span role="status">{passkeyPromptCopy.linkCopied}</span>
+            {:else if passkeyLinkCopyState === 'failed'}
+              <span role="status">{passkeyPromptCopy.copyLinkFailed}</span>
+            {/if}
+          </div>
         {/if}
 
         {#if showScrollToApprove}

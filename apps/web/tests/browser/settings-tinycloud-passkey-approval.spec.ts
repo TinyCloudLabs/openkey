@@ -165,3 +165,81 @@ test('a passkey refusal shows the Settings line and the next confirm answers a f
   expect(calls.patches.map((patch) => patch.passkeyAssertion?.challengeToken)).toEqual(['token-1', 'token-2']);
   await expect(card.getByText('Shared', { exact: true })).toBeVisible();
 });
+
+test('allowing an app shows a neutral status when the tap expires, preserves unspent offers, and TAKE CONTROL refetches stale offers', async ({ page }) => {
+  await page.addInitScript(() => {
+    const realNow = Date.now.bind(Date);
+    (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 0;
+    Date.now = () => realNow() + ((window as unknown as { __clockOffsetMs: number }).__clockOffsetMs || 0);
+    Object.defineProperty(navigator, 'userActivation', {
+      get: () => ({ isActive: (window as unknown as { __tapActive?: boolean }).__tapActive ?? true }),
+      configurable: true,
+    });
+    const realGet = navigator.credentials.get.bind(navigator.credentials);
+    (window as unknown as { __dismissPasskey: boolean }).__dismissPasskey = false;
+    Object.defineProperty(navigator.credentials, 'get', {
+      value: (opts?: CredentialRequestOptions) => {
+        if ((window as unknown as { __dismissPasskey: boolean }).__dismissPasskey) {
+          return Promise.reject(new DOMException('Cancelled', 'AbortError'));
+        }
+        return realGet(opts);
+      },
+      configurable: true,
+    });
+  });
+  await virtualAuthenticator(page);
+  const calls = await setup(page, { mode: 'USER_CONTROLLED_SHARED', appEnabled: false });
+  await page.goto('/dashboard/settings');
+  const apps = page.locator('#apps-and-access');
+
+  // 1. Tap expires during app passkey offer fetch: calm status (no alert), offer is held.
+  await page.evaluate(() => { (window as unknown as { __tapActive: boolean }).__tapActive = false; });
+  await apps.getByRole('switch', { name: 'Allow Notes' }).click();
+  await expect(apps.getByRole('status')).toHaveText('Your passkey is ready. Tap again to confirm.');
+  await expect(apps.getByRole('alert')).toHaveCount(0);
+  expect(calls.offers).toHaveLength(1);
+  expect(calls.patches).toHaveLength(0);
+
+  // 2. User taps again and dismisses prompt: unspent offer stays held with original fetchedAt.
+  await page.evaluate(() => {
+    (window as unknown as { __tapActive: boolean }).__tapActive = true;
+    (window as unknown as { __dismissPasskey: boolean }).__dismissPasskey = true;
+  });
+  await apps.getByRole('switch', { name: 'Allow Notes' }).click();
+  await expect(apps.getByRole('alert')).toHaveText("Your passkey didn't confirm this. Try again.");
+  expect(calls.offers).toHaveLength(1);
+
+  // 3. Still fresh at +3m50s: next tap reuses token-1 without refetching.
+  await page.evaluate(() => {
+    (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 230_000;
+    (window as unknown as { __dismissPasskey: boolean }).__dismissPasskey = false;
+  });
+  await apps.getByRole('switch', { name: 'Allow Notes' }).click();
+  await expect.poll(() => calls.patches.length).toBe(1);
+  expect(calls.offers).toHaveLength(1);
+  expect(calls.patches[0]).toMatchObject({ enabled: true, passkeyAssertion: { challengeToken: 'token-1' } });
+
+  // 4. TAKE CONTROL modal: prefetched offer becomes stale (>= 4m) while open and is refetched before prompt.
+  await openAdvanced(page);
+  const card = page.locator('#tinycloud-signing');
+  await card.getByRole('button', { name: 'Block all apps' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect.poll(() => calls.offers.length).toBe(2);
+  await dialog.getByLabel('Type TAKE CONTROL to confirm').fill('TAKE CONTROL');
+  await dialog.getByRole('button', { name: 'Confirm change' }).click();
+  await expect(dialog).toBeHidden();
+  await expect.poll(() => calls.patches.length).toBe(2);
+
+  const offerResponse = page.waitForResponse((res) => res.url().includes('/api/account/tinycloud-manage-key/passkey'));
+  await card.getByRole('button', { name: 'Return to shared control' }).click();
+  await offerResponse;
+  await expect.poll(() => calls.offers.length).toBe(3); // token-3 (required: true)
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  await page.evaluate(() => { (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 500_000; });
+  await dialog.getByLabel('Type TAKE CONTROL to confirm').fill('TAKE CONTROL');
+  await dialog.getByRole('button', { name: 'Confirm change' }).click();
+  await expect(dialog).toBeHidden();
+  await expect.poll(() => calls.patches.length).toBe(3);
+  expect(calls.offers).toHaveLength(4);
+  expect(calls.patches[2]).toMatchObject({ mode: 'USER_CONTROLLED_SHARED', passkeyAssertion: { challengeToken: 'token-4' } });
+});

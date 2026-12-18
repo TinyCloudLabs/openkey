@@ -143,6 +143,7 @@
     selection: Set<string>;
     editing: boolean;
     approving?: boolean;
+    notice?: string | null;
     error?: string | null;
     /** Server-supplied reason for `error`; shown as plain text in a closed "Details" disclosure under it. */
     errorDetail?: string | null;
@@ -269,6 +270,7 @@
     selection,
     editing,
     approving = false,
+    notice = null,
     error = null,
     errorDetail = null,
     approveBlockedReason = null,
@@ -1922,6 +1924,9 @@
   <!-- The message and the buttons travel together: with sticky actions the message is pinned just above them, so a
        refusal is never left below the fold of a short frame while the buttons look unchanged. -->
   <div class="action-region">
+  {#if notice}
+    <p class="notice" role="status" aria-live="polite">{notice}</p>
+  {/if}
   {#if error}
     <p class="error" role="alert" aria-live="polite">{error}</p>
     {#if errorDetail}
@@ -2813,6 +2818,16 @@
     word-break: normal;
     user-select: text;
     -webkit-user-select: text;
+  }
+  .notice {
+    background: #f8fafc;
+    color: #334155;
+    padding: 8px 10px;
+    border-radius: 10px;
+    font-size: 12px;
+    line-height: 1.45;
+    margin: 0;
+    border: 1px solid #e2e8f0;
   }
   .error {
     background: #fff7f7;

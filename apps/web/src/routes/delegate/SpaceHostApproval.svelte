@@ -1,11 +1,19 @@
 <script lang="ts">
   // A command asks the owner to host one of their spaces on one server (a typed `space-host` request). The API built
   // the host message from that request; this page shows the space and the server, and approving signs that message.
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { authClient, authErrorMessage } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import { activeKeys } from '$lib/delegate-key-selection';
-  import { answerApprovalPasskey, isPasskeyApprovalRefusal, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import {
+    answerApprovalPasskey,
+    approvalPasskeyOfferFresh,
+    isPasskeyApprovalRefusal,
+    passkeyPromptCopy,
+    PasskeyPromptError,
+    tapStillCounts,
+    type ApprovalPasskeyNeed,
+  } from '$lib/approval-passkey';
   import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import { probeOriginsFor, watchHostPeer, type PeerRecognitionState } from '$lib/host-peer-recognition';
   import { shortWallet } from '$lib/approval-stop';
@@ -58,11 +66,15 @@
   let keysLoaded = $state(false);
   let loadingKeys = $state(false);
   let passkeyOffer = $state<ApprovalPasskeyNeed | null>(null);
+  let passkeyOfferFetchedAt = $state<number | null>(null);
   let signingIn = $state(false);
   let approving = $state(false);
   let declining = $state(false);
   let refused = $state(false);
+  let notice = $state('');
   let error = $state('');
+  let passkeyInAppBrowser = $state(false);
+  let passkeyLinkCopyState = $state<'idle' | 'copied' | 'failed'>('idle');
   let peerRecognition = $state<PeerRecognitionState | null>(null);
   /** Browser wallets that announced themselves (EIP-6963), as on the other approval pages. */
   let wallets = $state<Eip1193[]>([]);
@@ -163,15 +175,40 @@
       passkeyOffer = { required: false };
       return;
     }
+    // An old offer is never answered once a new one is asked for.
+    passkeyOffer = null;
     const result = await post('space-host/passkey', { keyId: key.id });
-    if (result.ok) passkeyOffer = result.body as unknown as ApprovalPasskeyNeed;
-    else showRefusal(result.body, 'Could not get this request ready. Try again.');
+    if (result.ok) {
+      passkeyOffer = result.body as unknown as ApprovalPasskeyNeed;
+      passkeyOfferFetchedAt = Date.now();
+    } else showRefusal(result.body, 'Could not get this request ready. Try again.');
+  }
+
+  async function focusApprove() {
+    await tick();
+    document.querySelector<HTMLButtonElement>('[data-testid="space-host-approval"] button.approve')?.focus();
+  }
+
+  async function copyPageLink() {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        passkeyLinkCopyState = 'failed';
+        return;
+      }
+      await navigator.clipboard.writeText(window.location.href);
+      passkeyLinkCopyState = 'copied';
+    } catch {
+      passkeyLinkCopyState = 'failed';
+    }
   }
 
   async function refreshKeysAndPasskey() {
     if (!effectiveSession?.user?.id || request.approved || request.denied) return;
     loadingKeys = true;
+    notice = '';
     error = '';
+    passkeyInAppBrowser = false;
+    passkeyLinkCopyState = 'idle';
     refused = false;
     try {
       keys = activeKeys((await api.listKeys()).keys ?? []);
@@ -259,15 +296,30 @@
   async function approve() {
     if (!matchedKey || !model || approving || declining || refused || blockedReason) return;
     approving = true;
+    notice = '';
     error = '';
+    passkeyInAppBrowser = false;
+    passkeyLinkCopyState = 'idle';
+    let refocusApprove = false;
     try {
       const payload: Record<string, unknown> = { keyId: matchedKey.id };
       if (matchedKey.keyType === 'EXTERNAL') payload.externalSignature = await externalSignature(matchedKey);
       else if (!passkeysSupportedInRuntime()) payload.passkeyUnsupported = true;
       else {
-        if (!passkeyOffer) await fetchPasskeyOffer(matchedKey);
-        if (!passkeyOffer) return;
-        if (passkeyOffer.required) payload.passkeyAssertion = await answerApprovalPasskey(passkeyOffer);
+        let need = passkeyOffer && (!passkeyOffer.required || approvalPasskeyOfferFresh(passkeyOfferFetchedAt)) ? passkeyOffer : null;
+        if (!need) {
+          // No offer yet, or one too old to answer: fetch a new one. The passkey prompt then opens only while the
+          // browser still counts this tap; otherwise Approve asks for one more.
+          await fetchPasskeyOffer(matchedKey);
+          need = passkeyOffer;
+          if (!need) return;
+          if (need.required && !tapStillCounts()) {
+            notice = passkeyPromptCopy.tapAgain;
+            refocusApprove = true;
+            return;
+          }
+        }
+        if (need.required) payload.passkeyAssertion = await answerApprovalPasskey(need);
       }
       const result = await post('space-host/approve', payload);
       if (result.ok) {
@@ -277,16 +329,23 @@
       if (isPasskeyApprovalRefusal(result.body)) await fetchPasskeyOffer(matchedKey);
       showRefusal(result.body, 'Could not approve this request. Try again.');
     } catch (cause) {
+      if (cause instanceof PasskeyPromptError) {
+        passkeyInAppBrowser = cause.kind === 'in-app-browser';
+      }
       error = cause instanceof Error ? cause.message : 'Could not approve this request. Try again.';
     } finally {
       approving = false;
+      if (refocusApprove) void focusApprove();
     }
   }
 
   async function decline() {
     if (approving || declining) return;
     declining = true;
+    notice = '';
     error = '';
+    passkeyInAppBrowser = false;
+    passkeyLinkCopyState = 'idle';
     try {
       const result = await post('deny', { reference: request.reference });
       if (result.ok) onDeclined();
@@ -348,6 +407,7 @@
           {approving}
           {declining}
           {refused}
+          notice={notice || null}
           error={error || null}
           approveBlockedReason={blockedReason}
           {peerRecognition}
@@ -363,6 +423,16 @@
           onSelectionChange={() => {}}
           onEditingChange={() => {}}
         />
+        {#if passkeyInAppBrowser && error}
+          <div class="mt-3 flex flex-wrap items-center gap-3 text-sm text-surface-600" data-testid="passkey-copy-link">
+            <Button variant="secondary" onclick={() => void copyPageLink()} class="rounded-xl">{passkeyPromptCopy.copyLink}</Button>
+            {#if passkeyLinkCopyState === 'copied'}
+              <span role="status">{passkeyPromptCopy.linkCopied}</span>
+            {:else if passkeyLinkCopyState === 'failed'}
+              <span role="status">{passkeyPromptCopy.copyLinkFailed}</span>
+            {/if}
+          </div>
+        {/if}
       {:else if keysLoaded && !matchedKey}
         <h1 use:focusHeading class="m-0 mb-2 text-[24px] leading-[1.2] font-bold tracking-[-0.012em] text-surface-950">This request is for another account</h1>
         <p class="m-0 mb-4 text-pretty" data-testid="space-host-other-account">

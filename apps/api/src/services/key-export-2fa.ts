@@ -20,7 +20,7 @@ import {
 } from '@simplewebauthn/server';
 import type { PrismaClient } from '@openkey/db';
 import type { TeeClient } from '@openkey/tee';
-import { approvalRequestDigest, type RelyingParty } from './approval-passkey';
+import { approvalRequestDigest, passkeyAllowCredentials, type RelyingParty } from './approval-passkey';
 import { stepUpCodeDigest } from './email-code-storage';
 import { checkTotpCode } from './totp';
 import { exportCodeMail, type ExportMailer } from './key-export-notifications';
@@ -157,7 +157,7 @@ export async function createExportPasskeyChallenge(
 ): Promise<{ challengeToken: string; options: PublicKeyCredentialRequestOptionsJSON } | null> {
   const passkeys = (await db.passkey.findMany({
     where: { userId: subject.userId, countsForStepUp: true },
-    select: { id: true, createdAt: true, enrolledVia: true, countsForStepUp: true, credentialID: true, transports: true },
+    select: { id: true, createdAt: true, enrolledVia: true, countsForStepUp: true, credentialID: true },
   })).filter((p) => passkeyMature(p, cutoff));
   if (passkeys.length === 0) return null;
   const challenge = createHash('sha256');
@@ -169,9 +169,7 @@ export async function createExportPasskeyChallenge(
     rpID: rp.rpID,
     userVerification: 'required',
     challenge: new Uint8Array(challenge.digest()),
-    allowCredentials: passkeys.map((p) => ({
-      id: p.credentialID, transports: p.transports ? p.transports.split(',') as AuthenticatorTransportFuture[] : undefined,
-    })),
+    allowCredentials: passkeyAllowCredentials(passkeys),
   });
   const challengeToken = randomBytes(32).toString('base64url');
   const prefix = `${CHALLENGE_PREFIX}:${subject.sessionId}:`;

@@ -26,6 +26,7 @@
     maxDurationMs?: number | null;
     approving?: boolean;
     declining?: boolean;
+    notice?: string | null;
     error?: string | null;
     /** Shown with the error when the server refused for a missing biometric release: where to sign one. */
     releaseHref?: string | null;
@@ -45,6 +46,7 @@
     maxDurationMs = null,
     approving = false,
     declining = false,
+    notice = null,
     error = null,
     releaseHref = null,
     nowMs,
@@ -207,6 +209,10 @@
     </label>
   {/if}
 
+  {#if notice}
+    <div class="bio-perm__notice" role="status" data-testid="biometric-notice">{notice}</div>
+  {/if}
+
   {#if error}
     <div class="bio-perm__error" role="alert">
       <span data-testid="biometric-error">{error}</span>
@@ -325,6 +331,14 @@
   .bio-perm__check { display: flex; align-items: flex-start; gap: 0.6rem; font-size: 0.9rem; line-height: 1.45; cursor: pointer; }
   .bio-perm__check input { margin-top: 0.2rem; width: 1.1rem; height: 1.1rem; flex: 0 0 auto; }
   .bio-perm__error-link { display: block; margin-top: 0.35rem; color: inherit; font-weight: 600; text-decoration: underline; }
+  .bio-perm__notice {
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #334155;
+    border-radius: 0.75rem;
+    padding: 0.6rem 0.75rem;
+    font-size: 0.88rem;
+  }
   .bio-perm__error {
     border: 1px solid #fecaca;
     background: #fef2f2;

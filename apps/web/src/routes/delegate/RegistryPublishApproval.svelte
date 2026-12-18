@@ -3,7 +3,7 @@
   import { authClient, authErrorMessage } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import { activeKeys } from '$lib/delegate-key-selection';
-  import { answerApprovalPasskey, PasskeyPromptError, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { answerApprovalPasskey, isPasskeyApprovalRefusal, PasskeyPromptError, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
   import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import Button from '$lib/components/ui/button.svelte';
   import CloseTabButton from '$lib/components/ui/close-tab-button.svelte';
@@ -223,7 +223,7 @@
       });
       const body = await response.json().catch(() => null) as { error?: string; code?: string } | null;
       if (!response.ok) {
-        if (body?.code === 'passkey_approval_required' || body?.code === 'passkey_approval_invalid') {
+        if (isPasskeyApprovalRefusal(body)) {
           await fetchPasskeyOffer(matchedKey.id);
         }
         error = body?.error || 'Could not sign these storage settings. Try again.';

@@ -105,7 +105,8 @@ test('removing a passkey that counts for step-up offers only a passkey verificat
   await expect(dialog.getByRole('button', { name: 'Email me a code' })).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Use an existing passkey' }).click();
   await expect(dialog.getByRole('alert')).toContainText('No passkey on this account can confirm this change');
-  expect(calls.passkeyOptions).toBe(1);
+  // Fetched once when the dialog opens and once more on the tap, since the first fetch was refused.
+  expect(calls.passkeyOptions).toBe(2);
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(dialog).toHaveCount(0);
   expect(calls.deletes).toBe(1);
@@ -162,4 +163,62 @@ test('an API without the step-up gate adds a passkey with no prompt', async ({ p
   await expect.poll(() => calls.verifyRegistration).toBe(1);
   await expect(page.getByRole('dialog')).toHaveCount(0);
   expect(calls.send).toEqual([]);
+});
+
+test('a stale prefetched step-up offer is discarded and a lost tap shows a neutral status and refocuses Use an existing passkey', async ({ page }) => {
+  await page.addInitScript(() => {
+    const realNow = Date.now.bind(Date);
+    (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 0;
+    Date.now = () => realNow() + ((window as unknown as { __clockOffsetMs: number }).__clockOffsetMs || 0);
+    Object.defineProperty(navigator, 'userActivation', {
+      get: () => ({ isActive: (window as unknown as { __tapActive?: boolean }).__tapActive ?? true }),
+      configurable: true,
+    });
+  });
+  await virtualAuthenticator(page, true);
+  const calls = await setup(page, {
+    deletePasskey: (n) => (n === 1 ? [stepUpRequired(['passkey']), 403] : [{ status: true }, 200]),
+  });
+  let optionSeq = 0;
+  const verified: Array<{ challengeToken?: string }> = [];
+  await page.route('**/api/account/step-up/passkey/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith('/options')) {
+      optionSeq += 1;
+      return json(route, { challengeToken: `token-${optionSeq}`, options: {
+        challenge: 'dGMtMTE5OC1zdGVwLXVwLWNoYWxsZW5nZQ', rpId: 'localhost', allowCredentials: [], userVerification: 'required', timeout: 60000,
+      } });
+    }
+    verified.push(route.request().postDataJSON() as { challengeToken?: string });
+    return json(route, { status: true });
+  });
+
+  await page.goto('/dashboard/settings');
+  await page.getByRole('button', { name: 'Delete' }).first().click();
+  const dialog = page.getByRole('dialog', { name: 'Confirm it’s you to remove this passkey' });
+  await expect(dialog).toBeVisible();
+  await expect.poll(() => optionSeq).toBe(1);
+
+  // Age the prefetched token-1 past 4 minutes and simulate losing user activation during the refetch.
+  await page.evaluate(() => {
+    (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 245_000;
+    (window as unknown as { __tapActive: boolean }).__tapActive = false;
+  });
+  const usePasskeyBtn = dialog.getByRole('button', { name: 'Use an existing passkey' });
+  await usePasskeyBtn.click();
+
+  await expect(dialog.getByRole('status')).toHaveText('Your passkey is ready. Tap again to confirm.');
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await expect(usePasskeyBtn).toBeEnabled();
+  await expect(usePasskeyBtn).toBeFocused();
+  expect(optionSeq).toBe(2);
+  expect(verified).toHaveLength(0);
+
+  // Tap again with activation: uses token-2 without refetching.
+  await page.evaluate(() => { (window as unknown as { __tapActive: boolean }).__tapActive = true; });
+  await usePasskeyBtn.click();
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(() => calls.deletes).toBe(2);
+  expect(optionSeq).toBe(2);
+  expect(verified).toEqual([expect.objectContaining({ challengeToken: 'token-2' })]);
 });

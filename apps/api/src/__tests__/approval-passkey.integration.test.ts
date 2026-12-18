@@ -10,10 +10,22 @@ import { serializeSignedCookie } from 'better-call';
 import type { PrismaClient } from '@openkey/db';
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/server';
 import { createSoftPasskey } from './soft-passkey';
-import { approvalPasskeyOffer, approvalRequestDigest, checkApprovalPasskey, messageApprovalSensitivity } from '../services/approval-passkey';
+import {
+  approvalPasskeyOffer, approvalRequestDigest, checkApprovalPasskey, messageApprovalSensitivity, passkeyAllowCredentials,
+} from '../services/approval-passkey';
+import { createPasskeyStepUpChallenge } from '../services/passkey-enrolment';
+import { createExportPasskeyChallenge } from '../services/key-export-2fa';
 
 const root = resolve(import.meta.dir, '../../../..');
 const web = 'https://openkey.test';
+
+describe('the credential list a passkey prompt carries', () => {
+  test('lists credential IDs only, in order, with no transport hints', () => {
+    expect(passkeyAllowCredentials([{ credentialID: 'a' }, { credentialID: 'b' }])).toEqual([{ id: 'a' }, { id: 'b' }]);
+    const [entry] = passkeyAllowCredentials([{ credentialID: 'a', transports: 'hybrid' } as { credentialID: string }]);
+    expect(Object.keys(entry!)).toEqual(['id']);
+  });
+});
 
 describe('which messages are sensitive', () => {
   const signer = '0x1111111111111111111111111111111111111111';
@@ -136,7 +148,7 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_TEST_CHILD !== '1') {
     test('a new account stores NEVER; without a passkey that counts NEVER is in force and the mode cannot be changed', async () => {
       const { cookie } = await signedIn({ keepDefault: true });
       expect(await (await call('GET', '/api/account/passkey-approval', cookie)).json())
-        .toEqual({ mode: 'NEVER', effectiveMode: 'NEVER', stepUpPasskeys: 0 });
+        .toEqual({ mode: 'NEVER', effectiveMode: 'NEVER', stepUpPasskeys: 0, passkeys: [] });
       const response = await call('PATCH', '/api/account/passkey-approval', cookie, { mode: 'ALWAYS' });
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ code: 'passkey_approval_needs_passkey' });
@@ -190,6 +202,86 @@ if (process.env.OPENKEY_APPROVAL_PASSKEY_TEST_CHILD !== '1') {
       });
       expect(await unverified.json()).toMatchObject({ code: 'passkey_approval_invalid' });
       expect((await prisma.user.findUniqueOrThrow({ where: { id: userId } })).passkeyApprovalMode).toBe('SENSITIVE');
+    });
+  });
+
+  describe('which passkeys a prompt lists', () => {
+    // Stored transports describe how a passkey was first registered (a synced passkey added through a phone reports
+    // `hybrid`), so prompts carry credential IDs only and the browser picks the transport.
+    async function passkeysWithStoredTransports(userId: string) {
+      const approves = await createSoftPasskey(prisma, userId, true, web);
+      const signsInOnly = await createSoftPasskey(prisma, userId, false, web);
+      await prisma.passkey.update({ where: { id: approves.id }, data: { transports: 'hybrid' } });
+      await prisma.passkey.update({ where: { id: signsInOnly.id }, data: { transports: 'hybrid,internal' } });
+      return { approves, signsInOnly };
+    }
+
+    function expectOnlyCredential(options: PublicKeyCredentialRequestOptionsJSON, credentialID: string) {
+      const wire = JSON.parse(JSON.stringify(options)) as PublicKeyCredentialRequestOptionsJSON;
+      expect(wire.allowCredentials).toEqual([{ id: credentialID, type: 'public-key' }]);
+      expect(wire.allowCredentials!.some((entry) => 'transports' in entry)).toBe(false);
+      expect(wire.userVerification).toBe('required');
+    }
+
+    test('an approval prompt lists only passkeys that can approve, with no stored transports', async () => {
+      const { userId, sessionId } = await signedIn();
+      const { approves } = await passkeysWithStoredTransports(userId);
+      const binding = { purpose: 'keys_sign', requestDigest: approvalRequestDigest('personal_sign', 'hello') };
+      const offer = await approvalPasskeyOffer(prisma, { sessionId, userId }, binding, 'sensitive');
+      if (!offer.required) throw new Error('expected a passkey offer');
+      expectOnlyCredential(offer.options, approves.credentialID);
+    });
+
+    test('the Settings prompt lists only passkeys that can approve, with no stored transports', async () => {
+      const { userId, cookie } = await signedIn();
+      const { approves } = await passkeysWithStoredTransports(userId);
+      expectOnlyCredential((await options(cookie, 'NEVER')).options, approves.credentialID);
+    });
+
+    test('the account step-up and key export prompts list only passkeys that can approve, with no stored transports', async () => {
+      const { userId, sessionId } = await signedIn();
+      const { approves } = await passkeysWithStoredTransports(userId);
+      await prisma.passkey.update({ where: { id: approves.id }, data: { enrolledVia: 'legacy' } });
+      const rp = { rpID: 'openkey.test', origin: web };
+      const stepUp = await createPasskeyStepUpChallenge(prisma, sessionId, userId, rp);
+      if (!stepUp) throw new Error('expected a step-up challenge');
+      expectOnlyCredential(stepUp.options, approves.credentialID);
+      const exportChallenge = await createExportPasskeyChallenge(
+        prisma, { sessionId, userId }, { purpose: 'key_export_request', requestDigest: approvalRequestDigest('key') },
+        new Date(), rp,
+      );
+      if (!exportChallenge) throw new Error('expected an export challenge');
+      expectOnlyCredential(exportChallenge.options, approves.credentialID);
+    });
+
+    test('a sign-in-only passkey is still refused with its own code and words, and the approval stays unconfirmed', async () => {
+      const { userId, sessionId } = await signedIn();
+      const { signsInOnly } = await passkeysWithStoredTransports(userId);
+      const subject = { sessionId, userId };
+      const binding = { purpose: 'keys_sign', requestDigest: approvalRequestDigest('personal_sign', 'hello') };
+      const offer = await approvalPasskeyOffer(prisma, subject, binding, 'sensitive');
+      if (!offer.required) throw new Error('expected a passkey offer');
+      const assertion = { challengeToken: offer.challengeToken, response: signsInOnly.assert(offer.options) };
+      const refusal = await checkApprovalPasskey(prisma, subject, binding, 'sensitive', assertion);
+      expect(refusal).toMatchObject({ code: 'passkey_not_step_up_capable' });
+      expect(refusal!.error).not.toBe("Your passkey didn't confirm this. Tap Approve to try again.");
+      expect(refusal!.error).toContain('Settings');
+    });
+
+    test('Settings learns which passkeys can approve', async () => {
+      const { userId, cookie } = await signedIn();
+      const { approves, signsInOnly } = await passkeysWithStoredTransports(userId);
+      const setting = await (await call('GET', '/api/account/passkey-approval', cookie)).json() as {
+        stepUpPasskeys: number; passkeys: { id: string; countsForStepUp: boolean }[];
+      };
+      expect(setting.stepUpPasskeys).toBe(1);
+      expect([...setting.passkeys].sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+        { id: approves.id, countsForStepUp: true },
+        { id: signsInOnly.id, countsForStepUp: false },
+      ].sort((a, b) => a.id.localeCompare(b.id)));
+      const other = await signedIn();
+      const otherSetting = await (await call('GET', '/api/account/passkey-approval', other.cookie)).json() as { passkeys: unknown[] };
+      expect(otherSetting.passkeys).toEqual([]);
     });
   });
 

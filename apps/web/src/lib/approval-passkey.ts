@@ -7,6 +7,7 @@ import {
   type AuthenticationResponseJSON,
   type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
+import { isIosInAppBrowser } from './passkey-support';
 
 export type PasskeyApprovalMode = 'ALWAYS' | 'SENSITIVE' | 'NEVER';
 
@@ -16,7 +17,29 @@ export interface PasskeyApprovalSetting {
   /** The choice in force: NEVER while the account has no passkey that can confirm approvals. */
   effectiveMode: PasskeyApprovalMode;
   stepUpPasskeys: number;
+  /** Which of the account's passkeys can confirm approvals. Sent when the setting is read, not when it changes. */
+  passkeys?: { id: string; countsForStepUp: boolean }[];
 }
+
+/** How Settings describes one passkey: one that can confirm approvals, or one that signs in only. */
+export function passkeyRoleLabel(
+  passkeyId: string, passkeys: PasskeyApprovalSetting['passkeys'] | null | undefined,
+): string | null {
+  const entry = passkeys?.find((candidate) => candidate.id === passkeyId);
+  if (!entry) return null;
+  return entry.countsForStepUp ? passkeyRoleCopy.approves : passkeyRoleCopy.signsInOnly;
+}
+
+export const passkeyRoleCopy = {
+  approves: 'Signs in and approves',
+  signsInOnly: 'Signs in only',
+  signsInOnlyHelp: "A passkey that signs in only can't confirm approvals. To add one that can, tap Add Passkey and confirm with a passkey that signs in and approves.",
+  signsInOnlyNoApproverHelp: "A passkey that signs in only can't confirm approvals. Tap Add Passkey and confirm with an email code to add one that can.",
+  // The same words the API sends with `passkey_not_step_up_capable`.
+  signsInOnlyRefusal: "This passkey can sign in but can't approve. In Settings, add a passkey and confirm it with one that can approve, then try again.",
+  // Settings says the same without pointing at itself.
+  signsInOnlyRefusalHere: "This passkey can sign in but can't approve. Add a passkey and confirm it with one that can approve, then try again.",
+} as const;
 
 export interface ApprovalPasskeyOffer {
   challengeToken: string;
@@ -47,11 +70,23 @@ export async function confirmWithPasskey(offer: ApprovalPasskeyOffer): Promise<A
  */
 export type ApprovalPasskeyNeed = { required: false; flowCover?: true } | ({ required: true } & ApprovalPasskeyOffer);
 
+/**
+ * Why a passkey prompt did not finish, as far as the page can tell:
+ * - `needs-tap`: the browser refused to open the prompt because the tap that asked for it no longer counted;
+ * - `in-app-browser`: the page is in an iOS app's built-in browser, where passkeys may be unavailable;
+ * - `blocked`: the browser would not use a passkey on this page;
+ * - `cancelled`: the prompt was closed or timed out.
+ */
+export type PasskeyPromptFailure = 'needs-tap' | 'in-app-browser' | 'blocked' | 'cancelled';
+
 /** The browser's passkey prompt was dismissed or failed. Nothing reached the API, so the same offer can be tried again. */
 export class PasskeyPromptError extends Error {
-  constructor(cause: unknown) {
-    super(passkeyApprovalCopy.cancelled, { cause });
+  readonly kind: PasskeyPromptFailure;
+
+  constructor(cause: unknown, kind: PasskeyPromptFailure = 'cancelled') {
+    super(passkeyPromptFailureMessage(kind), { cause });
     this.name = 'PasskeyPromptError';
+    this.kind = kind;
   }
 }
 
@@ -76,22 +111,114 @@ function approvalPasskeyContext() {
   return {
     embedded: typeof window === 'undefined' ? null : window.top !== window,
     secureContext: globalThis.isSecureContext ?? null,
-    userActivation: globalThis.navigator?.userActivation?.isActive ?? null,
+    userActivation: currentUserActivation(),
     focused: page?.hasFocus() ?? null,
     credentialsGetAllowed: policy?.allowsFeature('publickey-credentials-get') ?? null,
+    iosInAppBrowser: isIosInAppBrowser(),
   };
+}
+
+function currentUserActivation(): boolean | null {
+  return globalThis.navigator?.userActivation?.isActive ?? null;
+}
+
+/** The browser's error name, looking through SimpleWebAuthn's wrapper. */
+function passkeyErrorName(error: unknown): string | null {
+  const wrapped = error instanceof WebAuthnError ? error : null;
+  const cause = wrapped?.cause ?? error;
+  if (cause instanceof DOMException || cause instanceof Error) return cause.name;
+  const name = (cause as { name?: unknown } | null)?.name;
+  return typeof name === 'string' ? name : null;
 }
 
 function reportApprovalPasskeyFailure(error: unknown, context: ReturnType<typeof approvalPasskeyContext>) {
   const wrapped = error instanceof WebAuthnError ? error : null;
-  const cause = wrapped?.cause ?? error;
-  const name = cause instanceof DOMException || cause instanceof Error ? cause.name : null;
+  const name = passkeyErrorName(error);
   // Error text and request data can contain private values. Log only recognized error codes and browser state.
   console.warn('[OpenKey] Approval passkey failed', {
     errorName: name && APPROVAL_PASSKEY_ERROR_NAMES.has(name) ? name : 'Unknown',
     webAuthnCode: wrapped && APPROVAL_PASSKEY_ERROR_CODES.has(wrapped.code) ? wrapped.code : null,
     ...context,
   });
+}
+
+/**
+ * Sorts a failed passkey prompt into what the screen can say about it. `activationAtPrompt` is whether the tap still
+ * counted when the prompt was asked for, `activationAtError` whether it did when the prompt failed (null where the
+ * browser does not say). A refusal counts as a missing tap only when both are false, so a prompt closed slowly is not
+ * mistaken for one.
+ */
+export function passkeyPromptFailureKind(error: unknown, context: {
+  activationAtPrompt: boolean | null;
+  activationAtError: boolean | null;
+  iosInAppBrowser: boolean;
+}): PasskeyPromptFailure {
+  const name = passkeyErrorName(error);
+  if (context.iosInAppBrowser) return 'in-app-browser';
+  if (name === 'SecurityError') return 'blocked';
+  if (name === 'NotAllowedError' && context.activationAtPrompt === false && context.activationAtError === false) {
+    return 'needs-tap';
+  }
+  return 'cancelled';
+}
+
+/** The words a screen shows for a passkey prompt that did not finish. */
+export function passkeyPromptFailureMessage(kind: PasskeyPromptFailure): string {
+  switch (kind) {
+    case 'needs-tap': return passkeyPromptCopy.needsTap;
+    case 'in-app-browser': return passkeyPromptCopy.inAppBrowser;
+    case 'blocked': return passkeyPromptCopy.blocked;
+    default: return passkeyApprovalCopy.cancelled;
+  }
+}
+
+/** Plain words for a passkey prompt that did not finish, and for asking for one more tap. */
+export const passkeyPromptCopy = {
+  needsTap: 'Your browser needs one more tap to open your passkey. Tap again to continue.',
+  inAppBrowser: "Passkeys may not work in this app's built-in browser. Open this page in Safari, then try again.",
+  blocked: "Your browser couldn't use your passkey on this page. Open this page in Safari or your usual browser, then try again.",
+  tapAgain: 'Your passkey is ready. Tap again to confirm.',
+  copyLink: 'Copy link',
+  linkCopied: 'Link copied. Paste it into Safari.',
+  copyLinkFailed: "Couldn't copy automatically. Copy the link from the address bar above.",
+} as const;
+
+/**
+ * After an await between a tap and the passkey prompt: true while the browser still counts that tap, so the prompt can
+ * open now. Otherwise the screen asks for one more tap. A browser that cannot say counts as false.
+ */
+export function tapStillCounts(): boolean {
+  return currentUserActivation() === true;
+}
+
+/** How long a screen trusts an offer it fetched ahead of the tap. The API keeps each challenge for five minutes. */
+export const APPROVAL_PASSKEY_OFFER_MAX_AGE_MS = 4 * 60 * 1000;
+
+/** True while an offer fetched at `fetchedAt` (ms) can still be answered without fetching a new one. */
+export function approvalPasskeyOfferFresh(fetchedAt: number | null | undefined, now = Date.now()): boolean {
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt)) return false;
+  const age = now - fetchedAt;
+  return age >= 0 && age < APPROVAL_PASSKEY_OFFER_MAX_AGE_MS;
+}
+
+/** Answers an offer from the tap, sorting a failed prompt into `PasskeyPromptError` with words to show. */
+async function promptForOffer(offer: ApprovalPasskeyOffer): Promise<ApprovalPasskeyAssertion> {
+  const context = approvalPasskeyContext();
+  try {
+    return await confirmWithPasskey(offer);
+  } catch (error) {
+    reportApprovalPasskeyFailure(error, context);
+    throw new PasskeyPromptError(error, passkeyPromptFailureKind(error, {
+      activationAtPrompt: context.userActivation,
+      activationAtError: currentUserActivation(),
+      iosInAppBrowser: context.iosInAppBrowser,
+    }));
+  }
+}
+
+/** Like `confirmWithPasskey`, but a failed prompt throws `PasskeyPromptError` whose message is the text to show. */
+export function confirmApprovalPasskey(offer: ApprovalPasskeyOffer): Promise<ApprovalPasskeyAssertion> {
+  return promptForOffer(offer);
 }
 
 /**
@@ -103,13 +230,7 @@ export async function answerApprovalPasskey(
   need: ApprovalPasskeyNeed | null | undefined,
 ): Promise<ApprovalPasskeyAssertion | undefined> {
   if (!need?.required) return undefined;
-  const context = approvalPasskeyContext();
-  try {
-    return await confirmWithPasskey(need);
-  } catch (error) {
-    reportApprovalPasskeyFailure(error, context);
-    throw new PasskeyPromptError(error);
-  }
+  return await promptForOffer(need);
 }
 
 /**
@@ -189,6 +310,7 @@ export const passkeyApprovalCopy = {
   ] as const satisfies readonly { mode: PasskeyApprovalMode; label: string }[],
   neverWarning: 'Anyone signed in as you can approve without your passkey.',
   needsPasskey: 'Add a passkey to use this.',
+  needsApprovingPasskey: 'Add a passkey that can approve to use this.',
   cancelled: "Your passkey didn't confirm this. Try again.",
   loadFailed: "Couldn't load this setting.",
   offerFailed: "Couldn't get your passkey ready. Try again.",
@@ -201,9 +323,14 @@ const PASSKEY_REFUSAL_CODES: Record<string, true> = {
   passkey_not_step_up_capable: true,
 };
 
-/** What Settings shows when a change is refused: the API's words for its other refusals, else `cancelled`. */
+/**
+ * What Settings shows when a change is refused: the words for a passkey prompt that did not finish, the API's words
+ * for its other refusals, else `cancelled`.
+ */
 export function passkeyApprovalSettingError(error: unknown): string {
+  if (error instanceof PasskeyPromptError) return error.message;
   const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
+  if (code === 'passkey_not_step_up_capable') return passkeyRoleCopy.signsInOnlyRefusalHere;
   if (typeof code !== 'string' || PASSKEY_REFUSAL_CODES[code] || typeof message !== 'string' || !message) {
     return passkeyApprovalCopy.cancelled;
   }

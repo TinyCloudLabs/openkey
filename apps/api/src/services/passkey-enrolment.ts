@@ -5,7 +5,6 @@ import {
   generateAuthenticationOptions,
   verifyAuthenticationResponse,
   type AuthenticationResponseJSON,
-  type AuthenticatorTransportFuture,
   type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/server';
 import type { PrismaClient } from '@openkey/db';
@@ -17,6 +16,7 @@ import {
 } from './email-otp-step-up';
 import { PASSKEY_STEP_UP_MAX_AGE_MS, freshStepUpPasskey } from './passkey-freshness';
 import { appleRelayEmailUndeliverable } from './apple-notifications';
+import { passkeyAllowCredentials } from './approval-passkey';
 import { logError } from '../log';
 
 // TC-1198 (plan TC-1188 §2, §3). Better Auth's passkey routes need only a
@@ -216,16 +216,13 @@ export async function createPasskeyStepUpChallenge(
   db: Database, sessionId: string, userId: string, rp: RelyingParty, now = new Date(),
 ): Promise<{ challengeToken: string; options: PublicKeyCredentialRequestOptionsJSON } | null> {
   const passkeys = await db.passkey.findMany({
-    where: { userId, countsForStepUp: true }, select: { credentialID: true, transports: true },
+    where: { userId, countsForStepUp: true }, select: { credentialID: true },
   });
   if (passkeys.length === 0) return null;
   const options = await generateAuthenticationOptions({
     rpID: rp.rpID,
     userVerification: 'required',
-    allowCredentials: passkeys.map((passkey) => ({
-      id: passkey.credentialID,
-      transports: passkey.transports ? passkey.transports.split(',') as AuthenticatorTransportFuture[] : undefined,
-    })),
+    allowCredentials: passkeyAllowCredentials(passkeys),
   });
   const challengeToken = randomBytes(32).toString('base64url');
   // One outstanding challenge per session; a new request replaces the last.
@@ -272,7 +269,6 @@ export async function verifyPasskeyStepUp(
       id: passkey.credentialID,
       publicKey: new Uint8Array(Buffer.from(passkey.publicKey, 'base64')),
       counter: passkey.counter,
-      transports: passkey.transports ? passkey.transports.split(',') as AuthenticatorTransportFuture[] : undefined,
     },
     requireUserVerification: true,
   }).catch(() => null);
