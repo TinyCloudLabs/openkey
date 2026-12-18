@@ -211,6 +211,7 @@ test('a browser passkey failure records a safe diagnostic before sending an appr
     userActivation: true,
     focused: expect.any(Boolean),
     credentialsGetAllowed: true,
+    iosInAppBrowser: false,
   });
   expect(warning.text()).not.toContain('private test challenge');
   await expect(h.view.getByText("Your passkey didn't confirm this. Try again.", { exact: true })).toBeVisible();
