@@ -66,6 +66,7 @@ model User {
   keyExportAuditEvents           KeyExportAuditEvent[]
   // TC-4605: append-only biometric consent ledger
   biometricConsentRecords        BiometricConsentRecord[]
+  orgRegistrationIntents         OrgRegistrationIntentRecord[]
 
   @@map("user")
 }
@@ -1532,6 +1533,25 @@ model OrgKeyRegistration {
   grant KeyGrant @relation(fields: [grantId], references: [id], onDelete: Restrict)
 
   @@map("org_key_registrations")
+}
+
+// Path B server-held organization registration intents; intentJws stays strictly server-side.
+model OrgRegistrationIntentRecord {
+  registrationId String   @id
+  userId         String
+  orgId          String
+  nonce          String
+  handle         String
+  displayName    String
+  intentJws      String
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([expiresAt])
+  @@map("org_registration_intents")
 }
 
 // Operator-owned bindings survive fixture account deletion.

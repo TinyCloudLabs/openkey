@@ -77,48 +77,100 @@
       }
     </script>
     <script>
-      // Registration intents never reach an HTTP request, login URL or hydrated URL.
+      // Organization registration drafts stay in tab-scoped sessionStorage; fragments never enter HTTP requests or login URLs.
       {
         const path = '/org-registration/consent';
-        const key = 'openkey.org-registration.intent.v1';
+        const key = 'openkey.org-registration.draft.v2';
         const here = location.pathname === path;
-        const fragment = here ? location.hash : '';
+        const raw = here ? location.hash : '';
+        const search = here ? location.search : '';
         if (here) history.replaceState(history.state, '', path);
         const state = value => { if (here) document.documentElement.dataset.orgRegistration = value; };
-        const expiry = intent => {
-          if (typeof intent !== 'string' || new TextEncoder().encode(intent).length > 8192
-            || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(intent)) throw new Error('Invalid intent');
-          const bytes = Uint8Array.from(atob(intent.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')), char => char.charCodeAt(0));
-          const exp = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)).exp;
-          if (!Number.isSafeInteger(exp)) throw new Error('Invalid expiry');
-          return exp * 1000; // Unverified time bounds storage only; the server verifies all authority.
+        const encoder = new TextEncoder();
+        const validFields = (handle, displayName) =>
+          typeof handle === 'string' && handle.length >= 1 && handle.length <= 63
+          && typeof displayName === 'string' && displayName.length >= 1 && encoder.encode(displayName).length <= 256;
+        const parseFragment = hash => {
+          if (search !== '' || hash.includes('?') || encoder.encode(hash).length > 1024) return null;
+          const entries = [...new URLSearchParams(hash.slice(1))];
+          if (entries.length !== 2) return null;
+          const seen = new Map();
+          for (const [k, v] of entries) {
+            if (seen.has(k)) return null;
+            seen.set(k, v);
+          }
+          const handle = seen.get('handle');
+          const displayName = seen.get('displayName');
+          return validFields(handle, displayName) ? { handle, displayName } : null;
+        };
+        const validIntent = value => {
+          if (value === undefined) return true;
+          if (!value || typeof value !== 'object' || Array.isArray(value) || 'intentJws' in value) return false;
+          return typeof value.registrationId === 'string' && typeof value.orgId === 'string'
+            && typeof value.nonce === 'string' && typeof value.handle === 'string'
+            && typeof value.displayName === 'string' && typeof value.expiresAt === 'string';
+        };
+        const validDraft = value => {
+          if (!value || typeof value !== 'object' || Array.isArray(value) || 'intentJws' in value) return false;
+          if (!validFields(value.handle, value.displayName)) return false;
+          if (!Number.isSafeInteger(value.capturedAt) || !Number.isSafeInteger(value.expiresAt)) return false;
+          if (value.capturedAt > Date.now() || value.expiresAt <= value.capturedAt || value.expiresAt > value.capturedAt + 600_000) return false;
+          return validIntent(value.intent);
+        };
+        const scheduleClear = (expiresAt, expectedCapturedAt) => {
+          const delay = expiresAt - Date.now();
+          if (delay <= 0) return;
+          setTimeout(() => {
+            try {
+              const current = sessionStorage.getItem(key);
+              if (!current) return;
+              const parsed = JSON.parse(current);
+              if (!parsed || parsed.capturedAt === expectedCapturedAt || parsed.expiresAt <= Date.now()) {
+                sessionStorage.removeItem(key);
+              }
+            } catch { /* Consent page fails closed on storage access. */ }
+          }, delay);
         };
         try {
-          if (fragment) {
-            sessionStorage.removeItem(key);
-            const fields = [...new URLSearchParams(fragment.slice(1))];
-            if (fields.length !== 1 || fields[0][0] !== 'intent') throw new Error('Invalid fragment');
-            const intentJws = fields[0][1];
-            const capturedAt = Date.now();
-            const expiresAt = Math.min(expiry(intentJws), capturedAt + 600_000);
-            if (expiresAt <= capturedAt) throw new Error('Expired intent');
-            sessionStorage.setItem(key, JSON.stringify({ intentJws, capturedAt, expiresAt }));
-          }
-          const stored = sessionStorage.getItem(key);
-          if (!stored) state('missing');
-          else {
-            const pending = JSON.parse(stored);
-            if (!Number.isSafeInteger(pending.capturedAt) || !Number.isSafeInteger(pending.expiresAt)
-              || pending.capturedAt > Date.now()
-              || pending.expiresAt !== Math.min(expiry(pending.intentJws), pending.capturedAt + 600_000)) {
-              throw new Error('Invalid stored intent');
+          // Verify storage access before acting on any input.
+          const existing = sessionStorage.getItem(key);
+          if (here) {
+            if (raw) {
+              const parsed = parseFragment(raw);
+              if (!parsed) {
+                sessionStorage.removeItem(key);
+                state('invalid');
+              } else {
+                const capturedAt = Date.now();
+                const expiresAt = capturedAt + 600_000;
+                sessionStorage.setItem(key, JSON.stringify({ handle: parsed.handle, displayName: parsed.displayName, capturedAt, expiresAt }));
+                scheduleClear(expiresAt, capturedAt);
+                state('ready');
+              }
+            } else if (search !== '') {
+              sessionStorage.removeItem(key);
+              state('invalid');
+            } else if (!existing) {
+              state('missing');
+            } else {
+              let draft;
+              try { draft = JSON.parse(existing); } catch { draft = null; }
+              if (!validDraft(draft)) {
+                sessionStorage.removeItem(key);
+                state('invalid');
+              } else if (draft.expiresAt <= Date.now()) {
+                sessionStorage.removeItem(key);
+                state('expired');
+              } else {
+                scheduleClear(draft.expiresAt, draft.capturedAt);
+                state('ready');
+              }
             }
-            const clear = () => {
-              try { if (sessionStorage.getItem(key) === stored) sessionStorage.removeItem(key); }
-              catch { /* The consent page also fails closed on storage access. */ }
-            };
-            if (pending.expiresAt <= Date.now()) { clear(); state('expired'); }
-            else { setTimeout(clear, pending.expiresAt - Date.now()); state('ready'); }
+          } else if (existing) {
+            let draft;
+            try { draft = JSON.parse(existing); } catch { draft = null; }
+            if (!validDraft(draft) || draft.expiresAt <= Date.now()) sessionStorage.removeItem(key);
+            else scheduleClear(draft.expiresAt, draft.capturedAt);
           }
         } catch {
           try { sessionStorage.removeItem(key); } catch { /* Storage can be disabled. */ }
