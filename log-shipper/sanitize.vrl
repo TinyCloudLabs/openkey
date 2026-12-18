@@ -31,7 +31,7 @@ if ev == "request" && level == "info" {
   out = {"event": "openkey_request", "svc": "api", "level": "info", "method": method, "route": route, "status": status, "ms": ms}
   if valid_rid { out.request_id = rid }
   replaced = j.request_id_replaced
-  if is_boolean(replaced) { out.request_id_replaced = replaced }
+  if is_boolean(replaced) { out.request_id_replaced = bool!(replaced) }
 } else if ev == "api_error" && level == "error" {
   out = {"event": "openkey_api_error", "svc": "api", "level": "error"}
   if exists(j.route) {
@@ -54,7 +54,8 @@ if ev == "request" && level == "info" {
 } else if includes(["warn", "error"], level) {
   code = "unlisted_event"
   if includes(__DIAGNOSTIC_EVENT_CODES__, ev) { code = ev }
-  out = {"event": if level == "warn" { "openkey_warning" } else { "openkey_error" }, "svc": "api", "level": level, "event_code": code, "event_count": 1}
+  diag_event = if level == "warn" { "openkey_warning" } else { "openkey_error" }
+  out = {"event": diag_event, "svc": "api", "level": level, "event_code": code, "event_count": 1}
 } else {
   abort
 }
