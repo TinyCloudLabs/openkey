@@ -1,5 +1,17 @@
 # @openkey/sdk
 
+## 0.13.0-beta.11
+
+### Minor Changes
+
+- 71fde7a: Add `openkey.presentCredential(request, { mode, signal })`. In one OpenKey modal, the signed-in account shares an email credential it holds with the calling site, verifies and shares a new one, or opens the site as its owner. The request lists what the site needs: an `emailDomain` or `exactEmail` requirement from the accepted OpenCredentials issuer, or no requirements with an `ownerHint` for owner access. The site's challenge comes from `getChallenge`, which runs once after the user confirms, or from a fixed `nonce`. The audience is always the calling page's https origin. The promise resolves to a held presentation (`{ sdJwt, siwe }`) or an owner signature. It rejects with `INVALID_ORIGIN`, `ISSUER_NOT_ALLOWED` or `INVALID_REQUEST` before anything opens, with `NOT_PRESENTED` when the user cancels or nothing is shared, and with `EXTERNAL_WALLET_UNSUPPORTED` (carrying `accountDid` and `keyId`) when the user continues with a wallet account. A result counts only for the account and key the site's challenge was issued for. In an in-app browser, where no new window can open, the modal says to open the site in a browser instead.
+
+### Patch Changes
+
+- 56af36e: Skip doomed popup attempts in `registerSpace()` and `setupAccount()` when `navigator.userActivation.isActive` is `false`, going straight to the embedded hand-off card instead of triggering browser popup-blocked warnings, and suppress the blocked-popup error toast when those flows fall back to the embedded card.
+  
+  Details: TC-4752
+
 ## 0.13.0-beta.10
 
 ### Minor Changes
