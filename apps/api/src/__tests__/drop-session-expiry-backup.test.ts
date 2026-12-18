@@ -2,7 +2,7 @@
 // injected SQL client, and the script's own refusals.
 
 import './tc1777-test-env';
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { PGlite } from '@electric-sql/pglite';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -32,9 +32,25 @@ interface DropModule {
 }
 const { BACKUP_TABLE, CONFIRM_PHRASE, SQL, DropRefused, describeFailure, dropBackup, backupRow } = (await import(pathToFileURL(script).href)) as DropModule;
 
+const openDatabases: PGlite[] = [];
+
+function openDatabase(): PGlite {
+  const db = new PGlite();
+  openDatabases.push(db);
+  return db;
+}
+
+afterEach(async () => {
+  const results = await Promise.allSettled(
+    openDatabases.splice(0).map((db) => (db.closed ? Promise.resolve() : db.close())),
+  );
+  const rejected = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (rejected) throw rejected.reason;
+});
+
 /** A database shaped like production after the backfill: the backup table with `rows` rows (values are secrets-shaped on purpose). */
 async function database(rows: number, extra: string[] = []): Promise<PGlite> {
-  const db = new PGlite();
+  const db = openDatabase();
   await db.exec(`CREATE SCHEMA ops_backup; CREATE TABLE ${BACKUP_TABLE} (id text, "expiresAt" timestamp)`);
   for (let i = 0; i < rows; i++) await db.query(`INSERT INTO ${BACKUP_TABLE} VALUES ($1, '2026-10-26 00:00:00')`, [`secret-session-${i}`]);
   for (const sql of extra) await db.exec(sql);
@@ -136,7 +152,7 @@ describe('dropBackup', () => {
   });
 
   test('table missing: "already gone", exits normally, and an existing schema is left alone', async () => {
-    const db = new PGlite();
+    const db = openDatabase();
     await db.exec(`CREATE SCHEMA ops_backup; CREATE TABLE ops_backup.other_backup (id int)`);
     const { printed, log } = lines();
 
@@ -147,7 +163,7 @@ describe('dropBackup', () => {
   });
 
   test('a view of that name is refused and left alone', async () => {
-    const db = new PGlite();
+    const db = openDatabase();
     await db.exec(`CREATE SCHEMA ops_backup; CREATE VIEW ${BACKUP_TABLE} AS SELECT 1 AS id`);
     await expect(dropBackup(clientFor(db), () => {})).rejects.toBeInstanceOf(DropRefused);
     expect((await state(db)).relations).toEqual(['ops_backup.session_expires_20261026']);
@@ -217,7 +233,7 @@ describe('dropBackup', () => {
   });
 
   test('a missing table is reported without trying to lock it', async () => {
-    const db = new PGlite();
+    const db = openDatabase();
     const executed: string[] = [];
     const recording: SqlClient = {
       transaction: (run) => clientFor(db).transaction((transaction) => run({
@@ -254,7 +270,7 @@ describe('backup before the drop', () => {
   });
 
   test('backupRow on a missing table reports "already gone" and creates nothing', async () => {
-    const db = new PGlite();
+    const db = openDatabase();
     const { printed, log } = lines();
     expect(await backupRow(clientFor(db), log)).toEqual({ present: false });
     expect(printed).toEqual([`${BACKUP_TABLE} does not exist: already gone, nothing to back up`]);

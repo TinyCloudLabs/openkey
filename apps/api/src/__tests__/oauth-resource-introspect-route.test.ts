@@ -144,11 +144,14 @@ async function mint(claims: Claims = {}, options: { signer?: Signer; issuer?: st
 const basic = (id: string, secret: string) => `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`;
 const FORM = 'application/x-www-form-urlencoded';
 
-function call(token: string | undefined, init: { auth?: string | null; form?: Record<string, string>; contentType?: string; headers?: Record<string, string>; rawBody?: string } = {}) {
+function call(
+  token: string | undefined,
+  init: { auth?: string | null; form?: Record<string, string>; contentType?: string; headers?: Record<string, string>; rawBody?: string; router?: ReturnType<typeof makeRouter> } = {},
+) {
   const auth = init.auth === undefined ? basic('rs_1', secrets.rs) : init.auth;
   const params = new URLSearchParams(init.form ?? {});
   if (token !== undefined) params.append('token', token);
-  return router.request('/', {
+  return (init.router ?? router).request('/', {
     method: 'POST',
     headers: { 'content-type': init.contentType ?? FORM, ...(auth ? { authorization: auth } : {}), ...init.headers },
     body: init.rawBody ?? params.toString(),
@@ -507,15 +510,20 @@ describe('rate limits', () => {
     expect((await call(token, { auth: basic('rs_fast', secrets.rs) })).status).toBe(429);
   });
 
-  // 3000 requests in a row: about 0.6 s here, but over bun's default 5 s on a loaded CI runner (TC-3142).
+  // 3000 requests in a row: requests #2..#3000 send a non-JWT body so the loop exercises
+  // routing, client auth, policy, and authenticated.hit() without repeating signature
+  // verification 2999 extra times (TC-3116, TC-3142).
   test('the default is 3000 requests per client and 20 failures per address in a minute', async () => {
-    router = makeRouter();
+    const localRouter = makeRouter();
     const token = await mint();
-    for (let i = 0; i < 3000; i++) expect((await call(token)).status).toBe(200);
-    expect((await call(token)).status).toBe(429);
-    expect((await call(token, { auth: basic('rs_2', secrets.rs2) })).status).toBe(200);
+    const first = await call(token, { router: localRouter });
+    expect(first.status).toBe(200);
+    expect((await json(first)).active).toBe(true);
+    for (let i = 1; i < 3000; i++) expect((await call('not-a-token', { router: localRouter })).status).toBe(200);
+    expect((await call(token, { router: localRouter })).status).toBe(429);
+    expect((await call(token, { auth: basic('rs_2', secrets.rs2), router: localRouter })).status).toBe(200);
     const failures: number[] = [];
-    for (let i = 0; i < 21; i++) failures.push((await call(token, { auth: basic('rs_2', 'wrong'), headers: { 'x-forwarded-for': '198.51.100.9, 10.0.0.1' } })).status);
+    for (let i = 0; i < 21; i++) failures.push((await call(token, { auth: basic('rs_2', 'wrong'), headers: { 'x-forwarded-for': '198.51.100.9, 10.0.0.1' }, router: localRouter })).status);
     expect(failures.slice(0, 20).every((status) => status === 401)).toBe(true);
     expect(failures[20]).toBe(429);
   }, 30_000);

@@ -2,7 +2,7 @@
 // the function with an injected SQL client, and the script itself through Prisma.
 
 import './tc1777-test-env';
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { PGlite } from '@electric-sql/pglite';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -66,8 +66,24 @@ async function seedRows(db: PGlite, rows: Seed[] = SESSIONS) {
   }
 }
 
-async function freshDatabase(rows?: Seed[]): Promise<PGlite> {
+const openDatabases: PGlite[] = [];
+
+function openDatabase(): PGlite {
   const db = new PGlite();
+  openDatabases.push(db);
+  return db;
+}
+
+afterEach(async () => {
+  const results = await Promise.allSettled(
+    openDatabases.splice(0).map((db) => (db.closed ? Promise.resolve() : db.close())),
+  );
+  const rejected = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (rejected) throw rejected.reason;
+});
+
+async function freshDatabase(rows?: Seed[]): Promise<PGlite> {
+  const db = openDatabase();
   for (const sql of await migrationSql) await db.exec(sql);
   await seedRows(db, rows);
   return db;
