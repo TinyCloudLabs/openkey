@@ -236,7 +236,7 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
     return { userId, email, keys, cookie };
   }
 
-  async function makeSignedRequest(opts: { ownerAddress?: string; purpose?: 'standing' | 'task'; withRenewal?: boolean } = {}) {
+  async function makeSignedRequest(opts: { ownerAddress?: string; purpose?: 'standing' | 'task'; withRenewal?: boolean; nodeOrigin?: string } = {}) {
     const pair = generateKeyPairSync('ed25519');
     const jwk = pair.publicKey.export({ format: 'jwk' }) as { kty: 'OKP'; crv: 'Ed25519'; x: string; d: string };
     const issuer = signerFromJwk(pair.privateKey.export({ format: 'jwk' }) as { kty: 'OKP'; crv: 'Ed25519'; x: string; d: string });
@@ -254,7 +254,7 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
         requestVersion: 1,
         targetDid: issuer.did,
         targetPublicJwk: { kty: 'OKP', crv: 'Ed25519', x: jwk.x },
-        nodeOrigin: 'https://node.tinycloud.xyz',
+        nodeOrigin: opts.nodeOrigin ?? 'https://node.tinycloud.xyz',
         permissions: [{ service: 'tinycloud.kv', space, path: 'notes/', actions: ['tinycloud.kv/get'] }],
         grantLifetimeSeconds: 30 * DAY,
         resultEncryptionPublicJwk: { kty: 'EC', crv: 'P-256', x: relay.x!, y: relay.y! },
@@ -404,6 +404,32 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
       expect(approveRes.status, await approveRes.clone().text()).toBe(200);
       const saved = await prisma.approvalRequest.findUniqueOrThrow({ where: { id: finiteReq.id } });
       expect(saved.delegationExpiresAt).not.toBeNull();
+    });
+
+    test('a request for another node is not offered renewal: the prepared preview is finite and a lease is refused', async () => {
+      const user = await seedUser({ acceptTerms: true, keys: 1 });
+      const req = await makeSignedRequest({ ownerAddress: user.keys[0]!.address, purpose: 'standing', withRenewal: true, nodeOrigin: 'https://node.example.test' });
+      const headers = { 'content-type': 'application/json', origin: WEB_ORIGIN, cookie: user.cookie };
+      const res = await app.fetch(new Request(`${API_ORIGIN}/api/approval-requests/${req.id}/load`, { method: 'POST', headers, body: JSON.stringify({ reference: req.reference }) }));
+      expect(res.status).toBe(200);
+      const data = await res.json() as {
+        renewalAvailable: boolean; request: { nodeOrigin: string; permissions: unknown[] };
+        bootstrap?: { preparedRenewal?: unknown; prepared?: { prepared: { siwe: string } } | null };
+      };
+      expect(data.renewalAvailable).toBe(false);
+      expect(typeof data.bootstrap?.prepared?.prepared.siwe).toBe('string');
+      expect(data.bootstrap?.preparedRenewal).toEqual({ choice: 'finite' });
+
+      const prepare = (renewal?: unknown) => app.fetch(new Request(`${API_ORIGIN}/api/delegate/prepare`, { method: 'POST', headers, body: JSON.stringify({
+        keyId: user.keys[0]!.id, jwk: req.targetJwk, host: data.request.nodeOrigin, prefix: 'default', permissions: data.request.permissions,
+        approvalRequestId: req.id, expiry: `${30 * DAY}s`, ...(renewal ? { renewal } : {}),
+      }) }));
+      // The page shows no box, so it sends no choice.
+      const finite = await prepare();
+      expect(finite.status, await finite.clone().text()).toBe(200);
+      const leased = await prepare({ choice: 'leased', leaseLifetimeSeconds: 90 * DAY });
+      expect(leased.status).toBe(400);
+      expect(await leased.json()).toMatchObject({ code: 'renewal_disabled' });
     });
 
     test('2 keys without pinned owner returns keys and prepared: null', async () => {

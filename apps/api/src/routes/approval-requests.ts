@@ -39,6 +39,7 @@ import {
   assertLeaseableGrant,
   parseRenewalChoice,
   prepareRenewalStage,
+  renewalHostAllowed,
   renewalLeasesEnabled,
   renewalUnavailableMessage,
   signLease,
@@ -353,7 +354,7 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
   }
 
   // `denied` is additive (TC-2459): a reopened declined link can say so. `approved` keeps its meaning.
-  // `renewalAvailable` (TC-2933): whether this OpenKey offers the renewal box at all; leases stay off until owners can revoke them.
+  // `renewalAvailable` (TC-2933): whether the page offers the renewal box for this request (`approvalRenewalOffered`).
   c.header('Cache-Control', 'no-store');
   return c.json({
     request: record.request,
@@ -362,7 +363,7 @@ approvalRequestRouter.post('/approval-requests/:id/load', async (c) => {
     expiresAt: record.expiresAt.toISOString(),
     approved: !!record.resultRef,
     denied: !!record.deniedAt,
-    renewalAvailable: renewalLeasesEnabled(),
+    renewalAvailable: approvalRenewalOffered(record.request),
     // The host message OpenKey built for a `space-host` request: what the page shows and what is signed.
     ...(isSpaceHostApprovalRequest(record.request) ? { spaceHost: { message: buildSpaceHostMessage(record).message } } : {}),
     ...(bootstrap ? { bootstrap } : {}),
@@ -765,6 +766,14 @@ function renewalFailure(error: unknown): never {
 export type SavedApproval = (Record<string, unknown> & { approvalCode?: ApprovalCode | null }) | { renewalSignature: { message: string; leaseLifetimeSeconds: number } };
 
 /**
+ * Whether the owner is offered renewal on this request: leases are on, and its node is one a lease can be set up on.
+ * Otherwise the page shows no renewal box and the request is approved for its own length.
+ */
+export function approvalRenewalOffered(request: Pick<ApprovalRequestRecord['request'], 'nodeOrigin'>): boolean {
+  return renewalLeasesEnabled() && renewalHostAllowed(request.nodeOrigin);
+}
+
+/**
  * The renewal choice for the preview being prepared (TC-2933): checked against the approval request and
  * bound into the authorization context, so approving can only use what the owner saw in this preview.
  */
@@ -779,7 +788,7 @@ export async function bindApprovalRenewal(
   const record = preloadedRecord !== undefined ? preloadedRecord : await approvalResultService().store.findById(String(body.approvalRequestId));
   if (!record) throw new ApprovalResultError('expired_request', 'Approval request is no longer pending', 410);
   try {
-    return parseRenewalChoice(body.renewal, record.request.renewal) ?? undefined;
+    return parseRenewalChoice(body.renewal, record.request.renewal, approvalRenewalOffered(record.request)) ?? undefined;
   } catch (error) {
     renewalFailure(error);
   }
@@ -837,7 +846,7 @@ export async function saveApprovalDelegation(
   if (!record) throw new ApprovalResultError('expired_request', 'Approval request is no longer pending', 410);
   let choice;
   try {
-    choice = parseRenewalChoice(options.renewal, record.request.renewal);
+    choice = parseRenewalChoice(options.renewal, record.request.renewal, approvalRenewalOffered(record.request));
   } catch (error) {
     renewalFailure(error);
   }

@@ -1,6 +1,7 @@
 // @ts-expect-error bun:test is provided by the Bun runtime
 import { describe, expect, test } from 'bun:test';
 import {
+  CODE_EXPIRED_APPROVAL_SAVED_TEXT,
   CODE_EXPIRED_TEXT,
   CODE_ONE_MINUTE_ANNOUNCEMENT,
   formatCodeCountdown,
@@ -114,6 +115,18 @@ describe('remainingFromServerClock', () => {
 });
 
 describe('startCodeCountdown', () => {
+  test('an approval request whose answer is saved says so when its code ends', () => {
+    const fake = fakeClock();
+    const snapshots: CodeCountdownSnapshot[] = [];
+    startCodeCountdown({ deadline: fake.clock.now() + 1_000, expiredText: CODE_EXPIRED_APPROVAL_SAVED_TEXT, clock: fake.clock, onUpdate: (snapshot) => snapshots.push(snapshot) });
+    fake.advance(1_000);
+    expect(snapshots.at(-1)).toMatchObject({
+      expired: true,
+      text: 'Code expired. Your approval is still saved. Re-run the command in your terminal to pick it up.',
+      announcement: 'Code expired. Your approval is still saved. Re-run the command in your terminal to pick it up.',
+    });
+  });
+
   test('starts at the remaining time and ticks down by whole seconds', () => {
     const fake = fakeClock();
     const { last, stop } = run(300_000, fake);

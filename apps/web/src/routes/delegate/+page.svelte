@@ -81,7 +81,8 @@
   import { activeKeys, autoSelectKey } from '$lib/delegate-key-selection';
   import DelegateSigningHint from '$lib/components/signing/delegate-signing-hint.svelte';
   import { shouldShowLoopbackHint } from '$lib/delegate-signing-hint';
-  import { startCodeCountdown, remainingFromServerClock, CODE_AND_APPROVAL_EXPIRED_TEXT, type CodeCountdownSnapshot } from '$lib/delegate-code-countdown';
+  import { startCodeCountdown, remainingFromServerClock, CODE_AND_APPROVAL_EXPIRED_TEXT,
+    CODE_EXPIRED_APPROVAL_SAVED_TEXT, type CodeCountdownSnapshot } from '$lib/delegate-code-countdown';
   import { MAX_LEASE_MS, MIN_EXPIRY_MS, SENSITIVE_RENEWAL_DEFAULT_WINDOW_MS, SENSITIVE_RENEWAL_WINDOW_MS, accessLastsLine, approvalRequestStartSeconds, defaultLeaseMs, formatDuration, leaseCapMs, remainingAccessMs, requestedExpiryMs, sensitiveRenewalWindowMs } from '$lib/approval-expiry';
   import { selectedGrantsOf } from '$lib/widget-selection';
   import {
@@ -263,6 +264,9 @@
   let done = $state(false);
   let pasteCode = $state('');
   let shortCode = $state('');
+  // The approval request collects its answer with a code the person pastes back (`resultDelivery: "code"`), so the
+  // approved page shows that code. Any other request is waiting for the answer and shows nothing to copy.
+  let codeHandoff = $state(false);
   let shortCodeFailure = $state<{ status: number; code: unknown } | null>(null);
   let spaceSetup = $state<SpaceSetupNotice | null>(null);
   let ownFolderLine = $state<string | null>(null);
@@ -300,11 +304,12 @@
     codeAnnouncement = '';
     return startCodeCountdown({
       deadline,
+      ...(codeHandoff ? { expiredText: CODE_EXPIRED_APPROVAL_SAVED_TEXT } : {}),
       onUpdate: (snapshot) => {
         codeCountdown = snapshot;
         if (snapshot.announcement) {
           // Read at expiry: the approval-expiry effect below updates `delegationExpired` only after this tick.
-          const approvalEnded = snapshot.expired && !(Number.isFinite(delegationExpiry) && delegationExpiry > Date.now());
+          const approvalEnded = !codeHandoff && snapshot.expired && !(Number.isFinite(delegationExpiry) && delegationExpiry > Date.now());
           codeAnnouncement = approvalEnded ? CODE_AND_APPROVAL_EXPIRED_TEXT : snapshot.announcement;
         }
       },
@@ -936,6 +941,7 @@
         sessionStorage.removeItem(storageKey);
       }
       const request = result.request;
+      codeHandoff = request.resultDelivery === 'code';
       // The signed-in account's Terms answer seeds the page's Terms gate for every kind of request, typed ones included.
       const bootSession = result.bootstrap && typeof result.bootstrap === 'object' ? result.bootstrap.session : null;
       if (bootSession && typeof bootSession === 'object' && bootSession.user?.id && result.bootstrap.terms && typeof result.bootstrap.terms === 'object') {
@@ -1837,7 +1843,7 @@
 
       const data = await readDelegateSuccess(res, (body) => body.hostActivated === true || typeof body.delegationHeader?.Authorization === 'string');
       await activateDelegation(data);
-      await finishDelegate(data);
+      await finishDelegate(data, res.headers.get('date'));
     } catch (cause) {
       const classification = delegateErrorClassification(cause, refreshAttempted);
       if (classification === 'panel-after-failed-refresh') {
@@ -1993,6 +1999,7 @@
 
       if (!compRes.ok) throw await readDelegateFailure(compRes);
 
+      let serverDate = compRes.headers.get('date');
       let data = await readDelegateSuccess(compRes, (body) =>
         body.hostActivated === true || typeof body.delegationHeader?.Authorization === 'string' || !!body.renewalSignature,
       );
@@ -2017,10 +2024,11 @@
           body: JSON.stringify({ signature: leaseSignature }),
         });
         if (!leaseRes.ok) throw new OwnerMessageError(RENEWAL_NOT_SET_UP);
+        serverDate = leaseRes.headers.get('date');
         data = await leaseRes.json();
       }
       await activateDelegation(data);
-      await finishDelegate(data);
+      await finishDelegate(data, serverDate);
     } catch (cause) {
       const classification = delegateErrorClassification(cause, refreshAttempted);
       if (classification === 'panel-after-failed-refresh') {
@@ -2050,6 +2058,17 @@
     }
   }
 
+  // Shows a code from the API and starts its countdown; false, and nothing shown, when the reply holds no code.
+  function showShortCode(minted: any, serverDate: string | null): boolean {
+    if (typeof minted?.code !== 'string' || !/^[a-z2-7]{4}-[a-z2-7]{4}$/i.test(minted.code)) return false;
+    const remainingMs = typeof minted.expiresAt === 'string' ? remainingFromServerClock(minted.expiresAt, serverDate) : null;
+    shortCode = minted.code.toUpperCase();
+    codeCountdown = null;
+    // Read at receipt: the countdown runs on the monotonic clock from here.
+    codeDeadline = performance.now() + (remainingMs ?? 300_000);
+    return true;
+  }
+
   // Mints a short code for this delegation. The first mint records a refusal for the
   // fallback text; a renewal (reportError) shows its own retry line instead.
   async function mintShortCode(payload: any, reportError = false) {
@@ -2070,15 +2089,7 @@
         }
         throw new Error('Mint request failed');
       }
-      const result = await response.json();
-      if (typeof result.code !== 'string' || !/^[a-z2-7]{4}-[a-z2-7]{4}$/i.test(result.code)) throw new Error('Invalid code response');
-      const remainingMs = typeof result.expiresAt === 'string'
-        ? remainingFromServerClock(result.expiresAt, response.headers.get('date'))
-        : null;
-      shortCode = result.code.toUpperCase();
-      codeCountdown = null;
-      // Read at receipt: the countdown runs on the monotonic clock from here.
-      codeDeadline = performance.now() + (remainingMs ?? 300_000);
+      if (!showShortCode(await response.json(), response.headers.get('date'))) throw new Error('Invalid code response');
     } catch {
       // The full delegation remains available when the broker is unreachable.
       if (reportError) codeRenewFailed = true;
@@ -2094,12 +2105,13 @@
       codeRenewing = false;
     }
   }
-  async function finishDelegate(data: any) {
+  async function finishDelegate(data: any, serverDate: string | null = null) {
     const payload = permissionsEdited ? { ...data, edited: true } : data;
     spaceReadiness = spaceReadinessResult(payload, spaceSetup);
     if (approvalRequestMode) {
       // The authenticated API has durably encrypted and saved this exact
       // delegation before returning; the CLI independently verifies and ACKs.
+      if (codeHandoff) showShortCode(data.approvalCode, serverDate);
       done = true;
       step = 'done';
       sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
@@ -2238,9 +2250,12 @@
   // The full code was opened in place of the short one; its countdown no longer ends the page.
   let fullCodeOpen = $state(false);
   const codeExpired = $derived(!!shortCode && !!codeCountdown?.expired && !fullCodeOpen);
+  // The page ends on a code to copy, not on the receipt.
+  const codeStep = $derived(!!pasteCode || (codeHandoff && !!shortCode));
   const codeLine = $derived(
     callbackFailed ? fill(CODE.lineNotReached, { destination: codeDestinationWord() })
       : !shortCode ? CODE.lineNoShortCode
+      : !requesterName ? fill(CODE.lineUnnamed, { destination: codeDestinationWord() })
       : fill(CODE.line, { requester: requesterName }),
   );
   const codeSupport = $derived(!shortCode && shortCodeFailure ? supportLine(shortCodeFailure) : '');
@@ -2260,7 +2275,7 @@
     if (selectedKey && keys.length > 1) {
       rows.push({ label: words.signedWith, value: `${selectedKey.label ?? `Key ${selectedKey.keyIndex}`} ${formatAddress(selectedKey.address)}` });
     }
-    const sentTo = approvalRequestMode ? (requesterName ? fill(words.sentToValues.requester, { requester: requesterName }) : '')
+    const sentTo = approvalRequestMode ? (requesterName && !codeHandoff ? fill(words.sentToValues.requester, { requester: requesterName }) : '')
       : deviceTransactionId ? words.sentToValues.terminalThatShowedCode
       : approvedCallback ? (isLoopbackHostname(new URL(approvedCallback).hostname)
         ? words.sentToValues.terminalThisDevice
@@ -2352,8 +2367,8 @@
       : !dispatchReady || effectiveSessionPending ? 'session'
       : preparing ? 'prepare' : 'keys',
   );
-  const slipAt = $derived(showLoader ? 0 : showSignIn ? 1 : step === 'done' ? (pasteCode ? 3 : 4) : 2);
-  const slipLast = $derived(step === 'done' && pasteCode ? 'code' : deviceTransactionId ? 'terminal' : 'agent');
+  const slipAt = $derived(showLoader ? 0 : showSignIn ? 1 : step === 'done' ? (codeStep ? 3 : 4) : 2);
+  const slipLast = $derived(step === 'done' && codeStep ? 'code' : deviceTransactionId ? 'terminal' : 'agent');
   const chipEmail = $derived(!showLoader && !showSignIn && step !== 'done' ? (effectiveSession?.user.email ?? null) : null);
 </script>
 
@@ -2426,7 +2441,7 @@
     <PreparedHandoff encoded={preparedFragment} onClear={() => { preparedFragment = ''; }} />
   {/if}
 {:else}
-<Slip at={slipAt} last={slipLast} stopped={codeExpired && delegationExpired} center={showLoader || step === 'done'} email={chipEmail} onSignOut={() => { void authClient.signOut(); }}>
+<Slip at={slipAt} last={slipLast} stopped={!codeHandoff && codeExpired && delegationExpired} center={showLoader || step === 'done'} email={chipEmail} onSignOut={() => { void authClient.signOut(); }}>
       {#if step === 'done' && pasteCode}
         <CodeBox
           {shortCode}
@@ -2444,8 +2459,19 @@
           support={codeSupport}
           spaceNote={spaceReadiness}
         />
+      {:else if step === 'done' && codeStep}
+        <CodeBox
+          savedApproval
+          {shortCode}
+          eyebrow={CODE.eyebrow}
+          line={codeLine}
+          countdown={codeCountdown}
+          announcement={codeAnnouncement}
+          expired={codeExpired}
+          spaceNote={spaceReadiness}
+        />
       {:else if step === 'done'}
-        <DonePage outcome="approved" requester={requesterName} returnTo={requester?.returnTo} line={requester ? '' : UNVERIFIED_REQUESTER.approvedLine} rows={receiptRows} spaceNote={spaceReadiness} />
+        <DonePage outcome="approved" requester={requesterName} returnTo={requester?.returnTo} line={codeHandoff ? CODE.savedLine : requester ? '' : UNVERIFIED_REQUESTER.approvedLine} rows={receiptRows} spaceNote={spaceReadiness} />
 
       {:else if showLoader}
         <Loader phases={loaderPhases} lit={loaderLit} />

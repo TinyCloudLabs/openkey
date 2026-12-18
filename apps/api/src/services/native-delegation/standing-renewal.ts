@@ -3,20 +3,18 @@ import {
   MAX_LEASE_SECONDS,
   RenewalLeaseError,
   prepareRenewalStage,
+  renewalHostAllowed,
   renewalLeasesEnabled,
   signLease,
   type ApprovalResultRenewal,
   type SignedRenewalRequest,
 } from '../renewal-lease';
 import { reserveRenewalLeaseInTransaction, reservedLeaseAuthorization } from '../renewal-lease-revocation';
-import { isKnownTinyCloudActivationHost } from '../tinycloud-hosts';
 
 export type NativeRenewalAsk = SignedRenewalRequest & { purpose?: 'standing' | 'task' };
 export const NATIVE_LEASED_WINDOW_SECONDS = 24 * 60 * 60;
 
-export function nativeRenewalHostAllowed(host: string): boolean {
-  return isKnownTinyCloudActivationHost(host) && new URL(host).origin === host;
-}
+export const nativeRenewalHostAllowed = renewalHostAllowed;
 
 export function bindNativeRenewalAsk(value: unknown, host: string): NativeRenewalAsk | undefined {
   if (!renewalLeasesEnabled() || value === undefined) return undefined;

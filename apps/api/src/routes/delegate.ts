@@ -174,7 +174,7 @@ import { PreparedHandoffError } from '../services/prepared-handoff';
 import { preparedHandoffService } from './prepared-handoffs';
 import { normalizeAppOrigin, recordAppSignIn } from '../services/app-sign-in';
 import type { PreparedHandoffService } from '../services/prepared-handoff';
-import { admitApprovalDelegation, approvalResultService, bindApprovalRenewal, checkApprovalDelegation, checkApprovalLeaseGrant, confirmBoundRenewal, releaseApprovalDelegation, saveApprovalDelegation } from './approval-requests';
+import { admitApprovalDelegation, approvalRenewalOffered, approvalResultService, bindApprovalRenewal, checkApprovalDelegation, checkApprovalLeaseGrant, confirmBoundRenewal, releaseApprovalDelegation, saveApprovalDelegation } from './approval-requests';
 import { ApprovalResultError, type ApprovalRequestRecord } from '../services/approval-results';
 import { bindSignInRenewalRequest, recordedSignInLease, setUpSignInLease, signInRenewalFailure, takePendingSignInLease, type SignInLease } from '../services/signin-renewal';
 import type { SignInRenewalRequest } from '../services/authorization-signing';
@@ -2674,14 +2674,15 @@ export async function prepareDelegationPreview(input: {
     }
   } else if (preloaded?.defaultRenewalForStanding && approvalRecord) {
     const signedRenewal = approvalRecord.request.renewal;
+    const renewalOffered = approvalRenewalOffered(approvalRecord.request);
     const defaultLeased = Boolean(
       signedRenewal &&
-      renewalLeasesEnabled() &&
+      renewalOffered &&
       approvalRecord.request.purpose === 'standing' &&
       !leaseNeedsSensitiveConfirm(preparedResult.prepared.siwe) &&
       !siweBroadOnceTier(preparedResult.prepared.siwe, address),
     );
-    const defaultChoice = signedRenewal && renewalLeasesEnabled()
+    const defaultChoice = signedRenewal && renewalOffered
       ? (defaultLeased
           ? { choice: 'leased', leaseLifetimeSeconds: Math.min(DEFAULT_STANDING_LEASE_SECONDS, signedRenewal.leaseLifetimeSeconds, MAX_LEASE_SECONDS) }
           : { choice: 'finite' })

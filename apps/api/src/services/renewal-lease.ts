@@ -48,6 +48,11 @@ export function pinnedRenewalIdentity(host: string): { nodeDid: string; renewerD
   return nodeDid && renewerDid ? { nodeDid, renewerDid } : null;
 }
 
+/** Whether a lease can be set up on the node at `host`: a known TinyCloud node, named by its exact origin. */
+export function renewalHostAllowed(host: string): boolean {
+  return isKnownTinyCloudActivationHost(host) && new URL(host).origin === host;
+}
+
 /** `status` 400 and 409 are the caller's; 503 means the lease could not be set up and nothing was approved. */
 export class RenewalLeaseError extends Error {
   constructor(readonly code: string, message: string, readonly status: 400 | 409 | 503 = 503) {
@@ -267,7 +272,7 @@ export interface ApprovalResultRenewal {
  * timeout and a small response cap keep this from relaying anywhere else.
  */
 export async function discoverRenewalNodeIdentity(host: string, fetchImpl: typeof fetch = fetch): Promise<RenewalNodeIdentity> {
-  if (!isKnownTinyCloudActivationHost(host) || new URL(host).origin !== host) {
+  if (!renewalHostAllowed(host)) {
     throw new RenewalLeaseError('renewal_unavailable', 'Renewal is only set up on known TinyCloud nodes');
   }
   const pinned = pinnedRenewalIdentity(host);

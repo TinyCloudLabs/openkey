@@ -10,6 +10,8 @@ import { CODE, fill } from '@openkey/sdk/approval-copy';
 export const CODE_EXPIRED_TEXT: string = CODE.expired.lineNewCode;
 // When the approval has ended too, no new code can be minted.
 export const CODE_AND_APPROVAL_EXPIRED_TEXT: string = CODE.expired.lineApprovalEnded;
+// An approval request keeps its own saved answer, so the command collects it without a new code.
+export const CODE_EXPIRED_APPROVAL_SAVED_TEXT: string = CODE.expired.lineSavedApproval;
 export const CODE_ONE_MINUTE_ANNOUNCEMENT: string = CODE.oneMinuteLeft;
 
 const ONE_MINUTE_MS = 60_000;
@@ -65,9 +67,12 @@ export function remainingFromServerClock(expiresAt: string, serverDate: string |
 export function startCodeCountdown(options: {
   deadline: number;
   onUpdate: (snapshot: CodeCountdownSnapshot) => void;
+  /** What the code's end is called. */
+  expiredText?: string;
   clock?: CodeCountdownClock;
 }): () => void {
   const clock = options.clock ?? browserClock;
+  const expiredText = options.expiredText ?? CODE_EXPIRED_TEXT;
   let warned = false;
   let stopped = false;
   let handle: unknown = null;
@@ -84,7 +89,7 @@ export function startCodeCountdown(options: {
     const expired = remainingMs <= 0;
     let announcement = '';
     if (expired) {
-      announcement = CODE_EXPIRED_TEXT;
+      announcement = expiredText;
     } else if (!warned && remainingMs <= ONE_MINUTE_MS) {
       warned = true;
       announcement = CODE_ONE_MINUTE_ANNOUNCEMENT;
@@ -92,7 +97,7 @@ export function startCodeCountdown(options: {
     options.onUpdate({
       remainingMs,
       expired,
-      text: expired ? CODE_EXPIRED_TEXT : fill(CODE.timer, { time: formatCodeCountdown(remainingMs) }),
+      text: expired ? expiredText : fill(CODE.timer, { time: formatCodeCountdown(remainingMs) }),
       announcement,
     });
     if (expired) stop();
