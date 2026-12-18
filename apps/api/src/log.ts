@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { ErrorHandler, MiddlewareHandler } from 'hono';
+import type { Context, ErrorHandler, MiddlewareHandler } from 'hono';
 import { TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS } from './services/tinycloud-hosts';
 
 export type ApiEnv = { Variables: { requestId: string } };
@@ -531,6 +531,20 @@ function routeTemplate(route: string | undefined): string {
   return !route || route === '*' || route === '/*' ? '<unmatched>' : route;
 }
 
+function matchedRouteTemplate(c: Context<ApiEnv>): string {
+  const matched = c.req.matchedRoutes ?? [];
+  let fallback: string | undefined;
+  for (let i = matched.length - 1; i >= 0; i -= 1) {
+    const entry = matched[i];
+    if (!entry || entry.method === 'ALL') continue;
+    const candidate = routeTemplate(entry.path);
+    if (candidate === '<unmatched>') continue;
+    if (!candidate.endsWith('/*')) return candidate;
+    fallback ??= candidate;
+  }
+  return fallback ?? '<unmatched>';
+}
+
 export const requestLogger: MiddlewareHandler<ApiEnv> = async (c, next) => {
   const incoming = c.req.header('X-Request-Id');
   const validIncoming = incoming !== undefined && REQUEST_ID.test(incoming);
@@ -543,7 +557,7 @@ export const requestLogger: MiddlewareHandler<ApiEnv> = async (c, next) => {
     emit('info', 'request', {
       request_id_replaced: incoming !== undefined && !validIncoming,
       method: Object.hasOwn(METHODS, c.req.method) ? c.req.method : 'GET',
-      route: routeTemplate(c.req.routePath),
+      route: matchedRouteTemplate(c),
       status: Number.isInteger(c.res.status) && c.res.status >= 100 && c.res.status <= 599 ? c.res.status : 500,
       ms: Math.max(0, Math.min(86_400_000, Math.round(performance.now() - startedAt))),
     });
@@ -553,7 +567,7 @@ export const requestLogger: MiddlewareHandler<ApiEnv> = async (c, next) => {
 export const apiErrorHandler: ErrorHandler<ApiEnv> = (error, c) => {
   emit('error', 'api_error', {
     ...safeErrorFields(error),
-    route: routeTemplate(c.req.routePath),
+    route: matchedRouteTemplate(c),
   });
   return c.json({ error: 'Internal server error' }, 500);
 };
