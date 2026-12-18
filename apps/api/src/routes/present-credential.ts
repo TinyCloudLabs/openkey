@@ -60,7 +60,13 @@ export function livePresentCredentialDeps(): PresentCredentialDeps {
       where: { id: keyId, ...personalKeyWhere(userId), archivedAt: null },
       select: KEY_SELECT,
     }),
-    findPrimaryKey: async (userId) => await db().ethereumKey.findFirst({ where: primaryKeyWhere(userId), select: KEY_SELECT }),
+    // The primary key, else the oldest active wallet, so an account with only a wallet still reaches its answer.
+    findPrimaryKey: async (userId) => await db().ethereumKey.findFirst({ where: primaryKeyWhere(userId), select: KEY_SELECT })
+      ?? await db().ethereumKey.findFirst({
+        where: { ...personalKeyWhere(userId), keyType: 'EXTERNAL', archivedAt: null },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        select: KEY_SELECT,
+      }),
     unsealKey: async (key) => await unsealManagedKey(key, sealed(key)),
     signText: async (key, message) => await signManagedKey(key, sealed(key), message),
     signBytes: async (key, bytes) => {

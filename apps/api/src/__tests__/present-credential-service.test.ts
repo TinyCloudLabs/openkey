@@ -153,6 +153,27 @@ describe('presentCredential prepare', () => {
     expect(a).not.toBe(b);
   });
 
+  test('an account with only a wallet, asked with no key id or one it does not hold, is named as that wallet', async () => {
+    const { h, service } = setup();
+    const wallet = { ...h.key, id: 'wallet-1', keyType: 'EXTERNAL', sealedBlob: null };
+    const asked: string[] = [];
+    h.deps.findKey = async (_userId, keyId) => {
+      asked.push(keyId);
+      return null;
+    };
+    h.deps.findPrimaryKey = async () => wallet;
+    const plain = await service.prepare(h.subject, { audience: AUDIENCE, requirement: EMAIL_DOMAIN_REQUIREMENT });
+    const unheld = await service.prepare(h.subject, { audience: AUDIENCE, requirement: EMAIL_DOMAIN_REQUIREMENT, keyId: 'someone-elses-key' });
+    const offered = await service.offer(h.subject, { audience: AUDIENCE });
+    const named = { kind: 'external' as const, keyId: 'wallet-1', accountDid: h.owner.did };
+    expect(plain).toEqual(named);
+    expect(unheld).toEqual(named);
+    expect(offered).toEqual(named);
+    expect(asked).toEqual(['someone-elses-key']);
+    expect(h.store.reads).toEqual([]);
+    expect(h.unseals).toEqual([]);
+  });
+
   test('a wallet the owner signs in themselves is named without reading anything', async () => {
     const { h, service } = setup({ keyType: 'EXTERNAL' });
     const result = await service.prepare(h.subject, { audience: AUDIENCE, requirement: EMAIL_DOMAIN_REQUIREMENT });
@@ -170,7 +191,8 @@ describe('presentCredential prepare', () => {
     expect(result.matches).toHaveLength(1);
     expect(h.egress).toMatchObject({ hosts: ['https://node.alex.example'], attempts: 1, slots: 1 });
     expect(h.store.reads).toEqual([{ host: 'https://node.alex.example', userNode: true, ownerDid: h.owner.did }]);
-    expect(result.savePlan).toBe('present-once');
+    expect(result.savePlan).toBe('registered');
+    expect(result.needsSetup).toBe(false);
 
     h.egress.allow = false;
     const limited = await prepared(service, h);
@@ -192,12 +214,12 @@ describe('presentCredential prepare', () => {
     };
     {
       const { h, service } = base();
-      expect((await prepared(service, h)).savePlan).toBe('auto-register');
+      expect(await prepared(service, h)).toMatchObject({ savePlan: 'auto-register', needsSetup: false });
     }
     {
       const { h, service } = base();
       h.registration.enabled = false;
-      expect((await prepared(service, h)).savePlan).toBe('present-once');
+      expect(await prepared(service, h)).toMatchObject({ savePlan: 'present-once', needsSetup: true });
     }
     {
       const { h, service } = base();
@@ -217,7 +239,19 @@ describe('presentCredential prepare', () => {
     {
       const { h, service } = setup();
       h.state.choseOwnNode = true;
-      expect((await prepared(service, h)).savePlan).toBe('present-once');
+      expect(await prepared(service, h)).toMatchObject({ savePlan: 'present-once', needsSetup: false });
+    }
+    {
+      const { h, service } = base();
+      h.state.choseOwnNode = true;
+      expect(await prepared(service, h)).toMatchObject({ savePlan: 'present-once', needsSetup: true });
+    }
+    {
+      const { h, service } = setup();
+      h.deps.locate = async () => {
+        throw new Error('registry unavailable');
+      };
+      expect(await prepared(service, h)).toMatchObject({ savePlan: 'present-once', needsSetup: false });
     }
   });
 
@@ -319,6 +353,27 @@ describe('presentCredential held presentation', () => {
     expect(await refusal(service.sign({ ...h.subject, sessionId: 'session-2' }, { intentId: ready.intentId, recordId: saved.record.recordId, challenge: heldChallenge() }))).toBe('request_ended');
     h.clock.now = new Date(NOW.getTime() + 5 * 60_000);
     expect(await refusal(service.sign(h.subject, { intentId: ready.intentId, recordId: saved.record.recordId, challenge: heldChallenge() }))).toBe('request_ended');
+  });
+
+  test('two sign-ins sent at once for one request: exactly one goes ahead', async () => {
+    const { h, service } = setup();
+    const saved = await save(h, 'alex@acme.com');
+    const ready = await prepared(service, h);
+    const body = { intentId: ready.intentId, recordId: saved.record.recordId, challenge: heldChallenge() };
+    const results = await Promise.allSettled([service.sign(h.subject, body), service.sign(h.subject, body)]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const refused = results.find((result) => result.status === 'rejected') as PromiseRejectedResult;
+    expect((refused.reason as PresentCredentialError).code).toBe('request_ended');
+    expect(h.signed).toHaveLength(1);
+  });
+
+  test('a sign-in that is refused before it starts leaves the request ready for another try', async () => {
+    const { h, service } = setup();
+    const saved = await save(h, 'alex@acme.com');
+    const ready = await prepared(service, h);
+    expect(await refusal(service.sign(h.subject, { intentId: ready.intentId, recordId: saved.record.recordId, challenge: { kind: 'held', nonce: 'short' } }))).toBe('invalid_challenge');
+    const result = await service.sign(h.subject, { intentId: ready.intentId, recordId: saved.record.recordId, challenge: heldChallenge() });
+    expect(result.kind).toBe('held');
   });
 
   test('only a record read for this request can be presented', async () => {
@@ -532,6 +587,116 @@ describe('presentCredential first-time verification', () => {
     const again = await start(second.h, second.service);
     expect(await second.service.acquireComplete(second.h.subject, { intentId: again.ready.intentId, code: '12345678' })).toMatchObject({ acquiredAndSaved: false });
     expect(second.h.store.writes).toEqual([]);
+  });
+
+  test('an owner whose credentials space is on their own node saves there alone, through the node egress, in an exact-key write', async () => {
+    const { h, service } = setup();
+    const ownNode = 'https://node.alex.example';
+    h.state.location = { trustedHost: null, ownNodeHost: ownNode };
+    h.state.ownNode = ownNode;
+    h.state.choseOwnNode = true;
+    const { ready, started } = await start(h, service);
+    expect(ready).toMatchObject({ savePlan: 'registered', needsSetup: false });
+    expect(started).toMatchObject({ savePlan: 'registered', needsSetup: false });
+    expect(await service.acquireComplete(h.subject, { intentId: ready.intentId, code: '12345678' })).toEqual({ acquiredAndSaved: true, savePromised: true });
+    expect(h.store.writes).toHaveLength(1);
+    expect(h.store.writes[0]).toMatchObject({ host: ownNode, userNode: true });
+    expect(h.store.writes[0]!.exactKey.startsWith(heldPrefix(h.owner.did))).toBe(true);
+    expect(h.store.writes[0]!.exactKey.length).toBe(heldPrefix(h.owner.did).length + 43);
+    expect(h.egress).toMatchObject({ hosts: [ownNode, ownNode], attempts: 2, slots: 2 });
+    expect(h.registration.registered).toBe(0);
+    const result = await service.sign(h.subject, { intentId: ready.intentId, challenge: heldChallenge() }) as HeldResult;
+    expect(result.acquiredAndSaved).toBe(true);
+  });
+
+  test('an own node that is offline, refuses the write, or is out of attempts still presents, and says it was not saved', async () => {
+    const ownNode = 'https://node.alex.example';
+    const ownNodeSetup = () => {
+      const { h, service } = setup();
+      h.state.location = { trustedHost: null, ownNodeHost: ownNode };
+      h.state.ownNode = ownNode;
+      h.state.choseOwnNode = true;
+      return { h, service };
+    };
+    const cases: ((h: Harness) => void)[] = [
+      (h) => {
+        h.deps.runUserNode = async () => {
+          throw new Error('own node offline');
+        };
+      },
+      (h) => {
+        h.store.failWrites = true;
+      },
+      (h) => {
+        h.egress.allow = false;
+      },
+      (h) => {
+        h.state.ownNode = 'https://other.alex.example';
+      },
+    ];
+    for (const arrange of cases) {
+      const { h, service } = ownNodeSetup();
+      const { ready } = await start(h, service);
+      arrange(h);
+      expect(await service.acquireComplete(h.subject, { intentId: ready.intentId, code: '12345678' })).toEqual({ acquiredAndSaved: false, savePromised: true });
+      expect(h.store.writes.every((write) => write.host === ownNode)).toBe(true);
+      expect(h.registration.registered).toBe(0);
+      const result = await service.sign(h.subject, { intentId: ready.intentId, challenge: heldChallenge() }) as HeldResult;
+      expect(result.acquiredAndSaved).toBe(false);
+    }
+  });
+
+  test('an owner who chose their own node with no credentials space there is shared once and asked to finish setup', async () => {
+    const { h, service } = setup();
+    h.state.location = { trustedHost: null, ownNodeHost: null };
+    h.state.ownNode = 'https://node.alex.example';
+    h.state.choseOwnNode = true;
+    const { ready, started } = await start(h, service);
+    expect(ready).toMatchObject({ savePlan: 'present-once', needsSetup: true });
+    expect(started).toMatchObject({ savePlan: 'present-once', needsSetup: true });
+    expect(await service.acquireComplete(h.subject, { intentId: ready.intentId, code: '12345678' })).toEqual({ acquiredAndSaved: false, savePromised: false });
+    expect(h.store.writes).toEqual([]);
+    expect(h.registration.registered).toBe(0);
+  });
+
+  test('two code entries sent at once for one request: exactly one goes ahead', async () => {
+    const { h, service } = setup();
+    const { ready } = await start(h, service);
+    const body = { intentId: ready.intentId, code: '12345678' };
+    const results = await Promise.allSettled([service.acquireComplete(h.subject, body), service.acquireComplete(h.subject, body)]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const refused = results.find((result) => result.status === 'rejected') as PromiseRejectedResult;
+    expect((refused.reason as PresentCredentialError).code).toBe('request_ended');
+    expect(h.witness.completed).toBe(1);
+    expect(h.store.writes).toHaveLength(1);
+  });
+
+  test('a code entry refused by the passkey setting leaves the request ready for another try', async () => {
+    const { h, service } = setup();
+    h.state.passkey = (_sensitivity, assertion) => (assertion === 'good' ? 'ok' : 'required');
+    const { ready } = await start(h, service);
+    expect(await refusal(service.acquireComplete(h.subject, { intentId: ready.intentId, code: '12345678' }))).toBe('passkey_approval_required');
+    expect(await service.acquireComplete(h.subject, { intentId: ready.intentId, code: '12345678', passkeyAssertion: 'good' })).toMatchObject({ acquiredAndSaved: true });
+  });
+
+  test('the passkey that verified the email covers the sign-in for at most five minutes from when it passed', async () => {
+    const run = async (signAfterMs: number) => {
+      const { h, service } = setup();
+      h.state.passkey = (_sensitivity, assertion) => (assertion === 'good' ? 'ok' : 'required');
+      const { ready } = await start(h, service);
+      h.clock.now = new Date(NOW.getTime() + 60_000);
+      h.witness.rejectNext = { code: 'CODE_REJECTED', recoverable: true };
+      expect(await refusal(service.acquireComplete(h.subject, { intentId: ready.intentId, code: '11111111', passkeyAssertion: 'good' }))).toBe('code_rejected');
+      h.clock.now = new Date(NOW.getTime() + 4 * 60_000 + 30_000);
+      expect(await service.acquireComplete(h.subject, { intentId: ready.intentId, code: '22222222' })).toMatchObject({ acquiredAndSaved: true });
+      h.clock.now = new Date(NOW.getTime() + 60_000 + signAfterMs);
+      const checks = h.passkeyChecks.length;
+      const outcome = await service.sign(h.subject, { intentId: ready.intentId, challenge: heldChallenge() })
+        .then((result) => result.kind, (error) => (error as PresentCredentialError).code);
+      return { outcome, checks: h.passkeyChecks.length - checks };
+    };
+    expect(await run(5 * 60_000 - 1_000)).toEqual({ outcome: 'held', checks: 0 });
+    expect(await run(5 * 60_000)).toEqual({ outcome: 'request_ended', checks: 0 });
   });
 
   test('sending codes is limited per user and per destination email', async () => {

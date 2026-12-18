@@ -181,16 +181,16 @@ const ERROR_TEXT: Record<PresentCredentialErrorCode, string> = {
   invalid_request: 'This request is not one OpenKey can show.',
   issuer_not_allowed: 'This site asked for a credential issuer OpenKey does not accept.',
   invalid_challenge: 'The site sent a sign-in challenge OpenKey cannot use.',
-  challenge_expired: 'The site’s sign-in challenge has ended. Try again from the site.',
+  challenge_expired: "The site's sign-in challenge has ended. Try again from the site.",
   request_ended: 'This request has ended. Try again from the site.',
   external_key: 'This account signs in its own wallet.',
   rate_limited: 'Too many tries. Wait a few minutes, then try again.',
-  email_not_allowed: 'This site doesn’t accept that email domain.',
+  email_not_allowed: "This site doesn't accept that email domain.",
   code_format: 'Enter the 8-digit code from the email.',
-  code_rejected: 'That code didn’t match. Check the email and try again.',
+  code_rejected: "That code didn't match. Check the email and try again.",
   code_ended: 'That code has ended. Send a new code.',
-  verify_unavailable: 'Email verification isn’t answering right now. Try again in a moment.',
-  not_presentable: 'This credential can’t be shared with this site.',
+  verify_unavailable: "Email verification isn't answering right now. Try again in a moment.",
+  not_presentable: "This credential can't be shared with this site.",
 };
 
 const ERROR_STATUS: Record<PresentCredentialErrorCode, 400 | 404 | 409 | 410 | 429 | 502> = {
@@ -426,12 +426,18 @@ type Intent = {
   requirement: PresentRequirement | null;
   entries: HeldEntry[];
   savePlan: SavePlan;
-  /** The confirmed TinyCloud node holding the owner's `credentials` space, when it is registered there. */
+  /** The node a new credential is saved to: a confirmed TinyCloud node, or the owner's own node. */
   writeHost: string | null;
+  /** `writeHost` is the owner's own node, reached only inside a node egress session. */
+  writeOwnNode: boolean;
+  /** The owner has no `credentials` space OpenKey can save to, and OpenKey cannot register one for them here. */
+  needsSetup: boolean;
   acquire: AcquireState | null;
   acquired: (HeldEntry & { saved: boolean; savePromised: boolean }) | null;
   /** An email verification in this request already passed the passkey setting at its stricter level. */
   passkeyCovered: boolean;
+  /** When this request's email verification passed the passkey setting; nothing it covers outlasts this by more than the TTL. */
+  passkeyVerifiedAt: number | null;
   signing: boolean;
 };
 
@@ -458,7 +464,7 @@ export interface PresentCredentialDeps {
   issuerSet?: () => IssuerSet;
   /** The caller's own personal key by id, else null. */
   findKey(userId: string, keyId: string): Promise<PresentCredentialKey | null>;
-  /** The caller's primary key, else null. */
+  /** The caller's primary key, else their oldest active wallet, else null. */
   findPrimaryKey(userId: string): Promise<PresentCredentialKey | null>;
   unsealKey(key: PresentCredentialKey): Promise<Hex>;
   signText(key: PresentCredentialKey, message: string): Promise<Hex>;
@@ -480,7 +486,7 @@ export interface PresentCredentialDeps {
   /** The confirmed TinyCloud host a registered node URL maps to, else null. */
   trustedHost(nodeUrl: string): string | null;
   openReader(input: { host: string; privateKey: string; ownerDid: string; userNode: boolean }): Promise<HeldStoreReader>;
-  putRecord(input: { host: string; privateKey: string; exactKey: string; record: unknown }): Promise<boolean>;
+  putRecord(input: { host: string; privateKey: string; exactKey: string; record: unknown; userNode?: boolean }): Promise<boolean>;
   runUserNode<T>(host: string, fn: (origin: string) => Promise<T>): Promise<T>;
   takeOwnNodeAttempt(userId: string): boolean;
   withOwnNodeSlot<T>(work: () => Promise<T>): Promise<T>;
@@ -509,6 +515,8 @@ export type PrepareResult = {
   accountDid: string;
   matches: { recordId: string; email: string; issuedAt: string; expiresAt: string }[];
   savePlan: SavePlan;
+  /** True only when the owner's `credentials` space is not registered anywhere OpenKey can save to. */
+  needsSetup: boolean;
   passkey: PasskeyOffer;
 };
 
@@ -580,8 +588,8 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
   }
 
   /**
-   * The key a request uses: the named key when it is the caller's own, else the caller's primary key. Both are looked
-   * up every time, so a key the caller does not hold changes nothing but the result.
+   * The key a request uses: the named key when it is the caller's own, else the caller's primary key, else their oldest
+   * active wallet. Both lookups run every time, so a key the caller does not hold changes nothing but the result.
    */
   async function chosenKey(userId: string, keyId: unknown): Promise<PresentCredentialKey> {
     const wanted = typeof keyId === 'string' && keyId.length > 0 && keyId.length <= 128 ? keyId : null;
@@ -659,9 +667,12 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
       entries: [],
       savePlan: 'present-once',
       writeHost: null,
+      writeOwnNode: false,
+      needsSetup: false,
       acquire: null,
       acquired: null,
       passkeyCovered: false,
+      passkeyVerifiedAt: null,
       signing: false,
     };
   }
@@ -702,25 +713,31 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
       }));
   }
 
+  type SaveTarget = { savePlan: SavePlan; writeHost: string | null; writeOwnNode: boolean };
+
   /**
-   * Whether a newly verified email can be saved: never when the owner chose their own node for the account; when the
-   * `credentials` space is registered on a confirmed TinyCloud node; or when OpenKey registers it there without a
-   * confirmation screen (auto-sign on, TinyCloud placement, and the account-setup rules for the owner's node).
+   * Where a newly verified email can be saved: the owner's own node when their `credentials` space is registered
+   * there; a confirmed TinyCloud node holding the space, unless the owner chose their own node for the account; or a
+   * confirmed TinyCloud node OpenKey registers the space on without a confirmation screen (auto-sign on, TinyCloud
+   * placement, and the account-setup rules for the owner's node). Anything else is shared for this visit only.
    */
-  async function decideSavePlan(userId: string, key: PresentCredentialKey, location: CredentialsSpaceLocation | null): Promise<SavePlan> {
-    if (await deps.ownerChoseOwnNode(key.id)) return 'present-once';
-    if (!location) return 'present-once';
-    if (location.trustedHost) return 'registered';
-    if (location.ownNodeHost) return 'present-once';
+  async function decideSaveTarget(userId: string, key: PresentCredentialKey, location: CredentialsSpaceLocation | null): Promise<SaveTarget> {
+    const once: SaveTarget = { savePlan: 'present-once', writeHost: null, writeOwnNode: false };
+    if (location?.ownNodeHost) return { savePlan: 'registered', writeHost: location.ownNodeHost, writeOwnNode: true };
+    if (await deps.ownerChoseOwnNode(key.id)) return once;
+    if (!location) return once;
+    if (location.trustedHost) return { savePlan: 'registered', writeHost: location.trustedHost, writeOwnNode: false };
     try {
       const plan = await deps.registration.plan(key.address);
-      if (plan.state !== 'ready') return 'present-once';
+      if (plan.state !== 'ready') return once;
       const ready = plan as ReadyRegistrationPlan;
-      if (deps.trustedHost(ready.host.nodeUrl) === null) return 'present-once';
-      if (!(await deps.registration.enabled(userId))) return 'present-once';
-      return (await deps.registration.allowed(ready, key.id)) ? 'auto-register' : 'present-once';
+      if (deps.trustedHost(ready.host.nodeUrl) === null) return once;
+      if (!(await deps.registration.enabled(userId))) return once;
+      return (await deps.registration.allowed(ready, key.id))
+        ? { savePlan: 'auto-register', writeHost: null, writeOwnNode: false }
+        : once;
     } catch {
-      return 'present-once';
+      return once;
     }
   }
 
@@ -749,8 +766,12 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
         event('read_failed');
         intent.entries = [];
       }
-      intent.savePlan = await decideSavePlan(subject.userId, key, location);
-      intent.writeHost = intent.savePlan === 'registered' ? location?.trustedHost ?? null : null;
+      const target = await decideSaveTarget(subject.userId, key, location);
+      intent.savePlan = target.savePlan;
+      intent.writeHost = target.writeHost;
+      intent.writeOwnNode = target.writeOwnNode;
+      intent.needsSetup = location !== null && !location.trustedHost && !location.ownNodeHost
+        && target.savePlan === 'present-once';
       remember(intent);
       const passkey = await deps.passkeyOffer(subject, signBinding(intent),
         await signSensitivity(audience, intent.address, intent.accountDid));
@@ -766,6 +787,7 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
           expiresAt: entry.expiresAt.toISOString(),
         })),
         savePlan: intent.savePlan,
+        needsSetup: intent.needsSetup,
         passkey,
       };
     } finally {
@@ -778,7 +800,7 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
   /** A request with no credential read: the owner-access path. */
   async function offer(
     subject: { userId: string; sessionId: string }, body: unknown,
-  ): Promise<Omit<PrepareResult, 'matches' | 'savePlan'> | ExternalAccount> {
+  ): Promise<Omit<PrepareResult, 'matches' | 'savePlan' | 'needsSetup'> | ExternalAccount> {
     if (!isRecord(body) || !onlyKeys(body, ['audience', 'keyId'])) throw new PresentCredentialError('invalid_request');
     const audience = checkedAudience(body.audience);
     const key = await chosenKey(subject.userId, body.keyId);
@@ -832,7 +854,9 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
     };
   }
 
-  async function acquireStart(subject: { userId: string; sessionId: string }, body: unknown): Promise<{ passkey: PasskeyOffer; savePlan: SavePlan }> {
+  async function acquireStart(
+    subject: { userId: string; sessionId: string }, body: unknown,
+  ): Promise<{ passkey: PasskeyOffer; savePlan: SavePlan; needsSetup: boolean }> {
     if (!isRecord(body) || !onlyKeys(body, ['intentId', 'email'])) throw new PresentCredentialError('invalid_request');
     const intent = liveIntent(body.intentId, subject);
     if (!intent.requirement || intent.acquired || intent.signing || intent.acquire?.completing) {
@@ -856,8 +880,13 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
     }
     const binding = acquireBinding(intent, email);
     intent.acquire = { email, pending, binding, startedAt: at, passkeyVerified: false, completing: false };
+    intent.passkeyVerifiedAt = null;
     intent.expiresAt = at + PRESENT_CREDENTIAL_STATE_TTL_MS;
-    return { passkey: await deps.passkeyOffer(subject, binding, 'sensitive'), savePlan: intent.savePlan };
+    return {
+      passkey: await deps.passkeyOffer(subject, binding, 'sensitive'),
+      savePlan: intent.savePlan,
+      needsSetup: intent.needsSetup,
+    };
   }
 
   async function saveCredential(
@@ -866,6 +895,7 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
   ): Promise<boolean> {
     if (intent.savePlan === 'present-once') return false;
     try {
+      if (intent.writeOwnNode) return await saveToOwnNode(intent, key, subject, created);
       if (await deps.ownerChoseOwnNode(key.id)) return false;
       let host = intent.writeHost;
       if (intent.savePlan === 'auto-register') {
@@ -888,13 +918,32 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
     }
   }
 
+  /**
+   * Saves to the owner's own node, inside a node egress session and its per-user limits, while it is still the node
+   * they chose for the account. An offline or refusing node is not saved to.
+   */
+  async function saveToOwnNode(
+    intent: Intent, key: PresentCredentialKey, subject: { userId: string },
+    created: { key: string; record: unknown },
+  ): Promise<boolean> {
+    const host = intent.writeHost;
+    if (host === null || (await deps.ownNodeOf(key)) !== host) return false;
+    if (!deps.takeOwnNodeAttempt(subject.userId)) return false;
+    const privateKey = await deps.unsealKey(key);
+    return await deps.withOwnNodeSlot(() => deps.runUserNode(host, (origin) => deps.putRecord({
+      host: origin, privateKey, exactKey: created.key, record: created.record, userNode: true,
+    })));
+  }
+
   async function acquireComplete(
     subject: { userId: string; sessionId: string }, body: unknown,
   ): Promise<{ acquiredAndSaved: boolean; savePromised: boolean }> {
     if (!isRecord(body) || !onlyKeys(body, ['intentId', 'code', 'passkeyAssertion'])) throw new PresentCredentialError('invalid_request');
     const intent = liveIntent(body.intentId, subject);
     const acquire = intent.acquire;
-    if (!intent.requirement || !acquire || intent.acquired || acquire.completing) throw new PresentCredentialError('request_ended');
+    if (!intent.requirement || !acquire || intent.acquired || acquire.completing || intent.signing) {
+      throw new PresentCredentialError('request_ended');
+    }
     const at = now().getTime();
     if (at - acquire.startedAt > PRESENT_CREDENTIAL_STATE_TTL_MS) {
       intent.acquire = null;
@@ -902,17 +951,31 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
     }
     const code = typeof body.code === 'string' ? body.code.replace(/[\s-]/g, '') : '';
     if (!/^\d{8}$/.test(code)) throw new PresentCredentialError('code_format');
+    // One code entry at a time: the flag is taken before anything is awaited and released however this ends.
+    acquire.completing = true;
+    try {
+      return await completeAcquire(subject, body, intent, acquire, intent.requirement, code);
+    } finally {
+      acquire.completing = false;
+    }
+  }
 
+  async function completeAcquire(
+    subject: { userId: string; sessionId: string }, body: Record<string, unknown>, intent: Intent, acquire: AcquireState,
+    requirement: PresentRequirement, code: string,
+  ): Promise<{ acquiredAndSaved: boolean; savePromised: boolean }> {
     if (!acquire.passkeyVerified) {
       const refusal = await deps.passkeyCheck(subject, acquire.binding, 'sensitive', body.passkeyAssertion);
       if (refusal) {
         throw new PresentCredentialPasskeyRefusal(refusal, await deps.passkeyOffer(subject, acquire.binding, 'sensitive'));
       }
       acquire.passkeyVerified = true;
+      const verifiedAt = now().getTime();
+      intent.passkeyVerifiedAt = verifiedAt;
+      intent.expiresAt = Math.min(intent.expiresAt, verifiedAt + PRESENT_CREDENTIAL_STATE_TTL_MS);
     }
 
     const key = await selectKey(subject.userId, intent.keyId);
-    acquire.completing = true;
     let result: EmailProofResult;
     let armed = true;
     try {
@@ -930,10 +993,8 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
       throw refusal;
     } finally {
       armed = false;
-      acquire.completing = false;
     }
 
-    const requirement = intent.requirement;
     let created;
     try {
       const sdJwt = (result.envelope as { credential?: unknown }).credential;
@@ -971,7 +1032,9 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
       saved,
       savePromised,
     };
-    intent.expiresAt = now().getTime() + PRESENT_CREDENTIAL_STATE_TTL_MS;
+    // The verification's passkey covers the sign-in that follows, for no longer than the TTL from when it passed.
+    const at = now().getTime();
+    intent.expiresAt = Math.min(at + PRESENT_CREDENTIAL_STATE_TTL_MS, (intent.passkeyVerifiedAt ?? at) + PRESENT_CREDENTIAL_STATE_TTL_MS);
     return { acquiredAndSaved: saved, savePromised };
   }
 
@@ -989,11 +1052,12 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
     }
     const intent = liveIntent(body.intentId, subject);
     if (intent.signing || intent.acquire?.completing) throw new PresentCredentialError('request_ended');
-    const challenge = checkedChallenge(body.challenge);
-    const key = await selectKey(subject.userId, intent.keyId);
-    if (key.id !== intent.keyId) throw new PresentCredentialError('request_ended');
+    // One sign-in at a time: the flag is taken before anything is awaited and released however this ends.
     intent.signing = true;
     try {
+      const challenge = checkedChallenge(body.challenge);
+      const key = await selectKey(subject.userId, intent.keyId);
+      if (key.id !== intent.keyId) throw new PresentCredentialError('request_ended');
       const result = challenge.kind === 'owner'
         ? await signOwner(intent, key, subject, challenge, body.passkeyAssertion)
         : await signHeld(intent, key, subject, challenge, body.recordId, body.passkeyAssertion);

@@ -6,6 +6,16 @@ import { mockModules, replaceModules } from './mock-module';
 import { EMAIL_DOMAIN_REQUIREMENT, NONCE, harness } from './present-credential-fixtures';
 
 let signedIn = true;
+const keyQueries: Record<string, unknown>[] = [];
+let keyRows: (query: { where: Record<string, unknown> }) => unknown = () => null;
+const fakeDb: Record<string, unknown> = {
+  ethereumKey: {
+    findFirst: async (query: { where: Record<string, unknown> }) => {
+      keyQueries.push(query);
+      return keyRows(query);
+    },
+  },
+};
 const savedEnv = { WEBAUTHN_ORIGIN: process.env.WEBAUTHN_ORIGIN, CORS_ORIGIN: process.env.CORS_ORIGIN };
 
 replaceModules({
@@ -19,11 +29,11 @@ replaceModules({
   }),
 });
 await mockModules({
-  '@openkey/db': () => ({ createPrismaClient: () => new Proxy({}, { get: () => { throw new Error('no database in this test'); } }) }),
+  '@openkey/db': () => ({ createPrismaClient: () => fakeDb }),
   '@openkey/tee': () => ({ createTeeClient: () => ({}) }),
 });
 
-const { createPresentCredentialRouter } = await import('../routes/present-credential?present-credential-routes' as string) as typeof import('../routes/present-credential');
+const { createPresentCredentialRouter, livePresentCredentialDeps } = await import('../routes/present-credential?present-credential-routes' as string) as typeof import('../routes/present-credential');
 const { createPresentCredentialService } = await import('../services/present-credential');
 
 beforeAll(() => {
@@ -109,5 +119,31 @@ describe('presentCredential routes', () => {
       origin: 'https://openkey.test', authorization: 'Bearer token', cookie: 'session=1',
     });
     expect(response.status).toBe(200);
+  });
+
+  test('with no key id, the account answers with its primary key, else its oldest active wallet', async () => {
+    const deps = livePresentCredentialDeps();
+    const primary = { id: 'key-1', userId: 'user-1', address: '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed', keyType: 'MANAGED', sealedBlob: 'sealed', sealingContext: null };
+    const wallet = { ...primary, id: 'wallet-1', keyType: 'EXTERNAL', sealedBlob: null };
+    keyQueries.length = 0;
+    keyRows = (query) => (query.where.keyType === 'MANAGED' ? primary : wallet);
+    expect(await deps.findPrimaryKey('user-1')).toEqual(primary);
+    expect(keyQueries).toHaveLength(1);
+    expect(keyQueries[0]).toMatchObject({ where: { userId: 'user-1', custody: 'PERSONAL', keyType: 'MANAGED', archivedAt: null, isCanonicalTinyCloud: true } });
+
+    keyQueries.length = 0;
+    keyRows = (query) => (query.where.keyType === 'EXTERNAL' ? wallet : null);
+    expect(await deps.findPrimaryKey('user-1')).toEqual(wallet);
+    expect(keyQueries).toHaveLength(2);
+    expect(keyQueries[1]).toEqual({
+      where: { userId: 'user-1', custody: 'PERSONAL', keyType: 'EXTERNAL', archivedAt: null },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, userId: true, address: true, keyType: true, sealedBlob: true, sealingContext: true },
+    });
+
+    keyQueries.length = 0;
+    keyRows = () => null;
+    expect(await deps.findPrimaryKey('user-1')).toBeNull();
+    expect(keyQueries).toHaveLength(2);
   });
 });

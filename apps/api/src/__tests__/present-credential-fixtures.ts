@@ -118,7 +118,7 @@ export class FakeStore {
   readonly reads: { host: string; userNode: boolean; ownerDid: string }[] = [];
   readonly listCalls: { prefix?: string; limit?: number }[] = [];
   readonly getCalls: string[] = [];
-  readonly writes: { host: string; exactKey: string }[] = [];
+  readonly writes: { host: string; exactKey: string; userNode: boolean }[] = [];
   failReads = false;
   failWrites = false;
 
@@ -233,7 +233,7 @@ export function harness(options: { account?: TestAccount; keyType?: string } = {
     trustedHost: (url) => (url === TINYCLOUD ? TINYCLOUD : null),
     openReader: async (input) => store.reader(input.host, input.userNode, input.ownerDid) as never,
     putRecord: async (input) => {
-      store.writes.push({ host: input.host, exactKey: input.exactKey });
+      store.writes.push({ host: input.host, exactKey: input.exactKey, userNode: input.userNode === true });
       if (store.failWrites) return false;
       store.put({ key: input.exactKey, value: input.record });
       return true;
