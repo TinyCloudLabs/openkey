@@ -335,7 +335,12 @@
       if (cause instanceof PasskeyPromptError) {
         passkeyInAppBrowser = cause.kind === 'in-app-browser';
       }
-      error = cause instanceof Error ? cause.message : 'Could not approve this request. Try again.';
+      const message = cause instanceof Error ? cause.message : 'Could not approve this request. Try again.';
+      // The step-up dialog closed because the offer's challenge expired: fetch a new offer for the next tap.
+      if (isPasskeyApprovalRefusal(cause)) {
+        try { await fetchPasskeyOffer(matchedKey); } catch { /* the next Approve fetches the offer again */ }
+      }
+      error = message;
     } finally {
       approving = false;
       if (refocusApprove) void focusApprove();

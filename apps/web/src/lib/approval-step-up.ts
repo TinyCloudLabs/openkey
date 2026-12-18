@@ -8,13 +8,17 @@ import type {
 
 export type { ApprovalStepUpMethod } from './approval-passkey';
 
-/** One open request for the dialog. `resolve` and `cancel` settle it once; later calls do nothing. */
+/**
+ * One open request for the dialog. `resolve`, `cancel` and `expire` settle it once; later calls do nothing. `expire`
+ * closes it because the API no longer knows its challenge, so the approval screen fetches a new offer.
+ */
 export interface ApprovalStepUpRequest {
   key: number;
   challengeToken: string;
   stepUp: ApprovalStepUpDescriptor;
   resolve: (approvalStepUpId: string) => void;
   cancel: () => void;
+  expire: () => void;
 }
 
 /** The dialog was closed without confirming. */
@@ -25,6 +29,24 @@ export class ApprovalStepUpCancelled extends Error {
   }
 }
 
+/** The API's code for a step-up asked for with a challenge it no longer keeps. */
+export const STEP_UP_CHALLENGE_EXPIRED = 'step_up_challenge_expired';
+
+/** The dialog was closed after the API said the request's challenge expired: the screen needs a new offer. */
+export class ApprovalStepUpExpired extends Error {
+  readonly code = STEP_UP_CHALLENGE_EXPIRED;
+
+  constructor() {
+    super('Request expired');
+    this.name = 'ApprovalStepUpExpired';
+  }
+}
+
+/** True when the API refused to start a step-up because the request's challenge expired. */
+export function isStepUpChallengeExpired(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === STEP_UP_CHALLENGE_EXPIRED;
+}
+
 const current = writable<ApprovalStepUpRequest | null>(null);
 let nextKey = 1;
 
@@ -33,8 +55,8 @@ export const approvalStepUpRequest: Readable<ApprovalStepUpRequest | null> = { s
 
 /**
  * Opens the dialog for this request. Resolves with the id of the confirmed step-up, which the approval sends as
- * `approvalStepUpId`; rejects with `ApprovalStepUpCancelled` when the dialog is closed. A newer request replaces an
- * open one, which is cancelled.
+ * `approvalStepUpId`; rejects with `ApprovalStepUpCancelled` when the dialog is closed, or `ApprovalStepUpExpired`
+ * when it is closed after the request's challenge expired. A newer request replaces an open one, which is cancelled.
  */
 export function requestApprovalStepUp(
   need: RequiredApprovalPasskeyNeed & { stepUp: ApprovalStepUpDescriptor },
@@ -55,6 +77,7 @@ export function requestApprovalStepUp(
       stepUp: need.stepUp,
       resolve: (approvalStepUpId) => { if (finish()) resolve(approvalStepUpId); },
       cancel: () => { if (finish()) reject(new ApprovalStepUpCancelled()); },
+      expire: () => { if (finish()) reject(new ApprovalStepUpExpired()); },
     });
   });
 }
@@ -192,6 +215,7 @@ export const approvalStepUpCopy = {
   cancel: 'Cancel',
 
   emailTitle: 'Enter your email code',
+  emailSending: 'Sending a 6-digit code...',
   emailSubtitle: (email: string | null, callerLabel: string | null) => {
     const to = email ? `to ${email}` : 'to your OpenKey email';
     return callerLabel
@@ -237,6 +261,7 @@ export const approvalStepUpCopy = {
   connectionLost: "Couldn't check your phone confirmation. Try again.",
   startFailed: "Couldn't start this confirmation. Try again.",
   requestExpired: 'This request expired. Close this and tap Approve again.',
+  close: 'Close',
 } as const;
 
 /** The live line under the QR code for the step-up's status. Null once it has ended (expired, declined, used). */
@@ -260,7 +285,7 @@ export function emailStepUpErrorMessage(error: unknown, hasQr: boolean, sending:
   const { code, status } = (error ?? {}) as { code?: unknown; status?: unknown };
   if (code === 'step_up_code_attempts') return approvalStepUpCopy.tooManyAttempts(hasQr);
   if (code === 'step_up_rate_limited' || (sending && status === 429)) return approvalStepUpCopy.rateLimited;
-  if (code === 'step_up_challenge_expired') return approvalStepUpCopy.requestExpired;
+  if (code === STEP_UP_CHALLENGE_EXPIRED) return approvalStepUpCopy.requestExpired;
   if (sending) return approvalStepUpCopy.sendFailed;
   return approvalStepUpCopy.codeInvalid;
 }

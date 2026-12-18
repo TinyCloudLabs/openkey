@@ -8,6 +8,7 @@ import {
   APPROVAL_PASSKEY_OFFER_MAX_AGE_MS,
   PasskeyPromptError,
   approvalPasskeyOfferFresh,
+  approvalPasskeyOfferStale,
   passkeyApprovalCopy,
   passkeyApprovalSettingError,
   passkeyPromptCopy,
@@ -128,6 +129,24 @@ describe('approvalPasskeyOfferFresh', () => {
     expect(approvalPasskeyOfferFresh(null, now)).toBe(false);
     expect(approvalPasskeyOfferFresh(undefined, now)).toBe(false);
     expect(approvalPasskeyOfferFresh(Number.NaN, now)).toBe(false);
+  });
+
+  test('an old offer that asks is fetched again, also when the step-up dialog will answer it', () => {
+    const old = now - APPROVAL_PASSKEY_OFFER_MAX_AGE_MS;
+    const required = { required: true, challengeToken: 't', options: { challenge: 'c' } } as never;
+    const withStepUp = { ...(required as object), stepUp: { methods: ['email'], sessionSkipEligible: false, callerLabel: null, managedSigning: false } } as never;
+    expect(approvalPasskeyOfferStale(required, old, now)).toBe(true);
+    expect(approvalPasskeyOfferStale(withStepUp, old, now)).toBe(true);
+    expect(approvalPasskeyOfferStale(required, now, now)).toBe(false);
+    // Nothing to answer: no passkey asked, or this session skips checks for the app.
+    expect(approvalPasskeyOfferStale({ required: false }, old, now)).toBe(false);
+    expect(approvalPasskeyOfferStale({ ...(required as object), sessionTrust: { id: 'x', callerLabel: 'A', idleExpiresAt: '', absoluteExpiresAt: '' } } as never, old, now)).toBe(false);
+    expect(approvalPasskeyOfferStale(null, old, now)).toBe(false);
+  });
+
+  test('the delegate page fetches a stale offer again whichever way it is answered', () => {
+    const page = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../routes/delegate/+page.svelte'), 'utf8');
+    expect(page).toContain('approvalPasskeyOfferStale(passkeyNeed, passkeyNeedFetchedAt)');
   });
 
   test('stays inside the five minutes the API keeps a challenge', () => {

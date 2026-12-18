@@ -501,10 +501,10 @@
         } catch { callbackFailed = true; }
       }
     } catch (cause) {
-      if (cause instanceof PasskeyPromptError) {
+      if (cause instanceof PasskeyPromptError && !isPasskeyApprovalRefusal(cause)) {
         error = cause.message;
-      } else if (cause instanceof ApprovalReplyError && isPasskeyApprovalRefusal(cause)) {
-        // The refused challenge is spent: preview again before the next Approve.
+      } else if ((cause instanceof ApprovalReplyError || cause instanceof PasskeyPromptError) && isPasskeyApprovalRefusal(cause)) {
+        // The refused or expired challenge is spent: preview again before the next Approve.
         busy = false;
         await preview();
         if (!stop) error = cause.message;

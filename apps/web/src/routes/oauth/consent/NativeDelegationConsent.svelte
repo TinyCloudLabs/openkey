@@ -280,7 +280,10 @@
     {#if error}<p role="alert" class="nb-error">{error}</p>{/if}
     <button type="button" class="nb-button nb-primary" disabled={submitting} onclick={approve}>Continue to app</button>
   {:else if stepUpPreview && model}
-    <NativeStepUpConsent preview={stepUpPreview} {model} {email} {error} {malformed} {loading} {submitting} onapprove={approve} ondeny={deny} />
+    <NativeStepUpConsent
+      preview={stepUpPreview} passkey={preview?.passkey} {model} {email} {error} {malformed} {loading} {submitting}
+      onapprove={approve} ondeny={deny} onskipstopped={() => prepare()}
+    />
   {:else if preview && model && summary}
     <p class="nb-lede signed-in">Signed in as <strong>{email}</strong></p>
 

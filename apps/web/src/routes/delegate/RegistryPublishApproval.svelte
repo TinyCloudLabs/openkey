@@ -234,6 +234,8 @@
       } else {
         error = cause instanceof Error ? cause.message : 'Could not sign these storage settings.';
       }
+      // The step-up dialog closed because the offer's challenge expired: fetch a new offer for the next tap.
+      if (isPasskeyApprovalRefusal(cause) && matchedKey) await fetchPasskeyOffer(matchedKey.id);
     } finally {
       busy = false;
     }

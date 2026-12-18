@@ -331,3 +331,27 @@ test('Allow on a step-up answers the passkey challenge and sends the assertion w
   });
   await page.waitForURL('https://example.test/callback?code=code');
 });
+
+// While this session skips the app's checks, the step-up screen says so like the sign-in screen does; stopping the skip
+// prepares again, and the fresh offer asks.
+test('a step-up under a session skip says so, and stopping it prepares again', async ({ page }) => {
+  const sessionTrust = { id: 'trust-1', callerLabel: 'Exo', idleExpiresAt: new Date(Date.now() + 1800000).toISOString(),
+    absoluteExpiresAt: new Date(Date.now() + 28800000).toISOString() };
+  const offer = { required: true, challengeToken: 'token-1', options: {
+    challenge: randomBytes(32).toString('base64url'), rpId: 'localhost', userVerification: 'required', timeout: 60000, allowCredentials: [],
+  } };
+  const calls = await setup(page, n => ({ body: { ...stepUp(), revision: n + 1, digest: `digest-${n + 1}`,
+    passkey: n === 0 ? { ...offer, sessionTrust } : offer } }));
+  const stopped: string[] = [];
+  await page.route('**/api/approval-step-up/trust/**', route => {
+    stopped.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`);
+    return json(route, { ok: true });
+  });
+  const skip = page.getByTestId('approval-skip-status');
+  await expect(skip.getByRole('status')).toHaveText('Not asking again for Exo this session.');
+  await skip.getByRole('button', { name: 'Stop skipping' }).click();
+  await expect(skip).toHaveCount(0);
+  expect(stopped).toEqual(['DELETE /api/approval-step-up/trust/trust-1']);
+  expect(calls.prepares).toBe(2);
+  await expect(allow(page)).toBeEnabled();
+});

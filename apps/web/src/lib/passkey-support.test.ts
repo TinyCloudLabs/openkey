@@ -25,6 +25,24 @@ describe('passkeysSupportedInRuntime', () => {
     })).toBe(false);
   });
 
+  test('returns false in the TinyCloud One desktop webview even though it exposes WebAuthn', () => {
+    expect(passkeysSupportedInRuntime({
+      ...supportedBrowser,
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ExoDesktop/1',
+    })).toBe(false);
+    expect(passkeysSupportedInRuntime({
+      ...supportedBrowser,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 exodesktop/12.3 Safari/537.36',
+    })).toBe(false);
+  });
+
+  test('a desktop app name without a version is not a desktop runtime', () => {
+    expect(passkeysSupportedInRuntime({
+      ...supportedBrowser,
+      userAgent: `${supportedBrowser.userAgent} ExoDesktopHelper`,
+    })).toBe(true);
+  });
+
   test('returns false when WebAuthn APIs are missing', () => {
     expect(passkeysSupportedInRuntime({
       ...supportedBrowser,

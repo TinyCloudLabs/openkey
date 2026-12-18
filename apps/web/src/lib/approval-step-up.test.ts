@@ -4,11 +4,13 @@ import { get } from 'svelte/store';
 import type { ApprovalPasskeyNeed, ApprovalStepUpDescriptor, RequiredApprovalPasskeyNeed } from './approval-passkey';
 import {
   ApprovalStepUpCancelled,
+  ApprovalStepUpExpired,
   approvalStepUpCopy,
   approvalStepUpRequest,
   clearStoredApprovalLink,
   emailStepUpErrorMessage,
   initialStepUpView,
+  isStepUpChallengeExpired,
   offerSessionTrust,
   parseApprovalLinkFragment,
   qrStatusText,
@@ -60,6 +62,20 @@ describe('requestApprovalStepUp', () => {
     get(approvalStepUpRequest)!.cancel();
     await expect(pending).rejects.toBeInstanceOf(ApprovalStepUpCancelled);
     expect(get(approvalStepUpRequest)).toBeNull();
+  });
+
+  test('an expired challenge rejects with ApprovalStepUpExpired, typed step_up_challenge_expired', async () => {
+    const pending = requestApprovalStepUp(need('tok-6'));
+    get(approvalStepUpRequest)!.expire();
+    await expect(pending).rejects.toBeInstanceOf(ApprovalStepUpExpired);
+    await expect(pending).rejects.toMatchObject({ code: 'step_up_challenge_expired' });
+    expect(get(approvalStepUpRequest)).toBeNull();
+  });
+
+  test('isStepUpChallengeExpired reads the API code', () => {
+    expect(isStepUpChallengeExpired(Object.assign(new Error('expired'), { code: 'step_up_challenge_expired', status: 410 }))).toBe(true);
+    expect(isStepUpChallengeExpired(Object.assign(new Error('gone'), { code: 'step_up_expired', status: 410 }))).toBe(false);
+    expect(isStepUpChallengeExpired(null)).toBe(false);
   });
 
   test('a newer request replaces an open one, which is cancelled', async () => {
@@ -122,6 +138,11 @@ describe('dialog helpers', () => {
     expect(qrStatusText('verified', 100)).toBe('Confirmed. Finishing up...');
     expect(qrStatusText('expired', 0)).toBeNull();
     expect(qrStatusText('declined', 0)).toBeNull();
+  });
+
+  test('the email view has a line for while the code is on its way, and the expired view a Close', () => {
+    expect(approvalStepUpCopy.emailSending).toBe('Sending a 6-digit code...');
+    expect(approvalStepUpCopy.close).toBe('Close');
   });
 
   test('emailStepUpErrorMessage names what went wrong', () => {

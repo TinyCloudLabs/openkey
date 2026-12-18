@@ -53,6 +53,11 @@ export const ACCOUNT_SETUP_COPY = {
   /** No passkey that counts: the first tap mails a code, the second sets the account up with it. */
   emailButton: 'Email me a code',
   codeButton: 'Approve',
+  /** This window can't show a passkey prompt and the account confirms with a passkey: Skip is the way on. */
+  passkeysUnavailableSkip: "Passkeys can't open in this window. Choose Skip to continue.",
+  /** The same, with no Skip (or on the own-node screen): setup finishes in TinyCloud One in a browser. */
+  passkeysUnavailableBrowser: "Passkeys can't open in this window. Finish setup in TinyCloud One in your browser.",
+  openTinyCloudOne: 'Open TinyCloud One',
   /** Under "More options", above the own-node choice: the node and the record the one button approves. */
   recordHeading: 'Your public record',
   recordNode: 'Node address',

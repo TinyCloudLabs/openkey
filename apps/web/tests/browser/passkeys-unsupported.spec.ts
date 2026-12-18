@@ -51,6 +51,19 @@ for (const path of ['/widget/embed/connect', '/widget/connect']) {
   });
 }
 
+test.describe('in the TinyCloud One desktop webview', () => {
+  // That webview keeps the WebAuthn APIs, so only its user agent token shows it cannot finish a passkey prompt.
+  test.use({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ExoDesktop/1' });
+
+  test('/widget/embed/connect hides passkey options', async ({ page }) => {
+    await signedOut(page);
+    await page.goto(`/widget/embed/connect?origin=${origin}`);
+    await expect(page.getByRole('button', { name: 'Continue with email' })).toBeVisible();
+    await expect(page.getByRole('button', { name: /passkey/i })).toHaveCount(0);
+    await expect(page.getByTestId('passkeys-unavailable')).toBeVisible();
+  });
+});
+
 test('popup connect leads to an email sign-in page without passkeys in a window without passkeys', async ({ page }) => {
   await withoutPasskeys(page);
   await signedOut(page);

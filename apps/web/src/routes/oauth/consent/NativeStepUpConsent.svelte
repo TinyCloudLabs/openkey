@@ -6,9 +6,13 @@
   import { renderSiweLiteral, type CapabilityReviewModel } from '@openkey/capability-review';
   import { stepUpAccess, stepUpAppName, type StepUpPreview } from '$lib/native-stepup';
   import { formatLocalAccessEnd } from '$lib/access-end';
+  import type { ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
 
-  let { preview, model, email, error, malformed, loading, submitting, onapprove, ondeny }: {
+  let { preview, passkey, model, email, error, malformed, loading, submitting, onapprove, ondeny, onskipstopped }: {
     preview: StepUpPreview;
+    /** The revision's passkey offer; while this session skips the app's checks, the screen says so. */
+    passkey?: ApprovalPasskeyNeed | null;
     model: CapabilityReviewModel;
     email?: string;
     error: string;
@@ -17,6 +21,8 @@
     submitting: boolean;
     onapprove: () => void;
     ondeny: () => void;
+    /** The skip was stopped: prepare again for an offer that asks. */
+    onskipstopped: () => void | Promise<void>;
   } = $props();
 
   const appName = $derived(stepUpAppName(preview.stepUp.appId));
@@ -77,6 +83,7 @@
   <p class="nb-error" role="alert">This request can’t be read, so it can’t be allowed.</p>
 {/if}
 
+<ApprovalSkipStatus need={passkey} onstopped={onskipstopped} />
 <div class="nb-stack actions-row">
   <button type="button" class="nb-button nb-primary" onclick={onapprove} disabled={submitting || loading || malformed}>
     {submitting ? 'Working…' : 'Allow'}

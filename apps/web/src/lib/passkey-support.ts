@@ -1,8 +1,10 @@
-// Whether this window can show a passkey prompt. Some desktop app windows (for example Electron, or a webview without
-// WebAuthn) cannot. This is only a hint for the screen: when a passkey is needed there, the screen offers to confirm
-// with an email code or a phone instead. It never decides whether a passkey is asked for.
+// Whether this window can show a passkey prompt. Some desktop app windows (for example Electron, the TinyCloud One
+// desktop webview, or a webview without WebAuthn) cannot. This is only a hint for the screen: when a passkey is needed
+// there, the screen offers to confirm with an email code or a phone instead. It never decides whether a passkey is asked for.
 
-const ELECTRON_UA_RE = /\bElectron\/\d/i;
+// The TinyCloud One desktop app sets an `ExoDesktop/<version>` token in its webview user agent. That webview exposes
+// the WebAuthn APIs but cannot complete a passkey prompt, so the API check alone would say yes.
+const DESKTOP_APP_UA_RE = /\b(?:Electron|ExoDesktop)\/\d/i;
 
 export interface PasskeyRuntimeEnv {
   userAgent?: string;
@@ -11,12 +13,12 @@ export interface PasskeyRuntimeEnv {
   hasCredentialsGet?: boolean;
 }
 
-/** False when this window has no passkey prompt (an Electron window, or no WebAuthn APIs). True during SSR. */
+/** False when this window has no passkey prompt (an Electron or TinyCloud One desktop window, or no WebAuthn APIs). True during SSR. */
 export function passkeysSupportedInRuntime(env?: PasskeyRuntimeEnv): boolean {
   if (!env && typeof window === 'undefined') return true;
 
   const userAgent = env?.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '');
-  if (ELECTRON_UA_RE.test(userAgent)) return false;
+  if (DESKTOP_APP_UA_RE.test(userAgent)) return false;
 
   const electronVersion = env?.electronVersion
     ?? (globalThis as { process?: { versions?: { electron?: string } } }).process?.versions?.electron;

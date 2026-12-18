@@ -726,6 +726,42 @@ if (process.env.OPENKEY_APPROVAL_STEP_UP_CHILD !== '1') {
       expect(await trustRows(owner.userId)).toHaveLength(0);
     });
 
+    test('Account -> Devices lists only the skips an approval would honour', async () => {
+      const list = (owner: Account) => steps.listSessionTrusts(prisma as never, owner.userId, owner.sessionId);
+      const live = await account();
+      await trusted(live);
+      expect(await list(live)).toEqual([expect.objectContaining({ callerLabel: 'app.example', current: true })]);
+      const changes: Array<[string, (owner: Account) => Promise<unknown>]> = [
+        ['the credentials changed', (owner) => prisma.user.update({ where: { id: owner.userId }, data: { credentialEpoch: { increment: 1 } } })],
+        ['the account is locked', (owner) => prisma.user.update({ where: { id: owner.userId }, data: { lockedAt: new Date() } })],
+        ['the account is held for review', (owner) => prisma.user.update({ where: { id: owner.userId }, data: { reviewerHoldAt: new Date() } })],
+        ['the session ended', (owner) => prisma.session.update({ where: { id: owner.sessionId }, data: { expiresAt: new Date(Date.now() - 1000) } })],
+      ];
+      for (const [label, change] of changes) {
+        const owner = await account();
+        await trusted(owner);
+        await change(owner);
+        expect(await list(owner), label).toEqual([]);
+      }
+    });
+
+    test('reads need only the session; writes also need the account origin', async () => {
+      const owner = await account();
+      await trusted(owner);
+      // A same-origin browser GET (or one through the dev proxy) carries no Origin header.
+      const withoutOrigin = (path: string, method: string) => app.fetch(new Request(`${api}${path}`, {
+        method,
+        headers: { cookie: owner.cookie, 'user-agent': desktop, 'content-type': 'application/json' },
+        ...(method === 'GET' ? {} : { body: '{}' }),
+      }));
+      const listed = await json<{ trusts: Array<{ id: string }> }>(withoutOrigin('/api/approval-step-up/trust', 'GET'), 200);
+      expect(listed.trusts).toHaveLength(1);
+      await json(withoutOrigin(`/api/approval-step-up/${randomBytes(16).toString('base64url')}`, 'GET'), 404);
+      await json(withoutOrigin(`/api/approval-step-up/trust/${listed.trusts[0]!.id}`, 'DELETE'), 403);
+      await json(withoutOrigin('/api/approval-step-up', 'POST'), 403);
+      expect(await trustRows(owner.userId)).toHaveLength(1);
+    });
+
     test('two approvals spend one step-up: exactly one wins', async () => {
       const owner = await account();
       const binding = { purpose: 'key_sign', requestDigest: randomBytes(32).toString('hex') };

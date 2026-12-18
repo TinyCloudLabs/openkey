@@ -8,7 +8,7 @@ import {
   type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
 import { isIosInAppBrowser, passkeysSupportedInRuntime } from './passkey-support';
-import { requestApprovalStepUp } from './approval-step-up';
+import { ApprovalStepUpExpired, requestApprovalStepUp, STEP_UP_CHALLENGE_EXPIRED } from './approval-step-up';
 
 export type PasskeyApprovalMode = 'ALWAYS' | 'SENSITIVE' | 'NEVER';
 
@@ -183,7 +183,7 @@ export function passkeyPromptFailureKind(error: unknown, context: {
 }): PasskeyPromptFailure {
   const name = passkeyErrorName(error);
   if (context.iosInAppBrowser) return 'in-app-browser';
-  if (name === 'SecurityError') return 'blocked';
+  if (name === 'SecurityError' || isPasskeyNotSupportedError(error)) return 'blocked';
   if (name === 'NotAllowedError' && context.activationAtPrompt === false && context.activationAtError === false) {
     return 'needs-tap';
   }
@@ -227,6 +227,17 @@ export function approvalPasskeyOfferFresh(fetchedAt: number | null | undefined, 
   if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt)) return false;
   const age = now - fetchedAt;
   return age >= 0 && age < APPROVAL_PASSKEY_OFFER_MAX_AGE_MS;
+}
+
+/**
+ * True when an offer must be fetched again before Approve answers it: it asks for a passkey (whether the passkey prompt
+ * or, in a window without passkeys, the step-up dialog answers it, as the dialog starts from the same challenge), this
+ * session is not skipping checks, and the offer is no longer fresh.
+ */
+export function approvalPasskeyOfferStale(
+  need: ApprovalPasskeyNeed | null | undefined, fetchedAt: number | null | undefined, now = Date.now(),
+): boolean {
+  return !!need?.required && !need.sessionTrust && !approvalPasskeyOfferFresh(fetchedAt, now);
 }
 
 /** Answers an offer from the tap, sorting a failed prompt into `PasskeyPromptError` with words to show. */
@@ -293,13 +304,31 @@ export type ApprovalStepUpPrompt = (
 /** Asks for one more tap after the step-up dialog was closed without confirming. */
 export const approvalStepUpCancelledMessage = 'Not confirmed yet. Tap Approve to try again.';
 
+/** Shown on the approval screen after the step-up dialog closed because the request's challenge expired. */
+export const approvalStepUpExpiredMessage = 'This request expired. Tap Approve again.';
+
+/**
+ * The step-up dialog closed because the API no longer keeps the offer's challenge. Its `code` makes
+ * `isPasskeyApprovalRefusal` true, so the approval screen fetches a new offer before the next tap.
+ */
+export class ApprovalStepUpExpiredError extends PasskeyPromptError {
+  readonly code = STEP_UP_CHALLENGE_EXPIRED;
+
+  constructor(cause: unknown) {
+    super(cause, 'cancelled', approvalStepUpExpiredMessage);
+    this.name = 'ApprovalStepUpExpiredError';
+  }
+}
+
 async function confirmWithStepUp(
   need: RequiredApprovalPasskeyNeed & { stepUp: ApprovalStepUpDescriptor }, prompt: ApprovalStepUpPrompt,
 ): Promise<ApprovalPasskeyResolution> {
   try {
     return { approvalStepUpId: await prompt(need) };
   } catch (error) {
-    throw error instanceof PasskeyPromptError ? error : new PasskeyPromptError(error, 'cancelled', approvalStepUpCancelledMessage);
+    if (error instanceof PasskeyPromptError) throw error;
+    if (error instanceof ApprovalStepUpExpired) throw new ApprovalStepUpExpiredError(error);
+    throw new PasskeyPromptError(error, 'cancelled', approvalStepUpCancelledMessage);
   }
 }
 
@@ -374,6 +403,8 @@ const PASSKEY_REFUSAL_CODES: Record<string, true> = {
   passkey_approval_invalid: true,
   passkey_not_step_up_capable: true,
   approval_step_up_invalid: true,
+  // The step-up dialog closed because the offer's challenge expired (`ApprovalStepUpExpiredError`).
+  [STEP_UP_CHALLENGE_EXPIRED]: true,
 };
 
 /**

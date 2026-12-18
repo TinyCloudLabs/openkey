@@ -9,7 +9,7 @@
 //   GET    /trust                 the account's skips (Account -> Devices)
 //   DELETE /trust/:id             stop one skip
 //
-// Every route needs a session on OpenKey's own origin. Each step-up is bound to the session that started it; the
+// Every route needs a session; every write also needs OpenKey's own origin. Each step-up is bound to the session that started it; the
 // other device's routes need the same account.
 import { Hono } from 'hono';
 import type { PrismaClient } from '@openkey/db';
@@ -36,8 +36,11 @@ export function createApprovalStepUpRouter(db: PrismaClient) {
   const router = new Hono<SessionContext>();
   const stepUpDb = db as unknown as StepUpDatabase;
 
+  // Writes need the account origin. A same-origin browser GET (or one through the dev proxy) sends no Origin header,
+  // so reads rely on the session cookie and, for a bearer token, on `requireAccountOriginForBearer` below.
   router.use('*', async (c, next) => {
-    if (!isAccountOriginAllowed(c.req.header('origin'), 'http://localhost:5173,http://localhost:3000')) {
+    const read = c.req.method === 'GET' || c.req.method === 'HEAD';
+    if (!read && !isAccountOriginAllowed(c.req.header('origin'), 'http://localhost:5173,http://localhost:3000')) {
       return c.json({ error: 'Requests are accepted only from the OpenKey account origin' }, 403);
     }
     await next();

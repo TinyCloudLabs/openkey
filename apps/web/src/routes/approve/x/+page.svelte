@@ -35,6 +35,8 @@
   let errorMessage = $state('');
   let confirming = $state(false);
   let declining = $state(false);
+  // A refused passkey answer spends the challenge; Confirm waits for a fresh one.
+  let refreshing = $state(false);
 
   onMount(() => {
     const fromUrl = parseApprovalLinkFragment(window.location.hash);
@@ -99,7 +101,7 @@
   }
 
   async function confirm() {
-    if (!link || !opened || confirming || declining) return;
+    if (!link || !opened || confirming || declining || refreshing) return;
     confirming = true;
     errorMessage = '';
     try {
@@ -120,6 +122,8 @@
       const code = (cause as { code?: unknown })?.code;
       if (code === 'passkey_approval_invalid' || code === 'passkey_not_step_up_capable') {
         errorMessage = (cause as Error).message;
+        confirming = false;
+        await reopen(link);
         return;
       }
       failed(cause);
@@ -128,8 +132,20 @@
     }
   }
 
+  // The server spent the challenge on the refused answer: fetch a fresh one and keep the message on screen.
+  async function reopen(current: { id: string; secret: string }) {
+    refreshing = true;
+    try {
+      opened = await api.approvalStepUp.open(current.id, current.secret);
+    } catch (cause) {
+      failed(cause);
+    } finally {
+      refreshing = false;
+    }
+  }
+
   async function decline() {
-    if (!link || confirming || declining) return;
+    if (!link || confirming || declining || refreshing) return;
     declining = true;
     errorMessage = '';
     try {
@@ -185,10 +201,10 @@
         <p class="mt-4 text-sm text-red-700" role="alert">{errorMessage}</p>
       {/if}
       <div class="mt-6 flex flex-col gap-3">
-        <Button onclick={() => void confirm()} disabled={confirming || declining}>
+        <Button onclick={() => void confirm()} disabled={confirming || declining || refreshing}>
           {confirming ? copy.confirming : copy.confirm}
         </Button>
-        <Button variant="secondary" onclick={() => void decline()} disabled={confirming || declining}>{copy.decline}</Button>
+        <Button variant="secondary" onclick={() => void decline()} disabled={confirming || declining || refreshing}>{copy.decline}</Button>
       </div>
     {:else if stateName === 'confirmed'}
       <p class="mt-4 text-sm text-surface-800" role="status">{copy.confirmed}</p>

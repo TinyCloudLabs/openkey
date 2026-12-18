@@ -493,27 +493,24 @@ for (const { name } of SIGN_PAGES) {
       });
     });
 
-    test('a window without passkeys says so on Approve and keeps Skip, sending nothing', async () => {
+    test('a window without passkeys says so up front, offers Skip instead of Approve, and sends nothing', async () => {
       await withSignPage(name, { passkeysFalse: true }, async ({ target }) => {
-        const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
-        await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'unsupported-runtime set-up button');
+        const notice = () => target.querySelector('[data-testid="account-setup-passkeys-unavailable"]');
+        await until(() => notice() !== null, 'passkeys unavailable notice');
 
-        expect(setUpButton()!.textContent?.trim()).toBe('Approve');
+        expect(notice()!.textContent?.trim()).toBe("Passkeys can't open in this window. Choose Skip to continue.");
+        expect(target.querySelector('[data-testid="account-setup-set-up"]')).toBeNull();
+        const skip = target.querySelector('[data-testid="account-setup-skip"]') as HTMLButtonElement;
+        expect(skip.textContent?.trim()).toBe('Skip');
+        expect(skip.disabled).toBe(false);
         expect(shared().stepUpCalls).toEqual([]);
-
-        setUpButton()!.click();
-        await until(
-          () => (target.textContent ?? '').includes("Passkeys can't open in this window. Choose Skip to continue."),
-          'passkeys unavailable notice',
-        );
-
         expect(shared().passkeyPrompts).toEqual([]);
         expect(shared().popupCalls).toEqual([]);
         expect(shared().approveCalls).toEqual([]);
       });
     });
 
-    test('says passkeys are unavailable when confirmWithPasskey throws NotSupportedError, sending nothing', async () => {
+    test('when the passkey prompt throws NotSupportedError, Approve gives way to the notice and Skip', async () => {
       await withSignPage(name, {
         overrides: {
           onPasskey: async () => {
@@ -525,11 +522,12 @@ for (const { name } of SIGN_PAGES) {
         await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline passkey button');
 
         setUpButton()!.click();
-        await until(
-          () => (target.textContent ?? '').includes("Passkeys can't open in this window. Choose Skip to continue."),
-          'passkeys unavailable notice after NotSupportedError',
-        );
+        const notice = () => target.querySelector('[data-testid="account-setup-passkeys-unavailable"]');
+        await until(() => notice() !== null, 'passkeys unavailable notice after NotSupportedError');
 
+        expect(notice()!.textContent?.trim()).toBe("Passkeys can't open in this window. Choose Skip to continue.");
+        expect(setUpButton()).toBeNull();
+        expect(target.querySelector('[data-testid="account-setup-skip"]')).not.toBeNull();
         expect(signPrepareCalls()).toBe(1);
         expect(shared().popupCalls).toEqual([]);
         expect(shared().approveCalls).toEqual([]);
@@ -697,5 +695,73 @@ describe('standalone /widget/account-setup route with shared flow', () => {
       unmount(app);
       target.remove();
     }
+  });
+});
+
+// The flow on its own, in a window without passkeys: with no Skip from the caller, and on the own-node screen, there is
+// no Approve or Confirm that can't work, only plain words, a direct link to finish in TinyCloud One, and the way back.
+const UnsupportedFlow = (await import(
+  compileComponent(
+    join(WEB_ROOT, 'src/lib/components/signing/account-setup-flow.svelte'),
+    'flow-unsupported',
+    baseStubs('https://openkey.test/widget/account-setup', false, true, false),
+  )
+)).default;
+
+describe('account setup flow in a window without passkeys', () => {
+  async function withFlow(
+    overrides: Partial<Shared>,
+    body: (ctx: { target: HTMLElement; cancels: unknown[]; leaves: string[] }) => Promise<void>,
+  ) {
+    resetShared({ embedded: false, ...overrides });
+    const cancels: unknown[] = [];
+    const leaves: string[] = [];
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const app = mount(UnsupportedFlow, { target, props: {
+      key: KEY, requestOrigin: APP_ORIGIN, passkeysSupported: false,
+      ondone: () => {}, oncancel: (reason: unknown) => cancels.push(reason), onleaveForTinyCloudOne: (message: string) => leaves.push(message),
+    } });
+    try {
+      await body({ target, cancels, leaves });
+    } finally {
+      unmount(app);
+      target.remove();
+    }
+  }
+  const notice = (target: HTMLElement) => target.querySelector('[data-testid="account-setup-passkeys-unavailable"]');
+  const link = (target: HTMLElement) => target.querySelector('[data-testid="account-setup-open-tinycloud-one"]') as HTMLAnchorElement | null;
+
+  test('with no Skip, the screen links to TinyCloud One and closes instead of offering Approve', async () => {
+    await withFlow({}, async ({ target, cancels, leaves }) => {
+      await until(() => notice(target) !== null, 'passkeys unavailable notice');
+      expect(notice(target)!.textContent?.trim()).toBe("Passkeys can't open in this window. Finish setup in TinyCloud One in your browser.");
+      expect(target.querySelector('[data-testid="account-setup-set-up"]')).toBeNull();
+      expect(target.querySelector('[data-testid="account-setup-skip"]')).toBeNull();
+      expect(link(target)!.getAttribute('href')).toBe('https://tinycloud.one/?finish-setup=registry');
+      expect(link(target)!.textContent?.trim()).toBe('Open TinyCloud One');
+      link(target)!.addEventListener('click', (event) => event.preventDefault());
+      link(target)!.click();
+      expect(leaves).toEqual(['Finish setup in TinyCloud One.']);
+      const close = [...target.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Close') as HTMLButtonElement;
+      close.click();
+      expect(cancels).toHaveLength(1);
+      expect(shared().stepUpCalls).toEqual([]);
+      expect(shared().approveCalls).toEqual([]);
+    });
+  });
+
+  test('the own-node screen links to TinyCloud One and keeps Back instead of offering Confirm', async () => {
+    await withFlow({
+      onPrepare: async () => ({ ...READY_PREPARE, placement: 'custom', nodeUrl: 'https://node.example.com' } as AccountSetupPrepared),
+    }, async ({ target }) => {
+      await until(() => notice(target) !== null, 'own-node passkeys unavailable notice');
+      expect(target.querySelector('h1')?.textContent?.trim()).toBe('Set up your account on node.example.com');
+      expect(notice(target)!.textContent?.trim()).toBe("Passkeys can't open in this window. Finish setup in TinyCloud One in your browser.");
+      expect(target.querySelector('[data-testid="account-setup-confirm"]')).toBeNull();
+      expect(link(target)!.getAttribute('href')).toBe('https://tinycloud.one/?finish-setup=registry');
+      expect(target.querySelector('[data-testid="account-setup-back"]')).not.toBeNull();
+      expect(shared().approveCalls).toEqual([]);
+    });
   });
 });

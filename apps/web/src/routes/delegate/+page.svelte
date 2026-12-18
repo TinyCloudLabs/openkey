@@ -30,7 +30,7 @@
     isBiometricRefusalCode,
   } from '$lib/delegate-failure-text';
   import { apiBusyOrEndedMessage } from '$lib/api-busy-or-ended';
-  import { PasskeyPromptError, approvalNeedsPasskeyPrompt, approvalPasskeyOfferFresh, isPasskeyApprovalRefusal, passkeyPromptCopy, resolveApprovalPasskey, tapStillCounts, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { PasskeyPromptError, approvalNeedsPasskeyPrompt, approvalPasskeyOfferStale, isPasskeyApprovalRefusal, passkeyPromptCopy, resolveApprovalPasskey, tapStillCounts, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
   import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import SiweMessage from '$lib/components/ui/siwe-message.svelte';
@@ -1796,8 +1796,9 @@
         throw new OwnerMessageError('Missing authorization context token from /prepare. Please restart the delegation.');
       }
 
-      // An offer kept on screen too long is prepared again before the prompt opens.
-      if (key && passkeyPromptNeeded() && !approvalPasskeyOfferFresh(passkeyNeedFetchedAt)) {
+      // An offer kept on screen too long is prepared again before the passkey prompt or the step-up dialog opens: the
+      // dialog starts its step-up with the same challenge.
+      if (key && approvalPasskeyOfferStale(passkeyNeed, passkeyNeedFetchedAt)) {
         await refreshAuthorizationContext(key, actions);
         if (passkeyPromptNeeded() && !tapStillCounts()) {
           askForOneMoreTap();

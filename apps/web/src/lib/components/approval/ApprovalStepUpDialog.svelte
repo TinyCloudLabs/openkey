@@ -10,6 +10,7 @@
     approvalStepUpRequest,
     emailStepUpErrorMessage,
     initialStepUpView,
+    isStepUpChallengeExpired,
     qrStatusText,
     sanitizeApprovalCode,
     secondsLeft,
@@ -36,6 +37,8 @@
   let busy = $state(false);
   let status = $state('');
   let error = $state('');
+  /** The API no longer keeps this request's challenge: only Close is left, and closing it asks for a new offer. */
+  let challengeExpired = $state(false);
 
   let code = $state('');
   let verifying = $state(false);
@@ -68,6 +71,8 @@
   const qr = $derived(qrLink ? qrSvgPath(qrLink) : null);
   const qrLine = $derived(qrPhase === 'waiting' && qrLink ? qrStatusText(qrStatus, remaining) : null);
   const emailAddress = $derived(started?.method === 'email' ? started.email : null);
+  /** The phone confirmed: the approval goes on, so nothing here may change or close the dialog. */
+  const qrVerified = $derived(view === 'qr' && qrStatus === 'verified');
 
   const unsubscribe = approvalStepUpRequest.subscribe((next) => {
     if (next?.key === request?.key) return;
@@ -104,6 +109,7 @@
     busy = false;
     status = '';
     error = '';
+    challengeExpired = false;
     code = '';
     verifying = false;
     qrPhase = 'waiting';
@@ -128,9 +134,12 @@
       return { run, started: result };
     } catch (cause) {
       if (run !== generation) return null;
-      error = method === 'email'
-        ? emailStepUpErrorMessage(cause, offersQr, true)
-        : (cause as { code?: unknown })?.code === 'step_up_challenge_expired' ? copy.requestExpired : copy.startFailed;
+      if (isStepUpChallengeExpired(cause)) {
+        challengeExpired = true;
+        error = copy.requestExpired;
+      } else {
+        error = method === 'email' ? emailStepUpErrorMessage(cause, offersQr, true) : copy.startFailed;
+      }
       return null;
     } finally {
       if (run === generation) busy = false;
@@ -222,6 +231,7 @@
       if (run === generation) current.resolve(step.stepUpId);
     } catch (cause) {
       if (run !== generation) return;
+      if (isStepUpChallengeExpired(cause)) challengeExpired = true;
       error = emailStepUpErrorMessage(cause, offersQr, false);
       code = '';
       await tick();
@@ -263,7 +273,8 @@
   }
 
   function cancel() {
-    request?.cancel();
+    if (challengeExpired) request?.expire();
+    else request?.cancel();
   }
 </script>
 
@@ -278,7 +289,7 @@
       aria-labelledby="approval-step-up-title"
       aria-describedby="approval-step-up-description"
       data-testid="approval-step-up-dialog"
-      onkeydown={(event) => { if (event.key === 'Escape' && !verifying) cancel(); }}
+      onkeydown={(event) => { if (event.key === 'Escape' && !verifying && !qrVerified) cancel(); }}
     >
       {#snippet skipChoice()}
         {#if showSkip && callerLabel}
@@ -287,7 +298,7 @@
               type="checkbox"
               class="mt-0.5 h-4 w-4"
               checked={trust}
-              disabled={busy || verifying}
+              disabled={busy || verifying || qrVerified}
               onchange={onTrustChange}
               aria-describedby="approval-step-up-skip-help"
               data-testid="approval-step-up-skip"
@@ -300,7 +311,13 @@
         {/if}
       {/snippet}
 
-      {#if view === 'chooser'}
+      {#if challengeExpired}
+        <h2 id="approval-step-up-title" class="text-xl font-semibold text-surface-900">{copy.chooserTitle}</h2>
+        <p id="approval-step-up-description" class="mt-2 text-sm text-red-700" role="alert">{copy.requestExpired}</p>
+        <div class="mt-5 flex flex-col gap-3">
+          <Button onclick={cancel} data-testid="approval-step-up-close">{copy.close}</Button>
+        </div>
+      {:else if view === 'chooser'}
         <h2 id="approval-step-up-title" class="text-xl font-semibold text-surface-900">{copy.chooserTitle}</h2>
         <p id="approval-step-up-description" class="mt-2 text-sm text-surface-600">{copy.chooserSubtitle(callerLabel)}</p>
         {@render skipChoice()}
@@ -311,9 +328,13 @@
         </div>
       {:else if view === 'email'}
         <h2 id="approval-step-up-title" class="text-xl font-semibold text-surface-900">{copy.emailTitle}</h2>
-        <p id="approval-step-up-description" class="mt-2 text-sm text-surface-600">
-          {copy.emailSubtitle(emailAddress, callerLabel)}
-        </p>
+        {#if started}
+          <p id="approval-step-up-description" class="mt-2 text-sm text-surface-600">
+            {copy.emailSubtitle(emailAddress, callerLabel)}
+          </p>
+        {:else if busy}
+          <p id="approval-step-up-description" class="mt-2 text-sm text-surface-600" role="status">{copy.emailSending}</p>
+        {/if}
         {@render skipChoice()}
         <form class="mt-5 flex flex-col gap-3" onsubmit={verifyCode}>
           <label for="approval-step-up-code" class="text-sm font-medium text-surface-700">{copy.codeLabel}</label>

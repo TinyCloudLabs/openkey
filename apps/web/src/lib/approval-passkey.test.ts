@@ -1,11 +1,14 @@
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { describe, expect, test } from 'bun:test';
-import { ApprovalStepUpCancelled } from './approval-step-up';
+import { ApprovalStepUpCancelled, ApprovalStepUpExpired } from './approval-step-up';
 import {
   PasskeyPromptError,
   approvalNeedsPasskeyPrompt,
   approvalStepUpCancelledMessage,
+  approvalStepUpExpiredMessage,
+  isPasskeyApprovalRefusal,
   isPasskeyNotSupportedError,
+  passkeyPromptFailureKind,
   resolveApprovalPasskey,
   type ApprovalPasskeyAssertion,
   type ApprovalPasskeyNeed,
@@ -144,6 +147,23 @@ describe('resolveApprovalPasskey', () => {
     await expect(failure).rejects.toMatchObject({ kind: 'cancelled', message: approvalStepUpCancelledMessage });
   });
 
+  test('an expired step-up challenge is a typed refusal, so the screen fetches a fresh offer', async () => {
+    const failure = resolveApprovalPasskey(WITH_STEP_UP, {
+      passkeysSupported: false,
+      stepUp: async () => { throw new ApprovalStepUpExpired(); },
+    });
+    await expect(failure).rejects.toBeInstanceOf(PasskeyPromptError);
+    await expect(failure).rejects.toMatchObject({ code: 'step_up_challenge_expired', message: approvalStepUpExpiredMessage });
+    const error = await failure.catch((cause: unknown) => cause);
+    expect(isPasskeyApprovalRefusal(error)).toBe(true);
+    // A dialog closed by the person is not a refusal: the same offer is still good for another tap.
+    const closed = await resolveApprovalPasskey(WITH_STEP_UP, {
+      passkeysSupported: false,
+      stepUp: async () => { throw new ApprovalStepUpCancelled(); },
+    }).catch((cause: unknown) => cause);
+    expect(isPasskeyApprovalRefusal(closed)).toBe(false);
+  });
+
   test('throws PasskeyPromptError when user cancels with NotAllowedError or AbortError', async () => {
     await expect(resolveApprovalPasskey(WITH_STEP_UP, {
       passkeysSupported: true,
@@ -172,5 +192,16 @@ describe('approvalNeedsPasskeyPrompt', () => {
       ...REQUIRED,
       sessionTrust: { id: 't', callerLabel: 'App', idleExpiresAt: 'x', absoluteExpiresAt: 'y' },
     } as unknown as ApprovalPasskeyNeed, true)).toBe(false);
+  });
+});
+
+describe('passkeyPromptFailureKind', () => {
+  const context = { activationAtPrompt: true, activationAtError: true, iosInAppBrowser: false };
+  test('a window that cannot show the passkey prompt is blocked, not a cancelled prompt', () => {
+    const notSupported = Object.assign(new Error('not supported'), { name: 'NotSupportedError' });
+    expect(passkeyPromptFailureKind(notSupported, context)).toBe('blocked');
+    expect(passkeyPromptFailureKind(new PasskeyPromptError(notSupported), context)).toBe('blocked');
+    expect(passkeyPromptFailureKind(Object.assign(new Error('x'), { name: 'SecurityError' }), context)).toBe('blocked');
+    expect(passkeyPromptFailureKind(Object.assign(new Error('x'), { name: 'NotAllowedError' }), context)).toBe('cancelled');
   });
 });

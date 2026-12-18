@@ -8,12 +8,13 @@
   // Any other account sees one screen ("Register where your TinyCloud lives") whose primary button,
   // Approve, confirms that record with a passkey (or starts the email code flow when the account has no
   // step-up passkey), with a working Skip under it: the owner is never trapped (`onskip`). When this window can't
-  // show a passkey prompt, the screen says so and Skip goes on without the record. In an embedded iframe, if passkey
+  // show a passkey prompt, the screen says so up front and offers no Approve: Skip goes on without the record, and
+  // with no Skip the screen links to TinyCloud One to finish in a browser. In an embedded iframe, if passkey
   // confirmation requires a top-level browser context, it falls back to opening OpenKey's account setup window only
   // when the caller allows it (the sign widgets never do: the step stays in the same OpenKey view, and Skip is the
   // way on).
   // Under "More options", the owner may type a node of their own (TC-4436), which keeps its own confirm screen.
-  import { untrack } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import { api, type EthereumKey } from '$lib/api';
   import Button from '$lib/components/ui/button.svelte';
   import {
@@ -106,6 +107,10 @@
   // The first prepare may set the account up (OpenKey's default): after a moment, the loading line offers Skip.
   let slowPrepare = $state(false);
   let slowTimer: ReturnType<typeof setTimeout> | null = null;
+  // The passkey prompt turned out not to open in this window: from then on the screen offers no passkey button.
+  let passkeyBlocked = $state(false);
+  /** Neither a passkey prompt nor an email code can confirm here: the screen shows the way on, not a button that can't work. */
+  const cannotConfirmHere = $derived(!email && (!passkeysSupported || passkeyBlocked));
 
   const requesterHost = $derived.by(() => {
     if (!requestOrigin) return null;
@@ -320,16 +325,8 @@
     }
   }
 
-  function passkeyUnavailableNotice(): string {
-    return onskip ? "Passkeys can't open in this window. Choose Skip to continue." : "Passkeys can't open in this window.";
-  }
-
   async function confirmPasskey() {
-    if (!prepared || (passkeysSupported && !offer) || phase === 'approving' || popupOpen) return;
-    if (!passkeysSupported) {
-      notice = passkeyUnavailableNotice();
-      return;
-    }
+    if (!prepared || cannotConfirmHere || !offer || phase === 'approving' || popupOpen) return;
     const current = offer;
     if (!current) return;
     const context = readPasskeyTopLevelContext();
@@ -345,7 +342,8 @@
     } catch (error) {
       if (destroyed) return;
       if (isPasskeyNotSupportedError(error)) {
-        notice = passkeyUnavailableNotice();
+        passkeyBlocked = true;
+        notice = null;
         phase = 'confirm';
         return;
       }
@@ -543,6 +541,34 @@
   {/if}
 {/snippet}
 
+<!-- What replaces the step-up buttons when this window can confirm neither way: plain words and the way on. -->
+{#snippet elsewhere(withSkip: boolean, after: Snippet)}
+  <p class="mt-3 text-sm text-surface-700" role="status" data-testid="account-setup-passkeys-unavailable">
+    {withSkip ? ACCOUNT_SETUP_COPY.passkeysUnavailableSkip : ACCOUNT_SETUP_COPY.passkeysUnavailableBrowser}
+  </p>
+  <div class="mt-5 flex flex-col gap-3">
+    {#if withSkip}
+      <Button onclick={handleSkip} class="w-full rounded-xl" data-testid="account-setup-skip">{ACCOUNT_SETUP_COPY.skipButton}</Button>
+    {:else}
+      <Button
+        href={TINYCLOUD_ONE_SETUP_URL}
+        target="_blank"
+        rel="noopener"
+        onclick={handleLeaveForTinyCloudOne}
+        class="w-full rounded-xl"
+        data-testid="account-setup-open-tinycloud-one"
+      >
+        {ACCOUNT_SETUP_COPY.openTinyCloudOne}
+      </Button>
+      {@render after()}
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet closeButton()}
+  <Button variant="secondary" onclick={handleCancel} class="w-full rounded-xl">Close</Button>
+{/snippet}
+
 {#snippet noticeBlock()}
   {#if notice}
     <p class="mt-3 text-sm text-red-700" role="alert">
@@ -560,7 +586,9 @@
   {#if ACCOUNT_SETUP_COPY.publicRecord}
     <p class="mt-3 text-sm text-surface-700" data-testid="account-setup-public-record">{ACCOUNT_SETUP_COPY.publicRecord}</p>
   {/if}
-  {#if !email}
+  {#if cannotConfirmHere && !popupFallbackRequired}
+    {@render elsewhere(Boolean(onskip), closeButton)}
+  {:else if !email}
     <div class="mt-5 flex flex-col gap-3">
       {#if popupFallbackRequired}
         <Button onclick={openPopupFallback} disabled={popupOpen} class="w-full rounded-xl" data-testid="account-setup-open-window">
@@ -569,15 +597,11 @@
       {:else}
         <Button
           onclick={confirmPasskey}
-          disabled={phase !== 'confirm' || (passkeysSupported && !offer)}
+          disabled={phase !== 'confirm' || !offer}
           class="w-full rounded-xl"
           data-testid="account-setup-set-up"
         >
-          {phase === 'approving'
-            ? 'Confirming…'
-            : passkeysSupported
-              ? ACCOUNT_SETUP_COPY.passkeyButton
-              : ACCOUNT_SETUP_COPY.codeButton}
+          {phase === 'approving' ? 'Confirming…' : ACCOUNT_SETUP_COPY.passkeyButton}
         </Button>
       {/if}
       {@render skipOrCancel()}
@@ -602,7 +626,9 @@
 
 <!-- The own-node confirm screen's step-up; its second button returns to the address. -->
 {#snippet confirmControls()}
-  {#if !email}
+  {#if cannotConfirmHere && !popupFallbackRequired}
+    {@render elsewhere(false, back)}
+  {:else if !email}
     <div class="mt-5 flex flex-col gap-3">
       {#if popupFallbackRequired}
         <Button onclick={openPopupFallback} disabled={popupOpen} class="w-full rounded-xl" data-testid="account-setup-open-window">
@@ -611,15 +637,11 @@
       {:else}
         <Button
           onclick={confirmPasskey}
-          disabled={phase === 'approving' || (passkeysSupported && !offer)}
+          disabled={phase === 'approving' || !offer}
           class="w-full rounded-xl"
           data-testid="account-setup-confirm"
         >
-          {phase === 'approving'
-            ? 'Confirming…'
-            : passkeysSupported
-              ? 'Confirm with your passkey'
-              : 'Confirm'}
+          {phase === 'approving' ? 'Confirming…' : 'Confirm with your passkey'}
         </Button>
       {/if}
       {@render back()}

@@ -717,17 +717,26 @@ export type SessionTrustListItem = {
   expiresAt: string;
 };
 
-/** The account's live skips, for Account -> Devices. Expired rows are cleared on the way. */
+/**
+ * The account's live skips, for Account -> Devices: only the ones an approval would honour now, by the same rules as
+ * `liveSessionTrust` (not expired, its session not ended, granted under the account's current credentials, and the
+ * account neither locked nor held). Expired rows are cleared on the way.
+ */
 export async function listSessionTrusts(
   db: StepUpDatabase, userId: string, currentSessionId: string | null, now = new Date(),
 ): Promise<SessionTrustListItem[]> {
   await db.approvalSessionTrust.deleteMany({
     where: { userId, OR: [{ idleExpiresAt: { lte: now } }, { absoluteExpiresAt: { lte: now } }] },
   });
-  const user = await db.user.findUnique({ where: { id: userId }, select: { credentialEpoch: true } });
-  const rows = await db.approvalSessionTrust.findMany({ where: { userId }, orderBy: { createdAt: 'desc' } });
+  const user = await db.user.findUnique({
+    where: { id: userId }, select: { credentialEpoch: true, lockedAt: true, reviewerHoldAt: true },
+  });
+  if (!user || user.lockedAt !== null || user.reviewerHoldAt !== null) return [];
+  const rows = await db.approvalSessionTrust.findMany({
+    where: { userId, credentialEpoch: user.credentialEpoch, session: { userId, expiresAt: { gt: now } } },
+    orderBy: { createdAt: 'desc' },
+  });
   return rows
-    .filter((row) => user !== null && row.credentialEpoch === user.credentialEpoch)
     .map((row) => ({
       id: row.id,
       callerLabel: row.callerLabel,

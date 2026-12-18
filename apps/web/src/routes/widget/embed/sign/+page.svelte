@@ -1333,6 +1333,20 @@
     } catch (e: unknown) {
       error = (e as Error).message;
       signing = false;
+      // The step-up dialog closed because the offer's challenge expired: replace the offer (and the preview that
+      // carries it) before the next tap, keeping these words on screen.
+      if (isPasskeyApprovalRefusal(e)) {
+        if (approved) {
+          previewToken = null;
+          contextDeadline = 0;
+          heldPreview = null;
+          keepPasskeyRefusal = true;
+          invalidatePreviewForSelectionEdit();
+        } else {
+          exactBytePasskey = null;
+          exactBytePasskeyRevision++;
+        }
+      }
       return;
     }
     let passkeyRefused = false;
