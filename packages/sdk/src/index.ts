@@ -9,8 +9,29 @@ import {
 } from '@openkey/core';
 import { OpenKeyNostr } from './nostr';
 import { hasTransientUserActivation, isEmbeddedAppWebView, isUsablePopup, popupUnavailableError } from './popup-capability';
+import {
+  createPresentCredentialSession,
+  framesCanConfirm,
+  presentCredentialError,
+  validatePresentCredentialRequest,
+  type PresentCredentialRequestV1,
+  type PresentCredentialResultV1,
+} from './present-credential';
 
 export { OpenKeyNostr } from './nostr';
+export {
+  PRESENT_CREDENTIAL_ISSUERS,
+  validatePresentCredentialRequest,
+  validatePresentCredentialChallenge,
+} from './present-credential';
+export type {
+  PresentCredentialRequirementV1,
+  PresentCredentialChallengeV1,
+  PresentCredentialRequestV1,
+  PresentCredentialResultV1,
+  PresentCredentialError,
+  PresentCredentialErrorCode,
+} from './present-credential';
 export type {
   UnsignedNostrEvent,
   SignedNostrEvent,
@@ -174,8 +195,13 @@ export interface OpenKeyError {
   code:
     | 'USER_CANCELLED' | 'POPUP_BLOCKED' | 'TIMEOUT' | 'NO_KEY' | 'UNAUTHORIZED' | 'UNKNOWN' | 'STATE_MISMATCH'
     | 'ACCOUNT_SETUP_FAILED' | 'ACCOUNT_SETUP_UNAVAILABLE'
-    | 'SPACE_REGISTRATION_FAILED' | 'SPACE_REGISTRATION_UNAVAILABLE' | OpenKeyRefusalCode;
+    | 'SPACE_REGISTRATION_FAILED' | 'SPACE_REGISTRATION_UNAVAILABLE' | OpenKeyRefusalCode
+    | 'INVALID_ORIGIN' | 'ISSUER_NOT_ALLOWED' | 'INVALID_REQUEST' | 'NOT_PRESENTED' | 'EXTERNAL_WALLET_UNSUPPORTED';
   message: string;
+  /** On `EXTERNAL_WALLET_UNSUPPORTED` from `presentCredential`: the account the user chose to continue with. */
+  accountDid?: string;
+  /** On `EXTERNAL_WALLET_UNSUPPORTED` from `presentCredential`: the wallet key the user chose to continue with. */
+  keyId?: string;
   /** On `POPUP_BLOCKED`: `'embedded-webview'` when the page runs in an app WebView that cannot open popups. */
   reason?: 'embedded-webview';
   /** On `ACCOUNT_SETUP_UNAVAILABLE` or `SPACE_REGISTRATION_UNAVAILABLE`: where the owner finishes setup (TinyCloud One). */
@@ -1442,6 +1468,152 @@ export class OpenKey {
       throw { code: 'ACCOUNT_SETUP_FAILED', message: 'OpenKey answered account setup with an unknown outcome.' } satisfies OpenKeyError;
     }
     return { outcome: result.outcome };
+  }
+
+  /**
+   * Ask the signed-in OpenKey account to share a credential with this site, or to open the site as its owner, in one
+   * OpenKey modal. The site learns the account only after the user confirms: from `getChallenge` and the result.
+   *
+   * Rejects with `INVALID_ORIGIN` (the page is not served over https), `ISSUER_NOT_ALLOWED` or `INVALID_REQUEST`
+   * before anything opens, with `NOT_PRESENTED` when the user cancels or nothing matches, and with
+   * `EXTERNAL_WALLET_UNSUPPORTED` (carrying `accountDid` and `keyId`) when the user continues with a wallet account.
+   */
+  async presentCredential(
+    request: PresentCredentialRequestV1,
+    opts: { mode?: 'iframe' | 'popup'; signal?: AbortSignal } = {},
+  ): Promise<PresentCredentialResultV1> {
+    const widgetRequest = validatePresentCredentialRequest(request);
+    if (typeof window === 'undefined' || window.location.protocol !== 'https:') {
+      throw presentCredentialError('INVALID_ORIGIN');
+    }
+    if (opts.mode !== undefined && opts.mode !== 'iframe' && opts.mode !== 'popup') {
+      throw presentCredentialError('INVALID_REQUEST', 'mode must be "iframe" or "popup"');
+    }
+    if (opts.signal?.aborted) throw presentCredentialError('NOT_PRESENTED');
+    const preferred = opts.mode ?? (this.resolveMode() === 'popup' ? 'popup' : 'iframe');
+    // A frame that cannot tell whether it is fully visible cannot enable its buttons: use a window while the click
+    // that called this still counts as a gesture.
+    const mode = preferred === 'iframe' && opts.mode === undefined && !framesCanConfirm()
+      && hasTransientUserActivation() && !isEmbeddedAppWebView()
+      ? 'popup' : preferred;
+    return this.runPresentCredential(request, widgetRequest, mode, opts.signal);
+  }
+
+  private runPresentCredential(
+    request: PresentCredentialRequestV1,
+    widgetRequest: ReturnType<typeof validatePresentCredentialRequest>,
+    mode: 'iframe' | 'popup',
+    signal?: AbortSignal,
+  ): Promise<PresentCredentialResultV1> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let teardown: () => void = () => {};
+      let cancelSession: () => void = () => {};
+      const origin = encodeURIComponent(window.location.origin);
+      const passkeysFlag = passkeysQueryFlag(this.passkeysSupported);
+
+      const finish = (outcome: { ok: true; result: PresentCredentialResultV1 } | { ok: false; error: unknown }) => {
+        if (settled) return;
+        settled = true;
+        teardown();
+        clearTimeout(overallTimeout);
+        signal?.removeEventListener('abort', onAbort);
+        this.activeFlowCancellations.delete(cancelFlow);
+        if (outcome.ok) resolve(outcome.result);
+        else reject(outcome.error);
+      };
+      const notPresented = () => finish({ ok: false, error: presentCredentialError('NOT_PRESENTED') });
+      const onAbort = () => cancelSession();
+      const cancelFlow = () => cancelSession();
+
+      const session = (requestId: string, post: (message: object) => void, onReopen?: () => void, onReady?: () => void) => {
+        const driver = createPresentCredentialSession({ requestId, request, widgetRequest, post, finish, onReopen, onReady });
+        cancelSession = () => driver.cancel();
+        return driver;
+      };
+
+      const startPopup = () => {
+        const requestId = crypto.randomUUID();
+        const url = `${this.host}/widget/present-credential?origin=${origin}&requestId=${encodeURIComponent(requestId)}&protocolVersion=1${passkeysFlag}`;
+        const left = window.screenX + (window.outerWidth - POPUP_WIDTH) / 2;
+        const top = window.screenY + (window.outerHeight - POPUP_HEIGHT) / 2;
+        const popup = window.open(
+          url,
+          `openkey-present-credential-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+          `width=${POPUP_WIDTH},height=${POPUP_HEIGHT},left=${left},top=${top},popup=true`,
+        );
+        if (!isUsablePopup(popup)) {
+          const embedded = isEmbeddedAppWebView();
+          if (!embedded) showToast('Popup was blocked. Please allow popups for this site.', 'error');
+          finish({ ok: false, error: popupUnavailableError(embedded) });
+          return;
+        }
+        const driver = session(requestId, (message) => popup.postMessage(message, this.host));
+        const onMessage = (event: MessageEvent) => {
+          if (event.origin !== this.host || event.source !== popup) return;
+          driver.handle(event.data);
+        };
+        const pollClosed = setInterval(() => {
+          if (popup.closed) notPresented();
+        }, 500);
+        window.addEventListener('message', onMessage);
+        teardown = () => {
+          window.removeEventListener('message', onMessage);
+          clearInterval(pollClosed);
+          if (!popup.closed) popup.close();
+        };
+      };
+
+      const startIframe = () => {
+        const requestId = crypto.randomUUID();
+        // An in-app browser can't open a new window: the widget says to open the site in a browser instead.
+        const windowFlag = isEmbeddedAppWebView() ? '&newWindow=false' : '';
+        const url = `${this.host}/widget/embed/present-credential?origin=${origin}&requestId=${encodeURIComponent(requestId)}&protocolVersion=1${passkeysFlag}${windowFlag}`;
+        let modal: IframeModal | null = null;
+        let ready = false;
+        const toWindow = () => {
+          if (settled) return;
+          const close = teardown;
+          teardown = () => {};
+          cancelSession = notPresented;
+          close();
+          startPopup();
+        };
+        const offerWindow = () => {
+          if (isEmbeddedAppWebView()) return;
+          modal?.offerNewWindow(toWindow);
+        };
+        const loadingTimeout = setTimeout(() => {
+          if (!ready) offerWindow();
+        }, IFRAME_LOADING_TIMEOUT);
+        const driver = session(requestId, (message) => modal?.postMessage(message), offerWindow, () => {
+          ready = true;
+          modal?.withdrawNewWindowOffer();
+          modal?.revealLegacy();
+        });
+        modal = new IframeModal({
+          url,
+          host: this.host,
+          onClose: () => notPresented(),
+          onMessage: (data) => driver.handle(data),
+        });
+        // Every resize from this frame must carry this request's id and version.
+        modal.setExpectedCorrelation(requestId, 1);
+        teardown = () => {
+          clearTimeout(loadingTimeout);
+          modal?.destroy();
+          modal = null;
+        };
+      };
+
+      const overallTimeout = setTimeout(() => {
+        finish({ ok: false, error: { code: 'TIMEOUT', message: 'Request timed out' } satisfies OpenKeyError });
+      }, DEFAULT_TIMEOUT);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.activeFlowCancellations.add(cancelFlow);
+      if (mode === 'popup') startPopup();
+      else startIframe();
+    });
   }
 
   /**

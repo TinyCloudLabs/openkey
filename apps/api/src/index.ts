@@ -24,6 +24,7 @@ import { accountRouter } from './routes/account';
 import { createAccountBootstrapRouter } from './routes/account-bootstrap';
 import { accountSetupRouter } from './routes/account-setup';
 import { spaceRegistrationRouter } from './routes/space-registration';
+import { presentCredentialRouter } from './routes/present-credential';
 import { createAccountTermsRouter } from './routes/account-terms';
 import { createBiometricsConsentRouter } from './routes/biometrics-consent';
 import { createBiometricsSettingsRouter } from './routes/biometrics-settings';
@@ -475,6 +476,7 @@ app.route('/api/account', accountRouter);
 app.route('/api/account-setup', accountSetupRouter);
 // OpenKey's own space registration page: self-correcting location record registration for a named space.
 app.route('/api/space-registration', spaceRegistrationRouter);
+app.route('/api/present-credential', presentCredentialRouter);
 // Biometric consent ledger (TC-4605) & server guard release provider (TC-4606); new releases only with BIOMETRICS_ENABLED=true.
 setBiometricReleaseProvider({
   hasActiveBiometricRelease: async (userId) =>

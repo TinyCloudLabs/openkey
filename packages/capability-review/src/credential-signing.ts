@@ -10,6 +10,7 @@
 // Any missing or invalid field fails closed to `null`, keeping the default exact-byte / plain SIWE
 // view. The signed bytes and signing path are never altered.
 
+import { getAddress, isAddress } from "viem";
 import { abbreviateDid } from "./host-siwe.js";
 import { parseSiweFields } from "./siwe-fields.js";
 import type { StatementEntry } from "./statements.js";
@@ -697,4 +698,76 @@ export function credentialSigningStatement(parsed: ParsedCredentialSigning): Sta
 export function buildCredentialSigningStatement(message: string): StatementEntry | null {
   const parsed = parseCredentialSigningMessage(message);
   return parsed ? credentialSigningStatement(parsed) : null;
+}
+
+// Owner access: the sign-in a site asks of its owner to open it (`Open <host> as its owner.`). It grants nothing: no
+// Resources and no Request ID, so the live classifier reads it as a plain SIWE with no permissions. OpenKey composes
+// these bytes itself from the site's challenge; the times are copied verbatim so the site can rebuild them exactly.
+
+export const OWNER_ACCESS_NONCE = /^[0-9A-Za-z]{22,}$/;
+const OWNER_ACCESS_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+
+export function ownerAccessStatement(host: string): string {
+  return `Open ${host} as its owner.`;
+}
+
+export interface OwnerAccessMessageInput {
+  /** The site's verified authority: lowercase host[:port]. */
+  host: string;
+  /** The signing account; written EIP-55 checksummed. */
+  address: string;
+  nonce: string;
+  /** RFC 3339 UTC (`Z`), written verbatim. */
+  issuedAt: string;
+  /** RFC 3339 UTC (`Z`), written verbatim. */
+  expiresAt: string;
+}
+
+export interface ParsedOwnerAccessMessage {
+  kind: "owner-access";
+  host: string;
+  address: string;
+  nonce: string;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+/** The exact owner-access sign-in, or null when an input is not one it can carry. */
+export function composeOwnerAccessMessage(input: OwnerAccessMessageInput): string | null {
+  const { host, address, nonce, issuedAt, expiresAt } = input;
+  if (typeof host !== "string" || !AUTHORITY_RE.test(host)) return null;
+  const port = AUTHORITY_RE.exec(host)?.[1];
+  if (port !== undefined && (Number(port) > 65535 || port === "443")) return null;
+  if (typeof address !== "string" || !isAddress(address, { strict: false })) return null;
+  if (typeof nonce !== "string" || !OWNER_ACCESS_NONCE.test(nonce)) return null;
+  if (typeof issuedAt !== "string" || !OWNER_ACCESS_TIME.test(issuedAt) || !Number.isFinite(Date.parse(issuedAt))) return null;
+  if (typeof expiresAt !== "string" || !OWNER_ACCESS_TIME.test(expiresAt) || !Number.isFinite(Date.parse(expiresAt))) return null;
+  return [
+    `${host} wants you to sign in with your Ethereum account:`,
+    getAddress(address),
+    "",
+    ownerAccessStatement(host),
+    "",
+    `URI: https://${host}`,
+    "Version: 1",
+    "Chain ID: 1",
+    `Nonce: ${nonce}`,
+    `Issued At: ${issuedAt}`,
+    `Expiration Time: ${expiresAt}`,
+  ].join("\n");
+}
+
+/** Reads an owner-access sign-in in exactly the layout `composeOwnerAccessMessage` writes, else null. */
+export function parseOwnerAccessMessage(message: string): ParsedOwnerAccessMessage | null {
+  if (typeof message !== "string" || message.length > 2048) return null;
+  const lines = message.split("\n");
+  if (lines.length !== 11) return null;
+  const head = /^(\S+) wants you to sign in with your Ethereum account:$/.exec(lines[0]!);
+  const nonce = /^Nonce: (\S+)$/.exec(lines[8]!)?.[1];
+  const issuedAt = /^Issued At: (\S+)$/.exec(lines[9]!)?.[1];
+  const expiresAt = /^Expiration Time: (\S+)$/.exec(lines[10]!)?.[1];
+  if (!head?.[1] || nonce === undefined || issuedAt === undefined || expiresAt === undefined) return null;
+  const input = { host: head[1], address: lines[1]!, nonce, issuedAt, expiresAt };
+  if (composeOwnerAccessMessage(input) !== message) return null;
+  return { kind: "owner-access", ...input };
 }

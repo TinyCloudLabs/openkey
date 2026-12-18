@@ -102,6 +102,9 @@ const EVENTS = {
   key_export_webhook_rejected: true, key_export_bounce_cancelled: true, key_export_claim_failed: true,
   totp_enrolled: true, totp_removed: true,
   org_key_invite_mail_failed: true, org_key_sign_notification_failed: true,
+  // presentCredential. Outcome only: never emails, codes, credentials or signatures.
+  present_credential_read_failed: true, present_credential_save_failed: true, present_credential_acquire_failed: true,
+  present_credential_signed_held: true, present_credential_signed_owner: true, present_credential_failed: true,
   unlisted_event: true,
 } as const satisfies Record<string, true>;
 type EventName = keyof typeof EVENTS;
