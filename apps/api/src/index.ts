@@ -57,6 +57,7 @@ import { internalMetricsRouter } from './routes/internal-metrics';
 import { scoreboardMetricsRouter } from './routes/scoreboard-metrics';
 import { organizationsRouter } from './routes/organizations';
 import { createOrgKeysRouter } from './routes/org-keys';
+import { createOrgRegistrationRouter } from './routes/org-registration';
 import { createOrgOwnerCheckRouter } from './routes/org-owner-check';
 import { ORG_OWNER_CHECK_PATH } from './services/org-owner-check';
 import { tenantConsoleRouter } from './routes/tenant-console';
@@ -181,8 +182,14 @@ const registrationCors = cors({
 // The OpenCredentials owner check is server-to-server: no browser origin is ever allowed, so it gets no CORS headers.
 app.use('*', (c, next) => {
   if (c.req.path === ORG_OWNER_CHECK_PATH || c.req.path === `${ORG_OWNER_CHECK_PATH}/`) return next();
-  const registration = (c.req.path === '/api/org-keys' || c.req.path === '/api/org-keys/')
-    && (c.req.method === 'POST' || (c.req.method === 'OPTIONS' && c.req.header('access-control-request-method')?.toUpperCase() === 'POST'));
+  const isRegistrationPostOrPreflight = c.req.method === 'POST'
+    || (c.req.method === 'OPTIONS' && c.req.header('access-control-request-method')?.toUpperCase() === 'POST');
+  const registration = isRegistrationPostOrPreflight && (
+    c.req.path === '/api/org-keys'
+    || c.req.path === '/api/org-keys/'
+    || c.req.path === '/api/org-registration/intents'
+    || c.req.path === '/api/org-registration/intents/'
+  );
   return registration ? registrationCors(c, next) : credentialedCors(c, next);
 });
 
@@ -545,6 +552,15 @@ app.use('/api/org-keys/*', bodyLimit({
 app.route('/api/org-keys', createOrgKeysRouter({
   prisma: authPrisma,
   tee: createTeeClient(),
+  sessionMiddleware: requireSession,
+}));
+
+app.use('/api/org-registration/*', bodyLimit({
+  maxSize: 16 * 1024,
+  onError: (c) => c.json({ error: 'Payload too large' }, 413),
+}));
+app.route('/api/org-registration', createOrgRegistrationRouter({
+  prisma: authPrisma,
   sessionMiddleware: requireSession,
 }));
 

@@ -39,10 +39,9 @@ if (process.env.OPENKEY_REGISTRATION_PREVIEW_CHILD !== '1') {
     // Navigation is observed inside this fixture, never allowed to leave its process.
     Object.defineProperty(win.location, 'replace', { value: (url: string) => { navigations.push(new URL(url, win.location.href).pathname); } });
     Object.defineProperty(win, 'fetch', { value: denyFetch });
-    const storageKey = 'openkey.org-registration.intent.v1';
-    const payload = { registrationId: '0ad181c0-5eea-4944-80ab-65ac5c68e53d', orgId: `o${'a'.repeat(26)}`, nonce: 'Z8M4jtvo7k2rnPGn1hFpQwzyOYpjdREsucYvgd_HXWk', handle: 'preview-fixture', displayName: 'Preview fixture', exp: Math.floor(Date.now() / 1000) + 600 };
+    const storageKey = 'openkey.org-registration.draft.v2';
     // Tab data is untrusted input; this test denies the origin before authorizing or displaying it.
-    win.sessionStorage.setItem(storageKey, JSON.stringify({ intentJws: `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.AA`, capturedAt: Date.now(), expiresAt: Date.now() + 600_000 }));
+    win.sessionStorage.setItem(storageKey, JSON.stringify({ handle: 'preview-fixture', displayName: 'Preview fixture', capturedAt: Date.now(), expiresAt: Date.now() + 600_000 }));
     win.document.documentElement.dataset.orgRegistration = 'ready';
     const require = createRequire(import.meta.url);
     const svelteClient = join(dirname(require.resolve('svelte/package.json')), 'src/index-client.js');

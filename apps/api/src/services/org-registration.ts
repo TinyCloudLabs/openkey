@@ -12,6 +12,10 @@ const INTENT_AUDIENCE = 'https://api.openkey.so';
 const PROOF_ISSUER = 'https://api.openkey.so/api/auth';
 const PROOF_AUDIENCE = 'https://witness.credentials.org';
 const PURPOSE = 'org-registration/v1';
+const REQUEST_PURPOSE = 'org-registration-request/v1';
+const REQUEST_TOKEN_TTL_SECONDS = 60;
+const WITNESS_INTENTS_URL = 'https://witness.credentials.org/v1/org-registration-intents';
+const WITNESS_INTENTS_TIMEOUT_MS = 10_000;
 const CHALLENGE_DOMAIN = 'tinycloud:org-key:org-registration:v1';
 const WINDOW_MS = 5 * 60 * 1000;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -23,7 +27,8 @@ const RESERVED_HANDLES = new Set([
   'postmaster', 'hostmaster', 'webmaster', 'root', 'ns', 'ns1', 'ns2', 'dns', 'test', 'staging', 'dev', 'preview',
 ]);
 const INTENT_FIELDS = ['iss', 'aud', 'registrationId', 'orgId', 'nonce', 'handle', 'displayName', 'purpose', 'iat', 'exp'];
-const REQUEST_FIELDS = ['intentJws', 'registrationId', 'orgId', 'nonce', 'handle', 'orgName', 'challengeNonce', 'assertion'];
+const INTENT_RESPONSE_FIELDS = ['registrationId', 'orgId', 'nonce', 'handle', 'displayName', 'expiresAt', 'intentJws'];
+const REQUEST_FIELDS = ['registrationId', 'orgId', 'nonce', 'handle', 'orgName', 'challengeNonce', 'assertion'];
 
 export interface OrgRegistrationIntent {
   iss: string;
@@ -34,6 +39,27 @@ export interface OrgRegistrationIntent {
   handle: string;
   displayName: string;
   purpose: string;
+  iat: number;
+  exp: number;
+}
+
+export interface OrgRegistrationIntentPublic {
+  registrationId: string;
+  orgId: string;
+  nonce: string;
+  handle: string;
+  displayName: string;
+  expiresAt: string;
+}
+
+export interface OrgRegistrationRequestClaims extends JWTPayload {
+  iss: string;
+  aud: string;
+  sub: string;
+  purpose: string;
+  handle: string;
+  displayName: string;
+  jti: string;
   iat: number;
   exp: number;
 }
@@ -64,14 +90,13 @@ export interface OrgRegistrationActor {
 }
 
 export type OrgRegistrationFetch = (url: string, init?: RequestInit) => Promise<Response>;
-export type OrgRegistrationSigner = (claims: OrgRegistrationProof) => Promise<string>;
+export type OrgRegistrationSigner = (claims: OrgRegistrationProof | OrgRegistrationRequestClaims) => Promise<string>;
 export interface OrgRegistrationDependencies {
   fetch?: OrgRegistrationFetch;
   signProof: OrgRegistrationSigner;
 }
 
 interface RegistrationRequest {
-  intentJws: string;
   registrationId: string;
   orgId: string;
   nonce: string;
@@ -91,34 +116,58 @@ export type OrgRegistrationResponse =
   | { status: 200; body: { registrationChallenge: { challengeNonce: string; challenge: string; expiresAt: string; allowCredentials: { id: string; type: 'public-key' }[] } } }
   | { status: 200 | 201; body: { key: RegistrationKey; registrationProof: string } };
 
-function refuse(status: 400 | 403 | 409 | 410 | 503, code: string, message: string): never {
+function refuse(status: 400 | 403 | 409 | 410 | 429 | 503, code: string, message: string): never {
   throw new OrgKeyRefusal(status, code, message);
 }
 function digest(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
-function validHandle(value: unknown): value is string {
+function validHandleShape(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(value)
-    && !value.startsWith('xn--') && value.slice(2, 4) !== '--'
-    && !RESERVED_HANDLES.has(value) && !ORG_ID.test(value);
+    && !value.startsWith('xn--') && value.slice(2, 4) !== '--';
+}
+function isReservedHandle(handle: string): boolean {
+  return RESERVED_HANDLES.has(handle) || ORG_ID.test(handle);
+}
+function validHandle(value: unknown): value is string {
+  return validHandleShape(value) && !isReservedHandle(value);
 }
 function validDisplayName(value: unknown): value is string {
   return typeof value === 'string' && Buffer.byteLength(value, 'utf8') >= 1 && Buffer.byteLength(value, 'utf8') <= 256
     && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }
+function assertSignedJwtHeader(token: string): void {
+  const header = decodeObject(token.split('.')[0] ?? '');
+  if (!exactFields(header, ['alg', 'kid']) || header.alg !== 'EdDSA' || typeof header.kid !== 'string' || !header.kid) {
+    throw new Error('Unsupported issuer signing key');
+  }
+}
+function requireOrigin(actor: OrgRegistrationActor): void {
+  if (!actor.expectedOrigin || !actor.rpID || actor.origin !== actor.expectedOrigin) {
+    refuse(403, 'registration_origin_invalid', 'Registration consent requires the OpenKey passkey origin');
+  }
+}
+async function requireSession(database: Prisma.TransactionClient, actor: OrgRegistrationActor): Promise<void> {
+  const session = await database.session.findFirst({
+    where: { id: actor.sessionId, userId: actor.userId, expiresAt: { gt: new Date() } },
+    select: { id: true },
+  });
+  if (!session) refuse(403, 'registration_session_invalid', 'Registration consent requires the same active session');
+}
 function readRequest(raw: string): RegistrationRequest {
   try {
     const body = strictJson(raw);
     if (Object.keys(body).some((key) => !REQUEST_FIELDS.includes(key))) throw new Error('Unexpected registration field');
-    for (const key of ['intentJws', 'registrationId', 'orgId', 'nonce', 'handle', 'orgName']) {
+    for (const key of ['registrationId', 'orgId', 'nonce', 'handle', 'orgName']) {
       if (typeof body[key] !== 'string' || body[key].length === 0) throw new Error('Missing registration field');
     }
+    if (!UUID_V4.test(body.registrationId as string)) throw new Error('Malformed registration id');
     if ('challengeNonce' in body && !canonicalBytes(body.challengeNonce, 32)) throw new Error('Malformed challenge nonce');
     if ('assertion' in body && !object(body.assertion)) throw new Error('Malformed assertion');
     if (('challengeNonce' in body) !== ('assertion' in body)) throw new Error('Incomplete consent');
     return body as unknown as RegistrationRequest;
   } catch {
-    return refuse(400, 'registration_invalid', 'A signed registration intent and exact registration fields are required');
+    return refuse(400, 'registration_invalid', 'Exact registration fields are required');
   }
 }
 function readIntent(value: Record<string, unknown>): OrgRegistrationIntent {
@@ -176,6 +225,137 @@ export function createOrgRegistrationIntentVerifier(fetcher: OrgRegistrationFetc
   };
 }
 
+/** Creates a signed witness registration intent for the authenticated actor and keeps intentJws server-side. */
+export function createOrgRegistrationIntentHandler(prisma: PrismaClient, dependencies: OrgRegistrationDependencies) {
+  const verifyIntent = createOrgRegistrationIntentVerifier(dependencies.fetch);
+  const fetcher = dependencies.fetch ?? fetch;
+  return async (raw: string, actor: OrgRegistrationActor): Promise<{ status: 201; body: OrgRegistrationIntentPublic }> => {
+    requireOrigin(actor);
+    let body: Record<string, unknown>;
+    try {
+      body = strictJson(raw);
+    } catch {
+      return refuse(400, 'registration_invalid', 'Check the handle and display name and try again.');
+    }
+    if (!exactFields(body, ['handle', 'displayName'])
+      || typeof body.handle !== 'string' || typeof body.displayName !== 'string') {
+      return refuse(400, 'registration_invalid', 'Check the handle and display name and try again.');
+    }
+    const { handle, displayName } = body;
+    if (!validHandleShape(handle) || !validDisplayName(displayName)) {
+      return refuse(400, 'registration_invalid', 'Check the handle and display name and try again.');
+    }
+    if (isReservedHandle(handle)) {
+      return refuse(400, 'handle_reserved', "That handle isn't available. Choose a different one.");
+    }
+    await requireSession(prisma, actor);
+    await prisma.orgRegistrationIntentRecord.deleteMany({ where: { expiresAt: { lte: new Date() } } });
+
+    const iat = Math.floor(Date.now() / 1000);
+    const requestClaims: OrgRegistrationRequestClaims = {
+      iss: PROOF_ISSUER,
+      aud: PROOF_AUDIENCE,
+      sub: actor.userId,
+      purpose: REQUEST_PURPOSE,
+      handle,
+      displayName,
+      jti: randomUUID(),
+      iat,
+      exp: iat + REQUEST_TOKEN_TTL_SECONDS,
+    };
+    let requestJws: string;
+    try {
+      requestJws = await dependencies.signProof(requestClaims);
+      assertSignedJwtHeader(requestJws);
+    } catch {
+      return refuse(503, 'registration_signer_unavailable', 'Registration signing is unavailable right now.');
+    }
+
+    let response: Response;
+    try {
+      response = await fetcher(WITNESS_INTENTS_URL, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${requestJws}`,
+        },
+        body: '{}',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(WITNESS_INTENTS_TIMEOUT_MS),
+      });
+    } catch {
+      return refuse(503, 'registration_witness_unavailable', "OpenKey couldn't reach credentials.org right now. Try again in a moment.");
+    }
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      return refuse(503, 'registration_witness_unavailable', "OpenKey couldn't reach credentials.org right now. Try again in a moment.");
+    }
+    if (response.status === 409) {
+      return refuse(409, 'handle_taken', 'That handle is already taken. Choose a different one.');
+    }
+    if (response.status === 429) {
+      return refuse(429, 'registration_rate_limited', 'Organization registration is busy right now. Wait a moment and try again.');
+    }
+    if (response.status === 400) {
+      return refuse(400, 'registration_invalid', 'Check the handle and display name and try again.');
+    }
+    if (response.status !== 201) {
+      return refuse(503, 'registration_witness_unavailable', "OpenKey couldn't reach credentials.org right now. Try again in a moment.");
+    }
+
+    let witnessBody: Record<string, unknown>;
+    let intent: OrgRegistrationIntent;
+    let intentJws: string;
+    try {
+      witnessBody = strictJson(await response.text());
+      if (!exactFields(witnessBody, INTENT_RESPONSE_FIELDS) || typeof witnessBody.intentJws !== 'string') {
+        throw new Error('Malformed witness intent response');
+      }
+      intentJws = witnessBody.intentJws;
+      intent = await verifyIntent(intentJws);
+      const parsedExpiry = typeof witnessBody.expiresAt === 'string' ? Date.parse(witnessBody.expiresAt) : Number.NaN;
+      if (witnessBody.registrationId !== intent.registrationId
+        || witnessBody.orgId !== intent.orgId
+        || witnessBody.nonce !== intent.nonce
+        || witnessBody.handle !== intent.handle
+        || witnessBody.displayName !== intent.displayName
+        || intent.handle !== handle
+        || intent.displayName !== displayName
+        || !Number.isFinite(parsedExpiry)
+        || parsedExpiry !== intent.exp * 1000
+        || intent.exp <= Math.floor(Date.now() / 1000)) {
+        throw new Error('Witness intent tuple mismatch');
+      }
+    } catch {
+      return refuse(503, 'registration_witness_unavailable', "OpenKey couldn't reach credentials.org right now. Try again in a moment.");
+    }
+
+    const expiresAt = new Date(intent.exp * 1000);
+    await prisma.orgRegistrationIntentRecord.create({
+      data: {
+        registrationId: intent.registrationId,
+        userId: actor.userId,
+        orgId: intent.orgId,
+        nonce: intent.nonce,
+        handle: intent.handle,
+        displayName: intent.displayName,
+        intentJws,
+        expiresAt,
+      },
+    });
+    return {
+      status: 201,
+      body: {
+        registrationId: intent.registrationId,
+        orgId: intent.orgId,
+        nonce: intent.nonce,
+        handle: intent.handle,
+        displayName: intent.displayName,
+        expiresAt: expiresAt.toISOString(),
+      },
+    };
+  };
+}
+
 export function orgRegistrationChallenge(input: OrgRegistrationIntent, intentDigest: string, userId: string, challengeNonce: string): string {
   const hash = createHash('sha256');
   for (const part of [CHALLENGE_DOMAIN, input.registrationId, input.orgId, input.nonce, input.handle, input.displayName, intentDigest, userId, challengeNonce]) {
@@ -189,41 +369,66 @@ export function orgRegistrationChallenge(input: OrgRegistrationIntent, intentDig
 
 export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClient, dependencies: OrgRegistrationDependencies) {
   const verifyIntent = createOrgRegistrationIntentVerifier(dependencies.fetch);
-  function sameBinding(binding: { ownerSubject: string; intentDigest: string; orgId: string; nonce: string; handle: string; displayName: string }, intent: OrgRegistrationIntent, intentDigest: string, userId: string): void {
-    if (binding.ownerSubject !== userId || binding.intentDigest !== intentDigest || binding.orgId !== intent.orgId
-      || binding.nonce !== intent.nonce || binding.handle !== intent.handle || binding.displayName !== intent.displayName) {
+  function sameBinding(
+    binding: { ownerSubject: string; intentDigest: string; orgId: string; nonce: string; handle: string; displayName: string },
+    tuple: { orgId: string; nonce: string; handle: string; displayName: string },
+    intentDigest: string,
+    userId: string,
+  ): void {
+    if (binding.ownerSubject !== userId || binding.intentDigest !== intentDigest || binding.orgId !== tuple.orgId
+      || binding.nonce !== tuple.nonce || binding.handle !== tuple.handle || binding.displayName !== tuple.displayName) {
       refuse(409, 'registration_conflict', 'Registration intent is already bound to another account or tuple');
     }
   }
-  async function storedResponse(database: Prisma.TransactionClient, intent: OrgRegistrationIntent, intentDigest: string, userId: string): Promise<OrgRegistrationResponse | undefined> {
-    const binding = await database.orgKeyRegistration.findUnique({ where: { registrationId: intent.registrationId }, include: { key: true } });
+  async function storedResponse(
+    database: Prisma.TransactionClient,
+    tuple: { registrationId: string; orgId: string; nonce: string; handle: string; displayName: string },
+    intentDigest: string | null,
+    userId: string,
+  ): Promise<OrgRegistrationResponse | undefined> {
+    const binding = await database.orgKeyRegistration.findUnique({ where: { registrationId: tuple.registrationId }, include: { key: true } });
     if (!binding) return undefined;
-    sameBinding(binding, intent, intentDigest, userId);
-    return { status: 200, body: { key: { keyId: binding.keyId, grantId: binding.grantId, address: binding.key.address, label: binding.key.label, controllerDid: binding.controllerDid }, registrationProof: binding.proof } };
-  }
-  function requireOrigin(actor: OrgRegistrationActor): void {
-    if (!actor.expectedOrigin || !actor.rpID || actor.origin !== actor.expectedOrigin) {
-      refuse(403, 'registration_origin_invalid', 'Registration consent requires the OpenKey passkey origin');
-    }
-  }
-  async function requireSession(database: Prisma.TransactionClient, actor: OrgRegistrationActor): Promise<void> {
-    const session = await database.session.findFirst({ where: { id: actor.sessionId, userId: actor.userId, expiresAt: { gt: new Date() } }, select: { id: true } });
-    if (!session) refuse(403, 'registration_session_invalid', 'Registration consent requires the same active session');
+    sameBinding(binding, tuple, intentDigest ?? binding.intentDigest, userId);
+    return {
+      status: 200,
+      body: {
+        key: { keyId: binding.keyId, grantId: binding.grantId, address: binding.key.address, label: binding.key.label, controllerDid: binding.controllerDid },
+        registrationProof: binding.proof,
+      },
+    };
   }
   return async (raw: string, actor: OrgRegistrationActor): Promise<OrgRegistrationResponse> => {
     const request = readRequest(raw);
-    const intent = await verifyIntent(request.intentJws);
+    requireOrigin(actor);
+    const requestTuple = {
+      registrationId: request.registrationId,
+      orgId: request.orgId,
+      nonce: request.nonce,
+      handle: request.handle,
+      displayName: request.orgName,
+    };
+    const record = await prisma.orgRegistrationIntentRecord.findUnique({ where: { registrationId: request.registrationId } });
+    const existing = await storedResponse(prisma, requestTuple, record ? digest(record.intentJws) : null, actor.userId);
+    if (existing) return existing;
+    if (!record) return refuse(410, 'registration_intent_expired', 'Registration intent has expired');
+    if (record.userId !== actor.userId) {
+      return refuse(403, 'registration_owner_mismatch', 'This registration belongs to a different OpenKey account.');
+    }
+    if (record.orgId !== request.orgId || record.nonce !== request.nonce
+      || record.handle !== request.handle || record.displayName !== request.orgName) {
+      return refuse(400, 'registration_tuple_mismatch', 'Registration fields do not match the signed intent');
+    }
+    const intent = await verifyIntent(record.intentJws);
     if (request.registrationId !== intent.registrationId || request.orgId !== intent.orgId || request.nonce !== intent.nonce
       || request.handle !== intent.handle || request.orgName !== intent.displayName) {
       return refuse(400, 'registration_tuple_mismatch', 'Registration fields do not match the signed intent');
     }
-    requireOrigin(actor);
-    const intentDigest = digest(request.intentJws);
-    const stored = await storedResponse(prisma, intent, intentDigest, actor.userId);
-    if (stored) return stored;
+    const intentDigest = digest(record.intentJws);
     const now = Math.floor(Date.now() / 1000);
     if (intent.iat > now) return refuse(400, 'registration_intent_future', 'Registration intent was issued in the future');
-    if (intent.exp <= now) return refuse(410, 'registration_intent_expired', 'Registration intent has expired');
+    if (intent.exp <= now || record.expiresAt.getTime() <= Date.now()) {
+      return refuse(410, 'registration_intent_expired', 'Registration intent has expired');
+    }
     await requireSession(prisma, actor);
     if (!request.challengeNonce || !request.assertion) {
       const passkeys = await prisma.passkey.findMany({ where: { userId: actor.userId }, select: { credentialID: true } });
@@ -268,6 +473,9 @@ export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClien
     } catch {
       return refuse(403, 'registration_passkey_invalid', 'Registration passkey assertion did not verify');
     }
+    if (record.userId !== actor.userId) {
+      return refuse(403, 'registration_owner_mismatch', 'This registration belongs to a different OpenKey account.');
+    }
     // Preparing key material has no durable registration side effects. Only the transaction publishes it.
     const privateKey = generatePrivateKey();
     const address = getAddressFromPrivateKey(privateKey);
@@ -290,10 +498,7 @@ export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClien
     let proof: string;
     try {
       proof = await dependencies.signProof(claims);
-      const header = decodeObject(proof.split('.')[0] ?? '');
-      if (!exactFields(header, ['alg', 'kid']) || header.alg !== 'EdDSA' || typeof header.kid !== 'string' || !header.kid) {
-        throw new Error('Unsupported issuer signing key');
-      }
+      assertSignedJwtHeader(proof);
     } catch {
       return refuse(503, 'registration_signer_unavailable', 'Registration proof signing is unavailable');
     }
@@ -365,10 +570,22 @@ export interface OrgRegistrationCompletion {
 }
 
 /** The proof remains server-side; only the confirmed OC tuple may reach the browser. */
-export async function completeOrgRegistration(prisma: PrismaClient, keyId: string, fetcher: OrgRegistrationFetch = fetch): Promise<OrgRegistrationCompletion> {
+export async function completeOrgRegistration(
+  prisma: PrismaClient,
+  keyId: string,
+  actorUserId: string,
+  fetcher: OrgRegistrationFetch = fetch,
+): Promise<OrgRegistrationCompletion> {
   const binding = await prisma.orgKeyRegistration.findUnique({ where: { keyId } });
   if (!binding || !UUID_V4.test(binding.registrationId)) {
     return refuse(503, 'registration_completion_unavailable', 'Registration completion is unavailable; retry in OpenKey');
+  }
+  const intentRecord = await prisma.orgRegistrationIntentRecord.findUnique({
+    where: { registrationId: binding.registrationId },
+    select: { userId: true },
+  });
+  if (binding.ownerSubject !== actorUserId || (intentRecord && intentRecord.userId !== actorUserId)) {
+    return refuse(403, 'registration_owner_mismatch', 'This registration belongs to a different OpenKey account.');
   }
   const expected: OrgRegistrationCompletion = {
     registrationId: binding.registrationId, orgId: binding.orgId, handle: binding.handle, displayName: binding.displayName,
@@ -377,7 +594,7 @@ export async function completeOrgRegistration(prisma: PrismaClient, keyId: strin
   try {
     const response = await fetcher(`https://witness.credentials.org/v1/org-registration-intents/${binding.registrationId}/complete`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ownerProof: binding.proof }),
-      redirect: 'error', signal: AbortSignal.timeout(10_000),
+      redirect: 'error', signal: AbortSignal.timeout(WITNESS_INTENTS_TIMEOUT_MS),
     });
     if (response.status === 409 || response.status === 410) {
       return refuse(response.status, 'registration_completion_terminal', 'This registration cannot complete; start a new registration at credentials.org');

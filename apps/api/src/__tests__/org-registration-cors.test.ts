@@ -41,12 +41,14 @@ if (process.env.OPENKEY_REGISTRATION_CORS_CHILD !== '1') {
     }));
   }
   test('registration POST and its preflight allow only the fixed OpenKey origin', async () => {
-    for (const [method, requested] of [['POST', undefined], ['OPTIONS', 'POST']] as const) {
-      const allowed = await request('/api/org-keys', method, 'https://openkey.so', requested);
-      expect(allowed.headers.get('access-control-allow-origin')).toBe('https://openkey.so');
-      expect(allowed.headers.get('access-control-allow-credentials')).toBe('true');
-      for (const origin of ['http://localhost:5173', 'https://untrusted.example']) {
-        expect((await request('/api/org-keys', method, origin, requested)).headers.get('access-control-allow-origin')).toBeNull();
+    for (const path of ['/api/org-keys', '/api/org-registration/intents']) {
+      for (const [method, requested] of [['POST', undefined], ['OPTIONS', 'POST']] as const) {
+        const allowed = await request(path, method, 'https://openkey.so', requested);
+        expect(allowed.headers.get('access-control-allow-origin')).toBe('https://openkey.so');
+        expect(allowed.headers.get('access-control-allow-credentials')).toBe('true');
+        for (const origin of ['http://localhost:5173', 'https://untrusted.example']) {
+          expect((await request(path, method, origin, requested)).headers.get('access-control-allow-origin')).toBeNull();
+        }
       }
     }
     expect(await prisma.ethereumKey.count()).toBe(0);
@@ -61,13 +63,21 @@ if (process.env.OPENKEY_REGISTRATION_CORS_CHILD !== '1') {
       expect(response.headers.get('access-control-allow-credentials')).toBe('true');
     }
   });
-  test('enforces bodyLimit on /api/org-keys/* routes', async () => {
-    const oversized = JSON.stringify({ message: 'x'.repeat(70 * 1024) });
+  test('enforces bodyLimit on /api/org-keys/* and /api/org-registration/* routes', async () => {
+    const oversizedKeys = JSON.stringify({ message: 'x'.repeat(70 * 1024) });
     const response = await app.fetch(new Request('https://api.openkey.test/api/org-keys/fixture/sign', {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: 'http://localhost:5173' },
-      body: oversized,
+      body: oversizedKeys,
     }));
     expect(response.status).toBe(413);
+
+    const oversizedIntent = JSON.stringify({ handle: 'acme', displayName: 'x'.repeat(20 * 1024) });
+    const intentResponse = await app.fetch(new Request('https://api.openkey.test/api/org-registration/intents', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://openkey.so' },
+      body: oversizedIntent,
+    }));
+    expect(intentResponse.status).toBe(413);
   });
 }

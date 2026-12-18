@@ -224,7 +224,9 @@
     if (oauthQuery) {
       window.location.href = API_BASE + '/api/auth/oauth2/authorize?' + oauthQuery;
     } else if (redirect) {
-      if (new URL(redirect, $page.url.origin).origin === $page.url.origin) {
+      if (redirect === '/org-registration/consent') {
+        window.location.replace(redirect);
+      } else if (new URL(redirect, $page.url.origin).origin === $page.url.origin) {
         goto(redirect);
       } else {
         window.location.assign(redirect);
