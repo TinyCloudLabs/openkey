@@ -86,7 +86,7 @@ async function reset() {
     data: {
       id: 'session-1',
       userId: 'user-1',
-      token: 'tok-1',
+      token: 'a'.repeat(64),
       expiresAt: new Date(Date.now() + 3_600_000),
     },
   });
