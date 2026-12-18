@@ -1,0 +1,63 @@
+# Only this fresh object can leave the process boundary. No envelope, span,
+# message, error, identity, URI, row_id, approval_request_id, lease_cid,
+# space_id, reason, field, or unknown key is copied into it.
+j = .parsed
+label = .label
+if label != "openkey-api" { abort }
+
+ts = string!(j.ts)
+if length(ts) > 64 { abort }
+parsed_ts = parse_timestamp!(ts, format: "%+")
+ts_norm = format_timestamp!(parsed_ts, format: "%Y-%m-%dT%H:%M:%S%.3fZ")
+
+level = downcase(string!(j.level))
+ev = string(j.event) ?? ""
+rid = string(j.request_id) ?? ""
+valid_rid = match(rid, r'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+
+out = {}
+
+if ev == "request" && level == "info" {
+  method = string!(j.method)
+  if includes(["TRACE", "CONNECT"], method) { method = "<other>" }
+  route = string!(j.route)
+  if !includes(__METHODS__, method) || !includes(__ROUTES__, route) { abort }
+  status = j.status
+  ms = j.ms
+  if !is_integer(status) || !is_integer(ms) { abort }
+  status = int!(status)
+  ms = int!(ms)
+  if status < 100 || status > 599 || ms < 0 || ms > 86400000 { abort }
+  out = {"event": "openkey_request", "svc": "api", "level": "info", "method": method, "route": route, "status": status, "ms": ms}
+  if valid_rid { out.request_id = rid }
+  replaced = j.request_id_replaced
+  if is_boolean(replaced) { out.request_id_replaced = replaced }
+} else if ev == "api_error" && level == "error" {
+  out = {"event": "openkey_api_error", "svc": "api", "level": "error"}
+  if exists(j.route) {
+    route = string!(j.route)
+    if !includes(__ROUTES__, route) { abort }
+    out.route = route
+  }
+  if valid_rid { out.request_id = rid }
+  err_name = string(j.error_name) ?? ""
+  if includes(__ERROR_NAMES__, err_name) { out.error_name = err_name }
+  err_code = string(j.error_code) ?? ""
+  if includes(__ERROR_CODES__, err_code) { out.error_code = err_code }
+} else if (level == "info" && includes(__PASSKEY_INFO_EVENTS__, ev)) || (level == "warn" && ev == "approval_passkey_flow_record_failed") || (level == "error" && ev == "auth_passkey_enrolment_failed") {
+  out = {"event": ev, "svc": "api", "level": level}
+  if valid_rid { out.request_id = rid }
+  err_name = string(j.error_name) ?? ""
+  if includes(__ERROR_NAMES__, err_name) { out.error_name = err_name }
+  err_code = string(j.error_code) ?? ""
+  if includes(__ERROR_CODES__, err_code) { out.error_code = err_code }
+} else if includes(["warn", "error"], level) {
+  code = "unlisted_event"
+  if includes(__DIAGNOSTIC_EVENT_CODES__, ev) { code = ev }
+  out = {"event": if level == "warn" { "openkey_warning" } else { "openkey_error" }, "svc": "api", "level": level, "event_code": code, "event_count": 1}
+} else {
+  abort
+}
+
+out.ts = ts_norm
+. = out

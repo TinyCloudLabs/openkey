@@ -250,6 +250,17 @@ env alongside it for rollback. Details: TC-1480
 | `CLOUDFLARE_API_TOKEN` | For SSL certificate management |
 | `DSTACK_GATEWAY_DOMAIN` | Phala gateway base domain (e.g. `dstack-pha-prod5.phala.network`); the ingress CNAMEs `api.openkey.so` to `gateway.<base>` (never `_.<base>`, which Android cannot resolve) |
 | `CERTBOT_EMAIL` | Email for Let's Encrypt |
+| `OPENKEY_LOGSHIP_PROFILE` | Operational telemetry profile for the `vector` log shipper (`errors_slow` default: warnings, errors, status `>= 400` or slow `> 1000 ms` requests, and approval-passkey events; or `all_requests`). Fails closed (`exit 78`) on any other value. |
+| `BETTERSTACK_SOURCE_TOKEN` | Sealed Better Stack HTTP source bearer token for the `vector` sidecar (`encrypted_env` / `allowed_envs`). Fails closed (`exit 78`) when missing or empty; written only to tmpfs (`/var/lib/vector/secrets/bs_token`, `0700`/`0600`) before scrubbing environment variables. |
+
+### Operational Log Shipper (`vector` Sidecar)
+
+Production API logs flow from `api` (`tc.logship: openkey-api`) over loopback GELF UDP (`127.0.0.1:12201`, non-blocking `4m` buffer) into a hardened `vector` sidecar (`read_only: true`, non-root `10001:10001`, `cap_drop: [ALL]`, `no-new-privileges:true`, `64m` memory cap, isolated `logship` bridge network). `dstack-ingress` stays excluded.
+
+- **Closed-set allowlist:** Vector builds each output record from schema constants and closed enums defined in `log-shipper/fields.json` (`log-shipper/sanitize.vrl`, compiled by `scripts/tc3701-logship.mjs`). No account hashes, DIDs, user IDs, `row_id`, `approval_request_id`, `lease_cid`, `space_id`, or free-form strings leave the CVM; non-conforming fields drop to counted gate summaries (`logship_gate_summary_total`).
+- **60-second rate caps (`<= 20 MB/day`):** Per-class, per-route/event, diagnostic (`openkey_warning` / `openkey_error`), and global (`40` events/min) Lua v2 window caps bound worst-case egress to `<= 20 MB/day` (`<= 600 MB` per 30 days) with `errors_dropped` accounting.
+- **Request correlation:** `openkey-api` forwards validated lowercase RFC 9562 `X-Request-Id` headers only to trusted first-party TinyCloud node origins (`apps/api/src/log.ts`), allowing operators to join `openkey_request.request_id` with node request telemetry across services.
+- **Deployment secrets:** Because `.github/workflows/deploy-api.yml` deploys `docker-compose.prod.yml` without `-e`, `BETTERSTACK_SOURCE_TOKEN` must be sealed in the CVM `encrypted_env` and listed in the compose/dstack `allowed_envs`.
 
 The exporter normalizes `did_pkh` rows to their lowercase EVM address, merges them with
 `address` rows, and emits each normalized identity once as compact JSON with only `kind`
