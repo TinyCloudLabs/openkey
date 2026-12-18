@@ -10,6 +10,7 @@
     approvalPasskeyOfferFresh,
     isPasskeyApprovalRefusal,
     passkeyPromptCopy,
+    PasskeyPromptError,
     tapStillCounts,
     type ApprovalPasskeyNeed,
   } from '$lib/approval-passkey';
@@ -70,7 +71,10 @@
   let approving = $state(false);
   let declining = $state(false);
   let refused = $state(false);
+  let notice = $state('');
   let error = $state('');
+  let passkeyInAppBrowser = $state(false);
+  let passkeyLinkCopyState = $state<'idle' | 'copied' | 'failed'>('idle');
   let peerRecognition = $state<PeerRecognitionState | null>(null);
   /** Browser wallets that announced themselves (EIP-6963), as on the other approval pages. */
   let wallets = $state<Eip1193[]>([]);
@@ -185,10 +189,26 @@
     document.querySelector<HTMLButtonElement>('[data-testid="space-host-approval"] button.approve')?.focus();
   }
 
+  async function copyPageLink() {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        passkeyLinkCopyState = 'failed';
+        return;
+      }
+      await navigator.clipboard.writeText(window.location.href);
+      passkeyLinkCopyState = 'copied';
+    } catch {
+      passkeyLinkCopyState = 'failed';
+    }
+  }
+
   async function refreshKeysAndPasskey() {
     if (!effectiveSession?.user?.id || request.approved || request.denied) return;
     loadingKeys = true;
+    notice = '';
     error = '';
+    passkeyInAppBrowser = false;
+    passkeyLinkCopyState = 'idle';
     refused = false;
     try {
       keys = activeKeys((await api.listKeys()).keys ?? []);
@@ -276,7 +296,11 @@
   async function approve() {
     if (!matchedKey || !model || approving || declining || refused || blockedReason) return;
     approving = true;
+    notice = '';
     error = '';
+    passkeyInAppBrowser = false;
+    passkeyLinkCopyState = 'idle';
+    let refocusApprove = false;
     try {
       const payload: Record<string, unknown> = { keyId: matchedKey.id };
       if (matchedKey.keyType === 'EXTERNAL') payload.externalSignature = await externalSignature(matchedKey);
@@ -290,8 +314,8 @@
           need = passkeyOffer;
           if (!need) return;
           if (need.required && !tapStillCounts()) {
-            error = passkeyPromptCopy.tapAgain;
-            void focusApprove();
+            notice = passkeyPromptCopy.tapAgain;
+            refocusApprove = true;
             return;
           }
         }
@@ -305,16 +329,23 @@
       if (isPasskeyApprovalRefusal(result.body)) await fetchPasskeyOffer(matchedKey);
       showRefusal(result.body, 'Could not approve this request. Try again.');
     } catch (cause) {
+      if (cause instanceof PasskeyPromptError) {
+        passkeyInAppBrowser = cause.kind === 'in-app-browser';
+      }
       error = cause instanceof Error ? cause.message : 'Could not approve this request. Try again.';
     } finally {
       approving = false;
+      if (refocusApprove) void focusApprove();
     }
   }
 
   async function decline() {
     if (approving || declining) return;
     declining = true;
+    notice = '';
     error = '';
+    passkeyInAppBrowser = false;
+    passkeyLinkCopyState = 'idle';
     try {
       const result = await post('deny', { reference: request.reference });
       if (result.ok) onDeclined();
@@ -376,6 +407,7 @@
           {approving}
           {declining}
           {refused}
+          notice={notice || null}
           error={error || null}
           approveBlockedReason={blockedReason}
           {peerRecognition}
@@ -391,6 +423,16 @@
           onSelectionChange={() => {}}
           onEditingChange={() => {}}
         />
+        {#if passkeyInAppBrowser && error}
+          <div class="mt-3 flex flex-wrap items-center gap-3 text-sm text-surface-600" data-testid="passkey-copy-link">
+            <Button variant="secondary" onclick={() => void copyPageLink()} class="rounded-xl">{passkeyPromptCopy.copyLink}</Button>
+            {#if passkeyLinkCopyState === 'copied'}
+              <span role="status">{passkeyPromptCopy.linkCopied}</span>
+            {:else if passkeyLinkCopyState === 'failed'}
+              <span role="status">{passkeyPromptCopy.copyLinkFailed}</span>
+            {/if}
+          </div>
+        {/if}
       {:else if keysLoaded && !matchedKey}
         <h1 use:focusHeading class="m-0 mb-2 text-[24px] leading-[1.2] font-bold tracking-[-0.012em] text-surface-950">This request is for another account</h1>
         <p class="m-0 mb-4 text-pretty" data-testid="space-host-other-account">

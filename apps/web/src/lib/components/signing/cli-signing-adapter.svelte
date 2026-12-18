@@ -102,6 +102,7 @@
   {selection}
   {editing}
   approving={transport.approving}
+  notice={transport.notice ?? null}
   error={transport.error}
   errorDetail={transport.errorDetail ?? null}
   approveBlockedReason={transport.approveBlockedReason ?? null}

@@ -245,6 +245,7 @@
   let loading = $state(true);
   let selectedKey = $state<EthereumKey | null>(null);
   let error = $state('');
+  let passkeyNotice = $state('');
   let failure = $state<{ view: StopView; retry?: () => void | Promise<void>; wantedWallet?: string } | null>(null);
   // TC-4607: the last biometric guard refusal; its notice shows while its words are the error on screen.
   let biometricRefusal = $state<{ code: string; message: string } | null>(null);
@@ -275,7 +276,7 @@
   let passkeyNeedFetchedAt = 0;
   // Set when the passkey prompt could not open in this app's built-in browser, to offer a copy of the link.
   let passkeyInAppBrowser = $state(false);
-  let passkeyLinkCopied = $state(false);
+  let passkeyLinkCopyState = $state<'idle' | 'copied' | 'failed'>('idle');
   let siweMessage = $state('');
   let preparing = $state(false);
   let permissionOptions = $state<DelegatePermission[]>([]);
@@ -549,6 +550,7 @@
     }
     updatingPermissions = true;
     error = '';
+    passkeyNotice = '';
     try {
       const data = await prepareDelegation(selectedKey, permissionsEdited ? selectedActionKeys : undefined);
       applyPreparedDelegation(data);
@@ -574,6 +576,7 @@
     expiryParam = ms === null ? requestedExpiryParam : `${Math.round(ms / 1000)}s`;
     updatingPermissions = true;
     error = '';
+    passkeyNotice = '';
     try {
       const data = await prepareDelegation(selectedKey, permissionsEdited ? selectedActionKeys : undefined);
       applyPreparedDelegation(data);
@@ -1380,11 +1383,15 @@
     // The next key starts the renewal box afresh (its default tick included).
     renewalDefaulted = false;
     renewalLeaseMs = null;
+    passkeyNotice = '';
+    passkeyInAppBrowser = false;
+    passkeyLinkCopyState = 'idle';
   }
 
   function showLinkWallet() {
     step = 'link-wallet';
     error = '';
+    passkeyNotice = '';
     selectedWallet = null;
   }
 
@@ -1392,6 +1399,7 @@
     selectedKey = null;
     step = 'select-key';
     error = '';
+    passkeyNotice = '';
     resetDelegationState();
   }
 
@@ -1400,6 +1408,7 @@
     if (declining || declined || !approvalRequestMode || !approvalReference) return;
     declining = true;
     error = '';
+    passkeyNotice = '';
     try {
       const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/deny`, {
         method: 'POST',
@@ -1498,6 +1507,7 @@
   // TC-4607: Allow on the biometric screen. Renewal is turned off and the chosen length is prepared into the
   // message before it is signed, so what is signed is exactly what was shown.
   async function allowBiometricAccess(durationMs: number) {
+    passkeyNotice = '';
     let waited = false;
     if (renewalLeaseMs !== null) {
       await changeRenewal(null);
@@ -1527,7 +1537,8 @@
 
   // Keeps the request on screen and moves focus back to Approve, so the next tap opens the passkey prompt.
   function askForOneMoreTap() {
-    error = passkeyPromptCopy.tapAgain;
+    error = '';
+    passkeyNotice = passkeyPromptCopy.tapAgain;
     void focusApproveControl();
   }
 
@@ -1542,14 +1553,19 @@
 
   async function copyPageLink() {
     try {
+      if (!navigator.clipboard?.writeText) {
+        passkeyLinkCopyState = 'failed';
+        return;
+      }
       await navigator.clipboard.writeText(window.location.href);
-      passkeyLinkCopied = true;
+      passkeyLinkCopyState = 'copied';
     } catch {
-      passkeyLinkCopied = false;
+      passkeyLinkCopyState = 'failed';
     }
   }
 
   function approveDelegate() {
+    passkeyNotice = '';
     if (approveBlockedByFailure) return;
     if (hostNeedsAcknowledgment && !hostAcknowledged) {
       error = 'Confirm that you run or trust this TinyCloud node.';
@@ -1664,6 +1680,7 @@
 
     updatingPermissions = true;
     error = '';
+    passkeyNotice = '';
 
     try {
       const data = await prepareDelegation(selectedKey, nextKeys, forceFinite);
@@ -1687,6 +1704,7 @@
 
     updatingPermissions = true;
     error = '';
+    passkeyNotice = '';
 
     try {
       const data = await prepareDelegation(selectedKey);
@@ -1734,8 +1752,9 @@
   async function doManagedDelegate(refreshAttempted = false) {
     delegating = true;
     error = '';
+    passkeyNotice = '';
     passkeyInAppBrowser = false;
-    passkeyLinkCopied = false;
+    passkeyLinkCopyState = 'idle';
     const key = selectedKey;
     const actions = [...selectedActionKeys];
 
@@ -1877,6 +1896,7 @@
 
     delegating = true;
     error = '';
+    passkeyNotice = '';
 
     try {
       const provider = getSigningProvider();
@@ -2619,6 +2639,7 @@
               maxDurationMs={biometricDurations.maxMs}
               approving={delegating || updatingPermissions}
               {declining}
+              notice={passkeyNotice || null}
               error={error || null}
               releaseHref={biometricReleaseLink}
               onallow={(choice) => void allowBiometricAccess(choice.durationMs)}
@@ -2649,6 +2670,7 @@
               signInApp={requester?.displayName ?? null}
               transport={{
                 approving: delegating || updatingPermissions,
+                notice: passkeyNotice || null,
                 error,
                 approveBlockedReason,
                 approveBlockedByFailure,
@@ -2730,6 +2752,12 @@
           <p class="text-surface-500 text-sm mt-1">Review what the CLI will be able to do</p>
         </header>
 
+        {#if passkeyNotice}
+          <div class="w-full bg-surface-50 border border-surface-200 text-surface-700 px-4 py-3 rounded-xl mb-4 text-sm" role="status">
+            {passkeyNotice}
+          </div>
+        {/if}
+
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">
             {error}
@@ -2795,10 +2823,12 @@
         {/if}
 
         {#if passkeyInAppBrowser && error}
-          <div class="mt-3 flex items-center gap-3 text-sm text-surface-600" data-testid="passkey-copy-link">
+          <div class="mt-3 flex flex-wrap items-center gap-3 text-sm text-surface-600" data-testid="passkey-copy-link">
             <Button variant="secondary" onclick={() => void copyPageLink()} class="rounded-xl">{passkeyPromptCopy.copyLink}</Button>
-            {#if passkeyLinkCopied}
+            {#if passkeyLinkCopyState === 'copied'}
               <span role="status">{passkeyPromptCopy.linkCopied}</span>
+            {:else if passkeyLinkCopyState === 'failed'}
+              <span role="status">{passkeyPromptCopy.copyLinkFailed}</span>
             {/if}
           </div>
         {/if}

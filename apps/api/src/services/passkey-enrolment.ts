@@ -5,7 +5,6 @@ import {
   generateAuthenticationOptions,
   verifyAuthenticationResponse,
   type AuthenticationResponseJSON,
-  type AuthenticatorTransportFuture,
   type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/server';
 import type { PrismaClient } from '@openkey/db';
@@ -270,7 +269,6 @@ export async function verifyPasskeyStepUp(
       id: passkey.credentialID,
       publicKey: new Uint8Array(Buffer.from(passkey.publicKey, 'base64')),
       counter: passkey.counter,
-      transports: passkey.transports ? passkey.transports.split(',') as AuthenticatorTransportFuture[] : undefined,
     },
     requireUserVerification: true,
   }).catch(() => null);

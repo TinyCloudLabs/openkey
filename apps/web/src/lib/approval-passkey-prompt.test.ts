@@ -61,9 +61,21 @@ describe('passkey prompt words', () => {
     expect(passkeyPromptFailureMessage('in-app-browser')).toBe(passkeyPromptCopy.inAppBrowser);
     expect(passkeyPromptFailureMessage('blocked')).toBe(passkeyPromptCopy.blocked);
     expect(passkeyPromptFailureMessage('cancelled')).toBe(passkeyApprovalCopy.cancelled);
-    for (const words of [...Object.values(passkeyPromptCopy), ...Object.values(passkeyRoleCopy)]) {
+    const allCopy = [
+      ...Object.values(passkeyPromptCopy),
+      ...Object.values(passkeyRoleCopy),
+      passkeyApprovalCopy.needsPasskey,
+      passkeyApprovalCopy.needsApprovingPasskey,
+    ];
+    for (const words of allCopy) {
       expect(words).not.toMatch(RAW_NAMES);
+      expect(words).not.toContain('’');
     }
+    expect(passkeyRoleCopy.signsInOnlyNoApproverHelp).toBe(
+      "A passkey that signs in only can't confirm approvals. Tap Add Passkey and confirm with an email code to add one that can.",
+    );
+    expect(passkeyApprovalCopy.needsApprovingPasskey).toBe('Add a passkey that can approve to use this.');
+    expect(passkeyPromptCopy.copyLinkFailed).toBe("Couldn't copy automatically. Copy the link from the address bar above.");
   });
 
   test('a failed prompt carries its kind and words', () => {

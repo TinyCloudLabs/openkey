@@ -142,7 +142,8 @@ test('when the request is prepared again after Approve, the page asks for one mo
   ]);
   const preparesBefore = calls.prepares;
   await approve(page).click();
-  await expect(page.getByText('Your passkey is ready. Tap again to confirm.')).toBeVisible();
+  await expect(page.getByRole('status')).toHaveText('Your passkey is ready. Tap again to confirm.');
+  await expect(page.getByRole('alert')).toHaveCount(0);
   await expect.poll(() => calls.prepares).toBe(preparesBefore + 1);
   expect(calls.delegates).toHaveLength(1);
   await expect(approve(page)).toBeFocused();
@@ -164,4 +165,27 @@ test('when the request is prepared again and no passkey is asked, Approve carrie
   expect(calls.prepares).toBe(preparesBefore + 1);
   expect(calls.delegates[1]).toMatchObject({ authorizationContextToken: `context-${preparesBefore + 1}` });
   expect(calls.delegates[1]).not.toHaveProperty('passkeyAssertion');
+});
+
+test('in an iOS in-app browser, Copy link surfaces a fallback notice when clipboard write fails', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)',
+      configurable: true,
+    });
+    Object.defineProperty(navigator.credentials, 'get', {
+      value: () => Promise.reject(new DOMException('Not allowed', 'NotAllowedError')),
+      configurable: true,
+    });
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: () => Promise.reject(new Error('Clipboard unavailable')) },
+      configurable: true,
+    });
+  });
+  await open(page, [offer('token-1')]);
+  await approve(page).click();
+  await expect(page.getByRole('alert')).toHaveText("Passkeys may not work in this app's built-in browser. Open this page in Safari, then try again.");
+  const copySection = page.getByTestId('passkey-copy-link');
+  await copySection.getByRole('button', { name: 'Copy link' }).click();
+  await expect(copySection.getByRole('status')).toHaveText("Couldn't copy automatically. Copy the link from the address bar above.");
 });

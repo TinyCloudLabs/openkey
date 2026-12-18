@@ -88,14 +88,25 @@ test('asking on more approvals saves at once; asking on fewer sends a passkey as
   await card.screenshot({ path: test.info().outputPath('passkey-approvals.png') });
 });
 
-test('without a passkey that can confirm approvals the choices are disabled', async ({ page }) => {
+test('without a passkey that can confirm approvals the choices are disabled and Settings explains what to add', async ({ page }) => {
   await setup(page, { mode: 'SENSITIVE', stepUpPasskeys: 0 });
   await page.goto('/dashboard/settings');
   const card = page.locator('#passkey-approvals');
-  await expect(card.getByText('Add a passkey to use this.')).toBeVisible();
+  await expect(card.getByText('Add a passkey that can approve to use this.')).toBeVisible();
+  await expect(page.getByText("A passkey that signs in only can't confirm approvals. Tap Add Passkey and confirm with an email code to add one that can.")).toBeVisible();
   for (const name of ['Every approval', 'Only for sensitive access', 'Never']) {
     await expect(card.getByRole('radio', { name })).toBeDisabled();
   }
+});
+
+test('with no passkeys at all, Settings asks to add a passkey', async ({ page }) => {
+  await setup(page, { mode: 'SENSITIVE', stepUpPasskeys: 0 });
+  await page.route('**/passkey/list-user-passkeys', (route) => json(route, []));
+  await page.goto('/dashboard/settings');
+  const card = page.locator('#passkey-approvals');
+  await expect(card.getByText('Add a passkey to use this.')).toBeVisible();
+  await expect(page.getByText('Add a passkey that can approve to use this.')).toHaveCount(0);
+  await expect(page.getByText("A passkey that signs in only can't confirm approvals.", { exact: false })).toHaveCount(0);
 });
 
 test('a passkey the API does not accept leaves the choice where it was, with the Settings line', async ({ page }) => {
@@ -122,5 +133,64 @@ test('each passkey says whether it signs in and approves, or signs in only', asy
   ]));
   await page.goto('/dashboard/settings');
   await expect(page.getByTestId('passkey-role')).toHaveText(['Signs in and approves', 'Signs in only']);
-  await expect(page.getByText('A passkey that signs in only can’t confirm approvals.', { exact: false })).toBeVisible();
+  await expect(page.getByText("A passkey that signs in only can't confirm approvals.", { exact: false })).toBeVisible();
+});
+
+test('dismissing the passkey prompt preserves a fresh unspent offer, while an offer aged four minutes is refetched', async ({ page }) => {
+  await page.addInitScript(() => {
+    const realNow = Date.now.bind(Date);
+    (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 0;
+    Date.now = () => realNow() + ((window as unknown as { __clockOffsetMs: number }).__clockOffsetMs || 0);
+  });
+  await virtualAuthenticator(page);
+  const calls = await setup(page, { mode: 'SENSITIVE', stepUpPasskeys: 1 });
+  let tokenNum = 0;
+  await page.route('**/api/account/passkey-approval/options', (route) => {
+    calls.options.push(route.request().postDataJSON());
+    tokenNum += 1;
+    return json(route, { challengeToken: `token-${tokenNum}`, options: {
+      challenge: randomBytes(32).toString('base64url'), rpId: 'localhost', userVerification: 'required', timeout: 60000,
+      allowCredentials: [{ id: credentialId.toString('base64url'), type: 'public-key', transports: ['internal'] }],
+    } });
+  });
+  let dismissPrompt = true;
+  await page.addInitScript(() => {
+    const realGet = navigator.credentials.get.bind(navigator.credentials);
+    (window as unknown as { __dismissPasskey: boolean }).__dismissPasskey = true;
+    Object.defineProperty(navigator.credentials, 'get', {
+      value: (opts?: CredentialRequestOptions) => {
+        if ((window as unknown as { __dismissPasskey: boolean }).__dismissPasskey) {
+          return Promise.reject(new DOMException('User cancelled', 'AbortError'));
+        }
+        return realGet(opts);
+      },
+      configurable: true,
+    });
+  });
+
+  await page.goto('/dashboard/settings');
+  const card = page.locator('#passkey-approvals');
+  await expect.poll(() => calls.options.length).toBe(1);
+
+  // First tap dismisses the prompt: unspent token-1 stays held without refetching.
+  await card.getByRole('radio', { name: 'Never' }).click();
+  await expect(card.getByRole('alert')).toHaveText("Your passkey didn't confirm this. Try again.");
+  expect(calls.options).toHaveLength(1);
+
+  // Wait 3m59s (just under 4m) and dismiss again: token-1 is still fresh and reused, keeping original fetchedAt.
+  await page.evaluate(() => { (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 239_000; });
+  await card.getByRole('radio', { name: 'Never' }).click();
+  await expect(card.getByRole('alert')).toHaveText("Your passkey didn't confirm this. Try again.");
+  expect(calls.options).toHaveLength(1);
+
+  // Advance 2 more seconds (past 4m from original fetch): the expired offer is NOT restored, so next tap fetches token-2.
+  await page.evaluate(() => {
+    (window as unknown as { __clockOffsetMs: number }).__clockOffsetMs = 241_000;
+    (window as unknown as { __dismissPasskey: boolean }).__dismissPasskey = false;
+  });
+  await card.getByRole('radio', { name: 'Never' }).click();
+  await expect.poll(() => calls.patches.length).toBe(1);
+  expect(calls.options).toHaveLength(2);
+  expect(calls.patches[0]).toMatchObject({ mode: 'NEVER', passkeyAssertion: { challengeToken: 'token-2' } });
+  void dismissPrompt;
 });

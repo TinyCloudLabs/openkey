@@ -91,6 +91,9 @@ export interface CliSigningTransport {
   /** True while the CLI is delegating or updating permissions. */
   approving: boolean;
 
+  /** Latest neutral status string, or null. */
+  notice?: string | null;
+
   /** Latest error string, or null. */
   error: string | null;
   /** Server-supplied reason for `error`, shown collapsed under it; absent or null when there is none. */

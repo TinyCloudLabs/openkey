@@ -89,6 +89,7 @@
   let loadingTinyCloudApps = $state(true);
   let savingTinyCloudAppId = $state<string | null>(null);
   let tinyCloudAppsError = $state('');
+  let tinyCloudAppSaveNotice = $state('');
   let tinyCloudAppSaveError = $state('');
   let tinyCloudConfirmation = $state<null | {
     kind: 'mode';
@@ -100,8 +101,10 @@
   let tinyCloudConfirmationReturnFocus = $state<HTMLElement | null>(null);
   // TC-3442: taking shared control may need the passkey. The confirm step holds the offer for its
   // change: null until it arrives or when the fetch failed (the API's refusal then says why).
-  let tinyCloudPasskeyNeed = $state<ApprovalPasskeyNeed | null>(null);
+  let tinyCloudPasskeyNeed = $state<{ need: ApprovalPasskeyNeed; fetchedAt: number } | null>(null);
   let tinyCloudPasskeyRequest = 0;
+  let confirmingTinyCloud = $state(false);
+  let tinyCloudConfirmationNotice = $state('');
   let tinyCloudConfirmationError = $state('');
 
   // Edit state
@@ -241,10 +244,10 @@
     }
   }
 
-  function takePasskeyApprovalOffer(mode: PasskeyApprovalMode): ApprovalPasskeyOffer | null {
+  function takePasskeyApprovalOffer(mode: PasskeyApprovalMode): HeldOffer | null {
     const held = passkeyApprovalOffers[mode];
     delete passkeyApprovalOffers[mode];
-    return held && approvalPasskeyOfferFresh(held.fetchedAt) ? held.offer : null;
+    return held && approvalPasskeyOfferFresh(held.fetchedAt) ? held : null;
   }
 
   // Asking for the passkey on fewer approvals needs the passkey itself, bound to the new choice (TC-3442).
@@ -254,29 +257,30 @@
     savingPasskeyApproval = true;
     passkeyApprovalError = '';
     passkeyApprovalNotice = '';
-    let offer: ApprovalPasskeyOffer | null = null;
+    let held: HeldOffer | null = null;
     try {
       let assertion: ApprovalPasskeyAssertion | undefined;
       if (lowersPasskeyApprovalMode(current.mode, mode)) {
-        offer = takePasskeyApprovalOffer(mode);
-        if (!offer) {
-          offer = await api.passkeyApprovalSettingOffer(mode);
+        held = takePasskeyApprovalOffer(mode);
+        if (!held) {
+          const offer = await api.passkeyApprovalSettingOffer(mode);
+          held = { offer, fetchedAt: Date.now() };
           if (!tapStillCounts()) {
             // The fetch outlasted the tap: keep the offer and ask for one more tap.
-            passkeyApprovalOffers[mode] = { offer, fetchedAt: Date.now() };
+            passkeyApprovalOffers[mode] = held;
             passkeyApprovalNotice = passkeyPromptCopy.tapAgain;
             return;
           }
         }
-        assertion = await confirmApprovalPasskey(offer);
+        assertion = await confirmApprovalPasskey(held.offer);
       }
       const updated = await api.updatePasskeyApprovalSetting(mode, assertion);
       passkeyApproval = { ...updated, passkeys: updated.passkeys ?? current.passkeys };
       prefetchPasskeyApprovalOffers(passkeyApproval);
     } catch (e) {
-      if (e instanceof PasskeyPromptError && offer) {
-        // Nothing reached the API, so the same offer answers the next tap.
-        passkeyApprovalOffers[mode] = { offer, fetchedAt: Date.now() };
+      if (e instanceof PasskeyPromptError && held && approvalPasskeyOfferFresh(held.fetchedAt)) {
+        // Nothing reached the API, so the same offer answers the next tap while it stays fresh.
+        passkeyApprovalOffers[mode] = held;
       } else if (isPasskeyApprovalRefusal(e) && passkeyApproval) {
         // The API spent the offer: fetch new ones.
         prefetchPasskeyApprovalOffers(passkeyApproval);
@@ -313,7 +317,9 @@
   function openTinyCloudConfirmation(confirmation: NonNullable<typeof tinyCloudConfirmation>) {
     tinyCloudConfirmationReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     tinyCloudConfirmationText = '';
+    tinyCloudConfirmationNotice = '';
     tinyCloudConfirmationError = '';
+    confirmingTinyCloud = false;
     tinyCloudConfirmation = confirmation;
     loadTinyCloudPasskey(confirmation);
     void tick().then(() => tinyCloudConfirmationInput?.focus());
@@ -323,14 +329,16 @@
     const request = ++tinyCloudPasskeyRequest;
     tinyCloudPasskeyNeed = null;
     api.tinyCloudManageKeyPasskey(confirmation.mode, tinyCloudManageKeyPolicyEpoch)
-      .then((need) => { if (request === tinyCloudPasskeyRequest) tinyCloudPasskeyNeed = need; }, () => {});
+      .then((need) => { if (request === tinyCloudPasskeyRequest) tinyCloudPasskeyNeed = { need, fetchedAt: Date.now() }; }, () => {});
   }
 
   function dismissTinyCloudConfirmation() {
     const returnFocus = tinyCloudConfirmationReturnFocus;
     tinyCloudConfirmation = null;
     tinyCloudConfirmationText = '';
+    tinyCloudConfirmationNotice = '';
     tinyCloudConfirmationError = '';
+    confirmingTinyCloud = false;
     tinyCloudConfirmationReturnFocus = null;
     tinyCloudPasskeyRequest++;
     tinyCloudPasskeyNeed = null;
@@ -414,24 +422,28 @@
     if (savingTinyCloudAppId || app.disabled) return;
     const previous = app.enabled;
     savingTinyCloudAppId = app.clientId;
+    tinyCloudAppSaveNotice = '';
     tinyCloudAppSaveError = '';
+    let offerKey: string | null = null;
+    let heldOffer: { need: ApprovalPasskeyNeed; fetchedAt: number } | null = null;
     try {
       let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
       if (enabled) {
-        const offerKey = `${app.clientId}\0${tinyCloudManageKeyPolicyEpoch}`;
+        offerKey = `${app.clientId}\0${tinyCloudManageKeyPolicyEpoch}`;
         const held = tinyCloudAppOffers[offerKey];
         delete tinyCloudAppOffers[offerKey];
-        let need = held && approvalPasskeyOfferFresh(held.fetchedAt) ? held.need : null;
-        if (!need) {
-          need = await api.tinyCloudManageKeyAppPasskey(app.clientId, true, tinyCloudManageKeyPolicyEpoch);
+        heldOffer = held && approvalPasskeyOfferFresh(held.fetchedAt) ? held : null;
+        if (!heldOffer) {
+          const need = await api.tinyCloudManageKeyAppPasskey(app.clientId, true, tinyCloudManageKeyPolicyEpoch);
+          heldOffer = { need, fetchedAt: Date.now() };
           if (need.required && !tapStillCounts()) {
             // The fetch outlasted the tap: keep the offer and ask for one more tap.
-            tinyCloudAppOffers[offerKey] = { need, fetchedAt: Date.now() };
-            tinyCloudAppSaveError = passkeyPromptCopy.tapAgain;
+            tinyCloudAppOffers[offerKey] = heldOffer;
+            tinyCloudAppSaveNotice = passkeyPromptCopy.tapAgain;
             return;
           }
         }
-        passkeyAssertion = await answerApprovalPasskey(need);
+        passkeyAssertion = await answerApprovalPasskey(heldOffer.need);
       }
       tinyCloudApps = tinyCloudApps.map((candidate) => candidate.clientId === app.clientId
         ? { ...candidate, enabled }
@@ -448,6 +460,10 @@
       tinyCloudManageKeyPolicyEpoch = result.policyEpoch;
       await loadTinyCloudManageKeyApps();
     } catch (e: any) {
+      if (e instanceof PasskeyPromptError && offerKey && heldOffer && approvalPasskeyOfferFresh(heldOffer.fetchedAt)) {
+        // Nothing reached the API, so the same offer answers the next tap while it stays fresh.
+        tinyCloudAppOffers[offerKey] = heldOffer;
+      }
       tinyCloudApps = tinyCloudApps.map((candidate) => candidate.clientId === app.clientId
         ? { ...candidate, enabled: previous }
         : candidate);
@@ -459,14 +475,48 @@
   }
 
   async function confirmTinyCloudChange() {
-    if (!tinyCloudConfirmation || tinyCloudConfirmationText !== 'TAKE CONTROL') return;
+    if (!tinyCloudConfirmation || tinyCloudConfirmationText !== 'TAKE CONTROL' || confirmingTinyCloud) return;
     const action = tinyCloudConfirmation;
+    tinyCloudConfirmationNotice = '';
+    tinyCloudConfirmationError = '';
+    let need = tinyCloudPasskeyNeed?.need ?? null;
+    if (tinyCloudPasskeyNeed && tinyCloudPasskeyNeed.need.required && !approvalPasskeyOfferFresh(tinyCloudPasskeyNeed.fetchedAt)) {
+      confirmingTinyCloud = true;
+      const request = ++tinyCloudPasskeyRequest;
+      tinyCloudPasskeyNeed = null;
+      let refocus = false;
+      try {
+        const fresh = await api.tinyCloudManageKeyPasskey(action.mode, tinyCloudManageKeyPolicyEpoch);
+        if (request !== tinyCloudPasskeyRequest) return;
+        tinyCloudPasskeyNeed = { need: fresh, fetchedAt: Date.now() };
+        need = fresh;
+        if (need.required && !tapStillCounts()) {
+          tinyCloudConfirmationNotice = passkeyPromptCopy.tapAgain;
+          refocus = true;
+        }
+      } catch {
+        if (request === tinyCloudPasskeyRequest) {
+          tinyCloudConfirmationError = passkeyApprovalCopy.offerFailed;
+        }
+        return;
+      } finally {
+        confirmingTinyCloud = false;
+      }
+      if (refocus) {
+        await tick();
+        tinyCloudConfirmationDialog?.querySelector<HTMLButtonElement>('[data-testid="tinycloud-confirm-change"]')?.focus();
+        return;
+      }
+    }
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
     try {
       // First, before any other await: the passkey prompt needs the tap's user gesture.
-      passkeyAssertion = await answerApprovalPasskey(tinyCloudPasskeyNeed);
+      passkeyAssertion = await answerApprovalPasskey(need);
     } catch (e) {
-      // Nothing reached the API: the confirm step stays, and the same offer can be tried again.
+      // Nothing reached the API: the confirm step stays, and the same offer can be tried again while still fresh.
+      if (tinyCloudPasskeyNeed?.need.required && !approvalPasskeyOfferFresh(tinyCloudPasskeyNeed.fetchedAt)) {
+        loadTinyCloudPasskey(action);
+      }
       tinyCloudConfirmationError = (e as Error).message;
       return;
     }
@@ -694,7 +744,9 @@
         {/each}
       </div>
 
-      {#if signsInOnlyPasskeys > 0}
+      {#if passkeyApproval && passkeyApproval.stepUpPasskeys === 0}
+        <p class="mt-4 text-sm text-surface-500">{passkeyRoleCopy.signsInOnlyNoApproverHelp}</p>
+      {:else if signsInOnlyPasskeys > 0}
         <p class="mt-4 text-sm text-surface-500">{passkeyRoleCopy.signsInOnlyHelp}</p>
       {/if}
       {#if passkeys.length === 1}
@@ -730,7 +782,9 @@
     {#if loadingPasskeyApproval}
       <p class="mt-3 text-sm text-surface-400">Loading...</p>
     {:else if passkeyApproval && passkeyApproval.stepUpPasskeys === 0}
-      <p class="mt-3 text-sm text-surface-500">{passkeyApprovalCopy.needsPasskey}</p>
+      <p class="mt-3 text-sm text-surface-500">
+        {passkeys.length > 0 ? passkeyApprovalCopy.needsApprovingPasskey : passkeyApprovalCopy.needsPasskey}
+      </p>
     {:else if passkeyApproval?.mode === 'NEVER'}
       <p class="mt-3 text-sm text-amber-700">{passkeyApprovalCopy.neverWarning}</p>
     {/if}
@@ -750,6 +804,7 @@
       {renewalLeases}
       loadingApps={loadingTinyCloudApps}
       appsError={tinyCloudAppsError}
+      appSaveNotice={tinyCloudAppSaveNotice}
       appSaveError={tinyCloudAppSaveError}
       leasesError={renewalLeasesError}
       savingAppId={savingTinyCloudAppId}
@@ -959,12 +1014,15 @@
           class="flex h-10 w-full rounded-xl border border-surface-200 bg-white px-3 py-2 text-sm text-surface-900 placeholder:text-surface-400 focus-visible:outline-none focus-visible:border-primary-500 focus-visible:ring-2 focus-visible:ring-primary-200"
         />
         <p class="mt-2 text-xs text-surface-500">{tinyCloudDisconnectCopy.sessionNote}</p>
+        {#if tinyCloudConfirmationNotice}
+          <p class="mt-3 text-sm text-surface-700" role="status">{tinyCloudConfirmationNotice}</p>
+        {/if}
         {#if tinyCloudConfirmationError}
           <p class="mt-3 text-sm text-red-600" role="alert">{tinyCloudConfirmationError}</p>
         {/if}
         <div class="mt-6 flex justify-end gap-3">
           <Button variant="secondary" onclick={dismissTinyCloudConfirmation}>Cancel</Button>
-          <Button onclick={confirmTinyCloudChange} disabled={tinyCloudConfirmationText !== 'TAKE CONTROL'}>
+          <Button data-testid="tinycloud-confirm-change" onclick={confirmTinyCloudChange} disabled={tinyCloudConfirmationText !== 'TAKE CONTROL' || confirmingTinyCloud}>
             Confirm change
           </Button>
         </div>

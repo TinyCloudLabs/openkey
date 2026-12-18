@@ -32,6 +32,7 @@
     renewalLeases = [],
     loadingApps = false,
     appsError = '',
+    appSaveNotice = '',
     appSaveError = '',
     leasesError = '',
     savingAppId = null,
@@ -46,6 +47,7 @@
     renewalLeases: RenewalLease[];
     loadingApps?: boolean;
     appsError?: string;
+    appSaveNotice?: string;
     appSaveError?: string;
     leasesError?: string;
     savingAppId?: string | null;
@@ -317,6 +319,9 @@
 
   {#if notice}
     <p role="status" class="mb-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700">{notice}</p>
+  {/if}
+  {#if appSaveNotice}
+    <p role="status" class="mb-4 rounded-lg border border-surface-200 bg-surface-50 p-3 text-sm text-surface-700">{appSaveNotice}</p>
   {/if}
   {#if appSaveError}
     <p role="alert" class="mb-4 text-sm text-red-600">{appSaveError}</p>

@@ -33,7 +33,8 @@ export function passkeyRoleLabel(
 export const passkeyRoleCopy = {
   approves: 'Signs in and approves',
   signsInOnly: 'Signs in only',
-  signsInOnlyHelp: 'A passkey that signs in only can’t confirm approvals. To add one that can, tap Add Passkey and confirm with a passkey that signs in and approves.',
+  signsInOnlyHelp: "A passkey that signs in only can't confirm approvals. To add one that can, tap Add Passkey and confirm with a passkey that signs in and approves.",
+  signsInOnlyNoApproverHelp: "A passkey that signs in only can't confirm approvals. Tap Add Passkey and confirm with an email code to add one that can.",
   // The same words the API sends with `passkey_not_step_up_capable`.
   signsInOnlyRefusal: "This passkey can sign in but can't approve. In Settings, add a passkey and confirm it with one that can approve, then try again.",
   // Settings says the same without pointing at itself.
@@ -179,6 +180,7 @@ export const passkeyPromptCopy = {
   tapAgain: 'Your passkey is ready. Tap again to confirm.',
   copyLink: 'Copy link',
   linkCopied: 'Link copied. Paste it into Safari.',
+  copyLinkFailed: "Couldn't copy automatically. Copy the link from the address bar above.",
 } as const;
 
 /**
@@ -308,6 +310,7 @@ export const passkeyApprovalCopy = {
   ] as const satisfies readonly { mode: PasskeyApprovalMode; label: string }[],
   neverWarning: 'Anyone signed in as you can approve without your passkey.',
   needsPasskey: 'Add a passkey to use this.',
+  needsApprovingPasskey: 'Add a passkey that can approve to use this.',
   cancelled: "Your passkey didn't confirm this. Try again.",
   loadFailed: "Couldn't load this setting.",
   offerFailed: "Couldn't get your passkey ready. Try again.",

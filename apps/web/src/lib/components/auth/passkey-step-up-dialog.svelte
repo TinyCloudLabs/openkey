@@ -1,7 +1,7 @@
 <script lang="ts">
   // TC-1198: confirms a passkey change with an email code or an existing
   // passkey, then hands back to the caller to retry the change.
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Button from '$lib/components/ui/button.svelte';
   import {
     fetchPasskeyStepUpOptions,
@@ -41,8 +41,17 @@
   function prefetchPasskeyOptions(): Promise<PasskeyStepUpOptions | null> {
     passkeyOptions = null;
     const pending = fetchPasskeyStepUpOptions().then(
-      (options) => { if (passkeyOptionsPending === pending) passkeyOptions = options; return options; },
-      () => null,
+      (options) => {
+        if (passkeyOptionsPending === pending) {
+          passkeyOptions = options;
+          passkeyOptionsPending = null;
+        }
+        return options;
+      },
+      () => {
+        if (passkeyOptionsPending === pending) passkeyOptionsPending = null;
+        return null;
+      },
     );
     passkeyOptionsPending = pending;
     return pending;
@@ -74,28 +83,39 @@
     }
   }
 
-  const usePasskey = () => run(async () => {
-    const pending = passkeyOptionsPending;
-    let options = takeFreshOptions();
-    if (!options) {
-      // The options are not here yet: get them, and open the prompt only if the browser still counts this tap.
-      options = (pending ? await pending : null) ?? await fetchPasskeyStepUpOptions();
-      if (!tapStillCounts()) {
-        passkeyOptions = options;
-        notice = passkeyPromptCopy.tapAgain;
-        return;
+  const usePasskey = async () => {
+    let refocus = false;
+    await run(async () => {
+      const pending = passkeyOptionsPending;
+      let options = takeFreshOptions();
+      if (!options) {
+        // The options are not here yet: get them, and open the prompt only if the browser still counts this tap.
+        const waited = pending ? await pending : null;
+        options = waited && approvalPasskeyOfferFresh(waited.fetchedAt)
+          ? waited
+          : await fetchPasskeyStepUpOptions();
+        if (!tapStillCounts()) {
+          passkeyOptions = options;
+          notice = passkeyPromptCopy.tapAgain;
+          refocus = true;
+          return;
+        }
+        passkeyOptions = null;
+        passkeyOptionsPending = null;
       }
-      passkeyOptions = null;
-      passkeyOptionsPending = null;
+      try {
+        await verifyWithExistingPasskey(options);
+      } catch (cause) {
+        void prefetchPasskeyOptions();
+        throw cause;
+      }
+      onverified();
+    });
+    if (refocus) {
+      await tick();
+      dialog?.querySelector<HTMLButtonElement>('[data-testid="passkey-step-up-use-passkey"]')?.focus();
     }
-    try {
-      await verifyWithExistingPasskey(options);
-    } catch (cause) {
-      void prefetchPasskeyOptions();
-      throw cause;
-    }
-    onverified();
-  });
+  };
 
   const sendCode = () => run(async () => {
     await sendPasskeyStepUpCode(purpose);
@@ -140,7 +160,7 @@
     {:else}
       <div class="mt-5 flex flex-col gap-3">
         {#if offersPasskey}
-          <Button onclick={usePasskey} disabled={busy}>{busy ? 'Verifying…' : 'Use an existing passkey'}</Button>
+          <Button data-testid="passkey-step-up-use-passkey" onclick={usePasskey} disabled={busy}>{busy ? 'Verifying…' : 'Use an existing passkey'}</Button>
         {/if}
         {#if offersEmail}
           <Button variant={offersPasskey ? 'secondary' : 'default'} onclick={sendCode} disabled={busy}>
