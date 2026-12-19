@@ -434,8 +434,8 @@ describe("tinycloud.courier room capability labels", () => {
       ["Create invites for your Courier rooms", "sensitive", false],
       ["Add agents to your Courier rooms", "sensitive", false],
       ["Join your Courier rooms", "sensitive", false],
-      ["Read, write, list and delete your Courier data", "sensitive", false],
       ["Get notified when your Courier data changes", "attention", false],
+      ["Read, write, list and delete your Courier data", "sensitive", false],
     ]);
     expect(rows.some((row) => row.primaryText === "Post messages as you in your Courier rooms")).toBe(false);
     expect(sensitiveSummaryCount(rows)).toBe(6);
@@ -459,8 +459,8 @@ describe("tinycloud.courier room capability labels", () => {
       ["Add agents to your Courier rooms", "sensitive", false],
       ["Post messages as you in your Courier rooms", "sensitive", false],
       ["Join your Courier rooms", "sensitive", false],
-      ["Read, write, list and delete your Courier data", "sensitive", false],
       ["Get notified when your Courier data changes", "attention", false],
+      ["Read, write, list and delete your Courier data", "sensitive", false],
     ]);
     expect(sensitiveSummaryCount(rows)).toBe(7);
   });
