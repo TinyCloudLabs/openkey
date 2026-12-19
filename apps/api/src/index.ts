@@ -1,5 +1,5 @@
 import './log'; // Keep first: patches dependency console output before any dependency module runs.
-import './install-process-handlers'; // Install fatal handlers before dependency startup.
+import './install-process-handlers'; // Install fatal handlers before dependency startup (skipped under NODE_ENV=test).
 import { appleReviewEnabled } from './services/reviewer-apple-policy';
 import { startReviewerCleanup } from './services/reviewer-cleanup';
 import { reviewerCleanupNode } from './services/reviewer-cleanup-node';
@@ -563,42 +563,44 @@ app.onError(apiErrorHandler);
 import { createPrismaClient } from '@openkey/db';
 const ALL_SCOPES = ['openid', 'email', 'keys', 'offline_access'];
 
-(async () => {
-  try {
-    const prisma = createPrismaClient();
-    const result = await prisma.oauthClient.updateMany({
-      where: {
-        scopes: { equals: ['openid'] },
-      },
-      data: {
-        scopes: ALL_SCOPES,
-      },
-    });
-    if (result.count > 0) {
-      log('info', 'oauth_client_scopes_updated');
+if (process.env.NODE_ENV !== 'test') {
+  (async () => {
+    try {
+      const prisma = createPrismaClient();
+      const result = await prisma.oauthClient.updateMany({
+        where: {
+          scopes: { equals: ['openid'] },
+        },
+        data: {
+          scopes: ALL_SCOPES,
+        },
+      });
+      if (result.count > 0) {
+        log('info', 'oauth_client_scopes_updated');
+      }
+      await prisma.$disconnect();
+    } catch (err) {
+      logError('error', 'oauth_client_scopes_update_failed', err);
     }
-    await prisma.$disconnect();
-  } catch (err) {
-    logError('error', 'oauth_client_scopes_update_failed', err);
-  }
-})();
+  })();
 
-// Reviewer authority is settled before Bun can serve this module. A failure leaves every
-// reviewer refused and does not stop the API for ordinary users.
-log('info', 'api_starting');
-// TC-3554: one-time re-seal of keys sealed under the pre-move root. Off unless the compose enables it. Any
-// failure ends the process here, before Bun can serve this module: the API never listens on a half-migrated
-// database. Finished rows stay finished, so the restart policy resumes where this stopped. The process holds
-// two minutes before it exits, so a failure that will not go away retries about once per two minutes, not in
-// a tight loop against the KMS.
-try {
-  await resealLegacyAtBoot(authPrisma, createTeeClient());
-} catch (error) {
-  logLegacyResealFailed(error);
-  await new Promise((resolve) => setTimeout(resolve, 120_000));
-  throw error;
+  // Reviewer authority is settled before Bun can serve this module. A failure leaves every
+  // reviewer refused and does not stop the API for ordinary users.
+  log('info', 'api_starting');
+  // TC-3554: one-time re-seal of keys sealed under the pre-move root. Off unless the compose enables it. Any
+  // failure ends the process here, before Bun can serve this module: the API never listens on a half-migrated
+  // database. Finished rows stay finished, so the restart policy resumes where this stopped. The process holds
+  // two minutes before it exits, so a failure that will not go away retries about once per two minutes, not in
+  // a tight loop against the KMS.
+  try {
+    await resealLegacyAtBoot(authPrisma, createTeeClient());
+  } catch (error) {
+    logLegacyResealFailed(error);
+    await new Promise((resolve) => setTimeout(resolve, 120_000));
+    throw error;
+  }
+  await initializeReviewersAtBoot(authPrisma);
 }
-await initializeReviewersAtBoot(authPrisma);
 
 // Persisted cleanup runs outside account transactions and survives restarts.
 if (process.env.NODE_ENV !== 'test') startReviewerCleanup(authPrisma, reviewerCleanupNode);
@@ -620,6 +622,8 @@ if (process.env.NODE_ENV !== 'test') startKeyExportSweep(keyExportDeps);
 if (process.env.NODE_ENV !== 'test') startBiometricRetentionSweep(authPrisma);
 // Prime the cached database migration-contract check in the background at boot.
 if (process.env.NODE_ENV !== 'test') void apiReadiness.warmup();
+
+export { app };
 
 export default {
   port,

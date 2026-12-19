@@ -8,6 +8,7 @@ Nothing reaches production or npm unless these checks are green on the exact com
 |---|---|---|---|
 | `API test suite` | api-tests.yml | PR, push main | API unit suite (delegation, origin refusal, app-key refusal, …) |
 | `Renewal lease tests on Postgres` | api-tests.yml | PR, push main | lease lock and race cases on real Postgres |
+| `Log shipper boundary` | api-tests.yml | PR, push main | Vector 0.59.0 log-shipper allowlist, caps, byte budget, and compose boundary |
 | `Web browser specs` | web-browser-tests.yml | PR, push main | Playwright specs (skips inside when the web is untouched) |
 | `dstack key-derivation known answer` | dstack-key-guard.yml | PR, push main | any change to the sealing-key derivation |
 | `TEE mode fails closed` | dstack-key-guard.yml | PR, push main | API starts in production without `TEE_MODE=production` |

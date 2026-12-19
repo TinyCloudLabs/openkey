@@ -528,3 +528,126 @@ describe('API structured logging', () => {
     // Starting a process and an in-memory PGlite takes about 4 s on a busy host.
   }, 30_000);
 });
+
+describe('matchedRouteTemplate across requestLogger and apiErrorHandler', () => {
+  function parsedOutput(): Record<string, unknown>[] {
+    const records: Record<string, unknown>[] = [];
+    for (const chunk of output) {
+      for (const line of chunk.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            records.push(parsed as Record<string, unknown>);
+          }
+        } catch {
+          // Ignore non-JSON lines emitted by runtime helpers.
+        }
+      }
+    }
+    return records;
+  }
+
+  test('middleware short-circuit on a registered route logs matched route template instead of /api/*', async () => {
+    const mini = new Hono<ApiEnv>();
+    mini.onError(apiErrorHandler);
+    mini.use('/api/*', requestLogger);
+    mini.use('/api/*', async (c, next) => {
+      if (c.req.header('x-short-circuit') === '1') {
+        return c.json({ error: 'unauthorized' }, 401);
+      }
+      await next();
+    });
+    mini.post('/api/keys/:id/sign/passkey', (c) => c.json({ ok: true }));
+
+    const res = await mini.request('/api/keys/key-123/sign/passkey', {
+      method: 'POST',
+      headers: { 'x-short-circuit': '1' },
+    });
+    expect(res.status).toBe(401);
+
+    const reqLog = parsedOutput().find((entry) => entry.event === 'request');
+    expect(reqLog).toBeDefined();
+    expect(reqLog?.route).toBe('/api/keys/:id/sign/passkey');
+    expect(reqLog?.route).not.toBe('/api/*');
+    expect(reqLog?.status).toBe(401);
+  });
+
+  test('middleware short-circuit on an unregistered /api/* path logs <unmatched>', async () => {
+    const mini = new Hono<ApiEnv>();
+    mini.onError(apiErrorHandler);
+    mini.use('/api/*', requestLogger);
+    mini.use('/api/*', async (c) => c.json({ error: 'blocked' }, 403));
+    mini.post('/api/keys/:id/sign/passkey', (c) => c.json({ ok: true }));
+
+    const res = await mini.request('/api/unregistered/path/here', { method: 'GET' });
+    expect(res.status).toBe(403);
+
+    const reqLog = parsedOutput().find((entry) => entry.event === 'request');
+    expect(reqLog).toBeDefined();
+    expect(reqLog?.route).toBe('<unmatched>');
+  });
+
+  test('specific /api/auth/* routes log specific template while catch-all auth routes log /api/auth/*', async () => {
+    const mini = new Hono<ApiEnv>();
+    mini.use('/api/*', requestLogger);
+    mini.get('/api/auth/passkey-enrolment/challenge', (c) => c.json({ ok: true }));
+    mini.on(['POST', 'GET'], '/api/auth/*', (c) => c.json({ ok: true }));
+
+    const specificRes = await mini.request('/api/auth/passkey-enrolment/challenge');
+    expect(specificRes.status).toBe(200);
+    const catchAllRes = await mini.request('/api/auth/sign-in/email', { method: 'POST' });
+    expect(catchAllRes.status).toBe(200);
+
+    const reqLogs = parsedOutput().filter((entry) => entry.event === 'request');
+    expect(reqLogs).toHaveLength(2);
+    expect(reqLogs[0]?.route).toBe('/api/auth/passkey-enrolment/challenge');
+    expect(reqLogs[1]?.route).toBe('/api/auth/*');
+  });
+
+  test('apiErrorHandler logs matched registered route or <unmatched> when middleware throws', async () => {
+    const mini = new Hono<ApiEnv>();
+    mini.onError(apiErrorHandler);
+    mini.use('/api/*', requestLogger);
+    mini.use('/api/*', async () => {
+      throw new Error('middleware explosion');
+    });
+    mini.get('/api/approvals/:id', (c) => c.json({ ok: true }));
+
+    const resMatched = await mini.request('/api/approvals/req-42');
+    expect(resMatched.status).toBe(500);
+    const logsAfterMatched = parsedOutput();
+    const matchedErr = logsAfterMatched.find((entry) => entry.event === 'api_error');
+    const matchedReq = logsAfterMatched.find((entry) => entry.event === 'request');
+    expect(matchedErr?.route).toBe('/api/approvals/:id');
+    expect(matchedReq?.route).toBe('/api/approvals/:id');
+
+    output.length = 0;
+    const resUnmatched = await mini.request('/api/not-a-route/42');
+    expect(resUnmatched.status).toBe(500);
+    const logsAfterUnmatched = parsedOutput();
+    const unmatchedErr = logsAfterUnmatched.find((entry) => entry.event === 'api_error');
+    const unmatchedReq = logsAfterUnmatched.find((entry) => entry.event === 'request');
+    expect(unmatchedErr?.route).toBe('<unmatched>');
+    expect(unmatchedReq?.route).toBe('<unmatched>');
+  });
+
+  test('maps unknown HTTP methods to <other> instead of GET', async () => {
+    const mini = new Hono<ApiEnv>();
+    mini.use('*', requestLogger);
+    mini.get('/known', (c) => c.json({ ok: true }));
+    mini.post('/known', (c) => c.json({ ok: true }));
+
+    await mini.request('/known', { method: 'GET' });
+    await mini.request('/known', { method: 'POST' });
+    await mini.request('/unknown-method', { method: 'PROPFIND' });
+
+    const reqLogs = parsedOutput().filter((entry) => entry.event === 'request');
+    expect(reqLogs).toHaveLength(3);
+    expect(reqLogs[0]?.method).toBe('GET');
+    expect(reqLogs[1]?.method).toBe('POST');
+    expect(reqLogs[2]?.method).toBe('<other>');
+    expect(output.join('\n')).not.toContain('PROPFIND');
+  });
+});

@@ -17,6 +17,9 @@ const PINNED_ENTRYPOINT_SHA256 =
 
 type ComposeDoc = {
   services?: {
+    api?: {
+      environment?: unknown;
+    };
     'dstack-ingress'?: {
       image?: unknown;
       environment?: unknown;
@@ -221,4 +224,15 @@ process_domain() {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('api service in docker-compose.prod.yml pins NODE_ENV=production and never test', () => {
+  const compose = Bun.YAML.parse(readFileSync(prodComposePath, 'utf8')) as ComposeDoc;
+  const env = compose.services?.api?.environment;
+  const entries = Array.isArray(env)
+    ? env.filter((entry): entry is string => typeof entry === 'string')
+    : Object.entries((env ?? {}) as Record<string, unknown>).map(([k, v]) => `${k}=${String(v ?? '')}`);
+  const nodeEnvEntries = entries.filter((entry) => entry.startsWith('NODE_ENV='));
+  expect(nodeEnvEntries).toEqual(['NODE_ENV=production']);
+  expect(entries.some((entry) => entry === 'NODE_ENV=test' || entry.includes('${NODE_ENV'))).toBe(false);
 });
