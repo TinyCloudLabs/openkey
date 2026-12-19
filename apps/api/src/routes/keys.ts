@@ -54,6 +54,7 @@ import {
   webFlowIdFromHeader,
   type ApprovalBinding,
 } from '../services/approval-passkey';
+import { managedSigningCaller, messageApprovalSummary, type ApprovalStepUpContext } from '../services/approval-step-up';
 
 import { log, logError } from '../log';
 const prisma = createPrismaClient();
@@ -311,8 +312,8 @@ type SignBody = {
   elevatedAcknowledged?: boolean;
   /** TC-3442: `{ challengeToken, response }` for the challenge from `/sign/passkey`, when Approve needs the passkey. */
   passkeyAssertion?: unknown;
-  /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
-  passkeyUnsupported?: boolean;
+  /** The verified passkey confirmation from another device for this request (`/api/approval-step-up`). */
+  approvalStepUpId?: unknown;
 };
 
 // Hardening: registry record signing. Refused for any origin but TinyCloud One / Home, before a passkey is offered or a key is unsealed.
@@ -352,8 +353,22 @@ function signTypedDataPasskeyBinding(keyId: string, typedData: TypedDataDefiniti
   return { purpose: 'key_sign_typed_data', requestDigest: approvalRequestDigest(keyId, hashTypedData(typedData)) };
 }
 
+/**
+ * A message signature with a managed key is confirmed with a passkey only: on this device, or on a phone or another
+ * browser through the QR code. No email code, and no skip of repeat checks.
+ */
+function signingStepUp(requestOrigin: unknown, summary: string, stepUpId: unknown, userAgent: string | undefined): ApprovalStepUpContext {
+  return {
+    caller: () => managedSigningCaller(typeof requestOrigin === 'string' ? requestOrigin : null),
+    summary,
+    stepUpId,
+    userAgent,
+  };
+}
+
 /** A typed-data signature cannot be classified as standard access, so the passkey setting treats it as sensitive. */
 const TYPED_DATA_SENSITIVITY = 'sensitive';
+const TYPED_DATA_SUMMARY = 'Sign typed data with your OpenKey account';
 
 /** Parses typed data as viem will sign it; malformed data is a client error. */
 function checkedTypedData(body: { domain?: unknown; types?: unknown; primaryType?: unknown; message?: unknown }):
@@ -387,6 +402,8 @@ keysRouter.post('/:keyId/sign/passkey', async (c) => {
   return c.json(await approvalPasskeyOfferInFlow(
     prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, signPasskeyBinding(keyId, body),
     messageApprovalSensitivity(body.message, key.address), webFlowIdFromHeader(c.req.header(FLOW_PASSKEY_HEADER)),
+    undefined, undefined,
+    { stepUp: signingStepUp(body.requestOrigin, messageApprovalSummary(body.message, key.address), undefined, c.req.header('user-agent')) },
   ));
 });
 
@@ -408,7 +425,8 @@ keysRouter.post('/:keyId/sign-typed-data/passkey', async (c) => {
   if (key.keyType === 'EXTERNAL') return c.json({ required: false });
   return c.json(await approvalPasskeyOffer(
     prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, signTypedDataPasskeyBinding(keyId, checked.typedData),
-    TYPED_DATA_SENSITIVITY,
+    TYPED_DATA_SENSITIVITY, undefined, undefined,
+    { stepUp: signingStepUp(typedBody.requestOrigin, TYPED_DATA_SUMMARY, undefined, c.req.header('user-agent')) },
   ));
 });
 
@@ -511,7 +529,8 @@ keysRouter.post('/:keyId/sign', async (c) => {
   const gate = await checkApprovalPasskeySpendingFlow(
     prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, signPasskeyBinding(keyId, body),
     messageApprovalSensitivity(body.message, key.address), body.passkeyAssertion, webFlow,
-    undefined, undefined, { passkeyUnsupported: body.passkeyUnsupported === true },
+    undefined, undefined,
+    { stepUp: signingStepUp(body.requestOrigin, messageApprovalSummary(body.message, key.address), body.approvalStepUpId, c.req.header('user-agent')) },
   );
   if (gate.refusal) return c.json(gate.refusal, 403);
   await clearFlowPasskey(prisma, webFlow);
@@ -568,6 +587,8 @@ keysRouter.post('/:keyId/sign-typed-data', async (c) => {
     passkeyAssertion?: unknown;
     /** Verified origin of the requesting site, as for `/sign`. */
     requestOrigin?: string;
+    /** The verified passkey confirmation from another device for this request. */
+    approvalStepUpId?: unknown;
   }>();
   if (body === null || typeof body !== 'object') return c.json({ error: 'Invalid typed data: body must be an object' }, 400);
   const orgIssuerTypedRefusal = orgIssuerAuthorizationTypedDataRefusal(body);
@@ -593,7 +614,8 @@ keysRouter.post('/:keyId/sign-typed-data', async (c) => {
   // TC-3442: the account's passkey setting, before the key is unsealed.
   const passkeyRefusal = await checkApprovalPasskey(
     prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, signTypedDataPasskeyBinding(keyId, checked.typedData),
-    TYPED_DATA_SENSITIVITY, body.passkeyAssertion,
+    TYPED_DATA_SENSITIVITY, body.passkeyAssertion, undefined, undefined,
+    { stepUp: signingStepUp(body.requestOrigin, TYPED_DATA_SUMMARY, body.approvalStepUpId, c.req.header('user-agent')) },
   );
   if (passkeyRefusal) return c.json(passkeyRefusal, 403);
 

@@ -4,9 +4,10 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy,
+    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
     type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
+  import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
   import { activeKeys, ARCHIVED_KEY_MESSAGE } from '$lib/delegate-key-selection';
   import { clearSessionToken, getSessionToken, isEmbedContext } from '$lib/embed-passkey';
   import { isFromWidgetCounterparty, resolveWidgetOrigin } from '$lib/widget-transport';
@@ -64,7 +65,7 @@
 
   // Exact embedding origin; never '*' (TC-690).
   const origin = resolveWidgetOrigin($page.url.searchParams.get('origin'));
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime();
   const requester = originAuthority(origin ?? '');
   const reconnectHint = `Go back to ${requester || 'the requesting app'} and connect again to choose a key.`;
   const refusalMessage = $derived(archivedKey ? ARCHIVED_KEY_MESSAGE :
@@ -251,20 +252,26 @@
     error = '';
 
     // TC-3442: the passkey prompt comes first, straight from the tap. A dismissed prompt reached nothing: the same offer
-    // stays for the next tap.
+    // stays for the next tap. A window without passkeys confirms with an email code or a phone.
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
+    let approvalStepUpId: string | undefined;
     try {
-      passkeyAssertion = await answerApprovalPasskey(passkeyNeed);
+      ({ passkeyAssertion, approvalStepUpId } = await resolveApprovalPasskey(passkeyNeed, { answer: answerApprovalPasskey }));
     } catch (e: unknown) {
       if (version === requestVersion) {
         error = (e as Error).message;
         signing = false;
+        // The step-up dialog closed because the offer's challenge expired: replace the offer before the next tap.
+        if (isPasskeyApprovalRefusal(e)) {
+          passkeyOffer = null;
+          passkeyOfferRevision++;
+        }
       }
       return;
     }
 
     try {
-      const result = await api.signTypedData(key.id, typedData, passkeyAssertion, origin ?? undefined);
+      const result = await api.signTypedData(key.id, typedData, passkeyAssertion, origin ?? undefined, approvalStepUpId);
       if (version !== requestVersion) return;
       if (!checkKeyCredential(credential)) return;
       sendResponse({
@@ -401,6 +408,8 @@
             {error || offerFailure}
           </div>
         {/if}
+
+        <ApprovalSkipStatus need={passkeyOffer?.need} onstopped={() => { passkeyOffer = null; passkeyOfferRevision++; }} />
 
         <div class="flex gap-2 mt-1">
           <Button variant="secondary" size="sm" class="flex-1 rounded-xl" onclick={cancel}>Cancel</Button>

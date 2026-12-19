@@ -236,7 +236,7 @@ describe('the setup calls with a held token', () => {
     expect(calls[0]!.credentials).toBe('omit');
   });
 
-  test('approve forwards { passkeyUnsupported: true } when the runtime lacks passkey support', async () => {
+  test('approve forwards the email code proof as sent', async () => {
     const bodies: unknown[] = [];
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       bodies.push(init?.body ? JSON.parse(String(init.body)) : null);
@@ -244,7 +244,7 @@ describe('the setup calls with a held token', () => {
         status: 200, headers: { 'content-type': 'application/json' },
       });
     }) as typeof fetch;
-    await api.accountSetup.approve('row_1', { passkeyUnsupported: true });
-    expect(bodies).toEqual([{ passkeyUnsupported: true }]);
+    await api.accountSetup.approve('row_1', { emailCode: '123456' });
+    expect(bodies).toEqual([{ emailCode: '123456' }]);
   });
 });

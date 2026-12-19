@@ -5,7 +5,6 @@ import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/brow
 import { type ApprovalPasskeyAssertion } from './approval-passkey';
 import { TINYCLOUD_ONE_SETUP_URL } from './account-setup';
 import { getSessionToken, isEmbedContext } from './embed-passkey';
-import { passkeysSupportedInRuntime, withPasskeysFlag } from './passkey-support';
 import { resolveWidgetOrigin } from './widget-transport';
 
 export const SPACE_REGISTRATION_REQUEST = 'openkey:space-register:request';
@@ -262,10 +261,7 @@ export function openSpaceRegistrationWindow(input: {
   requestOrigin: string;
 }): Promise<SpaceRegistrationHandoffResult> {
   const own = window.location.origin;
-  const url = withPasskeysFlag(
-    `${own}/widget/space-register?via=embed&origin=${encodeURIComponent(own)}`,
-    passkeysSupportedInRuntime(),
-  );
+  const url = `${own}/widget/space-register?via=embed&origin=${encodeURIComponent(own)}`;
   const popup = window.open(url, `openkey-space-register-${Date.now()}`, POPUP_FEATURES);
   if (!popup) {
     return Promise.resolve({

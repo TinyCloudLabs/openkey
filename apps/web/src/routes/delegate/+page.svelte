@@ -30,8 +30,8 @@
     isBiometricRefusalCode,
   } from '$lib/delegate-failure-text';
   import { apiBusyOrEndedMessage } from '$lib/api-busy-or-ended';
-  import { PasskeyPromptError, answerApprovalPasskey, approvalPasskeyOfferFresh, isPasskeyApprovalRefusal, passkeyPromptCopy, resolveApprovalPasskey, tapStillCounts, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
-  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { PasskeyPromptError, approvalNeedsPasskeyPrompt, approvalPasskeyOfferStale, isPasskeyApprovalRefusal, passkeyPromptCopy, resolveApprovalPasskey, tapStillCounts, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
   import KeyPicker from '$lib/components/keys/KeyPicker.svelte';
   import SiweMessage from '$lib/components/ui/siwe-message.svelte';
   import CliSigningAdapter from '$lib/components/signing/cli-signing-adapter.svelte';
@@ -567,6 +567,21 @@
       expiryParam = previous.param;
       requestedExpiryParam = previous.requested;
       error = delegateErrorMessage(e, () => changeRenewal(leaseMs, windowMs), true);
+    } finally {
+      updatingPermissions = false;
+    }
+  }
+  // After the owner stops skipping checks for this app, prepare again so the approval asks for a passkey.
+  async function reloadPasskeyOffer() {
+    if (!selectedKey || !jwk) return;
+    updatingPermissions = true;
+    error = '';
+    passkeyNotice = '';
+    try {
+      const data = await prepareDelegation(selectedKey, permissionsEdited ? selectedActionKeys : undefined);
+      applyPreparedDelegation(data);
+    } catch (e: any) {
+      error = delegateErrorMessage(e, () => reloadPasskeyOffer(), true);
     } finally {
       updatingPermissions = false;
     }
@@ -1539,7 +1554,7 @@
 
   // True when Approve will open the passkey prompt.
   function passkeyPromptNeeded() {
-    return Boolean(passkeyNeed?.required) && passkeysSupportedInRuntime($page.url.searchParams);
+    return approvalNeedsPasskeyPrompt(passkeyNeed);
   }
 
   // Keeps the request on screen and moves focus back to Approve, so the next tap opens the passkey prompt.
@@ -1781,8 +1796,9 @@
         throw new OwnerMessageError('Missing authorization context token from /prepare. Please restart the delegation.');
       }
 
-      // An offer kept on screen too long is prepared again before the prompt opens.
-      if (key && passkeyPromptNeeded() && !approvalPasskeyOfferFresh(passkeyNeedFetchedAt)) {
+      // An offer kept on screen too long is prepared again before the passkey prompt or the step-up dialog opens: the
+      // dialog starts its step-up with the same challenge.
+      if (key && approvalPasskeyOfferStale(passkeyNeed, passkeyNeedFetchedAt)) {
         await refreshAuthorizationContext(key, actions);
         if (passkeyPromptNeeded() && !tapStillCounts()) {
           askForOneMoreTap();
@@ -1791,12 +1807,8 @@
       }
 
       const API_URL = import.meta.env.VITE_API_URL || '';
-      // Intentional behavior: when passkeys are unsupported in this runtime, skip the passkey
-      // prompt and signal `passkeyUnsupported: true` so approval proceeds with the session.
-      const { passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
-        passkeysSupported: passkeysSupportedInRuntime($page.url.searchParams),
-        answer: answerApprovalPasskey,
-      });
+      // A window without passkeys confirms with an email code or a phone instead.
+      const { passkeyAssertion, approvalStepUpId } = await resolveApprovalPasskey(passkeyNeed);
       const body: Record<string, unknown> = {
         keyId: selectedKey!.id,
         jwk,
@@ -1810,7 +1822,7 @@
         selectedActionIds: selectedActionKeys,
         protocolVersion: 1,
         ...(passkeyAssertion ? { passkeyAssertion } : {}),
-        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
+        ...(approvalStepUpId ? { approvalStepUpId } : {}),
       };
       if (approvalRequestMode) body.approvalRequestId = approvalRequestId;
       if (permissionsEdited) {
@@ -2688,6 +2700,7 @@
               ondeny={() => (approvalRequestMode ? void declineRequest() : deviceMerged ? handleDeviceCodeMismatch() : goBack())}
             />
           </div>
+          <ApprovalSkipStatus need={passkeyNeed} onstopped={reloadPasskeyOffer} class="mt-4" />
         {:else if reviewModel}
           <!--
             Shared authorization view: the same SigningApproval content as the
@@ -2783,6 +2796,7 @@
               }}
             />
           </div>
+          <ApprovalSkipStatus need={passkeyNeed} onstopped={reloadPasskeyOffer} class="mt-4" />
         {:else}
         {#if deviceMerged}
           <div class="mb-4">{@render deviceCodeBanner()}</div>
@@ -2799,6 +2813,8 @@
             {passkeyNotice}
           </div>
         {/if}
+
+        <ApprovalSkipStatus need={passkeyNeed} onstopped={reloadPasskeyOffer} class="mb-4" />
 
         {#if error}
           <div class="w-full bg-red-50 border border-red-200 text-red-600 px-4 py-3 rounded-xl mb-4 text-sm" role="alert">

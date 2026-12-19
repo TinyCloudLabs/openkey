@@ -7,6 +7,7 @@ import { isAccountOriginAllowed } from '../origin-policy';
 import { bearerFromAccountOriginError } from '../middleware/bearer-origin';
 import { rejectNonOpenKeySignRequest } from '../middleware/browser-control';
 import { approvalPasskeyOffer, approvalRequestDigest, checkApprovalPasskey } from '../services/approval-passkey';
+import { linkIssuerCaller, type ApprovalStepUpContext } from '../services/approval-step-up';
 import {
   inspectRegistryPublishPayload,
   isRegistryPublishApprovalRequest,
@@ -519,6 +520,19 @@ approvalRequestRouter.post('/approval-requests/:id/deny', requireAccountOriginFo
   return c.json(await service.deny(id, header));
 });
 
+/**
+ * A storage-settings or space-hosting request can also be confirmed with an email code or a passkey on another device.
+ * The caller is the link's issuer; the server holds no name for it, so no skip is offered.
+ */
+function linkStepUp(
+  record: ApprovalRequestRecord, summary: string, stepUpId: unknown, userAgent: string | undefined,
+): ApprovalStepUpContext {
+  return { caller: () => linkIssuerCaller(record.issuer), summary, stepUpId, userAgent };
+}
+
+const REGISTRY_PUBLISH_SUMMARY = 'Sign your storage settings';
+const SPACE_HOST_SUMMARY = 'Host your storage space on a TinyCloud node';
+
 function registryPublishPasskeyBinding(id: string, bodyCid: string, keyId: string, canonicalMessage: string) {
   return {
     purpose: 'key_sign' as const,
@@ -558,6 +572,9 @@ approvalRequestRouter.post('/approval-requests/:id/registry-publish/passkey', re
     { userId: user.id, sessionId: c.get('session')?.id ?? null },
     registryPublishPasskeyBinding(id, record.bodyCid, key.id, canonicalMessage),
     'sensitive',
+    undefined,
+    undefined,
+    { stepUp: linkStepUp(record, REGISTRY_PUBLISH_SUMMARY, undefined, c.req.header('user-agent')) },
   ));
 });
 
@@ -570,7 +587,7 @@ approvalRequestRouter.post('/approval-requests/:id/registry-publish/approve', re
   const body = await c.req.json<{
     keyId?: unknown;
     passkeyAssertion?: unknown;
-    passkeyUnsupported?: unknown;
+    approvalStepUpId?: unknown;
     externalSignature?: unknown;
   }>().catch(() => null);
   if (!body || typeof body.keyId !== 'string') {
@@ -601,7 +618,7 @@ approvalRequestRouter.post('/approval-requests/:id/registry-publish/approve', re
       body.passkeyAssertion,
       undefined,
       undefined,
-      { passkeyUnsupported: body.passkeyUnsupported === true },
+      { stepUp: linkStepUp(record, REGISTRY_PUBLISH_SUMMARY, body.approvalStepUpId, c.req.header('user-agent')) },
     );
     if (passkeyRefusal) return c.json(passkeyRefusal, 403);
   }
@@ -664,7 +681,7 @@ async function pendingSpaceHost(id: string, userId: string, keyId: unknown) {
     purpose: 'key_sign' as const,
     requestDigest: approvalRequestDigest('space_host', id, record.bodyCid, key.id, message),
   };
-  return { message, key, binding };
+  return { message, key, binding, record };
 }
 
 approvalRequestRouter.post('/approval-requests/:id/space-host/passkey', requireAccountOriginForBearer, requireSession, async (c) => {
@@ -672,9 +689,12 @@ approvalRequestRouter.post('/approval-requests/:id/space-host/passkey', requireA
   if (originRefusal) return originRefusal;
   const user = c.get('user');
   const body = await c.req.json<{ keyId?: unknown }>().catch(() => null);
-  const { key, binding } = await pendingSpaceHost(c.req.param('id'), user.id, body?.keyId);
+  const { key, binding, record } = await pendingSpaceHost(c.req.param('id'), user.id, body?.keyId);
   if (key.keyType === 'EXTERNAL') return c.json({ required: false });
-  return c.json(await approvalPasskeyOffer(prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, binding, 'sensitive'));
+  return c.json(await approvalPasskeyOffer(
+    prisma, { userId: user.id, sessionId: c.get('session')?.id ?? null }, binding, 'sensitive', undefined, undefined,
+    { stepUp: linkStepUp(record, SPACE_HOST_SUMMARY, undefined, c.req.header('user-agent')) },
+  ));
 });
 
 approvalRequestRouter.post('/approval-requests/:id/space-host/approve', requireAccountOriginForBearer, requireSession, async (c) => {
@@ -686,10 +706,10 @@ approvalRequestRouter.post('/approval-requests/:id/space-host/approve', requireA
   const body = await c.req.json<{
     keyId?: unknown;
     passkeyAssertion?: unknown;
-    passkeyUnsupported?: unknown;
+    approvalStepUpId?: unknown;
     externalSignature?: unknown;
   }>().catch(() => null);
-  const { message, key, binding } = await pendingSpaceHost(id, user.id, body?.keyId);
+  const { message, key, binding, record } = await pendingSpaceHost(id, user.id, body?.keyId);
   if (key.keyType !== 'EXTERNAL') {
     const passkeyRefusal = await checkApprovalPasskey(
       prisma,
@@ -699,7 +719,7 @@ approvalRequestRouter.post('/approval-requests/:id/space-host/approve', requireA
       body?.passkeyAssertion,
       undefined,
       undefined,
-      { passkeyUnsupported: body?.passkeyUnsupported === true },
+      { stepUp: linkStepUp(record, SPACE_HOST_SUMMARY, body?.approvalStepUpId, c.req.header('user-agent')) },
     );
     if (passkeyRefusal) return c.json(passkeyRefusal, 403);
   }

@@ -5,7 +5,8 @@
 // Policy: an account with a step-up passkey must use it (A) plus B or C; an account without one needs B and C.
 // A factor counts only once mature: 24 hours after enrolment at request time, and 24 hours before the request at
 // claim time (so a factor added at T=0 can never claim). A request made with a passkey can only be claimed with a
-// passkey. FLOW_PASSKEY, `passkeyUnsupported` and `passkeyApprovalMode` are never consulted here.
+// passkey. FLOW_PASSKEY, approval step-ups, skips of repeat approval checks and `passkeyApprovalMode` are never consulted
+// here.
 //
 // Every factor is spent or counted in its own committed statement (no outer transaction can roll a failure
 // back), the passkey is checked before any code so a mis-tapped passkey never burns a code attempt, and failures

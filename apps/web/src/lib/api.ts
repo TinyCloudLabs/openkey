@@ -9,6 +9,9 @@ import type { RenewalLease } from './renewal-leases';
 import type {
   ApprovalPasskeyAssertion, ApprovalPasskeyNeed, ApprovalPasskeyOffer, PasskeyApprovalMode, PasskeyApprovalSetting,
 } from './approval-passkey';
+import type {
+  ApprovalSessionTrustEntry, ApprovalStepUpMethod, ApprovalStepUpOpened, ApprovalStepUpStarted, ApprovalStepUpStatus,
+} from './approval-step-up';
 import type { AccountSetupApprovalProof, AccountSetupPrepared, AccountSetupState, AccountSetupStepUp } from './account-setup';
 import type {
   SpaceRegistrationApprovalProof,
@@ -72,6 +75,7 @@ async function fetchAPI<T>(path: string, options: RequestInit = {}, cookieOnly =
       status: res.status,
       policyEpoch: typeof error?.policyEpoch === 'number' ? error.policyEpoch : undefined,
       reason: typeof error?.reason === 'string' ? error.reason : undefined,
+      ...(typeof error?.maskedEmail === 'string' ? { maskedEmail: error.maskedEmail } : {}),
       ...(error?.accountSetup === 'required' ? { accountSetup: 'required' as const } : {}),
     });
     throw failure;
@@ -264,6 +268,57 @@ export const api = {
     },
   },
 
+  // Confirming an approval with an email code or a phone when this window can't show a passkey prompt, and the
+  // session's "don't ask again" choices.
+  approvalStepUp: {
+    async start(challengeToken: string, method: ApprovalStepUpMethod, trustRequested: boolean): Promise<ApprovalStepUpStarted> {
+      return fetchAPI('/api/approval-step-up', {
+        method: 'POST',
+        body: JSON.stringify({ challengeToken, method, trustRequested }),
+      });
+    },
+
+    async status(id: string): Promise<{ status: ApprovalStepUpStatus; expiresAt: string }> {
+      return fetchAPI(`/api/approval-step-up/${encodeURIComponent(id)}`);
+    },
+
+    async verifyCode(id: string, code: string): Promise<{ status: 'verified' }> {
+      return fetchAPI(`/api/approval-step-up/${encodeURIComponent(id)}/email-code`, {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      });
+    },
+
+    async open(id: string, secret: string): Promise<ApprovalStepUpOpened> {
+      return fetchAPI(`/api/approval-step-up/${encodeURIComponent(id)}/open`, {
+        method: 'POST',
+        body: JSON.stringify({ secret }),
+      });
+    },
+
+    async confirm(id: string, secret: string, response: unknown): Promise<{ status: 'verified' }> {
+      return fetchAPI(`/api/approval-step-up/${encodeURIComponent(id)}/confirm`, {
+        method: 'POST',
+        body: JSON.stringify({ secret, response }),
+      });
+    },
+
+    async decline(id: string, secret: string): Promise<{ status: 'declined' }> {
+      return fetchAPI(`/api/approval-step-up/${encodeURIComponent(id)}/decline`, {
+        method: 'POST',
+        body: JSON.stringify({ secret }),
+      });
+    },
+
+    async listTrusts(): Promise<{ trusts: ApprovalSessionTrustEntry[] }> {
+      return fetchAPI('/api/approval-step-up/trust');
+    },
+
+    async stopTrust(id: string): Promise<{ ok: true }> {
+      return fetchAPI(`/api/approval-step-up/trust/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+  },
+
   // OpenKey's account setup routes (/widget/account-setup and inline setup inside sign widgets).
   // Uses the held setup bearer when opened via hand-off, the embedded session token when running inside an
   // embedded widget frame, or the cookie session in a top-level window.
@@ -394,15 +449,15 @@ export const api = {
     passkeyAssertion?: ApprovalPasskeyAssertion,
     /** The sign page's own flow id; see `signMessagePasskey`. */
     webFlowId?: string,
-    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
-    passkeyUnsupported?: boolean,
+    /** The step-up this request was confirmed with, by email code or on a phone. */
+    approvalStepUpId?: string,
   ): Promise<{ signature: string; address: string }> {
     return fetchAPI(`/api/keys/${keyId}/sign`, {
       method: 'POST',
       headers: webFlowId ? webSignFlowHeaders(webFlowId) : undefined,
       body: JSON.stringify({
         message, requestOrigin, ...(elevatedAcknowledged ? { elevatedAcknowledged: true } : {}), passkeyAssertion,
-        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
+        ...(approvalStepUpId ? { approvalStepUpId } : {}),
       }),
     });
   },
@@ -424,10 +479,12 @@ export const api = {
     data: { domain: any; types: any; primaryType: string; message: any },
     passkeyAssertion?: ApprovalPasskeyAssertion,
     requestOrigin?: string,
+    /** The step-up this request was confirmed with, by email code or on a phone. */
+    approvalStepUpId?: string,
   ): Promise<{ signature: string; address: string }> {
     return fetchAPI(`/api/keys/${keyId}/sign-typed-data`, {
       method: 'POST',
-      body: JSON.stringify({ ...data, passkeyAssertion, requestOrigin }),
+      body: JSON.stringify({ ...data, passkeyAssertion, requestOrigin, ...(approvalStepUpId ? { approvalStepUpId } : {}) }),
     });
   },
 

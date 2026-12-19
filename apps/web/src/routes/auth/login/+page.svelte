@@ -67,8 +67,8 @@
   const native = nativeSignIn($page.url.searchParams);
   // Where this sign-in is headed, for the Terms step: an approval link or device sign-in it declines too.
   const termsReturnTo = normalizeAuthReturnTo($page.url.searchParams.get('redirect'), $page.url.origin, undefined, { consoleOrigin: consoleOrigin() || undefined });
-  // `passkeys=false` or an unsupported runtime (e.g. Electron / missing WebAuthn) disables passkey prompts.
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  // A window without passkeys (e.g. Electron / missing WebAuthn) shows no passkey prompts.
+  const passkeysSupported = passkeysSupportedInRuntime();
 
   function initialStep(): Step {
     if (!native) return 'email';

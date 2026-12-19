@@ -5,7 +5,7 @@
   import { authClient } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
   import {
-    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey,
+    answerApprovalPasskey, approvalPasskeyGate, isPasskeyApprovalRefusal, passkeyApprovalCopy, resolveApprovalPasskey, approvalNeedsPasskeyPrompt,
     type ApprovalPasskeyAssertion, type ApprovalPasskeyNeed, type PasskeyOfferFetch,
   } from '$lib/approval-passkey';
   import { ARCHIVED_KEY_MESSAGE, autoSelectKey, signingKeyChoices } from '$lib/delegate-key-selection';
@@ -14,7 +14,7 @@
   import SigningKeyRefusal from '$lib/components/signing/signing-key-refusal.svelte';
   import Button from '$lib/components/ui/button.svelte';
   import Card from '$lib/components/ui/card.svelte';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import {
     carryPopupSignFlow, forgetPopupSignFlow, popupSignFlowId, releaseWebSignFlow, webSignFlowHeaders,
   } from '$lib/web-sign-flow';
@@ -22,6 +22,7 @@
     coverNotHonoured, createApproveVisibility, offersCover, reviewSnapshot, sameReview, type ReviewSnapshot,
   } from '$lib/approve-visibility';
   import PopupSigningAdapter from '$lib/components/signing/popup-signing-adapter.svelte';
+  import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
   import { claimedPresentation, claimedPresentationView } from '$lib/claimed-presentation';
   import { originAuthority, requesterDisplayName } from '$lib/requester-display';
   import { requestedActionIds, selectedGrantsOf, selectionFromPreview } from '$lib/widget-selection';
@@ -287,7 +288,7 @@
   }
   const requester = originAuthority(origin);
   const reconnectHint = `Go back to ${requester || 'the requesting app'} and connect again to choose a key.`;
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime();
 
   // Use $effect instead of onMount for Svelte 5 compatibility with SSR disabled
   // onMount doesn't fire when ssr=false in SvelteKit, but $effect does
@@ -873,7 +874,7 @@
   // Approve sends nothing until the offer for the current input has landed: it waits while the fetch is in flight and
   // fetches again after a failure.
   const exactBytePasskeyInput = $derived.by(() =>
-    passkeysSupported && key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
+    key && key.keyType === 'MANAGED' && !externalSignMode && message && reviewModel && !siweRefusal && !canUseAuthorizeSignFn()
       ? JSON.stringify([key.id, message, origin === '*' ? null : origin])
       : null,
   );
@@ -1164,25 +1165,37 @@
     }
     // A covered offer counts only while Approve has been in plain view. Before that, this tap is answered with the
     // passkey: the page stops naming the flow, fetches the offer again and goes on once it lands.
-    if (passkeysSupported && coverNotHonoured(passkeyNeed, approveVisibility)) {
+    if (coverNotHonoured(passkeyNeed, approveVisibility)) {
       withdrawCover(approved);
       return;
     }
     signing = true;
     error = '';
     // TC-3442: the passkey prompt comes first, straight from the tap. A dismissed prompt reached nothing: the same
-    // offer (and preview) stays for the next tap. Intentional behavior: when passkeys are unsupported in this runtime,
-    // skip the prompt and signal `passkeyUnsupported: true` so approval proceeds with the authenticated session.
+    // offer (and preview) stays for the next tap. A window without passkeys confirms with an email code or a phone.
     let passkeyAssertion: ApprovalPasskeyAssertion | undefined;
-    let passkeyUnsupported: true | undefined;
+    let approvalStepUpId: string | undefined;
     try {
-      ({ passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(passkeyNeed, {
-        passkeysSupported,
+      ({ passkeyAssertion, approvalStepUpId } = await resolveApprovalPasskey(passkeyNeed, {
         answer: answerApprovalPasskey,
       }));
     } catch (e: unknown) {
       error = (e as Error).message;
       signing = false;
+      // The step-up dialog closed because the offer's challenge expired: replace the offer (and the preview that
+      // carries it) before the next tap, keeping these words on screen.
+      if (isPasskeyApprovalRefusal(e)) {
+        if (approved) {
+          previewToken = null;
+          contextDeadline = 0;
+          heldPreview = null;
+          keepPasskeyRefusal = true;
+          invalidatePreviewForSelectionEdit();
+        } else {
+          exactBytePasskey = null;
+          exactBytePasskeyRevision++;
+        }
+      }
       return;
     }
     let passkeyRefused = false;
@@ -1221,7 +1234,7 @@
               selectedActionIds,
               protocolVersion: 1,
               passkeyAssertion,
-              ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
+              ...(approvalStepUpId ? { approvalStepUpId } : {}),
             }),
           },
         );
@@ -1268,7 +1281,7 @@
       // narrowing happened server-side).
       const result = await api.signMessage(
         key.id, message, origin === '*' ? undefined : origin, elevatedAllowed.length > 0, passkeyAssertion, coverFlowId,
-        ...(passkeyUnsupported ? [true] as const : []),
+        ...(approvalStepUpId ? [approvalStepUpId] as const : []),
       );
       const effectivePermissions = reviewModel
         ? reviewModel.permissions.map((grant) => ({
@@ -1312,6 +1325,15 @@
         exactBytePasskey = null;
         exactBytePasskeyRevision++;
       }
+    }
+  }
+
+  // After the owner stops skipping checks for this app, fetch the offer again so Approve asks for a passkey.
+  function stopSkippingRefetch() {
+    if (heldPreview) invalidatePreviewForSelectionEdit();
+    else {
+      exactBytePasskey = null;
+      exactBytePasskeyRevision++;
     }
   }
 
@@ -1687,7 +1709,7 @@
         <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
           <p class="mb-4">Sign in to sign messages</p>
           <Button
-            href={withPasskeysFlag(`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`, passkeysSupported)}
+            href={`/auth/login?redirect=/widget/sign?origin=${encodeURIComponent(origin)}`}
             onclick={() => carryPopupSignFlow(webFlowId)}
           >Sign In</Button>
         </div>
@@ -1740,8 +1762,8 @@
             approving: signing,
             approveVisibility: coverOffered ? approveVisibility : undefined,
             passkeyPending: exactByteGate.action === 'wait',
-            passkeyRequired: currentPreview()?.passkey?.required === true
-              || (exactByteGate.action === 'send' && exactByteGate.need?.required === true),
+            passkeyRequired: approvalNeedsPasskeyPrompt(currentPreview()?.passkey)
+              || (exactByteGate.action === 'send' && approvalNeedsPasskeyPrompt(exactByteGate.need)),
             host: messageHost,
             error: error || offerFailure,
             approveBlockedReason: refusalMessage ?? (renewalOnlyNeedsPreview
@@ -1792,6 +1814,11 @@
             invalidatePreview: invalidatePreviewForSelectionEdit,
             claimedPresentation: claimedView,
           }}
+        />
+        <ApprovalSkipStatus
+          need={currentPreview()?.passkey ?? exactBytePasskey?.need}
+          onstopped={stopSkippingRefetch}
+          class="mt-3"
         />
       {:else}
         <!--

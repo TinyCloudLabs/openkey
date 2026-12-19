@@ -184,6 +184,7 @@ import {
   approvalPasskeyOffer,
   approvalPasskeyOfferInFlow,
   approvalRequestDigest,
+  approvalNeedsPasskey,
   checkApprovalPasskey,
   checkApprovalPasskeySpendingFlow,
   clearFlowPasskey,
@@ -194,6 +195,14 @@ import {
   webFlowIdFromHeader,
   type ApprovalBinding,
 } from '../services/approval-passkey';
+import {
+  messageApprovalSummary,
+  originCaller,
+  ownPageCaller,
+  unattributedCaller,
+  type ApprovalCaller,
+  type ApprovalStepUpContext,
+} from '../services/approval-step-up';
 
 /**
  * TC-3442: a passkey on an authorize-sign approval confirms this authorization context, these exact bytes and the
@@ -375,6 +384,70 @@ function setupFailureMessage(failure: { errorCode: string; errorMessage: string 
   return failure.errorCode === 'tinycloud_bootstrap_crashed'
     ? `TinyCloud account setup failed: ${failure.errorMessage}.`
     : `TinyCloud account setup failed (${failure.errorCode}): ${failure.errorMessage}.`;
+}
+
+/** Refused on the token-less path when the approval needs the passkey: only the versioned path can confirm it. */
+const APPROVAL_UPDATE_REQUIRED = {
+  error: 'This approval needs a newer version of the app. Update the app and try again.',
+  code: 'approval_update_required',
+} as const;
+
+/**
+ * Who asked, for the step-ups and skips of an approval on the delegate page, from the context the server sealed: the
+ * checked origin of a popup request, or the approval request, device request or local link the page was opened for.
+ * None of the own-page cases carries a name the server checked, so none of them can skip repeat checks.
+ */
+function delegateApprovalCaller(bound: {
+  requestOrigin?: string;
+  approvalRequestId?: string;
+  deviceTransactionId?: string;
+  linkDelivery?: DelegateLinkDelivery;
+}): ApprovalCaller {
+  if (bound.requestOrigin) return originCaller(bound.requestOrigin);
+  if (bound.approvalRequestId !== undefined) return ownPageCaller('approval-request', bound.approvalRequestId);
+  if (bound.deviceTransactionId !== undefined) return ownPageCaller('device-approval', bound.deviceTransactionId);
+  if (bound.linkDelivery) return ownPageCaller('delegate-link-local', bound.linkDelivery);
+  return unattributedCaller();
+}
+
+/**
+ * The step-ups and skips of a popup sign-in: the app is the origin the context was bound to at /authorize-sign-prepare
+ * (the SIWE was checked against it there). A request opened from a handoff ticket names no checked origin.
+ */
+function authorizeSignStepUp(
+  requestOrigin: string | undefined,
+  ticket: unknown,
+  signedMessage: string,
+  address: string,
+  stepUpId: unknown,
+  userAgent: string | null | undefined,
+): ApprovalStepUpContext {
+  return {
+    caller: () => (ticket ? unattributedCaller() : originCaller(requestOrigin)),
+    summary: () => messageApprovalSummary(signedMessage, address),
+    stepUpId,
+    userAgent,
+  };
+}
+
+function delegateStepUp(
+  bound: {
+    originalSiwe: string;
+    requestOrigin?: string;
+    approvalRequestId?: string;
+    deviceTransactionId?: string;
+    linkDelivery?: DelegateLinkDelivery;
+  },
+  address: string,
+  stepUpId: unknown,
+  userAgent: string | null | undefined,
+): ApprovalStepUpContext {
+  return {
+    caller: () => delegateApprovalCaller(bound),
+    summary: () => messageApprovalSummary(bound.originalSiwe, address),
+    stepUpId,
+    userAgent,
+  };
 }
 
 /**
@@ -1840,8 +1913,8 @@ delegateRouter.post('/', async (c) => {
     protocolVersion?: number;
     /** TC-3442: `{ challengeToken, response }` for the challenge /prepare offered, when Approve needs the passkey. */
     passkeyAssertion?: unknown;
-    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
-    passkeyUnsupported?: boolean;
+    /** A step-up confirmed with an email code or a passkey on another device, for the challenge /prepare offered. */
+    approvalStepUpId?: unknown;
   }>(c);
   const privateMembers = hasPrivateJwkMember(body.jwk);
   logSessionJwk('/api/delegate', privateMembers);
@@ -2166,7 +2239,7 @@ delegateRouter.post('/', async (c) => {
       body.passkeyAssertion,
       undefined,
       undefined,
-      { passkeyUnsupported: body.passkeyUnsupported === true },
+      { stepUp: delegateStepUp(bound, address, body.approvalStepUpId, c.req.header('user-agent')) },
     );
     if (passkeyRefusal) return c.json(passkeyRefusal, 403);
 
@@ -2360,19 +2433,13 @@ delegateRouter.post('/', async (c) => {
   if (await refusesSpaceHost({ message: preparedResult.prepared.siwe, key, authority: () => UNATTRIBUTED_PROVISION_AUTHORITY, noBoundContext: true })) {
     return c.json(HOST_SIGNING_REFUSAL_BODY, 403);
   }
-  // TC-3442: these bytes are made here, so no passkey challenge could have been bound to them. An approval the
-  // account's setting says needs the passkey is refused on this path; the versioned path above can carry it.
-  const legacyPasskeyRefusal = await checkApprovalPasskey(
-    prisma,
-    { userId: user.id, sessionId: c.get('session')?.id ?? null },
-    { purpose: 'delegate_unbound', requestDigest: approvalRequestDigest(preparedResult.prepared.siwe) },
-    messageApprovalSensitivity(preparedResult.prepared.siwe, address),
-    undefined,
-    undefined,
-    undefined,
-    { passkeyUnsupported: body.passkeyUnsupported === true },
-  );
-  if (legacyPasskeyRefusal) return c.json(legacyPasskeyRefusal, 403);
+  // TC-3442: these bytes are made here, so no passkey challenge, email code or confirmation on another device could
+  // have been bound to them. An approval the account's setting says needs the passkey is refused on this path; the
+  // versioned path above carries every way to confirm it.
+  if (await approvalNeedsPasskey(prisma, user.id, messageApprovalSensitivity(preparedResult.prepared.siwe, address))) {
+    log('info', 'approval_step_up_refused', 'approval_update_required');
+    return c.json(APPROVAL_UPDATE_REQUIRED, 403);
+  }
 
   await assertReviewerSignedDelegation(prisma, user.id, preparedResult.prepared.siwe);
   const signature = await signManagedKey(key, key.sealedBlob, preparedResult.prepared.siwe);
@@ -2550,6 +2617,8 @@ export async function prepareDelegationPreview(input: {
   sessionId: string | null;
   body: PrepareDelegationBody;
   preloaded?: PrepareDelegationPreloaded;
+  /** The request's User-Agent, for a skip of repeat approval checks this browser may hold. */
+  userAgent?: string | null;
 }): Promise<PrepareDelegationPreviewResult> {
   const { user, sessionId, preloaded } = input;
   const body = { ...input.body };
@@ -2822,6 +2891,16 @@ export async function prepareDelegationPreview(input: {
           { userId: user.id, sessionId },
           delegatePasskeyBinding(authorizationContext.token, address, preparedResult.prepared.siwe),
           messageApprovalSensitivity(preparedResult.prepared.siwe, address),
+          undefined,
+          undefined,
+          {
+            stepUp: delegateStepUp(
+              { originalSiwe: preparedResult.prepared.siwe, approvalRequestId: body.approvalRequestId, deviceTransactionId: device.record?.id, linkDelivery },
+              address,
+              undefined,
+              input.userAgent,
+            ),
+          },
         )
       : Promise.resolve({ required: false as const }),
   ]);
@@ -2864,6 +2943,7 @@ delegateRouter.post('/prepare', async (c) => {
     user,
     sessionId: c.get('session')?.id ?? null,
     body,
+    userAgent: c.req.header('user-agent'),
   });
   return c.json(result.body, result.status);
 });
@@ -3972,8 +4052,8 @@ delegateRouter.post('/authorize-sign', async (c) => {
     renewal?: unknown;
     /** TC-3442: `{ challengeToken, response }` for the challenge the preview offered, when Approve needs the passkey. */
     passkeyAssertion?: unknown;
-    /** Intentional behavior: true when the client runtime does not support WebAuthn passkeys. */
-    passkeyUnsupported?: boolean;
+    /** A step-up confirmed with an email code or a passkey on another device, for the challenge the preview offered. */
+    approvalStepUpId?: unknown;
     ticket?: string;
     transportVersion?: number;
     callback?: unknown;
@@ -4430,7 +4510,7 @@ delegateRouter.post('/authorize-sign', async (c) => {
       webFlow,
       undefined,
       undefined,
-      { passkeyUnsupported: body.passkeyUnsupported === true },
+      { stepUp: authorizeSignStepUp(bound.requestOrigin, ticket, signedMessage, boundAddress, body.approvalStepUpId, c.req.header('user-agent')) },
     );
     if (gate.refusal) return c.json(gate.refusal, 403);
   }
@@ -4917,6 +4997,9 @@ delegateRouter.post('/authorize-sign-preview', async (c) => {
       authorizeSignPasskeyBinding(body.authorizationContextToken!, previewApproval.token, ensureEip55(bound.keyAddress), preparedSignedMessage),
       messageApprovalSensitivity(preparedSignedMessage, bound.keyAddress),
       webFlowIdFromHeader(c.req.header(FLOW_PASSKEY_HEADER)),
+      undefined,
+      undefined,
+      { stepUp: authorizeSignStepUp(bound.requestOrigin, ticket, preparedSignedMessage, bound.keyAddress, undefined, c.req.header('user-agent')) },
     );
 
   return c.json({

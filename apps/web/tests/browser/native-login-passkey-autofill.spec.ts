@@ -187,7 +187,12 @@ test.describe('native login passkey autofill', () => {
   test('a client without passkeys runs no autofill and keeps the plain email field', async ({ page }) => {
     await watchCredentials(page, { conditional: 'wait', modal: 'authenticator' });
     await mockApi(page);
-    await page.goto(`/auth/login?${signedQuery({ login_method: 'email', passkeys: 'false' })}`);
+    // A desktop app's window (Electron) that cannot show a passkey prompt.
+    await page.addInitScript(() => {
+      const userAgent = `${navigator.userAgent} Electron/33.0.0`;
+      Object.defineProperty(navigator, 'userAgent', { get: () => userAgent });
+    });
+    await page.goto(`/auth/login?${signedQuery({ login_method: 'email' })}`);
     await expect(page.locator('#email')).toHaveAttribute('autocomplete', 'email');
     await page.waitForLoadState('networkidle');
     expect(await gets(page)).toHaveLength(0);

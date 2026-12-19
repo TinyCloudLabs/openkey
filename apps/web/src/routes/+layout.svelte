@@ -3,6 +3,7 @@
   import { browser } from '$app/environment';
   import { page } from '$app/stores';
   import AdminConsoleLink from '$lib/components/admin-console-link.svelte';
+  import ApprovalStepUpDialog from '$lib/components/approval/ApprovalStepUpDialog.svelte';
   import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { authClient } from '$lib/auth-client';
   import { isEmbedContext } from '$lib/embed-passkey';
@@ -74,6 +75,8 @@
     $page.route.id === '/a/[id]' ||
     // The device page draws its own frame, like the other approval pages.
     $page.url.pathname === '/device' ||
+    // The phone side of a confirmation started on another device.
+    $page.url.pathname.startsWith('/approve/') ||
     $page.url.pathname.startsWith('/console') ||
     // TC-1441: the key export cancel link draws its own page, signed in or not.
     $page.url.pathname === '/export/cancel' ||
@@ -139,3 +142,5 @@
 {:else}
   {@render shell()}
 {/if}
+
+<ApprovalStepUpDialog />

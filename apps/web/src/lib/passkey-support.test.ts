@@ -1,18 +1,6 @@
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { describe, expect, test } from 'bun:test';
-import { isIosInAppBrowser, passkeysSupportedFromParams, passkeysSupportedInRuntime, withPasskeysFlag } from './passkey-support';
-
-describe('passkeysSupportedFromParams', () => {
-  test('defaults to supported when the parameter is absent', () => {
-    expect(passkeysSupportedFromParams(new URLSearchParams('origin=https%3A%2F%2Fapp.test'))).toBe(true);
-  });
-
-  test('is unsupported only for passkeys=false', () => {
-    expect(passkeysSupportedFromParams(new URLSearchParams('passkeys=false'))).toBe(false);
-    expect(passkeysSupportedFromParams(new URLSearchParams('passkeys=true'))).toBe(true);
-    expect(passkeysSupportedFromParams(new URLSearchParams('passkeys='))).toBe(true);
-  });
-});
+import { isIosInAppBrowser, passkeysSupportedInRuntime } from './passkey-support';
 
 describe('passkeysSupportedInRuntime', () => {
   const supportedBrowser = {
@@ -23,44 +11,47 @@ describe('passkeysSupportedInRuntime', () => {
   };
 
   test('returns true in a standard WebAuthn-capable browser', () => {
-    expect(passkeysSupportedInRuntime(new URLSearchParams('origin=https%3A%2F%2Fapp.test'), supportedBrowser)).toBe(true);
-  });
-
-  test('returns false when passkeys=false is in the URL', () => {
-    expect(passkeysSupportedInRuntime(new URLSearchParams('passkeys=false'), supportedBrowser)).toBe(false);
+    expect(passkeysSupportedInRuntime(supportedBrowser)).toBe(true);
   });
 
   test('returns false in Electron via userAgent or process.versions.electron', () => {
-    expect(passkeysSupportedInRuntime(new URLSearchParams(), {
+    expect(passkeysSupportedInRuntime({
       ...supportedBrowser,
       userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Electron/33.2.0 Safari/537.36',
     })).toBe(false);
-    expect(passkeysSupportedInRuntime(new URLSearchParams(), {
+    expect(passkeysSupportedInRuntime({
       ...supportedBrowser,
       electronVersion: '33.2.0',
     })).toBe(false);
   });
 
+  test('returns false in the TinyCloud One desktop webview even though it exposes WebAuthn', () => {
+    expect(passkeysSupportedInRuntime({
+      ...supportedBrowser,
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ExoDesktop/1',
+    })).toBe(false);
+    expect(passkeysSupportedInRuntime({
+      ...supportedBrowser,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 exodesktop/12.3 Safari/537.36',
+    })).toBe(false);
+  });
+
+  test('a desktop app name without a version is not a desktop runtime', () => {
+    expect(passkeysSupportedInRuntime({
+      ...supportedBrowser,
+      userAgent: `${supportedBrowser.userAgent} ExoDesktopHelper`,
+    })).toBe(true);
+  });
+
   test('returns false when WebAuthn APIs are missing', () => {
-    expect(passkeysSupportedInRuntime(new URLSearchParams(), {
+    expect(passkeysSupportedInRuntime({
       ...supportedBrowser,
       hasPublicKeyCredential: false,
     })).toBe(false);
-    expect(passkeysSupportedInRuntime(new URLSearchParams(), {
+    expect(passkeysSupportedInRuntime({
       ...supportedBrowser,
       hasCredentialsGet: false,
     })).toBe(false);
-  });
-});
-
-describe('withPasskeysFlag', () => {
-  test('leaves the URL unchanged when passkeys are supported', () => {
-    expect(withPasskeysFlag('/auth/login?redirect=%2Fx', true)).toBe('/auth/login?redirect=%2Fx');
-  });
-
-  test('appends the flag when passkeys are unsupported', () => {
-    expect(withPasskeysFlag('/auth/login?redirect=%2Fx', false)).toBe('/auth/login?redirect=%2Fx&passkeys=false');
-    expect(withPasskeysFlag('/auth/login', false)).toBe('/auth/login?passkeys=false');
   });
 });
 

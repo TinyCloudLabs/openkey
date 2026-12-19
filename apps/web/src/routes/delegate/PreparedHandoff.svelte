@@ -19,8 +19,8 @@
   import { formatLocalAccessEnd } from '$lib/access-end';
   import CodeBox from '$lib/components/approval/code-box.svelte';
   import DonePage, { type ReceiptRow } from '$lib/components/approval/done-page.svelte';
-  import { PasskeyPromptError, answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
-  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { PasskeyPromptError, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
   import Loader from '$lib/components/approval/loader.svelte';
   import SignInCard from '$lib/components/approval/sign-in-card.svelte';
   import SignedInCard from '$lib/components/approval/signed-in-card.svelte';
@@ -437,16 +437,10 @@
     try {
       // TC-3442: the passkey prompt comes first, while the tap still counts as the user's gesture. Without one the tap
       // stays synchronous up to `submitted`, so a deadline passing mid-tap can't throw the handoff away.
-      // Intentional behavior: when passkeys are unsupported in this runtime, skip the prompt and signal
-      // `passkeyUnsupported: true` so approval proceeds with the authenticated session.
-      const passkeysSupported = passkeysSupportedInRuntime();
-      const { passkeyAssertion, passkeyUnsupported } = key.keyType === 'EXTERNAL'
+      // A window without passkeys confirms with an email code or a phone instead.
+      const { passkeyAssertion, approvalStepUpId } = key.keyType === 'EXTERNAL' || !passkeyNeed?.required || passkeyNeed.sessionTrust
         ? {}
-        : !passkeysSupported
-          ? { passkeyUnsupported: true as const }
-          : !passkeyNeed?.required
-            ? {}
-            : await resolveApprovalPasskey(passkeyNeed, { passkeysSupported, answer: answerApprovalPasskey });
+        : await resolveApprovalPasskey(passkeyNeed);
       const body: Record<string, unknown> = {
         ticket,
         authorizationContextToken: contextToken,
@@ -454,7 +448,7 @@
         selectedActionIds: previewActions,
         protocolVersion: 1,
         ...(passkeyAssertion ? { passkeyAssertion } : {}),
-        ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}),
+        ...(approvalStepUpId ? { approvalStepUpId } : {}),
       };
       if (key.keyType === 'EXTERNAL') {
         const provider = (window as Window & { ethereum?: { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> } }).ethereum;
@@ -507,10 +501,10 @@
         } catch { callbackFailed = true; }
       }
     } catch (cause) {
-      if (cause instanceof PasskeyPromptError) {
+      if (cause instanceof PasskeyPromptError && !isPasskeyApprovalRefusal(cause)) {
         error = cause.message;
-      } else if (cause instanceof ApprovalReplyError && isPasskeyApprovalRefusal(cause)) {
-        // The refused challenge is spent: preview again before the next Approve.
+      } else if ((cause instanceof ApprovalReplyError || cause instanceof PasskeyPromptError) && isPasskeyApprovalRefusal(cause)) {
+        // The refused or expired challenge is spent: preview again before the next Approve.
         busy = false;
         await preview();
         if (!stop) error = cause.message;
@@ -699,6 +693,7 @@
           <summary class="font-semibold">Exact candidate signedMessage</summary>
           <pre class="whitespace-pre overflow-x-auto max-w-full min-w-0 rounded-lg bg-surface-50 p-3 text-xs">{renderSiweLiteral(previewMessage)}</pre>
         </details>
+        <ApprovalSkipStatus need={passkeyNeed} onstopped={preview} />
         <button onclick={() => { phase = 'review'; previewToken = ''; }}>Change abilities</button>
         <button disabled={busy || submitted} onclick={approve}>Approve</button>
       {:else}

@@ -5,6 +5,7 @@
   import { api, type ConnectedIdentityApp, type ConnectedMcpApp, type EthereumKey, type TinyCloudManageKeyActivity, type TinyCloudManageKeyApp, type TinyCloudManageKeyPreference } from '$lib/api';
   import Button from '$lib/components/ui/button.svelte';
   import AppsAndAccess from './AppsAndAccess.svelte';
+  import ApprovalSkips from './ApprovalSkips.svelte';
   import DeleteAccountEntry from './DeleteAccountEntry.svelte';
   import BiometricsSettingsEntry from './BiometricsSettingsEntry.svelte';
   import { tinyCloudDisconnectCopy } from '$lib/connected-tinycloud-apps';
@@ -794,6 +795,10 @@
     {#if passkeyApprovalError}
       <p class="mt-3 text-sm text-red-600" role="alert">{passkeyApprovalError}</p>
     {/if}
+  </Card>
+
+  <Card id="devices" class="mt-6">
+    <ApprovalSkips />
   </Card>
 
   <Card id="apps-and-access" class="mt-6">

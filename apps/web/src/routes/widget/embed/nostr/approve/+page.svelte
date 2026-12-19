@@ -58,7 +58,7 @@
     ? parseCanonicalOrigin(new URL(window.location.href).searchParams.get('origin'))
     : null;
   const passkeysSupported = typeof window === 'undefined'
-    || passkeysSupportedInRuntime(new URL(window.location.href).searchParams);
+    || passkeysSupportedInRuntime();
 
   // A stored token is a credential, not yet a signed-in account: the Terms check reads it first (and drops it if it
   // no longer signs anyone in).

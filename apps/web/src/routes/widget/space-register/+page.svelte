@@ -7,7 +7,7 @@
   import Card from '$lib/components/ui/card.svelte';
   import Button from '$lib/components/ui/button.svelte';
   import SpaceRegistrationFlow from '$lib/components/signing/space-registration-flow.svelte';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
   import { isFromWidgetCounterparty, resolveWidgetOrigin } from '$lib/widget-transport';
   import {
     isValidSpaceName,
@@ -24,7 +24,7 @@
 
   const session = authClient.useSession();
   const relayed = $page.url.searchParams.get('via') === 'embed';
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
+  const passkeysSupported = passkeysSupportedInRuntime();
   const origin = relayed
     ? resolveWidgetOrigin(typeof window === 'undefined' ? null : window.location.origin)
     : resolveWidgetOrigin($page.url.searchParams.get('origin'));
@@ -43,10 +43,7 @@
   let keyFailure = $state<string | null>(null);
 
   const loginHref = $derived(
-    withPasskeysFlag(
-      `/auth/login?redirect=${encodeURIComponent(`${$page.url.pathname}${$page.url.search}`)}`,
-      passkeysSupported,
-    ),
+    `/auth/login?redirect=${encodeURIComponent(`${$page.url.pathname}${$page.url.search}`)}`,
   );
 
   $effect(() => {

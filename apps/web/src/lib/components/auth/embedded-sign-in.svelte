@@ -31,7 +31,7 @@
     onauthenticated: () => void;
     hasEoa?: boolean;
     onuseexternalwallet?: () => void;
-    /** False when the client opened OpenKey with `passkeys=false`. */
+    /** False when this window has no passkey prompt (e.g., an Electron window). */
     passkeysSupported?: boolean;
     /** Opens account recovery; offered when an email has no account. */
     onrecover?: () => void;

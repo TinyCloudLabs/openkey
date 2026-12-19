@@ -1,7 +1,7 @@
 // Mounts the production sign widgets (widget/sign and widget/embed/sign) and standalone account setup page
 // (widget/account-setup) with the real AccountSetupCard and AccountSetupFlow components. Verifies that:
 // - Host-signing refusals with `accountSetup: 'required'` run one-screen account setup inline without spawning a
-//   nested popup window (passkey confirmation, email code, `present` fast-path, and `passkeyUnsupported` fallback).
+//   nested popup window (passkey confirmation, email code, `present` fast-path, and the window-without-passkeys notice).
 // - An account OpenKey's default sets up (prepare answers `published`, Auto-Sign on) completes with no screen and no tap.
 // - Neither sign widget ever opens a second window (no second OpenKey sign-in), even when WebAuthn needs a top-level
 //   context in an iframe: the step stays in the same view with a notice, and Skip goes on (ACCOUNT_SETUP_SKIPPED once,
@@ -161,9 +161,10 @@ function compileSource(source: string, name: string): string {
 
 const REAL_PASSKEY_MODULE = pathToFileURL(join(WEB_ROOT, 'src/lib/approval-passkey.ts')).href;
 const REAL_ACCOUNT_SETUP_MODULE = pathToFileURL(join(WEB_ROOT, 'src/lib/account-setup.ts')).href;
+const REAL_PASSKEY_SUPPORT_MODULE = pathToFileURL(join(WEB_ROOT, 'src/lib/passkey-support.ts')).href;
 const emptyUrl = compileSource(EMPTY_SOURCE, 'empty');
 
-function baseStubs(pageUrl: string, embedded: boolean, signedIn = true): Record<string, string> {
+function baseStubs(pageUrl: string, embedded: boolean, signedIn = true, passkeys = true): Record<string, string> {
   const sessionData = signedIn ? `{ user: { id: 'user_1' }, session: { id: 'session_1' } }` : 'null';
   return {
     '$app/stores': `export const page = { subscribe(run) { run({ url: new URL(${JSON.stringify(pageUrl)}) }); return () => {}; } };`,
@@ -235,6 +236,11 @@ function baseStubs(pageUrl: string, embedded: boolean, signedIn = true): Record<
         origin !== null && counterparty !== null && event.origin === origin && event.source === counterparty;`,
     '$lib/components/auth/embedded-sign-in.svelte': `export { default } from '${emptyUrl}';`,
     ...termsAcceptedStubs(emptyUrl),
+    // A window without passkeys (for example a desktop app window).
+    ...(passkeys ? {} : {
+      '$lib/passkey-support': `export * from ${JSON.stringify(REAL_PASSKEY_SUPPORT_MODULE)};
+        export const passkeysSupportedInRuntime = () => false;`,
+    }),
   };
 }
 
@@ -294,7 +300,7 @@ for (const page of SIGN_PAGES) {
     compileComponent(page.file, page.name, baseStubs(page.url, page.embedded))
   )).default;
   CompiledUnsupportedSignPages[page.name] = (await import(
-    compileComponent(page.file, `${page.name}-unsupported`, baseStubs(`${page.url}&passkeys=false`, page.embedded))
+    compileComponent(page.file, `${page.name}-unsupported`, baseStubs(page.url, page.embedded, true, false))
   )).default;
 }
 
@@ -487,24 +493,24 @@ for (const { name } of SIGN_PAGES) {
       });
     });
 
-    test('honors passkeys=false by skipping WebAuthn and sending passkeyUnsupported: true inline', async () => {
-      await withSignPage(name, { passkeysFalse: true }, async ({ target, signPrepareCalls }) => {
-        const setUpButton = () => target.querySelector('[data-testid="account-setup-set-up"]') as HTMLButtonElement | null;
-        await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'unsupported-runtime set-up button');
+    test('a window without passkeys says so up front, offers Skip instead of Approve, and sends nothing', async () => {
+      await withSignPage(name, { passkeysFalse: true }, async ({ target }) => {
+        const notice = () => target.querySelector('[data-testid="account-setup-passkeys-unavailable"]');
+        await until(() => notice() !== null, 'passkeys unavailable notice');
 
-        expect(setUpButton()!.textContent?.trim()).toBe('Approve');
+        expect(notice()!.textContent?.trim()).toBe("Passkeys can't open in this window. Choose Skip to continue.");
+        expect(target.querySelector('[data-testid="account-setup-set-up"]')).toBeNull();
+        const skip = target.querySelector('[data-testid="account-setup-skip"]') as HTMLButtonElement;
+        expect(skip.textContent?.trim()).toBe('Skip');
+        expect(skip.disabled).toBe(false);
         expect(shared().stepUpCalls).toEqual([]);
-
-        setUpButton()!.click();
-        await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after passkeyUnsupported');
-
         expect(shared().passkeyPrompts).toEqual([]);
         expect(shared().popupCalls).toEqual([]);
-        expect(shared().approveCalls).toEqual([{ id: 'setup-1', proof: { passkeyUnsupported: true } }]);
+        expect(shared().approveCalls).toEqual([]);
       });
     });
 
-    test('falls back inline to passkeyUnsupported: true when confirmWithPasskey throws NotSupportedError', async () => {
+    test('when the passkey prompt throws NotSupportedError, Approve gives way to the notice and Skip', async () => {
       await withSignPage(name, {
         overrides: {
           onPasskey: async () => {
@@ -516,10 +522,15 @@ for (const { name } of SIGN_PAGES) {
         await until(() => setUpButton() !== null && !setUpButton()!.disabled, 'inline passkey button');
 
         setUpButton()!.click();
-        await until(() => signPrepareCalls() === 2, 'second authorize-sign-prepare after NotSupportedError');
+        const notice = () => target.querySelector('[data-testid="account-setup-passkeys-unavailable"]');
+        await until(() => notice() !== null, 'passkeys unavailable notice after NotSupportedError');
 
+        expect(notice()!.textContent?.trim()).toBe("Passkeys can't open in this window. Choose Skip to continue.");
+        expect(setUpButton()).toBeNull();
+        expect(target.querySelector('[data-testid="account-setup-skip"]')).not.toBeNull();
+        expect(signPrepareCalls()).toBe(1);
         expect(shared().popupCalls).toEqual([]);
-        expect(shared().approveCalls).toEqual([{ id: 'setup-1', proof: { passkeyUnsupported: true } }]);
+        expect(shared().approveCalls).toEqual([]);
       });
     });
 
@@ -684,5 +695,73 @@ describe('standalone /widget/account-setup route with shared flow', () => {
       unmount(app);
       target.remove();
     }
+  });
+});
+
+// The flow on its own, in a window without passkeys: with no Skip from the caller, and on the own-node screen, there is
+// no Approve or Confirm that can't work, only plain words, a direct link to finish in TinyCloud One, and the way back.
+const UnsupportedFlow = (await import(
+  compileComponent(
+    join(WEB_ROOT, 'src/lib/components/signing/account-setup-flow.svelte'),
+    'flow-unsupported',
+    baseStubs('https://openkey.test/widget/account-setup', false, true, false),
+  )
+)).default;
+
+describe('account setup flow in a window without passkeys', () => {
+  async function withFlow(
+    overrides: Partial<Shared>,
+    body: (ctx: { target: HTMLElement; cancels: unknown[]; leaves: string[] }) => Promise<void>,
+  ) {
+    resetShared({ embedded: false, ...overrides });
+    const cancels: unknown[] = [];
+    const leaves: string[] = [];
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const app = mount(UnsupportedFlow, { target, props: {
+      key: KEY, requestOrigin: APP_ORIGIN, passkeysSupported: false,
+      ondone: () => {}, oncancel: (reason: unknown) => cancels.push(reason), onleaveForTinyCloudOne: (message: string) => leaves.push(message),
+    } });
+    try {
+      await body({ target, cancels, leaves });
+    } finally {
+      unmount(app);
+      target.remove();
+    }
+  }
+  const notice = (target: HTMLElement) => target.querySelector('[data-testid="account-setup-passkeys-unavailable"]');
+  const link = (target: HTMLElement) => target.querySelector('[data-testid="account-setup-open-tinycloud-one"]') as HTMLAnchorElement | null;
+
+  test('with no Skip, the screen links to TinyCloud One and closes instead of offering Approve', async () => {
+    await withFlow({}, async ({ target, cancels, leaves }) => {
+      await until(() => notice(target) !== null, 'passkeys unavailable notice');
+      expect(notice(target)!.textContent?.trim()).toBe("Passkeys can't open in this window. Finish setup in TinyCloud One in your browser.");
+      expect(target.querySelector('[data-testid="account-setup-set-up"]')).toBeNull();
+      expect(target.querySelector('[data-testid="account-setup-skip"]')).toBeNull();
+      expect(link(target)!.getAttribute('href')).toBe('https://tinycloud.one/?finish-setup=registry');
+      expect(link(target)!.textContent?.trim()).toBe('Open TinyCloud One');
+      link(target)!.addEventListener('click', (event) => event.preventDefault());
+      link(target)!.click();
+      expect(leaves).toEqual(['Finish setup in TinyCloud One.']);
+      const close = [...target.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Close') as HTMLButtonElement;
+      close.click();
+      expect(cancels).toHaveLength(1);
+      expect(shared().stepUpCalls).toEqual([]);
+      expect(shared().approveCalls).toEqual([]);
+    });
+  });
+
+  test('the own-node screen links to TinyCloud One and keeps Back instead of offering Confirm', async () => {
+    await withFlow({
+      onPrepare: async () => ({ ...READY_PREPARE, placement: 'custom', nodeUrl: 'https://node.example.com' } as AccountSetupPrepared),
+    }, async ({ target }) => {
+      await until(() => notice(target) !== null, 'own-node passkeys unavailable notice');
+      expect(target.querySelector('h1')?.textContent?.trim()).toBe('Set up your account on node.example.com');
+      expect(notice(target)!.textContent?.trim()).toBe("Passkeys can't open in this window. Finish setup in TinyCloud One in your browser.");
+      expect(target.querySelector('[data-testid="account-setup-confirm"]')).toBeNull();
+      expect(link(target)!.getAttribute('href')).toBe('https://tinycloud.one/?finish-setup=registry');
+      expect(target.querySelector('[data-testid="account-setup-back"]')).not.toBeNull();
+      expect(shared().approveCalls).toEqual([]);
+    });
   });
 });

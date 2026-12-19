@@ -53,6 +53,11 @@ export const ACCOUNT_SETUP_COPY = {
   /** No passkey that counts: the first tap mails a code, the second sets the account up with it. */
   emailButton: 'Email me a code',
   codeButton: 'Approve',
+  /** This window can't show a passkey prompt and the account confirms with a passkey: Skip is the way on. */
+  passkeysUnavailableSkip: "Passkeys can't open in this window. Choose Skip to continue.",
+  /** The same, with no Skip (or on the own-node screen): setup finishes in TinyCloud One in a browser. */
+  passkeysUnavailableBrowser: "Passkeys can't open in this window. Finish setup in TinyCloud One in your browser.",
+  openTinyCloudOne: 'Open TinyCloud One',
   /** Under "More options", above the own-node choice: the node and the record the one button approves. */
   recordHeading: 'Your public record',
   recordNode: 'Node address',
@@ -225,8 +230,7 @@ export type AccountSetupPhase =
 /** Proof sent to `POST /api/account-setup/:id/approve`. */
 export type AccountSetupApprovalProof =
   | { passkeyAssertion: ApprovalPasskeyAssertion }
-  | { emailCode: string }
-  | { passkeyUnsupported: true };
+  | { emailCode: string };
 
 /** How the owner confirms this request: the passkey offer, or the masked email a code goes to. */
 export type AccountSetupStepUp =
@@ -251,8 +255,8 @@ const TOP_LEVEL_WEBAUTHN_CODES = new Set([
 /**
  * True when passkey confirmation in an embedded frame cannot run in-place and
  * needs OpenKey's top-level account setup window instead. Always returns false
- * outside an embedded frame and for unsupported-runtime errors (which use the
- * `passkeyUnsupported` fallback instead of a popup).
+ * outside an embedded frame and for unsupported-runtime errors (a new window
+ * would not have passkeys either).
  */
 export function passkeyNeedsTopLevelContext(
   error: unknown,

@@ -1,10 +1,17 @@
-// Clients that cannot use WebAuthn open OpenKey with `passkeys=false`; the
-// sign-in screens must then offer only email and social sign-in. Every API
-// call is answered by `page.route` with a signed-out session; no API server runs.
+// A window without WebAuthn (for example a desktop app window) offers only
+// email and social sign-in. Every API call is answered by `page.route` with a
+// signed-out session; no API server runs.
 
 import { test, expect, type Page } from '@playwright/test';
 
 const origin = encodeURIComponent('https://app.test');
+
+/** Every frame of this page starts without WebAuthn, as in a desktop app window. */
+async function withoutPasskeys(page: Page) {
+  await page.addInitScript(() => {
+    delete (window as { PublicKeyCredential?: unknown }).PublicKeyCredential;
+  });
+}
 
 async function signedOut(page: Page) {
   await page.route('**/api/**', (route) => {
@@ -29,9 +36,10 @@ for (const path of ['/widget/embed/connect', '/widget/connect']) {
     await expect(page.getByTestId('passkeys-unavailable')).toHaveCount(0);
   });
 
-  test(`${path} hides passkey options when passkeys=false`, async ({ page }) => {
+  test(`${path} hides passkey options in a window without passkeys`, async ({ page }) => {
+    await withoutPasskeys(page);
     await signedOut(page);
-    await page.goto(`${path}?origin=${origin}&passkeys=false`);
+    await page.goto(`${path}?origin=${origin}`);
     await expect(page.getByRole('button', { name: 'Continue with email' })).toBeVisible();
     if (path === '/widget/embed/connect') {
       await expect(page.getByRole('button', { name: /Google/ })).toBeVisible();
@@ -43,11 +51,25 @@ for (const path of ['/widget/embed/connect', '/widget/connect']) {
   });
 }
 
-test('popup connect carries passkeys=false to the email sign-in page', async ({ page }) => {
+test.describe('in the TinyCloud One desktop webview', () => {
+  // That webview keeps the WebAuthn APIs, so only its user agent token shows it cannot finish a passkey prompt.
+  test.use({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ExoDesktop/1' });
+
+  test('/widget/embed/connect hides passkey options', async ({ page }) => {
+    await signedOut(page);
+    await page.goto(`/widget/embed/connect?origin=${origin}`);
+    await expect(page.getByRole('button', { name: 'Continue with email' })).toBeVisible();
+    await expect(page.getByRole('button', { name: /passkey/i })).toHaveCount(0);
+    await expect(page.getByTestId('passkeys-unavailable')).toBeVisible();
+  });
+});
+
+test('popup connect leads to an email sign-in page without passkeys in a window without passkeys', async ({ page }) => {
+  await withoutPasskeys(page);
   await signedOut(page);
-  await page.goto(`/widget/connect?origin=${origin}&passkeys=false`);
+  await page.goto(`/widget/connect?origin=${origin}`);
   await page.getByRole('button', { name: 'Continue with email' }).click();
-  await expect(page).toHaveURL(/\/auth\/login\?.*passkeys=false/);
+  await expect(page).toHaveURL(/\/auth\/login\?/);
   await expect(page.getByRole('button', { name: 'Continue with email' })).toBeVisible();
   await expect(page.getByRole('button', { name: /passkey/i })).toHaveCount(0);
 });

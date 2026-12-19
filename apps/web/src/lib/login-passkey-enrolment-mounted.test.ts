@@ -279,16 +279,22 @@ describe('login page post-login passkey enrolment dismissal', () => {
     );
   });
 
-  test('never prompts when passkeys=false', async () => {
-    await mountLogin(
-      { url: new URL('https://openkey.test/auth/login?passkeys=false'), userId: 'user-c', email: 'c@example.test' },
-      async (root) => {
-        await signInByEmailCode(root, 'c@example.test');
-        await until(() => g.__loginEnrol.gotos.includes('/dashboard'), 'post-sign-in navigation without passkeys');
-        expect(findButton(root, 'Create a passkey')).toBeUndefined();
-        expect(g.__loginEnrol.listPasskeysCalls).toBe(0);
-        expect(g.__loginEnrol.getSessionCalls).toBe(0);
-      },
-    );
+  test('never prompts in a window without passkeys', async () => {
+    const realPublicKeyCredential = (globalThis as { PublicKeyCredential?: unknown }).PublicKeyCredential;
+    delete (globalThis as { PublicKeyCredential?: unknown }).PublicKeyCredential;
+    try {
+      await mountLogin(
+        { userId: 'user-c', email: 'c@example.test' },
+        async (root) => {
+          await signInByEmailCode(root, 'c@example.test');
+          await until(() => g.__loginEnrol.gotos.includes('/dashboard'), 'post-sign-in navigation without passkeys');
+          expect(findButton(root, 'Create a passkey')).toBeUndefined();
+          expect(g.__loginEnrol.listPasskeysCalls).toBe(0);
+          expect(g.__loginEnrol.getSessionCalls).toBe(0);
+        },
+      );
+    } finally {
+      (globalThis as { PublicKeyCredential?: unknown }).PublicKeyCredential = realPublicKeyCredential;
+    }
   });
 });

@@ -33,6 +33,7 @@ import { revokeDelegationOnNode, revokeOwnerDelegation, revokePendingRecord } fr
 import { ownerChoseOwnNode, RECLAIM_FAILED_CODE } from '../services/tinycloud-bootstrap';
 import { prepareDelegationSession, actionKey } from './delegate-session';
 import { approvalPasskeyOfferInFlow, approvalRequestDigest, checkApprovalPasskeyInFlow, clearFlowPasskey, messageApprovalSensitivity, type ApprovalBinding, type ApprovalPasskeyMethod } from '../services/approval-passkey';
+import { messageApprovalSummary, nativeClientCaller, type ApprovalStepUpContext } from '../services/approval-step-up';
 
 import { log, logError, logSignInLeaseSigned } from '../log';
 import { enforceBiometricGuards } from '../services/biometric-guards';
@@ -152,6 +153,22 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
   // for; the session delegation is still registered with the node.
   const nativeMayProvision = (request: { clientId: string; redirectUri: string }) =>
     mayProvision(nativeClientProvisionAuthority(request.clientId, request.redirectUri));
+  /**
+   * The request can also be confirmed with an email code or a passkey on another device. The caller is the registered
+   * app: its client id and the exact redirect URI the request is bound to, named by its registered name.
+   */
+  const nativeStepUp = (
+    request: { clientId: string; redirectUri: string }, sessionSiwe: string, address: string,
+    stepUpId: unknown, userAgent: string | undefined,
+  ): ApprovalStepUpContext => ({
+    caller: async () => {
+      const client = await db.oauthClient.findUnique({ where: { clientId: request.clientId }, select: { name: true } });
+      return nativeClientCaller(request.clientId, request.redirectUri, client?.name);
+    },
+    summary: () => messageApprovalSummary(sessionSiwe, address),
+    stepUpId,
+    userAgent,
+  });
   router.use('*', async (c, next) => {
     const origin = c.req.header('origin');
     if (!origin || !resolveOriginPolicy('http://localhost:5173').includes(origin)) return c.json({ error: 'invalid_origin' }, 403);
@@ -218,7 +235,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     // A step-up is consented by its own gate; any other kind is refused.
     if (pending.kind === 'STEPUP') {
       parseRenewalChoice(body.renewal, undefined, false, 'sign-in');
-      return c.json(await prepareStepUp(userId, c.get('session')?.id ?? null, pending.id));
+      return c.json(await prepareStepUp(userId, c.get('session')?.id ?? null, pending, c.req.header('user-agent')));
     }
     if (pending.kind !== 'SIGNIN') fail(409, 'unsupported_request_kind');
     const preReviewer = await nativeReviewerAuthority(db, userId, pending);
@@ -304,7 +321,8 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     // TC-3442: whether Approve needs the passkey, with the challenge for this revision. TC-3596: none when the passkey
     // sign-in made for this request already covers it.
     const passkey = await approvalPasskeyOfferInFlow(db, { userId, sessionId: c.get('session')?.id ?? null },
-      nativePasskeyBinding(result.requestId, result.revision, result.digest), messageApprovalSensitivity(result.sessionSiwe, result.address), result.requestId);
+      nativePasskeyBinding(result.requestId, result.revision, result.digest), messageApprovalSensitivity(result.sessionSiwe, result.address), result.requestId,
+      undefined, undefined, { stepUp: nativeStepUp(pending, result.sessionSiwe, result.address, undefined, c.req.header('user-agent')) });
     return c.json({ ...result, passkey });
   });
   // The node registered the skipped session delegation although the approval is being reopened. Revoke it,
@@ -313,7 +331,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     return revokeOwnerDelegation(artifact, domain, (message) => createWalletFromPrivateKey(privateKey).signMessage({ message }), hostOps);
   }
   router.post('/:id/approve', async c => {
-    const body = await c.req.json().catch(() => null) as { revision?: number; digest?: string; sessionSiwe?: string; hostSiwe?: string; passkeyAssertion?: unknown; passkeyUnsupported?: boolean; renewal?: unknown } | null;
+    const body = await c.req.json().catch(() => null) as { revision?: number; digest?: string; sessionSiwe?: string; hostSiwe?: string; passkeyAssertion?: unknown; approvalStepUpId?: unknown; renewal?: unknown } | null;
     const userId = c.get('user').id;
     const pending = await db.tinyCloudNativeRequest.findUnique({ where: { id: c.req.param('id') } });
     if (!pending) fail(404, 'request_not_found');
@@ -341,7 +359,8 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       const gate = await checkApprovalPasskeyInFlow(db, { userId, sessionId: c.get('session')?.id ?? null },
         nativePasskeyBinding(pending.id, preRevision.revision, preRevision.digest),
         messageApprovalSensitivity(preRevision.sessionSiwe, preRevision.address), body.passkeyAssertion, pending.id,
-        undefined, undefined, { passkeyUnsupported: body.passkeyUnsupported === true });
+        undefined, undefined,
+        { stepUp: nativeStepUp(pending, preRevision.sessionSiwe, preRevision.address, body.approvalStepUpId, c.req.header('user-agent')) });
       if (gate.refusal) return c.json(gate.refusal, 403);
       passkeyMethod = gate.method;
     }
@@ -539,7 +558,10 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
     const maxTtl = Math.min(row.ttlSeconds, ceiling.maxDelegationTtlSeconds);
     return { grant, key, client, ceiling, permissions, maxTtl, remainingSeconds: (at: Date) => Math.floor((grant.absoluteExpiresAt.getTime() - at.getTime()) / 1000) };
   }
-  async function prepareStepUp(userId: string, sessionId: string | null, requestId: string) {
+  async function prepareStepUp(
+    userId: string, sessionId: string | null, request: { id: string; clientId: string; redirectUri: string }, userAgent: string | undefined,
+  ) {
+    const requestId = request.id;
     const result = await db.$transaction(async tx => {
       const reviewerBinding = await lockNativeReviewer(tx, userId);
       await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${userId} FOR SHARE`;
@@ -567,7 +589,8 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
         grantLifetimeSeconds: gate.remainingSeconds(preparedAt), spaces: prepared.requestedSpaces, permissionOptions: prepared.permissions, selectedActionKeys: prepared.selectedActionKeys };
     }, { timeout: 15_000 });
     const passkey = await approvalPasskeyOfferInFlow(db, { userId, sessionId },
-      nativePasskeyBinding(result.requestId, result.revision, result.digest), messageApprovalSensitivity(result.sessionSiwe, result.address), result.requestId);
+      nativePasskeyBinding(result.requestId, result.revision, result.digest), messageApprovalSensitivity(result.sessionSiwe, result.address), result.requestId,
+      undefined, undefined, { stepUp: nativeStepUp(request, result.sessionSiwe, result.address, undefined, userAgent) });
     return { ...result, passkey };
   }
   async function approveStepUp(userId: string, requestId: string, body: { revision?: number; digest?: string; sessionSiwe?: string },

@@ -4,7 +4,6 @@
   import { api } from '$lib/api';
   import Button from '$lib/components/ui/button.svelte';
   import Card from '$lib/components/ui/card.svelte';
-  import { passkeysSupportedInRuntime, withPasskeysFlag } from '$lib/passkey-support';
 
   interface EIP6963ProviderInfo {
     uuid: string;
@@ -30,7 +29,6 @@
   let selectedWallet = $state<EIP6963ProviderDetail | null>(null);
 
   const origin = $page.url.searchParams.get('origin') || '*';
-  const passkeysSupported = passkeysSupportedInRuntime($page.url.searchParams);
 
   // Use $effect instead of onMount for Svelte 5 compatibility with SSR disabled
   // onMount doesn't fire when ssr=false in SvelteKit, but $effect does
@@ -171,7 +169,7 @@
   {#if !$session.data}
     <div class="flex-1 flex flex-col items-center justify-center text-center text-surface-400">
       <p class="mb-4">Sign in to link your external wallet</p>
-      <Button href={withPasskeysFlag(`/auth/login?redirect=/widget/link-wallet?origin=${encodeURIComponent(origin)}`, passkeysSupported)}>
+      <Button href={`/auth/login?redirect=/widget/link-wallet?origin=${encodeURIComponent(origin)}`}>
         Sign In
       </Button>
     </div>

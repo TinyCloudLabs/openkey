@@ -14,8 +14,8 @@
   } from '@openkey/capability-review';
   import { reviewSelectionToActionKeys, preparedMatchesSelection, type ServerPermissionOption } from '$lib/delegate-review-selection';
   import { renewalNeedsSensitiveConfirm } from '$lib/renewal-default';
-  import { answerApprovalPasskey, isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
-  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
   import NativeStepUpConsent from './NativeStepUpConsent.svelte';
   import { isStepUpPreview, stepUpAppName, type StepUpSpace } from '$lib/native-stepup';
 
@@ -188,16 +188,12 @@
       if (!approved) {
         if (!current) throw new Error('Preparation missing');
         // TC-3442: the passkey prompt comes first, while the tap still counts as the user's gesture.
-        // Intentional behavior: when passkeys are unsupported in this runtime, skip the prompt and signal
-        // `passkeyUnsupported: true` so approval proceeds with the authenticated session.
-        const { passkeyAssertion, passkeyUnsupported } = await resolveApprovalPasskey(current.passkey, {
-          passkeysSupported: passkeysSupportedInRuntime(),
-          answer: answerApprovalPasskey,
-        });
+        // A window without passkeys confirms with an email code or a phone instead.
+        const { passkeyAssertion, approvalStepUpId } = await resolveApprovalPasskey(current.passkey);
         await route('approve', { revision: current.revision, digest: current.digest,
           sessionSiwe: current.sessionSiwe, ...(current.hostPlan ? { hostSiwe: current.hostPlan.hostSiwe } : {}),
           ...(current.renewal && { renewal: current.renewal }), ...(passkeyAssertion ? { passkeyAssertion } : {}),
-          ...(passkeyUnsupported ? { passkeyUnsupported: true } : {}) });
+          ...(approvalStepUpId ? { approvalStepUpId } : {}) });
         approved = true;
       }
       await providerConsent(true);
@@ -284,7 +280,10 @@
     {#if error}<p role="alert" class="nb-error">{error}</p>{/if}
     <button type="button" class="nb-button nb-primary" disabled={submitting} onclick={approve}>Continue to app</button>
   {:else if stepUpPreview && model}
-    <NativeStepUpConsent preview={stepUpPreview} {model} {email} {error} {malformed} {loading} {submitting} onapprove={approve} ondeny={deny} />
+    <NativeStepUpConsent
+      preview={stepUpPreview} passkey={preview?.passkey} {model} {email} {error} {malformed} {loading} {submitting}
+      onapprove={approve} ondeny={deny} onskipstopped={() => prepare()}
+    />
   {:else if preview && model && summary}
     <p class="nb-lede signed-in">Signed in as <strong>{email}</strong></p>
 
@@ -399,6 +398,7 @@
       <p class="nb-note" role="status">{blocked}</p>
     {/if}
 
+    <ApprovalSkipStatus need={preview?.passkey} onstopped={() => prepare(preparedKeys(), preview?.renewal)} />
     <div class="nb-stack actions-row">
       <button type="button" class="nb-button nb-primary" onclick={approve} disabled={submitting || loading || malformed || Boolean(blocked)}>
         {submitting ? 'Working…' : 'Allow'}

@@ -45,7 +45,7 @@ const VERIFYING_PATHS: Record<string, VerifyingPath> = {
   '/email-otp/check-verification-otp': { otpType: null, consume: false },
 };
 
-type Grade = {
+export type Grade = {
   matched: boolean;
   expired: boolean;
   exhausted: boolean;
@@ -63,9 +63,10 @@ type Grade = {
  * Better Auth's own delete-by-identifier would, or the graded row's attempt count rises. Deleting only
  * the graded row would promote a superseded code and hand the caller a fresh set of attempts.
  *
- * Returns the decision, or null when no code is stored for the identifier.
+ * Returns the decision, or null when no code is stored for the identifier. Approval step-up codes are graded here
+ * too, under their own identifiers.
  */
-async function gradeEmailCode(database: PrismaClient, input: {
+export async function gradeEmailCode(database: PrismaClient, input: {
   identifier: string;
   digest: string;
   consume: boolean;

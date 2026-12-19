@@ -66,6 +66,7 @@ beforeAll(async () => {
   const { organizationsRouter } = await import('../routes/organizations?bearer-origin-routes' as string);
   const { tenantConsoleRouter } = await import('../routes/tenant-console?bearer-origin-routes' as string);
   const { deviceAuthorizationRouter } = await import('../routes/device-authorization?bearer-origin-routes' as string);
+  const { createApprovalStepUpRouter } = await import('../routes/approval-step-up?bearer-origin-routes' as string);
   delegate.setDelegateSignerAuthMiddlewareForTests(createMiddleware(async (c) => {
     signerAuthCalls += 1;
     return c.json({ signerAuth: true }, 401);
@@ -95,6 +96,7 @@ beforeAll(async () => {
   app.route('/api/device-authorizations', deviceAuthorizationRouter);
   app.route('/api/organizations', organizationsRouter);
   app.route('/api/console/organizations', tenantConsoleRouter);
+  app.route('/api/approval-step-up', createApprovalStepUpRouter(prisma));
   // Handlers past the boundary fail against the null Prisma stub; that is
   // outside what these tests check.
   app.onError((_error, c) => c.json({ error: 'handler failed after authentication' }, 500));
@@ -209,6 +211,39 @@ describe('session routes refuse a bearer from outside OpenKey', () => {
     },
   );
 });
+describe('approval step-up routes answer only OpenKey itself', () => {
+  const stepUpRoutes: Array<[string, string]> = [
+    ['POST', '/api/approval-step-up'],
+    ['GET', '/api/approval-step-up/trust'],
+    ['DELETE', '/api/approval-step-up/trust/trust_1'],
+    ['GET', '/api/approval-step-up/aaaaaaaaaaaaaaaaaaaaaa'],
+    ['POST', '/api/approval-step-up/aaaaaaaaaaaaaaaaaaaaaa/email-code'],
+    ['POST', '/api/approval-step-up/aaaaaaaaaaaaaaaaaaaaaa/open'],
+    ['POST', '/api/approval-step-up/aaaaaaaaaaaaaaaaaaaaaa/confirm'],
+    ['POST', '/api/approval-step-up/aaaaaaaaaaaaaaaaaaaaaa/decline'],
+  ];
+
+  test.each(stepUpRoutes)('%s %s refuses other origins before reading the session', async (method, path) => {
+    for (const headers of [
+      { authorization: 'Bearer leaked-session-token' },
+      { authorization: 'Bearer leaked-session-token', origin: 'https://embedder.example' },
+      { origin: 'https://embedder.example' },
+      { origin: 'https://console.openkey.so' },
+      { authorization: 'Bearer leaked-session-token', origin: 'https://console.openkey.so' },
+    ] as Array<Record<string, string>>) {
+      const response = await call(method, path, headers);
+      expect(response.status, `${method} ${path} ${JSON.stringify(headers)}`).toBe(403);
+    }
+    expect(sessionResolutions).toBe(0);
+  });
+
+  test.each(stepUpRoutes)('%s %s reads the session for OpenKey itself', async (method, path) => {
+    await call(method, path, { origin: OPENKEY_ORIGIN });
+    await call(method, path, { authorization: 'Bearer widget-session-token', origin: OPENKEY_ORIGIN });
+    expect(sessionResolutions).toBe(2);
+  });
+});
+
 describe('routes outside the session boundary are unchanged', () => {
   test('/api/delegate/sign keeps OAuth signer auth for a server-side bearer', async () => {
     const response = await call('POST', '/api/delegate/sign', { authorization: 'Bearer oauth-access-token' });

@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Window } from 'happy-dom';
 import { compile } from 'svelte/compiler';
 import { passkeyApprovalCopy, type ApprovalPasskeyNeed } from './approval-passkey';
+import { approvalStepUpRequest, type ApprovalStepUpRequest } from './approval-step-up';
 import { termsAcceptedStubs } from './terms-accepted-stubs';
 
 const win = new Window({ url: 'http://openkey.test/' });
@@ -382,44 +383,58 @@ for (const { name } of PAGES) {
       });
     });
 
-    test('when passkeys=false is in the URL, Approve skips the passkey offer and prompt and sends passkeyUnsupported: true', async () => {
+    test('in a window without passkeys, Approve confirms through the step-up dialog and sends its id', async () => {
       const page = PAGES.find((entry) => entry.name === name)!;
       const stubs: Record<string, string> = {
-        ...baseStubs(`${page.url}&passkeys=false`),
+        ...baseStubs(page.url),
         '$lib/components/auth/embedded-sign-in.svelte': `export { default } from '${emptyUrl}';`,
         ...termsAcceptedStubs(emptyUrl),
       };
-      const realAdapterUrl = compileComponent(page.adapterFile, `${name}-unsupported`, stubs);
-      stubs[page.adapter] = `export { default } from '${compileSource(wrapperSource(realAdapterUrl), `${name}-unsupported-wrapper`)}';`;
-      const UnsupportedPage = (await import(compileComponent(page.file, `${name}-unsupported`, stubs))).default;
+      const realAdapterUrl = compileComponent(page.adapterFile, `${name}-step-up`, stubs);
+      stubs[page.adapter] = `export { default } from '${compileSource(wrapperSource(realAdapterUrl), `${name}-step-up-wrapper`)}';`;
+      const StepUpPage = (await import(compileComponent(page.file, `${name}-step-up`, stubs))).default;
 
-      reset(async () => REQUIRED);
+      const withStepUp = {
+        ...REQUIRED,
+        stepUp: { methods: ['email', 'qr_passkey'], sessionSkipEligible: true, callerLabel: 'Example Desktop', managedSigning: true },
+      } as unknown as ApprovalPasskeyNeed;
+      reset(async () => withStepUp);
+      const realPublicKeyCredential = (globalThis as { PublicKeyCredential?: unknown }).PublicKeyCredential;
+      delete (globalThis as { PublicKeyCredential?: unknown }).PublicKeyCredential;
+      let open: ApprovalStepUpRequest | null = null;
+      const stopWatching = approvalStepUpRequest.subscribe((request) => { open = request; });
       const realConsole = { error: console.error, log: console.log, warn: console.warn };
       console.error = () => {};
       console.log = () => {};
       console.warn = () => {};
       const target = document.createElement('div');
       document.body.appendChild(target);
-      const app = mount(UnsupportedPage, { target, props: {} });
+      const app = mount(StepUpPage, { target, props: {} });
       try {
         await until(() => shared().options !== null, 'the transport');
         shared().options!.onRequest({
-          requestId: 'req-unsupported',
+          requestId: 'req-step-up',
           protocolVersion: 1,
           data: { message: plainSiwe(), keyId: KEY.id },
         });
         const approve = () => target.querySelector('button.approve') as HTMLButtonElement;
         await until(() => approve() !== null && !approve().disabled, 'Approve to be ready');
         approve().click();
+        await until(() => open !== null, 'the step-up dialog request');
+
+        expect(open!.challengeToken).toBe('challenge-1');
+        expect(open!.stepUp.callerLabel).toBe('Example Desktop');
+        open!.resolve('step-up-1');
         await until(() => shared().signCalls.length === 1, 'the sign request');
 
-        expect(shared().offerCalls).toEqual([]);
         expect(shared().prompts).toEqual([]);
-        const [keyId, , , , assertion, , passkeyUnsupported] = shared().signCalls[0]!;
+        const [keyId, , , , assertion, , approvalStepUpId] = shared().signCalls[0]!;
         expect(keyId).toBe(KEY.id);
         expect(assertion).toBeUndefined();
-        expect(passkeyUnsupported).toBe(true);
+        expect(approvalStepUpId).toBe('step-up-1');
       } finally {
+        stopWatching();
+        (globalThis as { PublicKeyCredential?: unknown }).PublicKeyCredential = realPublicKeyCredential;
         unmount(app);
         target.remove();
         Object.assign(console, realConsole);

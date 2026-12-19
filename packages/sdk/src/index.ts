@@ -68,21 +68,6 @@ export interface OpenKeyConfig {
   mode?: OpenKeyMode;
   /** App-provided wallet provider for external key signing */
   externalProvider?: EIP1193Provider;
-  /**
-   * Whether the client can use passkeys (WebAuthn). Default: true. Pass
-   * false from clients where WebAuthn does not work (for example an
-   * ad-hoc-signed desktop webview); the OpenKey UI then offers only email
-   * and social sign-in.
-   */
-  passkeysSupported?: boolean;
-}
-
-/**
- * Query suffix telling the OpenKey widget that passkeys are unavailable.
- * Empty when passkeys are supported, so default URLs are unchanged.
- */
-export function passkeysQueryFlag(passkeysSupported: boolean): string {
-  return passkeysSupported ? '' : '&passkeys=false';
 }
 
 /**
@@ -1233,7 +1218,6 @@ export class OpenKey {
   private oauthHost: string;
   private appName: string;
   private mode: OpenKeyMode;
-  private passkeysSupported: boolean;
   private config: OpenKeyConfig;
   private popup: Window | null = null;
   private lastAuth: AuthResult | null = null;
@@ -1281,8 +1265,7 @@ export class OpenKey {
     this.oauthHost = config.oauthHost || this.deriveOAuthHost(this.host);
     this.appName = config.appName || window.location.hostname;
     this.mode = config.mode ?? 'iframe';
-    this.passkeysSupported = config.passkeysSupported ?? true;
-    this.nostr = new OpenKeyNostr(this.host, this.passkeysSupported);
+    this.nostr = new OpenKeyNostr(this.host);
 
     // Listen for EIP-6963 wallet announcements
     if (typeof window !== 'undefined') {
@@ -1510,8 +1493,6 @@ export class OpenKey {
       let teardown: () => void = () => {};
       let cancelSession: () => void = () => {};
       const origin = encodeURIComponent(window.location.origin);
-      const passkeysFlag = passkeysQueryFlag(this.passkeysSupported);
-
       const finish = (outcome: { ok: true; result: PresentCredentialResultV1 } | { ok: false; error: unknown }) => {
         if (settled) return;
         settled = true;
@@ -1534,7 +1515,7 @@ export class OpenKey {
 
       const startPopup = () => {
         const requestId = crypto.randomUUID();
-        const url = `${this.host}/widget/present-credential?origin=${origin}&requestId=${encodeURIComponent(requestId)}&protocolVersion=1${passkeysFlag}`;
+        const url = `${this.host}/widget/present-credential?origin=${origin}&requestId=${encodeURIComponent(requestId)}&protocolVersion=1`;
         const left = window.screenX + (window.outerWidth - POPUP_WIDTH) / 2;
         const top = window.screenY + (window.outerHeight - POPUP_HEIGHT) / 2;
         const popup = window.open(
@@ -1568,7 +1549,7 @@ export class OpenKey {
         const requestId = crypto.randomUUID();
         // An in-app browser can't open a new window: the widget says to open the site in a browser instead.
         const windowFlag = isEmbeddedAppWebView() ? '&newWindow=false' : '';
-        const url = `${this.host}/widget/embed/present-credential?origin=${origin}&requestId=${encodeURIComponent(requestId)}&protocolVersion=1${passkeysFlag}${windowFlag}`;
+        const url = `${this.host}/widget/embed/present-credential?origin=${origin}&requestId=${encodeURIComponent(requestId)}&protocolVersion=1${windowFlag}`;
         let modal: IframeModal | null = null;
         let ready = false;
         const toWindow = () => {
@@ -2588,17 +2569,15 @@ export class OpenKey {
       : this.resolveMode(modeOverride);
     const origin = encodeURIComponent(window.location.origin);
     const eoaFlag = action === 'connect' && this.hasDetectedEoa() ? '&hasEoa=true' : '';
-    const passkeysFlag = passkeysQueryFlag(this.passkeysSupported);
-
     if (mode === 'popup') {
-      const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}${passkeysFlag}`;
+      const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}`;
       return new Promise((resolve, reject) =>
         this.openPopup(action, url, message, resolve, reject, reserved ?? null, registerCancel, popupOpts)
       );
     }
 
     if (mode === 'redirect') {
-      const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}${passkeysFlag}`;
+      const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}`;
       window.location.href = url;
       return new Promise(() => {}); // never resolves, page navigates
     }
@@ -2612,7 +2591,7 @@ export class OpenKey {
       : null;
     const keyId = action === 'sign' && 'keyId' in message && typeof message.keyId === 'string'
       ? `&keyId=${encodeURIComponent(message.keyId)}` : '';
-    const url = `${this.host}/widget/embed/${action}?origin=${origin}${eoaFlag}${passkeysFlag}${phase ? `&requestId=${encodeURIComponent(phase.requestId)}&protocolVersion=2${keyId}` : ''}`;
+    const url = `${this.host}/widget/embed/${action}?origin=${origin}${eoaFlag}${phase ? `&requestId=${encodeURIComponent(phase.requestId)}&protocolVersion=2${keyId}` : ''}`;
     return this.openIframeModal<T>(url, action, message, origin, phase, registerCancel);
   }
 
@@ -2796,7 +2775,7 @@ export class OpenKey {
         );
       }
 
-      const popupUrl = `${this.host}/widget/${action}?origin=${origin}${passkeysQueryFlag(this.passkeysSupported)}`;
+      const popupUrl = `${this.host}/widget/${action}?origin=${origin}`;
       const openInPopup = () => {
         cleanup();
         this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)), null, registerCancel);
