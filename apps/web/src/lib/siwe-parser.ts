@@ -174,6 +174,7 @@ const NAMESPACE_LABELS: Record<string, string> = {
   'tinycloud.sql': 'SQL Database',
   'tinycloud.space': 'Space Management',
   'tinycloud.capabilities': 'Capabilities',
+  'tinycloud.courier': 'Courier',
 };
 
 /**

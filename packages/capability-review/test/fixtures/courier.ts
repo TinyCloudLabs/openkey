@@ -12,6 +12,30 @@ export const courierTuples = [
   ["tinycloud.hooks", "kv/xyz.tinycloud.courier/", ["subscribe"]],
 ] as const;
 export const courierSpace = `tinycloud:pkh:eip155:1:${FIXTURE_META.address}:agents`;
+export const courierRoomId = "ch_01J9Z2K4M8N0P3Q5R7S9T1V3W5";
+export const courierCapabilityVerbs = [
+  "room.create",
+  "room.admit",
+  "room.remove",
+  "invite.issue",
+  "agent.add",
+  "room.post",
+  "room.join",
+] as const;
+export const courierRoomManagerVerbs = [
+  "room.create",
+  "room.admit",
+  "invite.issue",
+  "agent.add",
+] as const;
+export const courierWebAppVerbs = [
+  "room.create",
+  "room.admit",
+  "room.remove",
+  "invite.issue",
+  "agent.add",
+  "room.post",
+] as const;
 export function courierMessage(tuples: readonly (readonly [string, string, readonly string[]])[] = courierTuples, space = courierSpace): string {
   const att: Record<string, Record<string, unknown[]>> = {};
   for (const [service, path, verbs] of tuples) att[`${space}/${service.replace("tinycloud.", "")}/${path}`] = Object.fromEntries(verbs.map(verb => [`${service}/${verb}`, []]));

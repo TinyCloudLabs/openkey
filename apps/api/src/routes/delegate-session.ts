@@ -157,6 +157,7 @@ const SERVICE_LABELS: Record<string, string> = {
   kv: 'Key-Value Storage',
   sql: 'SQL Database',
   capabilities: 'Capabilities',
+  courier: 'Courier',
 };
 
 /**

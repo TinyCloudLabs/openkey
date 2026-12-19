@@ -17,7 +17,7 @@
 // decryption) is used by the native access summary. UI callers route through these rather
 // than composing the sentence themselves.
 
-import { courierTexts } from "./courier.js";
+import { courierStatements } from "./courier.js";
 import {
   CREDENTIALS_ACCOUNT_BINDING_DETAIL,
   CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
@@ -1186,8 +1186,8 @@ function biometricStatements(input: CapabilityGrant): StatementEntry[] | null {
 export function buildStatements(input: CapabilityGrant): StatementEntry[] {
   const biometric = biometricStatements(input);
   if (biometric) return biometric;
-  const courier = courierTexts(input);
-  if (courier) return courier.map(primaryText => ({ primaryText, service: input.service, resource: resourceOf(input) }));
+  const courier = courierStatements(input, resourceOf(input));
+  if (courier) return courier;
   const site = sitePublishingStatement(input);
   if (site !== null) return [{ primaryText: site, service: input.service, resource: resourceOf(input) }];
   if (input.family === "credentials") {
@@ -1348,8 +1348,21 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
   if (biometric && biometric.length > 0) {
     return biometric.length === 1 ? biometric[0]! : { ...biometric[0]!, primaryText: biometric.map((row) => row.primaryText).join("; ") };
   }
-  const courier = courierTexts(input);
-  if (courier) return { primaryText: courier.join("; "), service: input.service, resource: resourceOf(input) };
+  const courier = courierStatements(input, resourceOf(input));
+  if (courier && courier.length > 0) {
+    return courier.length === 1
+      ? courier[0]!
+      : {
+          ...courier[0]!,
+          primaryText: courier.map((row) => row.primaryText).join("; "),
+          ...(courier.some((row) => row.severity === "sensitive")
+            ? { severity: "sensitive" as const }
+            : {}),
+          ...(courier.some((row) => row.codeSpans)
+            ? { codeSpans: true as const }
+            : {}),
+        };
+  }
   // The tinycloud.site publishing delegation (tinycloud-site.ts) reads as one sentence.
   const site = sitePublishingStatement(input);
   if (site !== null) return { primaryText: site, service: input.service, resource: resourceOf(input) };

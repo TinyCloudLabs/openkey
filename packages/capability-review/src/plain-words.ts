@@ -97,6 +97,15 @@ const PLAIN_ACTIONS: Record<
   credentials: {
     "account-binding/v1": ["Link credential to {owner}account", ["link"], "account credentials"],
   },
+  courier: {
+    "room.create": ["Create {owner}Courier rooms", ["create"], "Courier rooms"],
+    "room.admit": ["Add members to {owner}Courier rooms", ["add members to"], "Courier rooms"],
+    "room.remove": ["Remove members from {owner}Courier rooms", ["remove members from"], "Courier rooms"],
+    "invite.issue": ["Create invites for {owner}Courier rooms", ["create invites for"], "Courier rooms"],
+    "agent.add": ["Add agents to {owner}Courier rooms", ["add agents to"], "Courier rooms"],
+    "room.post": ["Post as owner in {owner}Courier rooms", ["post as owner in"], "Courier rooms"],
+    "room.join": ["Join {owner}Courier rooms", ["join"], "Courier rooms"],
+  },
 };
 
 /** Reading order of the kinds. "manage" covers "change"; "all" covers every kind. */
@@ -106,6 +115,12 @@ const KIND_ORDER = [
   "list",
   "set up",
   "create",
+  "add members to",
+  "remove members from",
+  "create invites for",
+  "add agents to",
+  "post as owner in",
+  "join",
   "upload",
   "connect",
   "run",
