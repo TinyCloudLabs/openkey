@@ -11,6 +11,12 @@ export const courierTuples = [
   ["tinycloud.kv", "xyz.tinycloud.courier/me/", ["get", "list"]],
   ["tinycloud.hooks", "kv/xyz.tinycloud.courier/", ["subscribe"]],
 ] as const;
+export const courierV2KvTuples = [
+  ["tinycloud.kv", "xyz.tinycloud.courier/rooms/", ["get", "list", "put"]],
+  ["tinycloud.kv", "xyz.tinycloud.courier/revocations/", ["get", "list", "put"]],
+] as const;
+export const courierRoomId = "room_alpha-01";
+export const courierRoomManagerVerbs = ["room.create", "room.admit", "room.remove", "invite.issue", "agent.add", "room.post"] as const;
 export const courierSpace = `tinycloud:pkh:eip155:1:${FIXTURE_META.address}:agents`;
 export function courierMessage(tuples: readonly (readonly [string, string, readonly string[]])[] = courierTuples, space = courierSpace): string {
   const att: Record<string, Record<string, unknown[]>> = {};

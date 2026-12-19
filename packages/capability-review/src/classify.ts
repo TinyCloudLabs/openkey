@@ -22,7 +22,7 @@
 // the display label (see metadata.ts) but cannot flip a "sensitive" grant to
 // "standard".
 
-import { courierEntry } from "./courier.js";
+import { courierCapabilityEntry, courierEntry, isCourierCapabilityService } from "./courier.js";
 import {
   CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
   credentialsStatementText,
@@ -261,9 +261,24 @@ export function classifyRecapEntry(entry: RecapEntryLike): {
     signerAddress !== null &&
     spaceOwner === signerAddress;
 
+  const isOwnCourierSpace =
+    isOwnSpace && space.startsWith(`tinycloud:pkh:eip155:${entry.signerChainId}:`);
   const courier = courierEntry(entry);
-  if (courier && isOwnSpace && space.startsWith(`tinycloud:pkh:eip155:${entry.signerChainId}:`)) {
+  if (courier && isOwnCourierSpace) {
     return { family: "courier", displayLabel: new Set(entry.actions).size === courier.verbs.length ? ("exactText" in courier ? courier.exactText ?? courier.text : courier.text) : FAMILY_LABEL.courier };
+  }
+  if (isCourierCapabilityService(service)) {
+    const capability = courierCapabilityEntry(entry);
+    if (capability && isOwnCourierSpace) {
+      return {
+        family: "courier",
+        displayLabel:
+          capability.abilities.length === 1
+            ? capability.abilities[0]!.text
+            : FAMILY_LABEL.courier,
+      };
+    }
+    return unknownActionLabel(service);
   }
 
   // The tinycloud.site publishing delegation on the signer's own publisher
@@ -815,7 +830,11 @@ export function classifySeverityFromActions(
 
   switch (family) {
     case "courier":
-      return scope ? courierEntry({ ...scope, actions })?.severity ?? "sensitive" : "sensitive";
+      return scope
+        ? courierEntry({ ...scope, actions })?.severity ??
+          courierCapabilityEntry({ ...scope, actions })?.severity ??
+          "sensitive"
+        : "sensitive";
     case "bootstrap-kv":
     case "bootstrap-sql":
       return "standard";
@@ -880,7 +899,8 @@ export function classifySeverityFromActions(
         scope &&
         (/(?:^|:)agents(?:[/:]|$)/.test(scope.space) ||
           COMPUTE_SERVICES.has(scope.service.trim().toLowerCase()) ||
-          isSigningServiceName(scope.service))
+          isSigningServiceName(scope.service) ||
+          isCourierCapabilityService(scope.service.trim().toLowerCase()))
       ) {
         return "sensitive";
       }
