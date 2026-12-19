@@ -589,6 +589,7 @@
             "/api/org-keys/:keyId/sign-challenge",
             "/api/org-keys/invites/accept",
             "/api/org-keys/invites/accept-challenge",
+            "/api/org-registration/intents",
             "/api/organizations",
             "/api/passkey/generate-authenticate-options",
             "/api/passkey/generate-register-options",
