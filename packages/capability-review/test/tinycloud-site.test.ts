@@ -51,6 +51,8 @@ describe("tinycloud.site publishing review", () => {
       [["claim", "delete"], "Claim names for your sites, and delete them on tinycloud.site"],
       [["delete", "publish"], "Publish, update and delete your sites on tinycloud.site"],
       [["claim", "delete", "publish"], FULL_ROW],
+      // What TinyCloud One asks for, to open the person's own private sites.
+      [["open"], "Open your private sites on tinycloud.site"],
     ];
     for (const [verbs, text] of cases) {
       const { model, rows } = review({ [SITE_RESOURCE]: abilities(verbs) });
@@ -72,6 +74,9 @@ describe("tinycloud.site publishing review", () => {
       { [SITE_RESOURCE.replace("/*", "")]: abilities(["claim", "delete", "publish"]) },
       { [SITE_RESOURCE]: abilities(["claim", "delete", "publish", "admin"]) },
       { [SITE_RESOURCE]: abilities(["*"]) },
+      { [SITE_RESOURCE]: abilities(["open", "publish"]) },
+      { [SITE_RESOURCE.replace("/*", "/sites/foo")]: abilities(["open"]) },
+      { [otherAccount]: abilities(["open"]) },
       { [`tinycloud:site:did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/*`]: abilities(["claim", "delete", "publish"]) },
     ];
     for (const attenuation of shapes) {

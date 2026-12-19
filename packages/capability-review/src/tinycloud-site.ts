@@ -11,6 +11,10 @@
 // `tinycloud.site` service, the signer's own DID on the signer's chain, the
 // whole prefix (`*`), and verbs from claim, publish and delete. Anything else
 // keeps the generic rows.
+//
+// TinyCloud One asks for `tinycloud.site/open` alone on the same resource
+// (tinycloud-site src/site-launch.js), to open the person's own private sites.
+// It has its own sentence; mixed with other verbs it keeps the generic rows.
 
 import type { CapabilityGrant } from "./model.js";
 
@@ -24,6 +28,20 @@ const SITE_WHOLE_PREFIX = "*";
 
 const SITE_VERBS: ReadonlySet<string> = new Set(["claim", "publish", "delete"]);
 
+const OPEN_VERB = "open";
+
+/** Publishing verbs, or `open` on its own. */
+function areSiteVerbs(verbs: readonly string[]): boolean {
+  if (verbs.length === 0) return false;
+  return verbs.every((verb) => SITE_VERBS.has(verb)) || verbs.every((verb) => verb === OPEN_VERB);
+}
+
+/** The verb of a `tinycloud.site/<verb>` ability, else null. */
+function siteVerbOf(ability: string): string | null {
+  const slash = ability.indexOf("/");
+  return ability.slice(0, slash) === SITE_SERVICE ? ability.slice(slash + 1) : null;
+}
+
 const SITE_OWNER = /^tinycloud:site:did:pkh:eip155:(\d+):(0x[a-fA-F0-9]{40})$/;
 
 /** The account a publisher prefix belongs to, from `tinycloud:site:did:pkh:eip155:<chain>:<address>`. */
@@ -34,7 +52,8 @@ export function siteSpaceOwner(space: string): { chainId: string; address: strin
 
 /**
  * True when the entry is the tinycloud.site publishing delegation, or a
- * subset of its verbs, on the signer's own publisher prefix.
+ * subset of its verbs, or the grant to open the signer's sites, on the
+ * signer's own publisher prefix.
  */
 export function isSitePublishingEntry(entry: {
   service: string;
@@ -55,13 +74,7 @@ export function isSitePublishingEntry(entry: {
   ) {
     return false;
   }
-  return (
-    entry.actions.length > 0 &&
-    entry.actions.every((action) => {
-      const slash = action.indexOf("/");
-      return action.slice(0, slash) === SITE_SERVICE && SITE_VERBS.has(action.slice(slash + 1));
-    })
-  );
+  return areSiteVerbs(entry.actions.map((action) => siteVerbOf(action) ?? ""));
 }
 
 function joinWords(words: readonly string[]): string {
@@ -74,6 +87,7 @@ function joinWords(words: readonly string[]): string {
  * and delete them on tinycloud.site".
  */
 export function siteStatementText(verbs: ReadonlySet<string>): string {
+  if (verbs.has(OPEN_VERB)) return "Open your private sites on tinycloud.site";
   const siteWords = [
     ...(verbs.has("publish") ? ["publish", "update"] : []),
     ...(verbs.has("delete") ? ["delete"] : []),
@@ -100,12 +114,6 @@ export function sitePublishingStatement(grant: CapabilityGrant): string | null {
   ) {
     return null;
   }
-  const verbs = new Set<string>();
-  for (const action of grant.actions) {
-    const slash = action.ability.indexOf("/");
-    const verb = action.ability.slice(slash + 1);
-    if (action.ability.slice(0, slash) !== SITE_SERVICE || !SITE_VERBS.has(verb)) return null;
-    verbs.add(verb);
-  }
-  return siteStatementText(verbs);
+  const verbs = grant.actions.map((action) => siteVerbOf(action.ability) ?? "");
+  return areSiteVerbs(verbs) ? siteStatementText(new Set(verbs)) : null;
 }
