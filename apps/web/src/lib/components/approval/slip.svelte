@@ -18,11 +18,13 @@
     steps?: boolean;
     /** The signed-in account. The chip shows only when this is set. */
     email?: string | null;
+    /** Render flush inside a parent modal card without the viewport background or outer card border. */
+    embedded?: boolean;
     onSignOut?: () => void | Promise<void>;
     children: Snippet;
   }
 
-  let { at = 0, last = 'agent', stopped = false, center = false, steps: showSteps = true, email = null, onSignOut, children }: Props = $props();
+  let { at = 0, last = 'agent', stopped = false, center = false, steps: showSteps = true, email = null, embedded = false, onSignOut, children }: Props = $props();
 
   const steps = $derived([FRAME.steps.signIn, FRAME.steps.review, FRAME.steps.last[last]]);
   let menuOpen = $state(false);
@@ -51,8 +53,12 @@
 
 <svelte:window onclick={closeMenu} onkeydown={closeMenu} />
 
-<div class="flex min-h-screen w-full flex-col items-center bg-surface-50 text-[15px] leading-[1.55] text-surface-700 min-[600px]:px-6 min-[600px]:pt-10 min-[600px]:pb-[52px]">
-  <div class="flex w-full flex-1 flex-col overflow-hidden bg-white min-[600px]:max-w-[452px] min-[600px]:flex-none min-[600px]:rounded-[18px] min-[600px]:border min-[600px]:border-surface-200 min-[600px]:shadow-[0_1px_2px_rgba(15,17,21,0.04),0_18px_40px_-22px_rgba(15,17,21,0.18)]">
+<div class={embedded
+  ? 'flex w-full flex-col bg-white text-[15px] leading-[1.55] text-surface-700'
+  : 'flex min-h-screen w-full flex-col items-center bg-surface-50 text-[15px] leading-[1.55] text-surface-700 min-[600px]:px-6 min-[600px]:pt-10 min-[600px]:pb-[52px]'}>
+  <div class={embedded
+    ? 'flex w-full flex-col overflow-hidden bg-white'
+    : 'flex w-full flex-1 flex-col overflow-hidden bg-white min-[600px]:max-w-[452px] min-[600px]:flex-none min-[600px]:rounded-[18px] min-[600px]:border min-[600px]:border-surface-200 min-[600px]:shadow-[0_1px_2px_rgba(15,17,21,0.04),0_18px_40px_-22px_rgba(15,17,21,0.18)]'}>
     <header class="flex items-center justify-between gap-3 px-5 pt-[14px] pb-[13px] min-[600px]:px-7 min-[600px]:pt-4 min-[600px]:pb-[14px]">
       <span class="inline-flex items-center gap-[9px] text-[15px] font-semibold tracking-[-0.01em] text-surface-950">
         <span class="grid h-[26px] w-[26px] flex-none place-items-center rounded-lg bg-linear-to-br from-surface-800 to-surface-950 text-white">

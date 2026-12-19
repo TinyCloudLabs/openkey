@@ -2,6 +2,12 @@
   import { onMount } from 'svelte';
   import { authClient, authErrorMessage } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
+  import type { AccountBootstrapSession } from '$lib/account-bootstrap';
+  import { isEmbedContext, withSessionCredential } from '$lib/embed-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { termsGate } from '$lib/terms-gate';
+  import EmbeddedSignIn from '$lib/components/auth/embedded-sign-in.svelte';
+  import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { activeKeys } from '$lib/delegate-key-selection';
   import { isPasskeyApprovalRefusal, PasskeyPromptError, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
   import ApprovalSkipStatus from '$lib/components/approval/ApprovalSkipStatus.svelte';
@@ -44,14 +50,34 @@
 
   interface Props {
     request: RegistryPublishApprovalState;
+    embedded?: boolean;
+    embedSession?: AccountBootstrapSession | null;
+    embedSessionPending?: boolean;
+    onEmbedAuthenticated?: () => void | Promise<void>;
+    onEmbedSignOut?: () => void | Promise<void>;
+    onEmbedClose?: () => void;
     onApproved: () => void;
     onDeclined: () => void;
   }
 
-  let { request, onApproved, onDeclined }: Props = $props();
+  let {
+    request,
+    embedded = false,
+    embedSession = null,
+    embedSessionPending = false,
+    onEmbedAuthenticated,
+    onEmbedSignOut,
+    onEmbedClose,
+    onApproved,
+    onDeclined,
+  }: Props = $props();
 
   const API_URL = import.meta.env.VITE_API_URL || '';
   const session = authClient.useSession();
+  const sessionFetchInit = (init: RequestInit = {}): RequestInit =>
+    embedded || (typeof window !== 'undefined' && isEmbedContext())
+      ? withSessionCredential(init)
+      : { ...init, credentials: 'include' };
 
   let keys = $state<EthereumKey[]>([]);
   let keysLoaded = $state(false);
@@ -65,8 +91,16 @@
   const parsedRecord = $derived(parseLocationRecordV2(JSON.stringify(request.payload)));
   const headline = $derived(parsedRecord ? registryRecordHeadline(parsedRecord) : REGISTRY_RECORD_COPY.publish);
   const spacesSummary = $derived(parsedRecord ? registryRecordSpacesSummary(parsedRecord) : null);
-  const effectiveSession = $derived($session.data ?? (request.bootstrap?.session?.user?.id ? request.bootstrap.session : null));
-  const sessionPending = $derived($session.isPending && !request.bootstrap?.session);
+  const effectiveSession = $derived(
+    embedded
+      ? embedSession
+      : ($session.data ?? (request.bootstrap?.session?.user?.id ? request.bootstrap.session : null)),
+  );
+  const sessionPending = $derived(
+    embedded
+      ? embedSessionPending
+      : ($session.isPending && !request.bootstrap?.session),
+  );
   const subjectAddress = $derived(
     request.bootstrap?.registryPublish?.subjectAddress ?? parsedRecord?.subjectAddress ?? null,
   );
@@ -105,12 +139,14 @@
 
   async function fetchPasskeyOffer(keyId: string) {
     try {
-      const response = await fetch(`${API_URL}/api/approval-requests/${request.requestId}/registry-publish/passkey`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ keyId }),
-      });
+      const response = await fetch(
+        `${API_URL}/api/approval-requests/${request.requestId}/registry-publish/passkey`,
+        sessionFetchInit({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ keyId }),
+        }),
+      );
       if (response.ok) {
         passkeyOffer = await response.json();
       } else {
@@ -141,7 +177,7 @@
   });
 
   $effect(() => {
-    if (!keysLoaded && !loadingKeys && effectiveSession?.user?.id && !request.approved && !request.denied) {
+    if (!keysLoaded && !loadingKeys && effectiveSession?.user?.id && (!embedded || $termsGate.phase === 'open') && !request.approved && !request.denied) {
       void refreshKeysAndPasskey();
     }
   });
@@ -165,7 +201,11 @@
   }
 
   async function switchAccount() {
-    await authClient.signOut().catch(() => null);
+    if (embedded) {
+      await onEmbedSignOut?.();
+    } else {
+      await authClient.signOut().catch(() => null);
+    }
     keys = [];
     keysLoaded = false;
     passkeyOffer = null;
@@ -213,12 +253,14 @@
         if (approvalStepUpId) payload.approvalStepUpId = approvalStepUpId;
       }
 
-      const response = await fetch(`${API_URL}/api/approval-requests/${request.requestId}/registry-publish/approve`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(payload),
-      });
+      const response = await fetch(
+        `${API_URL}/api/approval-requests/${request.requestId}/registry-publish/approve`,
+        sessionFetchInit({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+      );
       const body = await response.json().catch(() => null) as { error?: string; code?: string } | null;
       if (!response.ok) {
         if (isPasskeyApprovalRefusal(body)) {
@@ -246,12 +288,14 @@
     busy = true;
     error = '';
     try {
-      const response = await fetch(`${API_URL}/api/approval-requests/${request.requestId}/deny`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ reference: request.reference }),
-      });
+      const response = await fetch(
+        `${API_URL}/api/approval-requests/${request.requestId}/deny`,
+        sessionFetchInit({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reference: request.reference }),
+        }),
+      );
       if (!response.ok) {
         const body = await response.json().catch(() => null) as { error?: string } | null;
         error = body?.error || 'Could not decline this request.';
@@ -267,31 +311,49 @@
 </script>
 
 {#if request.approved}
-  <Slip at={4} last="terminal" center>
+  <Slip {embedded} at={4} last="terminal" center>
     <DonePage outcome="approved" requester="TinyCloud CLI" line="Storage settings signed. You can return to your terminal." />
+    {#if embedded && onEmbedClose}
+      <Button variant="secondary" class="mt-3 w-full" onclick={onEmbedClose}>Return to app</Button>
+    {/if}
   </Slip>
 {:else if request.denied}
-  <Slip at={3} last="terminal" center>
+  <Slip {embedded} at={3} last="terminal" center>
     <DonePage outcome="declined" requester="TinyCloud CLI" line="Storage settings request declined. Nothing was signed." />
   </Slip>
-{:else if sessionPending || (effectiveSession && loadingKeys && !keysLoaded)}
-  <Slip at={0} center>
+{:else if sessionPending || (effectiveSession && loadingKeys && !keysLoaded && (!embedded || $termsGate.phase === 'open'))}
+  <Slip {embedded} at={0} center>
     <Loader phases={['link', 'session', 'keys']} lit={sessionPending ? 'session' : 'keys'} />
   </Slip>
 {:else if !effectiveSession}
-  <Slip at={1} last="terminal">
-    <SignInCard
-      emailHref={`/auth/login?redirect=${encodeURIComponent(returnHref)}`}
-      registerHref={`/auth/register?redirect=${encodeURIComponent(returnHref)}`}
-      {error}
-      {signingIn}
-      onPasskey={signInWithPasskey}
-      onBegin={() => { error = ''; }}
-      onSignedIn={() => { keysLoaded = false; void refreshKeysAndPasskey(); }}
-    />
+  <Slip {embedded} at={1} last="terminal">
+    {#if embedded}
+      <EmbeddedSignIn
+        prompt="Sign in to OpenKey to review and approve this request."
+        passkeysSupported={passkeysSupportedInRuntime()}
+        onauthenticated={() => {
+          keysLoaded = false;
+          void onEmbedAuthenticated?.();
+        }}
+      />
+    {:else}
+      <SignInCard
+        emailHref={`/auth/login?redirect=${encodeURIComponent(returnHref)}`}
+        registerHref={`/auth/register?redirect=${encodeURIComponent(returnHref)}`}
+        {error}
+        {signingIn}
+        onPasskey={signInWithPasskey}
+        onBegin={() => { error = ''; }}
+        onSignedIn={() => { keysLoaded = false; void refreshKeysAndPasskey(); }}
+      />
+    {/if}
+  </Slip>
+{:else if embedded && $termsGate.phase !== 'open'}
+  <Slip {embedded} at={1} last="terminal" email={effectiveSession.user?.email ?? null} onSignOut={switchAccount}>
+    <TermsGate surface="embed" layoutReady={true} onsignedout={() => { void switchAccount(); }} />
   </Slip>
 {:else}
-  <Slip at={2} last="terminal" email={effectiveSession.user?.email ?? null} onSignOut={switchAccount}>
+  <Slip {embedded} at={2} last="terminal" email={effectiveSession.user?.email ?? null} onSignOut={switchAccount}>
     <div class="w-full text-left" data-testid="registry-publish-approval">
       <h1 use:focusHeading class="m-0 mb-2 text-[24px] leading-[1.2] font-bold tracking-[-0.012em] text-surface-950">
         {headline.headline}
