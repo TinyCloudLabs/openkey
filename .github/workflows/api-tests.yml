@@ -62,6 +62,17 @@ jobs:
           bun run db:generate
           bun run build --filter @openkey/db --filter @openkey/tee --filter @openkey/capability-review --filter @openkey/sdk
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Log shipper budget, profile, and compose parity
+        run: |
+          node --test log-shipper/budget.test.mjs log-shipper/profile.test.mjs
+          node log-shipper/budget.mjs
+          node scripts/tc3701-logship.mjs check
+
       - name: API tests
         run: bun test --timeout 30000 apps/api/src/__tests__ scripts/deploy-production-migrations.test.ts scripts/deploy-production-migrations-lock-timeout.test.ts scripts/deploy-production-migrations-auto-resolve.test.ts scripts/inspect-api-production.test.ts scripts/oauth-client-branding.test.ts scripts/oauth-client-website.test.ts scripts/step-up-ceiling-parity.test.ts scripts/compose-image-digests.test.ts scripts/measured-app-compose.test.ts scripts/deploy-api-workflow.test.ts scripts/probe-cvm-health.test.ts
 
@@ -210,3 +221,49 @@ jobs:
         env:
           OPENKEY_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
         run: bun test apps/api/src/__tests__/sweep-lease.integration.test.ts
+
+  logship:
+    name: Log shipper boundary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Vector 0.59.0 (checksum-pinned)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/vector.tar.gz https://github.com/vectordotdev/vector/releases/download/v0.59.0/vector-0.59.0-x86_64-unknown-linux-gnu.tar.gz
+          echo "fb15878d1cd68445e0658792a8fa7ccf02ae8a353c6cc5d6fe867b171993e19f  /tmp/vector.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/vector.tar.gz -C /tmp
+          /tmp/vector-x86_64-unknown-linux-gnu/bin/vector --version | grep -F "0.59.0"
+          echo "/tmp/vector-x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
+
+      - name: Run log-shipper unit, budget, compose, and native Vector checks
+        run: |
+          set -euo pipefail
+          node --test log-shipper/budget.test.mjs log-shipper/profile.test.mjs
+          node log-shipper/budget.mjs
+          node scripts/tc3701-logship.mjs check
+          DOCKER_IMAGE="skgbafa/openkey-api@sha256:0000000000000000000000000000000000000000000000000000000000000000" \
+            docker compose --env-file /dev/null -f docker-compose.prod.yml config -q
+          BETTERSTACK_SOURCE_TOKEN="tc3701-synthetic-ci-token" \
+          DOCKER_IMAGE="skgbafa/openkey-api@sha256:0000000000000000000000000000000000000000000000000000000000000000" \
+            docker compose --env-file /dev/null -f docker-compose.prod.yml config -q
+          node scripts/tc3701-logship.mjs render-tests /tmp/vector-tests-errors-slow.json errors_slow
+          vector test /tmp/vector-tests-errors-slow.json
+          node scripts/tc3701-logship.mjs render-tests /tmp/vector-tests-all-requests.json all_requests
+          vector test /tmp/vector-tests-all-requests.json
+          mkdir -p /tmp/vector-validate-local /tmp/vector-validate-runtime/secrets
+          chmod 700 /tmp/vector-validate-runtime/secrets
+          printf 'tc3701-synthetic-ci-token' > /tmp/vector-validate-runtime/secrets/bs_token
+          node scripts/tc3701-logship.mjs render-vector /tmp/vector-local.json http://127.0.0.1:9000/ errors_slow --data-dir /tmp/vector-validate-local
+          vector validate --no-environment --skip-healthchecks /tmp/vector-local.json
+          node scripts/tc3701-logship.mjs render-vector /tmp/vector-runtime.json --runtime errors_slow --data-dir /tmp/vector-validate-runtime
+          OPENKEY_LOGSHIP_PROFILE=errors_slow vector validate --skip-healthchecks /tmp/vector-runtime.json
+          OPENKEY_LOGSHIP_PROFILE=all_requests vector validate --skip-healthchecks /tmp/vector-runtime.json
+          node log-shipper/native-check.mjs "$(command -v vector)"
+          node log-shipper/cap-check.mjs "$(command -v vector)"

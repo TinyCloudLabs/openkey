@@ -200,6 +200,34 @@ jobs:
           done < <(jq -c '.[]' <<<"$active")
           echo "Validated ${count} active CVM(s) for app ${PHALA_APP_ID}."
 
+      # TC-3701: refuse to deploy a draft placeholder Better Stack sink URI or to any CVM whose
+      # allowed_envs omits BETTERSTACK_SOURCE_TOKEN (deploy-api.yml deploys compose without -e).
+      - name: Require pinned log shipper URI and CVM allowed_envs
+        env:
+          PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/tc3701-logship.mjs check --require-pinned
+          mapfile -t target_uuids < "$RUNNER_TEMP/phala-target-vm-uuids.txt"
+          if [ "${#target_uuids[@]}" -eq 0 ]; then
+            echo "::error::No target vm_uuid entries recorded for log-shipper pre-flight" >&2
+            exit 1
+          fi
+          compose_json="$RUNNER_TEMP/phala-cvm-compose-file.json"
+          trap 'rm -f "$compose_json"' EXIT
+          for vm_uuid in "${target_uuids[@]}"; do
+            if ! phala api "/cvms/${vm_uuid}/compose_file" --api-token "$PHALA_CLOUD_API_KEY" --api-version 2026-11-11 > "$compose_json" 2>/dev/null; then
+              echo "::error::Failed to inspect compose_file allowed_envs for CVM ${vm_uuid}" >&2
+              exit 1
+            fi
+            if ! jq -e 'type == "object" and (.allowed_envs | type == "array") and (.allowed_envs | all(type == "string" and test("^[A-Za-z_][A-Za-z0-9_]*$"))) and any(.allowed_envs[]; . == "BETTERSTACK_SOURCE_TOKEN")' "$compose_json" >/dev/null 2>&1; then
+              echo "::error::CVM ${vm_uuid} is missing BETTERSTACK_SOURCE_TOKEN in allowed_envs; seal it into encrypted_env and allowed_envs before deploying" >&2
+              exit 1
+            fi
+            rm -f "$compose_json"
+            echo "CVM ${vm_uuid} allows BETTERSTACK_SOURCE_TOKEN."
+          done
+
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
