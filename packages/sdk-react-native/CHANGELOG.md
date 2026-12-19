@@ -1,5 +1,12 @@
 # @openkey/sdk-react-native
 
+## 0.13.0-beta.12
+
+### Patch Changes
+
+- Updated dependencies [8adb95b]
+  - @openkey/core@0.13.0-beta.12
+
 ## 0.13.0-beta.5
 
 ### Patch Changes

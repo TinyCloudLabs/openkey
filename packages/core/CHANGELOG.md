@@ -1,5 +1,13 @@
 # @openkey/core
 
+## 0.13.0-beta.12
+
+### Patch Changes
+
+- 8adb95b: Update `@tinycloud/share-envelope` to `1.8.0`.
+  
+  Details: TC-4774
+
 ## 0.13.0-beta.5
 
 ### Minor Changes
