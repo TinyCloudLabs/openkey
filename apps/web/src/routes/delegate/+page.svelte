@@ -105,9 +105,28 @@
   import { renewalNeedsSensitiveConfirm, renewalStartsTicked, initialApprovalRenewalStartsTicked } from '$lib/renewal-default';
   import { ServerReplyError } from '$lib/server-reply';
   import { compareWallets, shortWallet, stopKeyName } from '$lib/approval-stop';
-  import { isTermsRequired } from '$lib/terms';
+  import { isTermsRequired, SIGN_IN_AGAIN_TO_AGREE } from '$lib/terms';
   import { clearApprovalPreload, consumeApprovalPreload } from '$lib/approval-preload';
   import { termsGate, termsRefused } from '$lib/terms-gate';
+  import { parseAccountBootstrapPayload, type AccountBootstrapSession } from '$lib/account-bootstrap';
+  import {
+    hasUnexpectedApprovalQuery,
+    parseDelegateEmbedChannel,
+    postDelegateEmbedMessage,
+    type DelegateEmbedMessage,
+  } from '$lib/delegate-embed';
+  import {
+    clearSessionToken,
+    getSessionToken,
+    isEmbedContext,
+    readSignedSessionToken,
+    revokeEmbeddedSession,
+    setSessionToken,
+    withSessionCredential,
+  } from '$lib/embed-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import EmbeddedSignIn from '$lib/components/auth/embedded-sign-in.svelte';
+  import TermsGate from '$lib/components/auth/terms-gate.svelte';
 
   interface Props {
     /** Pre-verified device request passed directly by `/device` when the owner is already signed in. */
@@ -172,6 +191,12 @@
   function stopApproval(view: StopView, retry?: () => void | Promise<void>, wantedWallet?: string) {
     if (view.placement === 'sign-in') {
       sessionEnded = true;
+      if (embedded) {
+        clearSessionToken();
+        embedSession = null;
+        embedBootstrapKeys = null;
+        termsGate.follow(null);
+      }
     } else if (view.placement === 'inline') {
       return [view.title, view.body].filter(Boolean).join('. ');
     } else {
@@ -240,6 +265,118 @@
   }
 
   const session = authClient.useSession();
+  const inIframe = typeof window !== 'undefined' && isEmbedContext();
+  const embedChannel = typeof window !== 'undefined'
+    && !($page.route.id === '/a/[id]' && hasUnexpectedApprovalQuery(window.location.search, true))
+    ? parseDelegateEmbedChannel($page.url.searchParams, {
+        inFrame: inIframe,
+        pageHostname: window.location.hostname,
+        extraOrigins: import.meta.env.VITE_DELEGATE_EMBED_ORIGINS,
+        ancestorOrigins: window.location.ancestorOrigins,
+      })
+    : null;
+  const embedded = embedChannel !== null;
+  const sessionFetchInit = (init: RequestInit = {}): RequestInit =>
+    inIframe ? withSessionCredential(init) : { ...init, credentials: 'include' };
+
+  let embedSession = $state<AccountBootstrapSession | null>(null);
+  let embedSessionPending = $state(embedded);
+  let embedBootstrapKeys = $state<{ token: string; keys: EthereumKey[] } | null>(null);
+  let embedResultSent = false;
+  let initiallyApproved = $state(false);
+  let embedRootEl: HTMLDivElement | null = $state(null);
+
+  function emitEmbedResult(payload: Extract<DelegateEmbedMessage, { type: 'openkey:approval:result' }> extends infer R ? Omit<R, 'type'> : never) {
+    if (!embedChannel || embedResultSent) return;
+    embedResultSent = true;
+    postDelegateEmbedMessage(window.parent, embedChannel, { type: 'openkey:approval:result', ...payload });
+  }
+
+  function postEmbedClose() {
+    if (!embedChannel) return;
+    postDelegateEmbedMessage(window.parent, embedChannel, { type: 'openkey:approval:close' });
+  }
+
+  function handleEmbedSignedOut(again: boolean) {
+    clearSessionToken();
+    embedSession = null;
+    embedBootstrapKeys = null;
+    embedSessionPending = false;
+    keys = [];
+    keysLoaded = false;
+    loading = true;
+    preselectAttempted = false;
+    sessionEnded = again;
+    termsGate.follow(null);
+    goBack();
+  }
+
+  async function refreshEmbedSession() {
+    if (!embedded) return;
+    embedSessionPending = true;
+    let token = getSessionToken();
+    if (!token) {
+      token = await readSignedSessionToken().catch(() => null);
+      if (token) setSessionToken(token);
+    }
+    if (!token) {
+      embedSession = null;
+      embedBootstrapKeys = null;
+      embedSessionPending = false;
+      termsGate.follow(null);
+      return;
+    }
+    const apiBase = import.meta.env.VITE_API_URL || '';
+    try {
+      const response = await fetch(`${apiBase}/api/account/bootstrap`, {
+        credentials: 'omit',
+        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+      });
+      if (response.status === 401) {
+        clearSessionToken();
+        embedSession = null;
+        embedBootstrapKeys = null;
+        embedSessionPending = false;
+        termsGate.follow(null);
+        return;
+      }
+      if (!response.ok) {
+        embedSession = null;
+        embedSessionPending = false;
+        error = 'Could not check your OpenKey session. Try again.';
+        return;
+      }
+      const parsed = parseAccountBootstrapPayload(await response.json().catch(() => null));
+      if (!parsed) {
+        embedSession = null;
+        embedSessionPending = false;
+        error = 'Could not check your OpenKey session. Try again.';
+        return;
+      }
+      if (!parsed.authenticated) {
+        clearSessionToken();
+        embedSession = null;
+        embedBootstrapKeys = null;
+        embedSessionPending = false;
+        termsGate.follow(null);
+        return;
+      }
+      embedSession = parsed.session;
+      embedBootstrapKeys = parsed.keys ? { token, keys: parsed.keys } : null;
+      sessionEnded = false;
+      embedSessionPending = false;
+      termsGate.follow(
+        token,
+        () => handleEmbedSignedOut(false),
+        async () => parsed.terms.requiresAcceptance ? { state: 'required', status: parsed.terms } : { state: 'accepted' },
+      );
+    } catch {
+      embedSession = null;
+      embedSessionPending = false;
+      error = 'Could not check your OpenKey session. Try again.';
+    }
+  }
+
   let bootstrapSession = $state<{ user: { id: string; email: string; name?: string }; session: { id: string; userId: string; expiresAt: string } } | null>(null);
   let bootstrapSessionKnown = $state(false);
 
@@ -258,8 +395,14 @@
   let signingIn = $state(false);
   // The server answered 401 to an approval call: the sign-in card comes back with the signed-out heading.
   let sessionEnded = $state(false);
-  const effectiveSession = $derived(sessionEnded ? null : (!$session.isPending ? $session.data : bootstrapSession));
-  const effectiveSessionPending = $derived(!bootstrapSessionKnown && $session.isPending);
+  const effectiveSession = $derived(
+    embedded
+      ? (sessionEnded ? null : embedSession)
+      : (sessionEnded ? null : (!$session.isPending ? $session.data : bootstrapSession)),
+  );
+  const effectiveSessionPending = $derived(
+    embedded ? embedSessionPending : (!bootstrapSessionKnown && $session.isPending),
+  );
   let delegating = $state(false);
   let done = $state(false);
   let pasteCode = $state('');
@@ -448,7 +591,24 @@
     return true;
   }
   afterNavigate(() => { if (typeof window !== 'undefined') dispatchClientNavigation(); });
+  $effect(() => {
+    if (!embedChannel || !embedRootEl) return;
+    const node = embedRootEl;
+    const report = () => {
+      const height = Math.ceil(node.scrollHeight);
+      if (height > 0) postDelegateEmbedMessage(window.parent, embedChannel, { type: 'openkey:approval:resize', height });
+    };
+    report();
+    const observer = new ResizeObserver(report);
+    observer.observe(node);
+    return () => observer.disconnect();
+  });
+
   onMount(() => {
+    if (embedChannel) {
+      postDelegateEmbedMessage(window.parent, embedChannel, { type: 'openkey:approval:ready' });
+      void refreshEmbedSession();
+    }
     if (approvalRequestMode) {
       dispatchReady = true;
       void loadApprovalRequest();
@@ -893,7 +1053,7 @@
     approvalRequestLoading = true;
     try {
       let fragment = location.hash;
-      const hasQuery = !!location.search;
+      const hasQuery = hasUnexpectedApprovalQuery(location.search, embedded);
       // Scrub even when storage is blocked or the reference is malformed.
       history.replaceState(history.state, '', location.pathname);
       if (hasQuery || !/^[a-z2-7]{26}$/.test(approvalRequestId)) {
@@ -915,6 +1075,7 @@
       }
       const reference = location.pathname + fragment;
       approvalReference = reference;
+      const loadSentToken = embedded ? getSessionToken() : null;
       const preloaded = consumeApprovalPreload(approvalRequestId, reference);
       let ok: boolean;
       let status: number;
@@ -925,15 +1086,17 @@
         status = loaded.status;
         result = loaded.data;
       } else {
-        const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/load`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          redirect: 'error',
-          cache: 'no-store',
-          referrerPolicy: 'no-referrer',
-          body: JSON.stringify({ reference }),
-        });
+        const response = await fetch(
+          `${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/load`,
+          sessionFetchInit({
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            redirect: 'error',
+            cache: 'no-store',
+            referrerPolicy: 'no-referrer',
+            body: JSON.stringify({ reference }),
+          }),
+        );
         ok = response.ok;
         status = response.status;
         result = await response.json().catch(() => null);
@@ -946,6 +1109,7 @@
       }
       if (!result?.request) throw new ServerReplyError(status);
       if (result.approved) {
+        initiallyApproved = true;
         done = true;
         step = 'done';
       }
@@ -1021,9 +1185,20 @@
         if (boot.session === null) {
           bootstrapSession = null;
           bootstrapSessionKnown = true;
+          if (embedded && loadSentToken !== null && getSessionToken() === loadSentToken) {
+            clearSessionToken();
+            embedSession = null;
+            embedBootstrapKeys = null;
+            embedSessionPending = false;
+            termsGate.follow(null);
+          }
         } else if (boot.session && typeof boot.session === 'object' && boot.session.user?.id) {
           bootstrapSession = boot.session;
           bootstrapSessionKnown = true;
+          if (embedded && !embedSession) {
+            embedSession = boot.session;
+            embedSessionPending = false;
+          }
           if (!done && !declined && Array.isArray(boot.keys)) {
             keys = activeKeys(boot.keys);
             keysLoaded = true;
@@ -1140,7 +1315,7 @@
 
   // Reactively load keys when session becomes available
   $effect(() => {
-    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !typedRequest && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && effectiveSession && !keysLoaded) {
+    if (dispatchReady && (!approvalRequestMode || approvalRequestLoaded) && !typedRequest && !declined && !linkStop && !deviceLinkPending && !failure && !preparedMode && effectiveSession && (!embedded || $termsGate.phase === 'open') && !keysLoaded) {
       keysLoaded = true;
       loadKeys();
     }
@@ -1151,7 +1326,7 @@
     try {
       const reviewEmail = effectiveSession?.user.email.trim().toLowerCase();
       if (reviewEmail && ['openai-review@tinycloud.xyz', 'google-review@tinycloud.xyz'].includes(reviewEmail)) {
-        const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/delegate/prepare`, { credentials: 'include' });
+        const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/delegate/prepare`, sessionFetchInit());
         if (!response.ok) throw new Error('Could not load the review account.');
         const { key } = await response.json() as { key: { address: string; did: string } };
         keys = [{
@@ -1159,8 +1334,14 @@
           label: null, keyType: 'MANAGED', createdAt: '', isPrimary: true,
         }];
       } else {
-        const result = await api.listKeys();
-        keys = activeKeys(result.keys);
+        const currentToken = embedded ? getSessionToken() : null;
+        if (embedded && embedBootstrapKeys && currentToken && embedBootstrapKeys.token === currentToken) {
+          keys = activeKeys(embedBootstrapKeys.keys);
+          embedBootstrapKeys = null;
+        } else {
+          const result = await api.listKeys();
+          keys = activeKeys(result.keys);
+        }
       }
     } catch (e: any) {
       error = delegateErrorMessage(e, loadKeys);
@@ -1283,12 +1464,14 @@
       }
     }
 
-    const res = await fetch(`${API_URL}/api/delegate/prepare`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const res = await fetch(
+      `${API_URL}/api/delegate/prepare`,
+      sessionFetchInit({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    );
 
     if (!res.ok) throw await readDelegateFailure(res);
 
@@ -1432,20 +1615,23 @@
     error = '';
     passkeyNotice = '';
     try {
-      const response = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/deny`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        redirect: 'error',
-        cache: 'no-store',
-        referrerPolicy: 'no-referrer',
-        body: JSON.stringify({ reference: approvalReference }),
-      });
+      const response = await fetch(
+        `${import.meta.env.VITE_API_URL || ''}/api/approval-requests/${approvalRequestId}/deny`,
+        sessionFetchInit({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          redirect: 'error',
+          cache: 'no-store',
+          referrerPolicy: 'no-referrer',
+          body: JSON.stringify({ reference: approvalReference }),
+        }),
+      );
       if (response.ok) {
         sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
         approvalReference = '';
         declined = true;
         done = true;
+        emitEmbedResult({ outcome: 'declined' });
       } else if (response.status === 409) {
         stopApproval(approvalStop('S13', { status: response.status }));
       } else if (response.status === 410) {
@@ -1844,12 +2030,14 @@
       }
       if (deviceTransactionId) body.deviceTransactionId = deviceTransactionId;
 
-      const res = await fetch(`${API_URL}/api/delegate`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
+      const res = await fetch(
+        `${API_URL}/api/delegate`,
+        sessionFetchInit({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      );
 
       if (!res.ok) throw await readDelegateFailure(res);
 
@@ -1979,11 +2167,12 @@
       });
 
       const API_URL = import.meta.env.VITE_API_URL || '';
-      const compRes = await fetch(`${API_URL}/api/delegate/complete`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const compRes = await fetch(
+        `${API_URL}/api/delegate/complete`,
+        sessionFetchInit({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
           prepared,
           signature,
           host,
@@ -2006,8 +2195,9 @@
             : {}),
           ...(deviceTransactionId ? { deviceTransactionId } : {}),
           ...(approvalRequestMode ? { approvalRequestId } : {}),
+          }),
         }),
-      });
+      );
 
       if (!compRes.ok) throw await readDelegateFailure(compRes);
 
@@ -2029,12 +2219,14 @@
         } finally {
           renewalSigningMs = null;
         }
-        const leaseRes = await fetch(`${API_URL}/api/approval-requests/${approvalRequestId}/renewal-signature`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ signature: leaseSignature }),
-        });
+        const leaseRes = await fetch(
+          `${API_URL}/api/approval-requests/${approvalRequestId}/renewal-signature`,
+          sessionFetchInit({
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ signature: leaseSignature }),
+          }),
+        );
         if (!leaseRes.ok) throw new OwnerMessageError(RENEWAL_NOT_SET_UP);
         serverDate = leaseRes.headers.get('date');
         data = await leaseRes.json();
@@ -2087,12 +2279,14 @@
     codeRenewFailed = false;
     try {
       const API_URL = import.meta.env.VITE_API_URL || '';
-      const response = await fetch(`${API_URL}/api/delegation-codes`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ delegation: publicDelegationForCode(payload) }),
-      });
+      const response = await fetch(
+        `${API_URL}/api/delegation-codes`,
+        sessionFetchInit({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ delegation: publicDelegationForCode(payload) }),
+        }),
+      );
       if (!response.ok) {
         if (!reportError) {
           const body: unknown = await response.json().catch(() => null);
@@ -2127,6 +2321,11 @@
       done = true;
       step = 'done';
       sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
+      if (codeHandoff) {
+        if (shortCode) emitEmbedResult({ outcome: 'approved', code: shortCode, shortCode });
+      } else {
+        emitEmbedResult({ outcome: 'approved' });
+      }
       return;
     }
 
@@ -2140,11 +2339,12 @@
       const relay = await encryptDeviceRelay({ ...payload, permissions: approvedPermissions });
       let response: Response;
       try {
-        response = await fetch(`${API_URL}/api/device-authorizations/${encodeURIComponent(deviceTransactionId)}/approve`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        response = await fetch(
+          `${API_URL}/api/device-authorizations/${encodeURIComponent(deviceTransactionId)}/approve`,
+          sessionFetchInit({
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
             relay,
             binding: {
               transactionId: deviceTransactionId,
@@ -2154,8 +2354,9 @@
               permissions: approvedPermissions,
               delegationExpiresAt,
             },
+            }),
           }),
-        });
+        );
       } catch {
         throw new DeviceRelayDeliveryError(null, undefined);
       }
@@ -2201,6 +2402,15 @@
     await mintShortCode(payload);
     done = true;
     step = 'done';
+    const bestCode = shortCode || pasteCode;
+    if (bestCode) {
+      emitEmbedResult({
+        outcome: 'approved',
+        code: bestCode,
+        ...(shortCode ? { shortCode } : {}),
+        ...(pasteCode ? { fullCode: pasteCode } : {}),
+      });
+    }
   }
 
   async function signInWithPasskey() {
@@ -2351,6 +2561,23 @@
   }
 
   async function switchAccount() {
+    if (embedded) {
+      await revokeEmbeddedSession().catch(() => null);
+      clearSessionToken();
+      embedSession = null;
+      embedBootstrapKeys = null;
+      termsGate.follow(null);
+      bootstrapSession = null;
+      bootstrapSessionKnown = false;
+      clearApprovalPreload();
+      keys = [];
+      keysLoaded = false;
+      loading = true;
+      preselectAttempted = false;
+      failure = null;
+      goBack();
+      return;
+    }
     const result = await authClient.signOut().catch(() => null);
     if (!result || result.error) return;
     bootstrapSession = null;
@@ -2370,8 +2597,9 @@
   const loaderPhases: readonly LoaderPhase[] = approvalRequestMode || (deviceTransactionId && !deviceRecord)
     ? ['link', 'session', 'keys', 'prepare']
     : ['session', 'keys', 'prepare'];
+  const embedTermsBlocking = $derived(embedded && !!effectiveSession && !sessionEnded && $termsGate.phase !== 'open');
   const showLoader = $derived(
-    step !== 'done' && (deviceLinkPending || effectiveSessionPending || (!!effectiveSession && !sessionEnded && (loading || preparing))),
+    step !== 'done' && !embedTermsBlocking && (deviceLinkPending || effectiveSessionPending || (!!effectiveSession && !sessionEnded && (loading || preparing))),
   );
   const showSignIn = $derived(step !== 'done' && !showLoader && (!effectiveSession || sessionEnded));
   const loaderLit: LoaderPhase = $derived(
@@ -2384,16 +2612,17 @@
   const chipEmail = $derived(!showLoader && !showSignIn && step !== 'done' ? (effectiveSession?.user.email ?? null) : null);
 </script>
 
+<div bind:this={embedRootEl} class={embedded ? 'w-full' : 'contents'}>
 {#if approvalRequestMode && !approvalRequestLoaded && approvalRequestLoading}
-  <Slip at={0} center>
+  <Slip {embedded} at={0} center>
     <Loader phases={loaderPhases} lit="link" />
   </Slip>
 {:else if !dispatchReady}
-  <Slip at={0} center>
+  <Slip {embedded} at={0} center>
     <Loader phases={loaderPhases} lit={loaderLit} />
   </Slip>
 {:else if stop}
-  <Slip at={linkStop || !approvalRequestLoaded && approvalRequestMode ? 1 : 2} last={slipLast} stopped
+  <Slip {embedded} at={linkStop || !approvalRequestLoaded && approvalRequestMode ? 1 : 2} last={slipLast} stopped
     email={linkStop ? null : effectiveSession?.user.email} onSignOut={switchAccount}>
     {#key stop}
       <StopPage {stop}
@@ -2407,11 +2636,11 @@
     {/key}
   </Slip>
 {:else if declined}
-  <Slip at={3} last="agent" center>
+  <Slip {embedded} at={3} last="agent" center>
     <DonePage outcome="declined" requester={requesterName} line={requester ? '' : UNVERIFIED_REQUESTER.declinedLine} />
   </Slip>
 {:else if deviceCodeMismatch}
-  <Slip at={2} last="terminal" center email={effectiveSession?.user.email ?? null} onSignOut={() => { void authClient.signOut(); }}>
+  <Slip {embedded} at={2} last="terminal" center email={effectiveSession?.user.email ?? null} onSignOut={switchAccount}>
     <div class="mt-1 mb-[18px] grid h-[52px] w-[52px] place-items-center rounded-full border border-red-line bg-red-wash text-[#b42318]" aria-hidden="true">
       <Icon name="x" class="h-[26px] w-[26px] [stroke-width:2.2]" />
     </div>
@@ -2425,25 +2654,41 @@
 {:else if registryPublishRequest}
   <RegistryPublishApproval
     request={registryPublishRequest}
+    {embedded}
+    {embedSession}
+    {embedSessionPending}
+    onEmbedAuthenticated={refreshEmbedSession}
+    onEmbedSignOut={switchAccount}
+    onEmbedClose={postEmbedClose}
     onApproved={() => {
       sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
       registryPublishRequest = { ...registryPublishRequest!, approved: true };
+      emitEmbedResult({ outcome: 'approved' });
     }}
     onDeclined={() => {
       sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
       registryPublishRequest = { ...registryPublishRequest!, denied: true };
+      emitEmbedResult({ outcome: 'declined' });
     }}
   />
 {:else if spaceHostRequest}
   <SpaceHostApproval
     request={spaceHostRequest}
+    {embedded}
+    {embedSession}
+    {embedSessionPending}
+    onEmbedAuthenticated={refreshEmbedSession}
+    onEmbedSignOut={switchAccount}
+    onEmbedClose={postEmbedClose}
     onApproved={() => {
       sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
       spaceHostRequest = { ...spaceHostRequest!, approved: true };
+      emitEmbedResult({ outcome: 'approved' });
     }}
     onDeclined={() => {
       sessionStorage.removeItem(`openkey.approval.${approvalRequestId}`);
       spaceHostRequest = { ...spaceHostRequest!, denied: true };
+      emitEmbedResult({ outcome: 'declined' });
     }}
   />
 {:else if preparedMode}
@@ -2453,7 +2698,7 @@
     <PreparedHandoff encoded={preparedFragment} onClear={() => { preparedFragment = ''; }} />
   {/if}
 {:else}
-<Slip at={slipAt} last={slipLast} stopped={!codeHandoff && codeExpired && delegationExpired} center={showLoader || step === 'done'} email={chipEmail} onSignOut={() => { void authClient.signOut(); }}>
+<Slip {embedded} at={slipAt} last={slipLast} stopped={!codeHandoff && codeExpired && delegationExpired} center={showLoader || step === 'done'} email={chipEmail} onSignOut={switchAccount}>
       {#if step === 'done' && pasteCode}
         <CodeBox
           {shortCode}
@@ -2484,21 +2729,41 @@
         />
       {:else if step === 'done'}
         <DonePage outcome="approved" requester={requesterName} returnTo={requester?.returnTo} line={codeHandoff ? CODE.savedLine : requester ? '' : UNVERIFIED_REQUESTER.approvedLine} rows={receiptRows} spaceNote={spaceReadiness} />
+        {#if embedded && initiallyApproved}
+          <div class="mt-3 grid w-full gap-2">
+            {#if !codeHandoff}
+              <Button class="w-full" onclick={() => emitEmbedResult({ outcome: 'approved' })}>Confirm in TinyCloud One</Button>
+            {/if}
+            <Button variant="secondary" class="w-full" onclick={postEmbedClose}>Return to app</Button>
+          </div>
+        {/if}
+
+      {:else if embedTermsBlocking}
+        <TermsGate surface="embed" layoutReady={true} onsignedout={() => handleEmbedSignedOut(true)} />
 
       {:else if showLoader}
         <Loader phases={loaderPhases} lit={loaderLit} />
 
       {:else if showSignIn}
-        <SignInCard
-          emailHref={emailSignInHref}
-          {registerHref}
-          {error}
-          {signingIn}
-          signedOut={sessionEnded}
-          onPasskey={signInWithPasskey}
-          onBegin={() => { error = ''; }}
-          onSignedIn={resumeSignIn}
-        />
+        {#if embedded}
+          <EmbeddedSignIn
+            prompt="Sign in to OpenKey to review and approve this request."
+            note={sessionEnded ? SIGN_IN_AGAIN_TO_AGREE : (error || null)}
+            passkeysSupported={passkeysSupportedInRuntime()}
+            onauthenticated={() => void refreshEmbedSession()}
+          />
+        {:else}
+          <SignInCard
+            emailHref={emailSignInHref}
+            {registerHref}
+            {error}
+            {signingIn}
+            signedOut={sessionEnded}
+            onPasskey={signInWithPasskey}
+            onBegin={() => { error = ''; }}
+            onSignedIn={resumeSignIn}
+          />
+        {/if}
 
       {:else if step === 'link-wallet'}
         <!-- Link external wallet -->
@@ -2952,3 +3217,4 @@
       {/if}
 </Slip>
 {/if}
+</div>

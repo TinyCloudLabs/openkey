@@ -4,6 +4,12 @@
   import { onMount, tick } from 'svelte';
   import { authClient, authErrorMessage } from '$lib/auth-client';
   import { api, type EthereumKey } from '$lib/api';
+  import type { AccountBootstrapSession } from '$lib/account-bootstrap';
+  import { isEmbedContext, withSessionCredential } from '$lib/embed-passkey';
+  import { passkeysSupportedInRuntime } from '$lib/passkey-support';
+  import { termsGate, termsRefused } from '$lib/terms-gate';
+  import EmbeddedSignIn from '$lib/components/auth/embedded-sign-in.svelte';
+  import TermsGate from '$lib/components/auth/terms-gate.svelte';
   import { activeKeys } from '$lib/delegate-key-selection';
   import {
     approvalNeedsPasskeyPrompt,
@@ -21,7 +27,6 @@
   import { formatEndDay } from '$lib/approval-expiry';
   import { OwnerMessageError } from '$lib/delegate-failure-text';
   import { isTermsRequired } from '$lib/terms';
-  import { termsRefused } from '$lib/terms-gate';
   import Button from '$lib/components/ui/button.svelte';
   import CloseTabButton from '$lib/components/ui/close-tab-button.svelte';
   import DonePage from '$lib/components/approval/done-page.svelte';
@@ -49,11 +54,27 @@
 
   interface Props {
     request: SpaceHostApprovalState;
+    embedded?: boolean;
+    embedSession?: AccountBootstrapSession | null;
+    embedSessionPending?: boolean;
+    onEmbedAuthenticated?: () => void | Promise<void>;
+    onEmbedSignOut?: () => void | Promise<void>;
+    onEmbedClose?: () => void;
     onApproved: () => void;
     onDeclined: () => void;
   }
 
-  let { request, onApproved, onDeclined }: Props = $props();
+  let {
+    request,
+    embedded = false,
+    embedSession = null,
+    embedSessionPending = false,
+    onEmbedAuthenticated,
+    onEmbedSignOut,
+    onEmbedClose,
+    onApproved,
+    onDeclined,
+  }: Props = $props();
 
   type Eip1193 = { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> };
 
@@ -80,8 +101,20 @@
   /** Browser wallets that announced themselves (EIP-6963), as on the other approval pages. */
   let wallets = $state<Eip1193[]>([]);
 
-  const effectiveSession = $derived($session.data ?? (request.bootstrap?.session?.user?.id ? request.bootstrap.session : null));
-  const sessionPending = $derived($session.isPending && !request.bootstrap?.session);
+  const effectiveSession = $derived(
+    embedded
+      ? embedSession
+      : ($session.data ?? (request.bootstrap?.session?.user?.id ? request.bootstrap.session : null)),
+  );
+  const sessionPending = $derived(
+    embedded
+      ? embedSessionPending
+      : ($session.isPending && !request.bootstrap?.session),
+  );
+  const sessionFetchInit = (init: RequestInit = {}): RequestInit =>
+    embedded || (typeof window !== 'undefined' && isEmbedContext())
+      ? withSessionCredential(init)
+      : { ...init, credentials: 'include' };
   const spaceOwner = $derived(/^tinycloud:pkh:eip155:(\d+):(0x[a-fA-F0-9]{40}):/.exec(request.payload.spaceId));
   const ownerAddress = $derived(spaceOwner?.[2] ?? null);
   const ownerChainId = $derived(Number(spaceOwner?.[1] ?? 1));
@@ -154,12 +187,14 @@
   );
 
   async function post(path: string, body: unknown) {
-    const response = await fetch(`${API_URL}/api/approval-requests/${request.requestId}/${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify(body),
-    });
+    const response = await fetch(
+      `${API_URL}/api/approval-requests/${request.requestId}/${path}`,
+      sessionFetchInit({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    );
     const answer = await response.json().catch(() => null) as ({ error?: string; code?: string } & Record<string, unknown>) | null;
     // The account owes the Terms (a release went live while the page was open): the page's Terms gate shows them.
     if (isTermsRequired(response.status, answer)) termsRefused();
@@ -240,7 +275,7 @@
   });
 
   $effect(() => {
-    if (!keysLoaded && !loadingKeys && !error && effectiveSession?.user?.id && !Array.isArray(request.bootstrap?.keys)) {
+    if (!keysLoaded && !loadingKeys && !error && effectiveSession?.user?.id && (!embedded || $termsGate.phase === 'open') && !Array.isArray(request.bootstrap?.keys)) {
       void refreshKeysAndPasskey();
     }
   });
@@ -260,6 +295,13 @@
   }
 
   async function switchAccount() {
+    if (embedded) {
+      await onEmbedSignOut?.();
+      keys = [];
+      keysLoaded = false;
+      passkeyOffer = null;
+      return;
+    }
     await authClient.signOut().catch(() => null);
     location.reload();
   }
@@ -367,7 +409,7 @@
 </script>
 
 {#if request.approved}
-  <Slip at={4} last="terminal" center>
+  <Slip {embedded} at={4} last="terminal" center>
     <DonePage
       outcome="approved"
       line="Approved. Return to your terminal, where the command finishes setting up the space."
@@ -376,29 +418,47 @@
         { label: 'Server', value: request.payload.nodeOrigin, mono: true },
       ]}
     />
+    {#if embedded && onEmbedClose}
+      <Button variant="secondary" class="mt-3 w-full" onclick={onEmbedClose}>Return to app</Button>
+    {/if}
   </Slip>
 {:else if request.denied}
-  <Slip at={3} last="terminal" center>
+  <Slip {embedded} at={3} last="terminal" center>
     <DonePage outcome="declined" line="Nothing was signed. The space was not set up on this server." />
   </Slip>
-{:else if sessionPending || (effectiveSession && loadingKeys && !keysLoaded)}
-  <Slip at={0} center>
+{:else if sessionPending || (effectiveSession && loadingKeys && !keysLoaded && (!embedded || $termsGate.phase === 'open'))}
+  <Slip {embedded} at={0} center>
     <Loader phases={['link', 'session', 'keys']} lit={sessionPending ? 'session' : 'keys'} />
   </Slip>
 {:else if !effectiveSession}
-  <Slip at={1} last="terminal">
-    <SignInCard
-      emailHref={`/auth/login?redirect=${encodeURIComponent(returnHref)}`}
-      registerHref={`/auth/register?redirect=${encodeURIComponent(returnHref)}`}
-      {error}
-      {signingIn}
-      onPasskey={signInWithPasskey}
-      onBegin={() => { error = ''; }}
-      onSignedIn={() => { void refreshKeysAndPasskey(); }}
-    />
+  <Slip {embedded} at={1} last="terminal">
+    {#if embedded}
+      <EmbeddedSignIn
+        prompt="Sign in to OpenKey to review and approve this request."
+        passkeysSupported={passkeysSupportedInRuntime()}
+        onauthenticated={() => {
+          keysLoaded = false;
+          void onEmbedAuthenticated?.();
+        }}
+      />
+    {:else}
+      <SignInCard
+        emailHref={`/auth/login?redirect=${encodeURIComponent(returnHref)}`}
+        registerHref={`/auth/register?redirect=${encodeURIComponent(returnHref)}`}
+        {error}
+        {signingIn}
+        onPasskey={signInWithPasskey}
+        onBegin={() => { error = ''; }}
+        onSignedIn={() => { void refreshKeysAndPasskey(); }}
+      />
+    {/if}
+  </Slip>
+{:else if embedded && $termsGate.phase !== 'open'}
+  <Slip {embedded} at={1} last="terminal" email={effectiveSession.user?.email ?? null} onSignOut={switchAccount}>
+    <TermsGate surface="embed" layoutReady={true} onsignedout={() => { void switchAccount(); }} />
   </Slip>
 {:else}
-  <Slip at={2} last="terminal" email={effectiveSession.user?.email ?? null} onSignOut={switchAccount}>
+  <Slip {embedded} at={2} last="terminal" email={effectiveSession.user?.email ?? null} onSignOut={switchAccount}>
     <div class="w-full text-left" data-testid="space-host-approval">
       {#if model}
         {#snippet server()}
