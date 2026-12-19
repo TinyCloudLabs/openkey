@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   parseCapabilityReview,
+  classifyRecapEntry,
+  courierEntry,
+  courierTexts,
   buildStatement,
   buildStatements,
   buildSummaryStatements,
@@ -10,6 +13,11 @@ import {
 } from "../src/index.js";
 import { makeRecapResource, siweWithResources } from "./fixtures/index.js";
 import {
+  courier015DelegationRevokeTuple,
+  courier015HooksTuple,
+  courier015KvTuple,
+  courier015RoomManagerTuples,
+  courier015WebAppTuples,
   courierCapabilityVerbs,
   courierContext,
   courierMessage,
@@ -45,7 +53,7 @@ describe("Courier capability review", () => {
   });
   test("keeps other tuples visible at Sensitive", () => {
     const path = "xyz.tinycloud.courier/me/consumed/";
-    const badPaths = [path + "extra", path.slice(0, -1), path.toUpperCase(), path.replace("courier", "cоurier"), path.replace("me", "%6de"), path + "../", "xyz.tinycloud.courier/", path + "*"];
+    const badPaths = [path + "extra", path.slice(0, -1), path.toUpperCase(), path.replace("courier", "cоurier"), path.replace("me", "%6de"), path + "../", "xyz.tinycloud.courier", "xyz.tinycloud.courier/other/", path + "*"];
     for (const candidate of badPaths) {
       const model = parseCapabilityReview(courierContext(courierMessage([["tinycloud.kv", candidate, ["get", "list", "put"]]])));
       expect(model.permissions[0]?.family).toBe("unknown");
@@ -353,5 +361,156 @@ describe("tinycloud.courier room capability labels", () => {
     expect(row.showsRawText).toBe(true);
     expect(row.primaryText).toContain("Create your Courier rooms");
     expect(row.primaryText).toContain("tinycloud.courier/room.unknown");
+  });
+
+  test("maps xyz.tinycloud.courier/ KV catalog row cleanly in courierEntry, courierTexts, and classify", () => {
+    const actions = ["get", "put", "list", "del", "metadata"].map((verb) => `tinycloud.kv/${verb}`);
+    const row = courierEntry({
+      service: "tinycloud.kv",
+      space: courierSpace,
+      path: "xyz.tinycloud.courier/",
+      actions,
+    });
+    expect(row).toMatchObject({
+      path: "xyz.tinycloud.courier/",
+      service: "tinycloud.kv",
+      severity: "sensitive",
+      text: "Read, write, list and delete your Courier data",
+    });
+
+    const classified = classifyRecapEntry({
+      service: "tinycloud.kv",
+      space: courierSpace,
+      path: "xyz.tinycloud.courier/",
+      actions,
+      signerAddress: "0x1111111111111111111111111111111111111111",
+      signerChainId: 1,
+    });
+    expect(classified).toEqual({
+      family: "courier",
+      displayLabel: "Read, write, list and delete your Courier data",
+    });
+
+    const model = parseCapabilityReview(courierContext(courierMessage([courier015KvTuple])));
+    expect(model.permissions).toHaveLength(1);
+    const grant = model.permissions[0]!;
+    expect(grant).toMatchObject({
+      family: "courier",
+      severity: "sensitive",
+      displayLabel: "Read, write, list and delete your Courier data",
+    });
+    expect(courierTexts(grant)).toEqual(["Read, write, list and delete your Courier data"]);
+
+    const summary = buildSummaryStatements(model.permissions);
+    expect(summary).toHaveLength(1);
+    expect(summary[0]).toMatchObject({
+      primaryText: "Read, write, list and delete your Courier data",
+      severity: "sensitive",
+      unmapped: false,
+    });
+    expect(summary[0]!.primaryText).not.toMatch(/Unrecognized|Unknown/);
+
+    // Extra or unknown verbs on xyz.tinycloud.courier/ still fail closed at Sensitive.
+    const extraVerbModel = parseCapabilityReview(
+      courierContext(courierMessage([["tinycloud.kv", "xyz.tinycloud.courier/", ["get", "put", "list", "del", "metadata", "*"]]])),
+    );
+    expect(extraVerbModel.permissions[0]).toMatchObject({ family: "unknown", severity: "sensitive" });
+  });
+
+  test("renders Courier 0.15 3-entry Room Manager tuple with zero unmapped or unrecognized rows", () => {
+    const model = parseCapabilityReview(courierContext(courierMessage(courier015RoomManagerTuples)));
+    expect(model.permissions).toHaveLength(3);
+    expect(model.permissions.every((grant) => grant.family === "courier")).toBe(true);
+    expect(model.permissions.find((grant) => grant.service === "tinycloud.kv")?.severity).toBe("sensitive");
+    expect(model.permissions.find((grant) => grant.service === "tinycloud.hooks")?.severity).toBe("attention");
+
+    const rows = buildSummaryStatements(model.permissions);
+    expect(rows.every((row) => row.unmapped === false)).toBe(true);
+    expect(rows.some((row) => /Unrecognized|Unknown/.test(row.primaryText))).toBe(false);
+    expect(rows.map((row) => [row.primaryText, row.severity, row.unmapped])).toEqual([
+      ["Create Courier rooms", "attention", false],
+      ["Add members to your Courier rooms", "sensitive", false],
+      ["Remove members from your Courier rooms", "sensitive", false],
+      ["Create invites for your Courier rooms", "sensitive", false],
+      ["Add agents to your Courier rooms", "sensitive", false],
+      ["Join your Courier rooms", "sensitive", false],
+      ["Read, write, list and delete your Courier data", "sensitive", false],
+      ["Get notified when your Courier data changes", "attention", false],
+    ]);
+    expect(rows.some((row) => row.primaryText === "Post messages as you in your Courier rooms")).toBe(false);
+    expect(sensitiveSummaryCount(rows)).toBe(6);
+  });
+
+  test("renders Courier 0.15 3-entry Web App tuple with zero unmapped or unrecognized rows", () => {
+    const model = parseCapabilityReview(courierContext(courierMessage(courier015WebAppTuples)));
+    expect(model.permissions).toHaveLength(3);
+    expect(model.permissions.every((grant) => grant.family === "courier")).toBe(true);
+    expect(model.permissions.find((grant) => grant.service === "tinycloud.kv")?.severity).toBe("sensitive");
+    expect(model.permissions.find((grant) => grant.service === "tinycloud.hooks")?.severity).toBe("attention");
+
+    const rows = buildSummaryStatements(model.permissions);
+    expect(rows.every((row) => row.unmapped === false)).toBe(true);
+    expect(rows.some((row) => /Unrecognized|Unknown/.test(row.primaryText))).toBe(false);
+    expect(rows.map((row) => [row.primaryText, row.severity, row.unmapped])).toEqual([
+      ["Create Courier rooms", "attention", false],
+      ["Add members to your Courier rooms", "sensitive", false],
+      ["Remove members from your Courier rooms", "sensitive", false],
+      ["Create invites for your Courier rooms", "sensitive", false],
+      ["Add agents to your Courier rooms", "sensitive", false],
+      ["Post messages as you in your Courier rooms", "sensitive", false],
+      ["Join your Courier rooms", "sensitive", false],
+      ["Read, write, list and delete your Courier data", "sensitive", false],
+      ["Get notified when your Courier data changes", "attention", false],
+    ]);
+    expect(sensitiveSummaryCount(rows)).toBe(7);
+  });
+
+  test("renders Courier 0.15 4-entry bundles with tinycloud.delegation/revoke cleanly", () => {
+    for (const [bundle, expectedSensitive] of [
+      [[...courier015RoomManagerTuples, courier015DelegationRevokeTuple], 7],
+      [[...courier015WebAppTuples, courier015DelegationRevokeTuple], 8],
+    ] as const) {
+      const model = parseCapabilityReview(courierContext(courierMessage(bundle)));
+      expect(model.permissions).toHaveLength(4);
+      expect(model.permissions.find((grant) => grant.service === "tinycloud.kv")).toMatchObject({
+        family: "courier",
+        severity: "sensitive",
+      });
+      expect(model.permissions.find((grant) => grant.service === "tinycloud.hooks")).toMatchObject({
+        family: "courier",
+        severity: "attention",
+      });
+      expect(model.permissions.find((grant) => grant.service === "tinycloud.delegation")).toMatchObject({
+        family: "bootstrap-delegation",
+        severity: "sensitive",
+        displayLabel: "Remove access you gave",
+      });
+
+      const rows = buildSummaryStatements(model.permissions);
+      expect(rows.every((row) => row.unmapped === false)).toBe(true);
+      expect(rows.some((row) => /Unrecognized|Unknown/.test(row.primaryText))).toBe(false);
+      expect(rows).toContainEqual(
+        expect.objectContaining({
+          primaryText: "Read, write, list and delete your Courier data",
+          severity: "sensitive",
+          unmapped: false,
+        }),
+      );
+      expect(rows).toContainEqual(
+        expect.objectContaining({
+          primaryText: "Get notified when your Courier data changes",
+          severity: "attention",
+          unmapped: false,
+        }),
+      );
+      expect(rows).toContainEqual(
+        expect.objectContaining({
+          primaryText: "Remove access you gave",
+          severity: "sensitive",
+          unmapped: false,
+        }),
+      );
+      expect(sensitiveSummaryCount(rows)).toBe(expectedSensitive);
+    }
   });
 });

@@ -36,9 +36,45 @@ export const courierWebAppVerbs = [
   "agent.add",
   "room.post",
 ] as const;
+export const courier015RoomManagerVerbs = [
+  "room.create",
+  "room.admit",
+  "room.remove",
+  "invite.issue",
+  "agent.add",
+  "room.join",
+] as const;
+export const courier015KvTuple = [
+  "tinycloud.kv",
+  "xyz.tinycloud.courier/",
+  ["get", "put", "list", "del", "metadata"],
+] as const;
+export const courier015HooksTuple = [
+  "tinycloud.hooks",
+  "kv/xyz.tinycloud.courier/",
+  ["subscribe"],
+] as const;
+export const courier015DelegationRevokeTuple = [
+  "tinycloud.delegation",
+  "",
+  ["revoke"],
+] as const;
+export const courier015RoomManagerTuples = [
+  ["tinycloud.courier", "rooms/", courier015RoomManagerVerbs],
+  courier015KvTuple,
+  courier015HooksTuple,
+] as const;
+export const courier015WebAppTuples = [
+  ["tinycloud.courier", "rooms/", courierCapabilityVerbs],
+  courier015KvTuple,
+  courier015HooksTuple,
+] as const;
 export function courierMessage(tuples: readonly (readonly [string, string, readonly string[]])[] = courierTuples, space = courierSpace): string {
   const att: Record<string, Record<string, unknown[]>> = {};
-  for (const [service, path, verbs] of tuples) att[`${space}/${service.replace("tinycloud.", "")}/${path}`] = Object.fromEntries(verbs.map(verb => [`${service}/${verb}`, []]));
+  for (const [service, path, verbs] of tuples) {
+    const suffix = path.length > 0 ? `/${path}` : "";
+    att[`${space}/${service.replace("tinycloud.", "")}${suffix}`] = Object.fromEntries(verbs.map(verb => [`${service}/${verb}`, []]));
+  }
   return siweWithResources([makeRecapResource(att)]);
 }
 export function courierContext(message = courierMessage()) {

@@ -13,6 +13,9 @@ import {
 } from '../../../../packages/capability-review/src/index';
 import type { CapabilityReviewModel } from '../../../../packages/capability-review/src/index';
 import {
+  courier015DelegationRevokeTuple,
+  courier015RoomManagerTuples,
+  courier015WebAppTuples,
   courierContext,
   courierMessage,
   courierRoomId,
@@ -171,6 +174,87 @@ describe('tinycloud.courier approval screen', () => {
     expect(text(summaryRow?.querySelector('code.mono'))).toBe(courierRoomId);
     expect(target.querySelector('.summary-sensitive-pill')).toBeNull();
     cleanup();
+  });
+
+  test('renders Courier 0.15 3-entry Room Manager tuple with plain-English KV, hooks, and room rows', () => {
+    const model = parseCapabilityReview(courierContext(courierMessage(courier015RoomManagerTuples)));
+    const summaryRows = buildSummaryStatements(model.permissions);
+    expect(summaryRows.every((row) => row.unmapped === false)).toBe(true);
+    expect(summaryRows.find((row) => row.primaryText === 'Read, write, list and delete your Courier data')?.severity).toBe('sensitive');
+    expect(summaryRows.find((row) => row.primaryText === 'Get notified when your Courier data changes')?.severity).toBe('attention');
+
+    const { target, cleanup } = render(model);
+    const summaryText = text(target.querySelector('.summary')) ?? '';
+    expect(summaryText).toContain('Create Courier rooms');
+    expect(summaryText).toContain('Add members to your Courier rooms');
+    expect(summaryText).toContain('Remove members from your Courier rooms');
+    expect(summaryText).toContain('Create invites for your Courier rooms');
+    expect(summaryText).toContain('Add agents to your Courier rooms');
+    expect(summaryText).toContain('Join your Courier rooms');
+    expect(summaryText).toContain('Read, write, list and delete your Courier data');
+    expect(summaryText).toContain('Get notified when your Courier data changes');
+    expect(summaryText).not.toContain('Post messages as you in your Courier rooms');
+    expect(summaryText).not.toMatch(/Unrecognized|Unknown service/);
+
+    const rows = [...target.querySelectorAll('.summary-statement')];
+    const kvRow = rows.find((row) => text(row)?.includes('Read, write, list and delete your Courier data'));
+    const hooksRow = rows.find((row) => text(row)?.includes('Get notified when your Courier data changes'));
+    expect(kvRow?.querySelector('.summary-sensitive-pill')).not.toBeNull();
+    expect(hooksRow?.querySelector('.summary-sensitive-pill')).toBeNull();
+    expect(target.querySelectorAll('.summary-sensitive-pill')).toHaveLength(6);
+    cleanup();
+  });
+
+  test('renders Courier 0.15 3-entry Web App tuple with plain-English KV, hooks, and all 7 room rows', () => {
+    const model = parseCapabilityReview(courierContext(courierMessage(courier015WebAppTuples)));
+    const summaryRows = buildSummaryStatements(model.permissions);
+    expect(summaryRows.every((row) => row.unmapped === false)).toBe(true);
+
+    const { target, cleanup } = render(model);
+    const summaryText = text(target.querySelector('.summary')) ?? '';
+    expect(summaryText).toContain('Post messages as you in your Courier rooms');
+    expect(summaryText).toContain('Join your Courier rooms');
+    expect(summaryText).toContain('Read, write, list and delete your Courier data');
+    expect(summaryText).toContain('Get notified when your Courier data changes');
+    expect(summaryText).not.toMatch(/Unrecognized|Unknown service/);
+
+    const rows = [...target.querySelectorAll('.summary-statement')];
+    const kvRow = rows.find((row) => text(row)?.includes('Read, write, list and delete your Courier data'));
+    const hooksRow = rows.find((row) => text(row)?.includes('Get notified when your Courier data changes'));
+    const postRow = rows.find((row) => text(row)?.includes('Post messages as you in your Courier rooms'));
+    expect(kvRow?.querySelector('.summary-sensitive-pill')).not.toBeNull();
+    expect(hooksRow?.querySelector('.summary-sensitive-pill')).toBeNull();
+    expect(postRow?.querySelector('.summary-sensitive-pill')).not.toBeNull();
+    expect(target.querySelectorAll('.summary-sensitive-pill')).toHaveLength(7);
+    cleanup();
+  });
+
+  test('renders Courier 0.15 4-entry bundles with tinycloud.delegation/revoke and zero unrecognized labels', () => {
+    for (const [bundle, expectedSensitive] of [
+      [[...courier015RoomManagerTuples, courier015DelegationRevokeTuple], 7],
+      [[...courier015WebAppTuples, courier015DelegationRevokeTuple], 8],
+    ] as const) {
+      const model = parseCapabilityReview(courierContext(courierMessage(bundle)));
+      const summaryRows = buildSummaryStatements(model.permissions);
+      expect(summaryRows.every((row) => row.unmapped === false)).toBe(true);
+
+      const { target, cleanup } = render(model);
+      const summaryText = text(target.querySelector('.summary')) ?? '';
+      expect(summaryText).toContain('Read, write, list and delete your Courier data');
+      expect(summaryText).toContain('Get notified when your Courier data changes');
+      expect(summaryText).toContain('Remove access you gave');
+      expect(summaryText).not.toMatch(/Unrecognized|Unknown service/);
+
+      const rows = [...target.querySelectorAll('.summary-statement')];
+      const revokeRow = rows.find((row) => text(row)?.includes('Remove access you gave'));
+      const kvRow = rows.find((row) => text(row)?.includes('Read, write, list and delete your Courier data'));
+      const hooksRow = rows.find((row) => text(row)?.includes('Get notified when your Courier data changes'));
+      expect(revokeRow?.querySelector('.summary-sensitive-pill')).not.toBeNull();
+      expect(kvRow?.querySelector('.summary-sensitive-pill')).not.toBeNull();
+      expect(hooksRow?.querySelector('.summary-sensitive-pill')).toBeNull();
+      expect(target.querySelectorAll('.summary-sensitive-pill')).toHaveLength(expectedSensitive);
+      cleanup();
+    }
   });
 
   test('groupCapabilities maps tinycloud.courier to Courier', () => {
