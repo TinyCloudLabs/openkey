@@ -89,7 +89,7 @@ services:
       start_period: 20s
 
   dstack-ingress:
-    image: dstacktee/dstack-ingress:20250924@sha256:40429d78060ef3066b5f93676bf3ba7c2e9ac47d4648440febfdda558aed4b32
+    image: ghcr.io/tinycloudlabs/openkey-ingress@sha256:b9b8128b6e562c3c273d7725068282c3ed6eb7da781535eb6223c7b74848cb27
     ports:
       - "443:443"
     depends_on:
