@@ -1,8 +1,8 @@
 # OpenKey API Dockerfile
 FROM oven/bun:1.3.14-alpine@sha256:5acc90a93e91ff07bf72aa90a7c9f0fa189765aec90b47bdbf2152d2196383c0 AS base
 WORKDIR /app
-# Take the latest OpenSSL patch release (libcrypto3/libssl3) without shifting other base packages.
-RUN apk upgrade --no-cache libcrypto3 libssl3
+# Take the latest Alpine patch releases of these base packages without shifting the others.
+RUN apk upgrade --no-cache libcrypto3 libssl3 busybox busybox-binsh ssl_client musl musl-utils zlib
 
 # Install dependencies
 FROM base AS deps
