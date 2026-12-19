@@ -855,8 +855,9 @@ export function classifySeverityFromActions(
       return "standard";
     case "site-publishing":
       // Claiming names for, publishing and deleting the signer's own sites
-      // on tinycloud.site: the tier of publishing public data. It reaches no
-      // secrets, keys or private data.
+      // on tinycloud.site: the tier of publishing public data. Those verbs
+      // reach no secrets, keys or private data.
+      // Opening the signer's own private sites reads their pages: the same tier.
       return "attention";
     case "credentials":
       // Reading saved credentials or linking via account-binding/v1 stays at
