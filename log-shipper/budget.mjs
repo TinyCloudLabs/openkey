@@ -13,7 +13,7 @@ export const BUDGET_30_DAYS_BYTES = 30 * DAILY_BUDGET_BYTES;
 /** Approval-passkey events emitted at info level that ship individually under errors_slow. */
 export const PASSKEY_INFO_EVENTS = Object.freeze([
   'approval_passkey_refused',
-  'approval_passkey_unsupported_runtime',
+  'approval_step_up_refused',
   'approval_passkey_verified',
   'approval_passkey_flow_covered',
 ]);
