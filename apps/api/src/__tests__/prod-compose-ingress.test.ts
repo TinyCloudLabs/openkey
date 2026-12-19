@@ -11,9 +11,9 @@ const entrypointFixturePath = resolve(import.meta.dir, 'fixtures/dstack-ingress-
 // extracted and hash-verified from the public registry layer. Refresh both together when
 // bumping the dstack-ingress image pin.
 const PINNED_INGRESS_IMAGE =
-  'dstacktee/dstack-ingress:20250924@sha256:40429d78060ef3066b5f93676bf3ba7c2e9ac47d4648440febfdda558aed4b32';
+  'ghcr.io/tinycloudlabs/openkey-ingress@sha256:b9b8128b6e562c3c273d7725068282c3ed6eb7da781535eb6223c7b74848cb27';
 const PINNED_ENTRYPOINT_SHA256 =
-  '39c4124b7a5edae84b9540f40a523f195a7b36cdc04d4f9d5d2e594175bf5faa';
+  '9f09cfdec7ad69824269a7d70345d41cd5aebc70be95c44f4c5372d61063a372';
 
 type ComposeDoc = {
   services?: {

@@ -73,7 +73,7 @@ server {
     ssl_prefer_server_ciphers on;
 
     # ECDH curve for ECDHE ciphers
-    ssl_ecdh_curve secp384r1;
+    ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;
 
     # Enable OCSP stapling
     ssl_stapling on;
