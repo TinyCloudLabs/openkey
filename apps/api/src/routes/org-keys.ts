@@ -4,7 +4,7 @@ import type { PrismaClient } from '@openkey/db';
 import type { TeeClient } from '@openkey/tee';
 import type { SessionContext } from '../middleware/session';
 import { requireOpenKeyOriginForBearer } from '../middleware/bearer-origin';
-import { completeOrgRegistration, createOrgRegistrationHandler, type OrgRegistrationDependencies, type OrgRegistrationProof } from '../services/org-registration';
+import { completeOrgRegistration, createOrgRegistrationHandler, type OrgRegistrationDependencies, type OrgRegistrationProof, type OrgRegistrationRequestClaims } from '../services/org-registration';
 import {
   acceptOrgKeyAdminInvite,
   inviteOrgKeyAdmin,
@@ -27,7 +27,7 @@ import {
 
 // auth.ts widens plugin inference; this is the existing Better Auth server-only JWT endpoint, not a signer.
 interface ExistingJwtApi {
-  signJWT(input: { body: { payload: OrgRegistrationProof } }): Promise<{ token: string }>;
+  signJWT(input: { body: { payload: OrgRegistrationProof | OrgRegistrationRequestClaims } }): Promise<{ token: string }>;
 }
 
 const requireOrgKeyCustodyEnabled: MiddlewareHandler = async (c, next) => {
@@ -222,7 +222,7 @@ export function createOrgKeysRouter(deps: OrgKeysRouterDeps) {
         expectedOrigin: relyingParty.origin,
       });
       if ('registrationChallenge' in result.body) return c.json(result.body, 200);
-      const registration = await completeOrgRegistration(prisma, result.body.key.keyId, deps.registration?.fetch);
+      const registration = await completeOrgRegistration(prisma, result.body.key.keyId, c.get('user').id, deps.registration?.fetch);
       return c.json({ key: result.body.key, registration }, result.status);
     } catch (error) {
       if (error instanceof OrgKeyRefusal) return c.json({ error: error.message, code: error.code }, error.status);

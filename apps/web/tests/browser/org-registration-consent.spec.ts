@@ -3,74 +3,226 @@ import { ORIGIN } from './e2e-port';
 import { TERMS_ACCEPTED } from './terms-fixtures';
 
 const consentPath = '/org-registration/consent';
-const storageKey = 'openkey.org-registration.intent.v1';
+const storageKey = 'openkey.org-registration.draft.v2';
 
-// As in the existing browser lane, API responses here are HTTP UI fixtures, not
-// authentication/proof-verification evidence. The registration endpoint only refuses.
-async function fixture(page: Page, initiallySignedIn: boolean, code = 'registration_intent_future', status = 400) {
-  const now = Math.floor(Date.now() / 1000);
-  const claims = { registrationId: '0ad181c0-5eea-4944-80ab-65ac5c68e53d', orgId: `o${'a'.repeat(26)}`, nonce: Buffer.alloc(32, 1).toString('base64url'), handle: 'browser-fixture', displayName: 'Browser fixture', iat: now + 30, exp: now + 630 };
-  const intent = `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.AA`;
-  const state = { signedIn: initiallySignedIn, attempts: 0 };
-  const user = { id: 'browser-owner', name: 'Browser owner', email: 'browser-owner@example.test', emailVerified: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-  const session = { id: 'browser-session', userId: user.id, token: 'ui-fixture-only', expiresAt: new Date(Date.now() + 3_600_000).toISOString(), createdAt: user.createdAt, updatedAt: user.updatedAt };
-  await page.routeWebSocket('**/*', socket => socket.close());
-  await page.route('**/*', async route => {
+interface IntentReply {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+async function fixture(
+  page: Page,
+  options: {
+    initiallySignedIn?: boolean;
+    intentReplies?: IntentReply[];
+    orgKeysReply?: IntentReply;
+  } = {},
+) {
+  const initiallySignedIn = options.initiallySignedIn ?? true;
+  const intentQueue = [...(options.intentReplies ?? [])];
+  const state = {
+    signedIn: initiallySignedIn,
+    intentCalls: 0,
+    intentPayloads: [] as Array<Record<string, unknown>>,
+    orgKeysCalls: 0,
+  };
+  const user = {
+    id: 'browser-owner',
+    name: 'Browser owner',
+    email: 'browser-owner@example.test',
+    emailVerified: true,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  const session = {
+    id: 'browser-session',
+    userId: user.id,
+    token: 'ui-fixture-only',
+    expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+  };
+  const defaultIntent = (handle: string, displayName: string) => ({
+    registrationId: '0ad181c0-5eea-4944-80ab-65ac5c68e53d',
+    orgId: `o${'a'.repeat(26)}`,
+    nonce: Buffer.alloc(32, 1).toString('base64url'),
+    handle,
+    displayName,
+    expiresAt: new Date(Date.now() + 600_000).toISOString(),
+  });
+  const defaultChallenge = {
+    registrationChallenge: {
+      challengeNonce: Buffer.alloc(32, 2).toString('base64url'),
+      challenge: Buffer.alloc(32, 3).toString('base64url'),
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      allowCredentials: [{ id: 'ui-passkey', type: 'public-key' }],
+    },
+  };
+
+  await page.routeWebSocket('**/*', (socket) => socket.close());
+  await page.route('**/*', async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     const local = url.origin === ORIGIN;
-    if (!local && !['https://openkey.so', 'https://api.openkey.so'].includes(url.origin)) { await route.abort(); return; }
+    if (!local && !['https://openkey.so', 'https://api.openkey.so'].includes(url.origin)) {
+      await route.abort();
+      return;
+    }
     if (url.pathname.startsWith('/api/')) {
-      const headers = { 'access-control-allow-origin': 'https://openkey.so', 'access-control-allow-credentials': 'true', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type' };
-      if (request.method() === 'OPTIONS') { await route.fulfill({ status: 204, headers }); return; }
-      const respond = (json: unknown, responseStatus = 200) => route.fulfill({ status: responseStatus, headers, json });
-      if (url.pathname === '/api/auth/get-session') { await respond(state.signedIn ? { user, session } : null); return; }
-      if (url.pathname === '/api/auth/providers') { await respond({ providers: [] }); return; }
-      if (url.pathname === '/api/auth/email-otp/send-verification-otp') { await respond({ success: true }); return; }
-      if (url.pathname === '/api/auth/sign-in/email-otp') { state.signedIn = true; await respond({ user, token: session.token }); return; }
-      if (url.pathname === '/api/auth/passkey/list-user-passkeys') { await respond([{ id: 'ui-passkey' }]); return; }
-      if (url.pathname === '/api/account/terms') { await respond(TERMS_ACCEPTED); return; }
-      if (url.pathname === '/api/keys') { await respond({ keys: [{ id: 'ui-personal-key' }] }); return; }
-      if (url.pathname === '/api/org-keys') {
-        state.attempts += 1;
-        await respond({ error: 'Registration cannot start at this server time', code }, status);
+      const headers = {
+        'access-control-allow-origin': 'https://openkey.so',
+        'access-control-allow-credentials': 'true',
+        'access-control-allow-methods': 'GET,POST,OPTIONS',
+        'access-control-allow-headers': 'content-type',
+      };
+      if (request.method() === 'OPTIONS') {
+        await route.fulfill({ status: 204, headers });
         return;
       }
-      await respond({}, 404); return;
+      const respond = (json: unknown, responseStatus = 200) =>
+        route.fulfill({ status: responseStatus, headers, json });
+      if (url.pathname === '/api/auth/get-session') {
+        await respond(state.signedIn ? { user, session } : null);
+        return;
+      }
+      if (url.pathname === '/api/auth/providers') {
+        await respond({ providers: [] });
+        return;
+      }
+      if (url.pathname === '/api/auth/email-otp/send-verification-otp') {
+        await respond({ success: true });
+        return;
+      }
+      if (url.pathname === '/api/auth/sign-in/email-otp') {
+        state.signedIn = true;
+        await respond({ user, token: session.token });
+        return;
+      }
+      if (url.pathname === '/api/auth/passkey/list-user-passkeys') {
+        await respond([{ id: 'ui-passkey' }]);
+        return;
+      }
+      if (url.pathname === '/api/account/terms') {
+        await respond(TERMS_ACCEPTED);
+        return;
+      }
+      if (url.pathname === '/api/keys') {
+        await respond({ keys: [{ id: 'ui-personal-key' }] });
+        return;
+      }
+      if (url.pathname === '/api/org-registration/intents') {
+        state.intentCalls += 1;
+        const payload = (request.postDataJSON() as Record<string, unknown>) ?? {};
+        state.intentPayloads.push(payload);
+        const reply = intentQueue.shift();
+        if (reply) {
+          await respond(reply.body, reply.status);
+        } else {
+          await respond(defaultIntent(String(payload.handle ?? 'acme'), String(payload.displayName ?? 'Acme Inc.')), 201);
+        }
+        return;
+      }
+      if (url.pathname === '/api/org-keys') {
+        state.orgKeysCalls += 1;
+        const reply = options.orgKeysReply ?? { status: 200, body: defaultChallenge };
+        await respond(reply.body, reply.status);
+        return;
+      }
+      await respond({}, 404);
+      return;
     }
-    if (local) { await route.continue(); return; }
-    const response = await route.fetch({ url: new URL(url.pathname + url.search, ORIGIN).href, headers: { ...request.headers(), host: new URL(ORIGIN).host }, maxRedirects: 0 });
+    if (local) {
+      await route.continue();
+      return;
+    }
+    const response = await route.fetch({
+      url: new URL(url.pathname + url.search, ORIGIN).href,
+      headers: { ...request.headers(), host: new URL(ORIGIN).host },
+      maxRedirects: 0,
+    });
     await route.fulfill({ response });
   });
-  return { intent, state, start: () => page.goto(`https://openkey.so${consentPath}#intent=${encodeURIComponent(intent)}`) };
+
+  return {
+    state,
+    start: (handle = 'browser-org', displayName = 'Browser Org') =>
+      page.goto(`https://openkey.so${consentPath}#handle=${encodeURIComponent(handle)}&displayName=${encodeURIComponent(displayName)}`),
+  };
 }
 
-test('future-dated intent stays in its tab and can be retried', async ({ page }) => {
-  const flow = await fixture(page, true);
-  await flow.start();
-  const retry = page.getByRole('button', { name: 'Retry registration', exact: true });
-  await expect(retry).toBeVisible();
-  await expect.poll(() => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)!).intentJws, storageKey)).toBe(flow.intent);
-  await retry.click();
-  await expect.poll(() => flow.state.attempts).toBe(2);
-  await expect(retry).toBeVisible();
-  await expect.poll(() => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)!).intentJws, storageKey)).toBe(flow.intent);
+test('scrubs fragment, prepares intent once, caches draft.v2.intent across reloads without intentJws', async ({ page }) => {
+  const flow = await fixture(page);
+  await flow.start('acme', 'Acme Inc.');
+  await expect(page.getByText('Confirm with your passkey to create this organization under your OpenKey account.')).toBeVisible();
+  expect(page.url()).toBe(`https://openkey.so${consentPath}`);
+  expect(flow.state.intentCalls).toBe(1);
+  expect(flow.state.orgKeysCalls).toBe(1);
+
+  const stored = await page.evaluate((key) => sessionStorage.getItem(key), storageKey);
+  expect(stored).not.toBeNull();
+  expect(stored).not.toContain('intentJws');
+  expect(JSON.parse(stored!).intent.registrationId).toBe('0ad181c0-5eea-4944-80ab-65ac5c68e53d');
+
+  // Reloading in the same tab reuses the cached non-secret intent instead of re-POSTing /intents.
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Approve with passkey', exact: true })).toBeVisible();
+  expect(flow.state.intentCalls).toBe(1);
+  expect(flow.state.orgKeysCalls).toBe(2);
 });
 
-for (const [status, code] of [[400, 'registration_intent_invalid'], [400, 'registration_tuple_mismatch'], [403, 'registration_intent_future']] as const) {
-  test(`terminal ${status}/${code} does not retain a retryable intent`, async ({ page }) => {
-    const flow = await fixture(page, true, code, status);
-    await flow.start();
-    await expect(page.getByRole('alert')).toBeVisible();
-    await expect.poll(() => page.evaluate(key => sessionStorage.getItem(key), storageKey)).toBeNull();
-    await expect(page.getByRole('button', { name: 'Retry registration', exact: true })).toHaveCount(0);
+test('inline edit recovery on 409 handle_taken allows fixing handle without returning to credentials.org', async ({ page }) => {
+  const flow = await fixture(page, {
+    intentReplies: [{ status: 409, body: { code: 'handle_taken', error: 'That handle is already taken. Choose a different one.' } }],
   });
-}
+  await flow.start('taken-org', 'Acme Inc.');
+  await expect(page.getByRole('alert')).toHaveText('That handle is already taken. Choose a different one.');
+  await expect(page.getByLabel('Handle')).toHaveValue('taken-org');
+  await page.getByLabel('Handle').fill('available-org');
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Approve with passkey', exact: true })).toBeVisible();
+  expect(flow.state.intentPayloads).toEqual([
+    { handle: 'taken-org', displayName: 'Acme Inc.' },
+    { handle: 'available-org', displayName: 'Acme Inc.' },
+  ]);
+});
 
-test('an owner starting without a session signs in and returns to the stored consent', async ({ page }) => {
-  const flow = await fixture(page, false);
-  const providersLoaded = page.waitForResponse(response => new URL(response.url()).pathname === '/api/auth/providers');
-  await flow.start();
+test('403 registration_passkey_required keeps draft and links to Settings', async ({ page }) => {
+  const flow = await fixture(page, {
+    orgKeysReply: { status: 403, body: { code: 'registration_passkey_required', error: 'Passkey required' } },
+  });
+  await flow.start('acme', 'Acme Inc.');
+  await expect(page.getByRole('alert')).toContainText('You need a passkey on your OpenKey account to register an organization.');
+  const settingsLink = page.getByRole('link', { name: 'Add a passkey in Settings' });
+  await expect(settingsLink).toHaveAttribute('href', '/dashboard/settings');
+  await expect(settingsLink).toHaveAttribute('target', '_blank');
+  expect(await page.evaluate((key) => sessionStorage.getItem(key), storageKey)).not.toBeNull();
+});
+
+test('429 keeps draft and retries cleanly', async ({ page }) => {
+  const flow = await fixture(page, {
+    intentReplies: [{ status: 429, body: { code: 'registration_rate_limited', error: 'Busy' } }],
+  });
+  await flow.start('acme', 'Acme Inc.');
+  await expect(page.getByRole('alert')).toHaveText('Organization registration is busy right now. Wait a moment and try again.');
+  await expect(page.evaluate((key) => sessionStorage.getItem(key), storageKey)).resolves.not.toBeNull();
+  await page.getByRole('button', { name: 'Try again', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Approve with passkey', exact: true })).toBeVisible();
+});
+
+test('410 expired clears draft and offers Start over', async ({ page }) => {
+  const expiredFlow = await fixture(page, {
+    orgKeysReply: { status: 410, body: { code: 'registration_intent_expired', error: 'Expired' } },
+  });
+  await expiredFlow.start('acme', 'Acme Inc.');
+  await expect(page.getByRole('alert')).toHaveText('This registration expired. Start over at credentials.org.');
+  await expect(page.evaluate((key) => sessionStorage.getItem(key), storageKey)).resolves.toBeNull();
+  await expect(page.getByRole('link', { name: 'Start over at credentials.org' })).toHaveAttribute('href', 'https://credentials.org/organizations/new');
+});
+
+test('an owner starting without a session signs in and returns to the stored draft.v2', async ({ page }) => {
+  const flow = await fixture(page, { initiallySignedIn: false });
+  const providersLoaded = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/auth/providers');
+  await flow.start('signin-org', 'Sign-In Org');
   await expect(page).toHaveURL('https://openkey.so/auth/login?redirect=%2Forg-registration%2Fconsent');
   await providersLoaded;
   await page.getByPlaceholder('you@example.com').fill('browser-owner@example.test');
@@ -78,6 +230,6 @@ test('an owner starting without a session signs in and returns to the stored con
   await page.getByPlaceholder('000000').fill('123456');
   await page.getByRole('button', { name: 'Verify and continue', exact: true }).click();
   await expect(page).toHaveURL(`https://openkey.so${consentPath}`);
-  await expect(page.getByRole('button', { name: 'Retry registration', exact: true })).toBeVisible();
-  await expect.poll(() => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)!).intentJws, storageKey)).toBe(flow.intent);
+  await expect(page.getByRole('button', { name: 'Approve with passkey', exact: true })).toBeVisible();
+  expect(flow.state.intentCalls).toBe(1);
 });

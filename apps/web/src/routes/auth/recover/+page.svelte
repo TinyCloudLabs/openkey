@@ -122,6 +122,10 @@
         return;
       }
     }
+    if (data.returnTo === '/org-registration/consent') {
+      window.location.replace(data.returnTo);
+      return;
+    }
     await goto(data.returnTo || '/dashboard');
   }
 
