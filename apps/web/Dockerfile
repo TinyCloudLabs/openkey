@@ -12,18 +12,31 @@
 # whose prebuilt `@cloudflare/workerd-linux-*` binary is glibc-linked.
 # Under musl/Alpine, spawning it fails with a misleading `ENOENT` (the ELF
 # interpreter it needs isn't present, not the file itself).
-FROM oven/bun:1.2-slim AS base
+FROM oven/bun:1.3.14-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821d7d0477435ea04 AS base
 WORKDIR /app
 
 FROM base AS deps
 COPY package.json bun.lock tsconfig.json ./
 COPY apps/web/package.json ./apps/web/
 COPY packages/capability-review/package.json ./packages/capability-review/
-RUN bun install --ignore-scripts --force
+# A frozen install checks bun.lock against every workspace manifest, so the other workspaces'
+# package.json files come along too; the filter installs only the root and the web app's packages.
+COPY apps/api/package.json ./apps/api/
+COPY packages/cli/package.json ./packages/cli/
+COPY packages/core/package.json ./packages/core/
+COPY packages/db/package.json ./packages/db/
+COPY packages/delegation-code-fields/package.json ./packages/delegation-code-fields/
+COPY packages/sdk/package.json ./packages/sdk/
+COPY packages/sdk-capacitor/package.json ./packages/sdk-capacitor/
+COPY packages/sdk-react-native/package.json ./packages/sdk-react-native/
+COPY packages/tee/package.json ./packages/tee/
+COPY packages/types/package.json ./packages/types/
+RUN bun install --frozen-lockfile --ignore-scripts --filter ./ --filter @openkey/web
 
 FROM deps AS builder
 COPY apps/web ./apps/web
 COPY packages/capability-review ./packages/capability-review
+COPY packages/delegation-code-fields ./packages/delegation-code-fields
 COPY packages/sdk/src/approval-copy ./packages/sdk/src/approval-copy
 # The web build reads whether the Terms release is set.
 COPY apps/api/src/terms-release.json ./apps/api/src/terms-release.json
