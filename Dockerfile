@@ -58,6 +58,10 @@ RUN bun run build --filter @openkey/capability-review
 # Refuse to build it if sealed-key derivation would change (TC-964).
 RUN OPENKEY_KAT_REQUIRE_DIST=1 bun test packages/tee/tests/dstack-key-derivation.kat.test.ts
 RUN bun run build --filter @openkey/api
+# The install can place a workspace's own copy of a package in that workspace's node_modules (it does for
+# packages/tee). Make sure each shipped workspace has the directory so the runner can always copy it.
+RUN mkdir -p apps/api/node_modules packages/tee/node_modules packages/db/node_modules \
+    packages/capability-review/node_modules packages/delegation-code-fields/node_modules
 
 # Production image
 FROM base AS runner
@@ -79,6 +83,16 @@ COPY --from=builder /app/packages/capability-review/package.json ./packages/capa
 COPY --from=builder /app/packages/delegation-code-fields/src ./packages/delegation-code-fields/src
 COPY --from=builder /app/packages/delegation-code-fields/package.json ./packages/delegation-code-fields/
 COPY --from=builder /app/package.json ./
+COPY --from=builder /app/apps/api/node_modules ./apps/api/node_modules
+COPY --from=builder /app/packages/tee/node_modules ./packages/tee/node_modules
+COPY --from=builder /app/packages/db/node_modules ./packages/db/node_modules
+COPY --from=builder /app/packages/capability-review/node_modules ./packages/capability-review/node_modules
+COPY --from=builder /app/packages/delegation-code-fields/node_modules ./packages/delegation-code-fields/node_modules
+# Refuse to build an image that can't load: resolve the API's whole import graph and load the TEE
+# package from this stage's own files.
+RUN bun build apps/api/src/index.ts --target bun --outfile /tmp/api-resolve.js >/dev/null \
+    && rm -f /tmp/api-resolve.js \
+    && bun -e "await import('@openkey/tee'); await import('@openkey/db'); await import('@openkey/capability-review'); await import('@openkey/delegation-code-fields')"
 
 # Commit the image was built from; reported by GET /health as `commit`.
 ARG GIT_SHA=
