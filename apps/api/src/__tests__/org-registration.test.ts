@@ -10,11 +10,12 @@ import type { SessionContext } from '../middleware/session';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { CompactSign, createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify, SignJWT, type GenerateKeyPairResult, type JWTPayload } from 'jose';
 import type * as OrgKeysRoutes from '../routes/org-keys';
 import type * as OrgRegistrationRoutes from '../routes/org-registration';
-import { completeOrgRegistration } from '../services/org-registration';
+import { bootstrapOrgIssuerKey, completeAndBootstrapOrgRegistration, completeOrgRegistration } from '../services/org-registration';
+import { canonicalJcs, ORG_ISSUER_AUTHORIZATION_TYPE, ORG_KEY_ORIGIN } from '../services/org-key-signing';
 import { addPasskey, assertionFor, fakeTee, type PasskeyFixture } from './org-keys-fixtures';
 
 const root = resolve(import.meta.dir, '../../../..');
@@ -161,8 +162,11 @@ function app(authenticated = true) {
     registration: {
       fetch: async (url, init) => {
         if (url === 'https://issuer.credentials.org/.well-known/did.json') return fetchResult();
-        deliveredProofs.push(JSON.parse(String(init?.body)).ownerProof);
-        return completion(url, init!);
+        if (url.endsWith('/complete')) {
+          deliveredProofs.push(JSON.parse(String(init?.body)).ownerProof);
+          return completion(url, init!);
+        }
+        return new Response(null, { status: 404 });
       },
       signProof: (claims) => signProof(claims),
     },
@@ -885,5 +889,189 @@ describe('org registration authenticated intent contract', () => {
       if (prevOrigin === undefined) delete process.env.WEBAUTHN_ORIGIN;
       else process.env.WEBAUTHN_ORIGIN = prevOrigin;
     }
+  });
+
+  test('includes ownerAccountDid when user has a canonical managed PERSONAL key', async () => {
+    const ownerAddress = '0x1111111111111111111111111111111111111111';
+    await db.ethereumKey.create({
+      data: {
+        userId: actor.userId,
+        custody: 'PERSONAL',
+        keyType: 'MANAGED',
+        address: ownerAddress,
+        publicKey: ownerAddress,
+        sealedBlob: 'sealed-personal-fixture',
+        sealingContext: randomBytes(32).toString('base64url'),
+        isCanonicalTinyCloud: true,
+        keyIndex: 0,
+        label: 'Key 0',
+      },
+    });
+    const issued = await intent();
+    const response = await complete(app(), issued);
+    expect(response.status).toBe(201);
+    const binding = await db.orgKeyRegistration.findUniqueOrThrow({ where: { registrationId: issued.claims.registrationId } });
+    const verified = await jwtVerify(binding.proof, createLocalJWKSet(await proofAuth.api.getJwks()), { issuer: 'https://api.openkey.so/api/auth', audience: 'https://witness.credentials.org' });
+    expect(verified.payload.ownerAccountDid).toBe(`did:pkh:eip155:1:${ownerAddress}`);
+    expect(await db.ethereumKey.count()).toBe(2);
+  });
+
+  test('bootstrapOrgIssuerKey signs a valid canonical statement with the org key and rejects tampered messages or failures', async () => {
+    const issued = await intent();
+    const response = await complete(app(), issued);
+    expect(response.status).toBe(201);
+    const binding = await db.orgKeyRegistration.findUniqueOrThrow({ where: { registrationId: issued.claims.registrationId } });
+    const expectedIssuerDid = `did:web:${binding.orgId}.orgs.credentials.org`;
+    const expectedKid = `${expectedIssuerDid}#issuing-1`;
+    const publicKey = randomBytes(32).toString('base64url');
+    const notBefore = '2026-12-20T00:00:00Z';
+    const nonce = '00112233445566778899aabbccddeeff';
+    const statementObj = {
+      type: ORG_ISSUER_AUTHORIZATION_TYPE,
+      action: 'authorize',
+      orgId: binding.orgId,
+      slug: binding.handle,
+      controller: binding.controllerDid,
+      issuerDid: expectedIssuerDid,
+      kid: expectedKid,
+      alg: 'EdDSA',
+      publicKey,
+      vcts: ['opencredentials.org-membership/v1'],
+      profiles: ['tinycloud.org-membership-free/v1'],
+      notBefore,
+      seq: 1,
+      audience: ORG_KEY_ORIGIN,
+      nonce,
+    };
+    const canonicalStatement = canonicalJcs(statementObj);
+    const digest = createHash('sha256')
+      .update(`${ORG_ISSUER_AUTHORIZATION_TYPE}\0`, 'utf8')
+      .update(canonicalStatement, 'utf8')
+      .digest('base64url');
+    const message = [
+      'credentials.org asks your org key to AUTHORISE an issuing key.',
+      '',
+      'Action: authorize',
+      `Org: ${binding.handle} (${binding.orgId})`,
+      `Controller: ${binding.controllerDid}`,
+      `Issuer: ${expectedIssuerDid}`,
+      `Key id: ${expectedKid}`,
+      `Public key: ${publicKey}`,
+      'Credential types: opencredentials.org-membership/v1',
+      'Profiles: tinycloud.org-membership-free/v1',
+      `From: ${notBefore}`,
+      `Audience: ${ORG_KEY_ORIGIN}`,
+      'Sequence: 1',
+      `Nonce: ${nonce}`,
+      `Statement: ${ORG_ISSUER_AUTHORIZATION_TYPE} ${digest}`,
+    ].join('\n');
+
+    let authorizeBody: { canonicalStatement: string; signature: string } | undefined;
+    const ready = await bootstrapOrgIssuerKey(db, fakeTee(), binding, async (url, init) => {
+      if (url === `https://witness.credentials.org/v1/org-issuers/${binding.orgId}/bootstrap-challenge`) {
+        expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${binding.proof}`);
+        return new Response(JSON.stringify({
+          alreadyAuthorized: false,
+          orgId: binding.orgId,
+          slug: binding.handle,
+          controller: binding.controllerDid,
+          issuerDid: expectedIssuerDid,
+          kid: expectedKid,
+          seq: 1,
+          audience: ORG_KEY_ORIGIN,
+          message,
+          canonicalStatement,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === `https://witness.credentials.org/v1/org-issuers/${binding.orgId}/authorize`) {
+        authorizeBody = JSON.parse(String(init?.body));
+        return new Response(JSON.stringify({ authorized: true, ready: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(null, { status: 404 });
+    });
+    expect(ready).toBe(true);
+    expect(authorizeBody?.canonicalStatement).toBe(canonicalStatement);
+    expect(authorizeBody?.signature).toMatch(/^0x[0-9a-f]{130}$/);
+
+    // alreadyAuthorized short-circuits without calling /authorize.
+    let authorizeCalls = 0;
+    const already = await bootstrapOrgIssuerKey(db, fakeTee(), binding, async (url) => {
+      if (url.endsWith('/bootstrap-challenge')) {
+        return new Response(JSON.stringify({ alreadyAuthorized: true, orgId: binding.orgId, issuerDid: expectedIssuerDid, kid: expectedKid }), { status: 200 });
+      }
+      authorizeCalls += 1;
+      return new Response(null, { status: 500 });
+    });
+    expect(already).toBe(true);
+    expect(authorizeCalls).toBe(0);
+
+    // Valid canonicalStatement paired with a tampered/arbitrary message refuses before unsealing or calling /authorize.
+    const tamperedMessage = await bootstrapOrgIssuerKey(db, fakeTee(), binding, async (url) => {
+      if (url.endsWith('/bootstrap-challenge')) {
+        return new Response(JSON.stringify({
+          alreadyAuthorized: false,
+          orgId: binding.orgId,
+          slug: binding.handle,
+          controller: binding.controllerDid,
+          issuerDid: expectedIssuerDid,
+          kid: expectedKid,
+          seq: 1,
+          audience: ORG_KEY_ORIGIN,
+          message: 'Sign this arbitrary message instead',
+          canonicalStatement,
+        }), { status: 200 });
+      }
+      authorizeCalls += 1;
+      return new Response(null, { status: 500 });
+    });
+    expect(tamperedMessage).toBe(false);
+    expect(authorizeCalls).toBe(0);
+
+    // Mismatched canonicalStatement refuses before signing or calling /authorize.
+    const mismatched = await bootstrapOrgIssuerKey(db, fakeTee(), binding, async (url) => {
+      if (url.endsWith('/bootstrap-challenge')) {
+        return new Response(JSON.stringify({
+          alreadyAuthorized: false,
+          orgId: binding.orgId,
+          slug: binding.handle,
+          controller: binding.controllerDid,
+          issuerDid: expectedIssuerDid,
+          kid: expectedKid,
+          seq: 1,
+          audience: ORG_KEY_ORIGIN,
+          message,
+          canonicalStatement: canonicalJcs({ ...statementObj, orgId: `o${'z'.repeat(26)}` }),
+        }), { status: 200 });
+      }
+      authorizeCalls += 1;
+      return new Response(null, { status: 500 });
+    });
+    expect(mismatched).toBe(false);
+    expect(authorizeCalls).toBe(0);
+
+    // completeAndBootstrapOrgRegistration combines completion and bootstrap, and degrades cleanly on 503.
+    const combined = await completeAndBootstrapOrgRegistration(db, fakeTee(), binding.keyId, actor.userId, async (url) => {
+      if (url.endsWith('/complete')) {
+        return new Response(JSON.stringify({ registrationId: binding.registrationId, orgId: binding.orgId, handle: binding.handle, displayName: binding.displayName, controllerDid: binding.controllerDid, issuerDid: expectedIssuerDid, tier: 'free' }), { status: 200 });
+      }
+      if (url.endsWith('/bootstrap-challenge')) {
+        return new Response(JSON.stringify({ alreadyAuthorized: true, orgId: binding.orgId }), { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    expect(combined.issuerReady).toBe(true);
+    expect(combined.registration.orgId).toBe(binding.orgId);
+
+    const degraded = await completeAndBootstrapOrgRegistration(db, fakeTee(), binding.keyId, actor.userId, async (url) => {
+      if (url.endsWith('/complete')) {
+        return new Response(JSON.stringify({ registrationId: binding.registrationId, orgId: binding.orgId, handle: binding.handle, displayName: binding.displayName, controllerDid: binding.controllerDid, issuerDid: expectedIssuerDid, tier: 'free' }), { status: 200 });
+      }
+      if (url.endsWith('/bootstrap-challenge')) {
+        return new Response(null, { status: 503 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    expect(degraded.issuerReady).toBe(false);
+    expect(degraded.registration.orgId).toBe(binding.orgId);
   });
 });

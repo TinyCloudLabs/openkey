@@ -4,7 +4,7 @@ import type { PrismaClient } from '@openkey/db';
 import type { TeeClient } from '@openkey/tee';
 import type { SessionContext } from '../middleware/session';
 import { requireOpenKeyOriginForBearer } from '../middleware/bearer-origin';
-import { completeOrgRegistration, createOrgRegistrationHandler, type OrgRegistrationDependencies, type OrgRegistrationProof, type OrgRegistrationRequestClaims } from '../services/org-registration';
+import { completeAndBootstrapOrgRegistration, createOrgRegistrationHandler, type OrgRegistrationDependencies, type OrgRegistrationProof, type OrgRegistrationRequestClaims } from '../services/org-registration';
 import {
   acceptOrgKeyAdminInvite,
   inviteOrgKeyAdmin,
@@ -222,8 +222,8 @@ export function createOrgKeysRouter(deps: OrgKeysRouterDeps) {
         expectedOrigin: relyingParty.origin,
       });
       if ('registrationChallenge' in result.body) return c.json(result.body, 200);
-      const registration = await completeOrgRegistration(prisma, result.body.key.keyId, c.get('user').id, deps.registration?.fetch);
-      return c.json({ key: result.body.key, registration }, result.status);
+      const { registration, issuerReady } = await completeAndBootstrapOrgRegistration(prisma, tee, result.body.key.keyId, c.get('user').id, deps.registration?.fetch);
+      return c.json({ key: result.body.key, registration, issuerReady }, result.status);
     } catch (error) {
       if (error instanceof OrgKeyRefusal) return c.json({ error: error.message, code: error.code }, error.status);
       throw error;

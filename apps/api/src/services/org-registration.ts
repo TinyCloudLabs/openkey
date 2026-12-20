@@ -2,8 +2,10 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { compactVerify, importJWK, type JWK, type JWTPayload } from 'jose';
 import { verifyAuthenticationResponse, type AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { Prisma, PrismaClient } from '@openkey/db';
-import { generatePrivateKey, getAddressFromPrivateKey, seal, type TeeClient } from '@openkey/tee';
+import { createWalletFromPrivateKey, generatePrivateKey, getAddressFromPrivateKey, seal, unseal, type TeeClient } from '@openkey/tee';
+import type { Hex } from 'viem';
 import { canonicalSignatureHash, controllerDidForAddress, OrgKeyRefusal } from './org-keys';
+import { canonicalJcs, classifyOrgKeyMessage, ORG_ISSUER_AUTHORIZATION_TYPE, ORG_KEY_ORIGIN } from './org-key-signing';
 import { canonicalBytes, createIssuerMethodResolver, decodeObject, exactFields, IssuerDidUnavailable, issuerEd25519Jwk, ISSUER_DID, object, strictJson } from './issuer-jws';
 import { createSealingContext, deriveKeyForRecord } from './key-sealing';
 
@@ -75,6 +77,7 @@ export interface OrgRegistrationProof extends JWTPayload {
   displayName: string;
   keyId: string;
   controllerDid: string;
+  ownerAccountDid?: string;
   purpose: string;
   jti: string;
   iat: number;
@@ -476,6 +479,14 @@ export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClien
     if (record.userId !== actor.userId) {
       return refuse(403, 'registration_owner_mismatch', 'This registration belongs to a different OpenKey account.');
     }
+    // Resolve the owner's primary managed personal Ethereum key so credentials.org binds group ownership to their account DID.
+    const existingPersonalKey = await prisma.ethereumKey.findFirst({
+      where: { userId: actor.userId, custody: 'PERSONAL', keyType: 'MANAGED', archivedAt: null },
+      orderBy: [{ isCanonicalTinyCloud: 'desc' }, { createdAt: 'asc' }],
+      select: { address: true },
+    });
+    const ownerAccountDid = existingPersonalKey ? controllerDidForAddress(existingPersonalKey.address) : undefined;
+
     // Preparing key material has no durable registration side effects. Only the transaction publishes it.
     const privateKey = generatePrivateKey();
     const address = getAddressFromPrivateKey(privateKey);
@@ -492,7 +503,7 @@ export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClien
     const claims: OrgRegistrationProof = {
       iss: PROOF_ISSUER, aud: PROOF_AUDIENCE, sub: actor.userId, registrationId: intent.registrationId,
       orgId: intent.orgId, nonce: intent.nonce, handle: intent.handle, displayName: intent.displayName,
-      keyId, controllerDid, purpose: PURPOSE, jti, iat, exp,
+      keyId, controllerDid, ...(ownerAccountDid ? { ownerAccountDid } : {}), purpose: PURPOSE, jti, iat, exp,
     };
     // The candidate proof remains private unless this request's transaction commits.
     let proof: string;
@@ -609,4 +620,149 @@ export async function completeOrgRegistration(
     if (error instanceof OrgKeyRefusal) throw error;
     return refuse(503, 'registration_completion_unavailable', 'Registration completion is temporarily unavailable; retry in OpenKey');
   }
+}
+
+export async function bootstrapOrgIssuerKey(
+  prisma: PrismaClient,
+  tee: TeeClient,
+  binding: { keyId: string; orgId: string; handle: string; displayName: string; controllerDid: string; proof: string },
+  fetcher: OrgRegistrationFetch = fetch,
+): Promise<boolean> {
+  if (!ORG_ID.test(binding.orgId)) {
+    console.warn('[org-registration] invalid orgId for bootstrap');
+    return false;
+  }
+  const expectedIssuerDid = `did:web:${binding.orgId}.orgs.credentials.org`;
+  const expectedKid = `${expectedIssuerDid}#issuing-1`;
+  try {
+    const challengeRes = await fetcher(`https://witness.credentials.org/v1/org-issuers/${binding.orgId}/bootstrap-challenge`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${binding.proof}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(WITNESS_INTENTS_TIMEOUT_MS),
+    });
+    if (!challengeRes.ok) {
+      console.warn('[org-registration] bootstrap-challenge failed', { orgId: binding.orgId, status: challengeRes.status });
+      return false;
+    }
+    const challenge = strictJson(await challengeRes.text());
+    if (challenge.alreadyAuthorized === true) {
+      return challenge.orgId === undefined || challenge.orgId === binding.orgId;
+    }
+    if (
+      challenge.orgId !== binding.orgId
+      || challenge.slug !== binding.handle
+      || challenge.controller !== binding.controllerDid
+      || challenge.issuerDid !== expectedIssuerDid
+      || challenge.kid !== expectedKid
+      || challenge.seq !== 1
+      || challenge.audience !== ORG_KEY_ORIGIN
+      || typeof challenge.message !== 'string'
+      || typeof challenge.canonicalStatement !== 'string'
+    ) {
+      console.warn('[org-registration] bootstrap-challenge tuple mismatch', { orgId: binding.orgId });
+      return false;
+    }
+    const parsedStatement = strictJson(challenge.canonicalStatement);
+    if (
+      parsedStatement.type !== ORG_ISSUER_AUTHORIZATION_TYPE
+      || parsedStatement.action !== 'authorize'
+      || parsedStatement.alg !== 'EdDSA'
+      || parsedStatement.orgId !== binding.orgId
+      || parsedStatement.slug !== binding.handle
+      || parsedStatement.controller !== binding.controllerDid
+      || parsedStatement.issuerDid !== expectedIssuerDid
+      || parsedStatement.kid !== expectedKid
+      || parsedStatement.seq !== 1
+      || parsedStatement.audience !== ORG_KEY_ORIGIN
+      || challenge.canonicalStatement !== canonicalJcs(parsedStatement)
+    ) {
+      console.warn('[org-registration] bootstrap canonicalStatement tuple mismatch', { orgId: binding.orgId });
+      return false;
+    }
+    const expectedDigest = createHash('sha256')
+      .update(`${ORG_ISSUER_AUTHORIZATION_TYPE}\0`, 'utf8')
+      .update(challenge.canonicalStatement, 'utf8')
+      .digest('base64url');
+    if (!challenge.message.endsWith(`Statement: ${ORG_ISSUER_AUTHORIZATION_TYPE} ${expectedDigest}`)) {
+      console.warn('[org-registration] bootstrap statement digest mismatch', { orgId: binding.orgId });
+      return false;
+    }
+
+    const orgKey = await prisma.ethereumKey.findFirst({
+      where: { id: binding.keyId, custody: 'ORG', userId: null, archivedAt: null },
+      select: { address: true, sealedBlob: true, sealingContext: true },
+    });
+    if (!orgKey || !orgKey.sealedBlob || !orgKey.sealingContext) {
+      console.warn('[org-registration] org key unavailable for bootstrap', { orgId: binding.orgId });
+      return false;
+    }
+    const classification = classifyOrgKeyMessage(challenge.message, {
+      orgKey: {
+        keyId: binding.keyId,
+        address: orgKey.address,
+        orgId: binding.orgId,
+        orgName: binding.displayName,
+        controllerDid: binding.controllerDid,
+        handle: binding.handle,
+        tier: 'free',
+      },
+      origin: ORG_KEY_ORIGIN,
+    });
+    if (
+      !classification.ok
+      || classification.kind !== 'issuer_authorization'
+      || classification.consent.action !== 'authorize'
+      || classification.consent.kid !== expectedKid
+      || classification.consent.seq !== 1
+    ) {
+      console.warn('[org-registration] bootstrap message classification refused', { orgId: binding.orgId });
+      return false;
+    }
+    const sealingKey = await deriveKeyForRecord(tee, { userId: null, sealingContext: orgKey.sealingContext });
+    let privateKey: Hex;
+    try {
+      privateKey = (await unseal(orgKey.sealedBlob, sealingKey)) as Hex;
+    } finally {
+      sealingKey.fill(0);
+    }
+    const wallet = createWalletFromPrivateKey(privateKey);
+    if (controllerDidForAddress(wallet.address) !== binding.controllerDid) {
+      console.warn('[org-registration] org key address mismatch during bootstrap', { orgId: binding.orgId });
+      return false;
+    }
+    const signature = await wallet.signMessage({ message: challenge.message });
+
+    const authorizeRes = await fetcher(`https://witness.credentials.org/v1/org-issuers/${binding.orgId}/authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ canonicalStatement: challenge.canonicalStatement, signature }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(WITNESS_INTENTS_TIMEOUT_MS),
+    });
+    if (!authorizeRes.ok) {
+      console.warn('[org-registration] bootstrap authorize failed', { orgId: binding.orgId, status: authorizeRes.status });
+      return false;
+    }
+    const authBody = strictJson(await authorizeRes.text());
+    return authBody.authorized === true && authBody.ready === true;
+  } catch (error) {
+    console.warn('[org-registration] bootstrap error', { orgId: binding.orgId, code: (error as { name?: string })?.name ?? 'error' });
+    return false;
+  }
+}
+
+export async function completeAndBootstrapOrgRegistration(
+  prisma: PrismaClient,
+  tee: TeeClient,
+  keyId: string,
+  actorUserId: string,
+  fetcher: OrgRegistrationFetch = fetch,
+): Promise<{ registration: OrgRegistrationCompletion; issuerReady: boolean }> {
+  const registration = await completeOrgRegistration(prisma, keyId, actorUserId, fetcher);
+  const binding = await prisma.orgKeyRegistration.findUnique({ where: { keyId } });
+  const issuerReady = binding
+    ? await bootstrapOrgIssuerKey(prisma, tee, binding, fetcher)
+    : false;
+  return { registration, issuerReady };
 }
