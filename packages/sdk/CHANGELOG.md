@@ -1,5 +1,19 @@
 # @openkey/sdk
 
+## 0.13.0-beta.12
+
+### Minor Changes
+
+- b742561: The `passkeysSupported` option is removed: OpenKey's screens detect a window without passkeys themselves and offer an email code or a phone QR code to confirm.
+- 100e51c: `@openkey/sdk/approval-copy` has the wording for an approval request that hands its answer over with a code: `CODE.lineUnnamed`, `CODE.savedLine` and `CODE.expired.lineSavedApproval`.
+  
+  Details: TC-4774
+
+### Patch Changes
+
+- Updated dependencies [8adb95b]
+  - @openkey/core@0.13.0-beta.12
+
 ## 0.13.0-beta.11
 
 ### Minor Changes

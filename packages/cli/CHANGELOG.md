@@ -1,5 +1,12 @@
 # @openkey/cli
 
+## 0.1.6-beta.3
+
+### Patch Changes
+
+- Updated dependencies [8adb95b]
+  - @openkey/core@0.13.0-beta.12
+
 ## 0.1.6-beta.2
 
 ### Patch Changes
