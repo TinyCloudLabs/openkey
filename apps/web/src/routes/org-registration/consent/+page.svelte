@@ -12,7 +12,6 @@
   const path = '/org-registration/consent';
   const loginRedirectUrl = '/auth/login?redirect=%2Forg-registration%2Fconsent';
   const credentialsStartUrl = 'https://credentials.org/organizations/new';
-  const credentialsDoneUrl = 'https://credentials.org/organization';
   const apiBase = API_BASE || 'https://api.openkey.so';
   const forbiddenDisplayChars = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
   const orgIdShape = /^o[a-z2-7]{26}$/;
@@ -71,9 +70,16 @@
     tier: string;
   }
 
+  let redirectTimer: number | undefined;
+
+  function groupManageUrl(reg: Registration): string {
+    return `https://credentials.org/groups/${encodeURIComponent(reg.handle)}?org=${encodeURIComponent(reg.orgId)}&created=1`;
+  }
+
   let draft = $state<StoredDraft | null>(null);
   let pending = $state<{ intent: IntentPublic; challenge: Challenge } | null>(null);
   let registration = $state<Registration | null>(null);
+  let issuerReady = $state(true);
   let busy = $state(false);
   let loadingLabel = $state<string>(copy.checkingSession);
   let editing = $state(false);
@@ -266,6 +272,7 @@
 
     return () => {
       if (timer !== undefined) window.clearTimeout(timer);
+      if (redirectTimer !== undefined) window.clearTimeout(redirectTimer);
       unsubscribe?.();
     };
   });
@@ -380,6 +387,7 @@
       error?: string;
       code?: string;
       registration?: Registration;
+      issuerReady?: boolean;
       registrationChallenge?: Challenge;
     };
 
@@ -424,7 +432,12 @@
 
     if (result.registration) {
       registration = result.registration;
+      issuerReady = result.issuerReady !== false;
       clearDraft();
+      const target = groupManageUrl(result.registration);
+      redirectTimer = window.setTimeout(() => {
+        window.location.assign(target);
+      }, 1500);
       return true;
     }
     if (result.registrationChallenge) {
@@ -546,8 +559,12 @@
 <div class="mx-auto max-w-lg py-8 sm:py-12">
   <Card>
     {#if registration}
-      <h1 class="text-2xl font-semibold text-surface-900">Organization registered</h1>
-      <p class="mt-3 text-surface-600">Your organization is ready on credentials.org.</p>
+      <h1 class="text-2xl font-semibold text-surface-900">Group registered</h1>
+      <p class="mt-3 text-surface-600">
+        {issuerReady
+          ? 'Your group is ready on credentials.org. Taking you to add members…'
+          : 'Your group is registered. Taking you to credentials.org to add members…'}
+      </p>
       <dl class="mt-6 space-y-4 text-sm">
         {#each [['Name', registration.displayName], ['Handle', registration.handle], ['Org ID', registration.orgId], ['Controller', registration.controllerDid], ['Issuer', registration.issuerDid], ['Tier', registration.tier], ['Registration', registration.registrationId]] as [label, value]}
           <div>
@@ -556,7 +573,7 @@
           </div>
         {/each}
       </dl>
-      <Button href={credentialsDoneUrl} class="mt-8 w-full">Return to credentials.org</Button>
+      <Button href={groupManageUrl(registration)} class="mt-8 w-full">Add members on credentials.org</Button>
     {:else}
       <h1 class="text-2xl font-semibold text-surface-900">Register organization</h1>
 
