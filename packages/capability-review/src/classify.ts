@@ -22,7 +22,7 @@
 // the display label (see metadata.ts) but cannot flip a "sensitive" grant to
 // "standard".
 
-import { courierEntry } from "./courier.js";
+import { courierCapabilityMatch, courierEntry, isCourierServiceName } from "./courier.js";
 import {
   CREDENTIALS_ACCOUNT_BINDING_STATEMENT,
   credentialsStatementText,
@@ -264,6 +264,11 @@ export function classifyRecapEntry(entry: RecapEntryLike): {
   const courier = courierEntry(entry);
   if (courier && isOwnSpace && space.startsWith(`tinycloud:pkh:eip155:${entry.signerChainId}:`)) {
     return { family: "courier", displayLabel: new Set(entry.actions).size === courier.verbs.length ? ("exactText" in courier ? courier.exactText ?? courier.text : courier.text) : FAMILY_LABEL.courier };
+  }
+
+  const courierCap = courierCapabilityMatch(entry);
+  if (courierCap && isOwnSpace && space.startsWith(`tinycloud:pkh:eip155:${entry.signerChainId}:`)) {
+    return { family: "courier", displayLabel: courierCap.displayLabel };
   }
 
   // The tinycloud.site publishing delegation on the signer's own publisher
@@ -815,7 +820,11 @@ export function classifySeverityFromActions(
 
   switch (family) {
     case "courier":
-      return scope ? courierEntry({ ...scope, actions })?.severity ?? "sensitive" : "sensitive";
+      return scope
+        ? courierEntry({ ...scope, actions })?.severity ??
+          courierCapabilityMatch({ ...scope, actions })?.severity ??
+          "sensitive"
+        : "sensitive";
     case "bootstrap-kv":
     case "bootstrap-sql":
       return "standard";
@@ -881,6 +890,7 @@ export function classifySeverityFromActions(
         scope &&
         (/(?:^|:)agents(?:[/:]|$)/.test(scope.space) ||
           COMPUTE_SERVICES.has(scope.service.trim().toLowerCase()) ||
+          isCourierServiceName(scope.service) ||
           isSigningServiceName(scope.service))
       ) {
         return "sensitive";
