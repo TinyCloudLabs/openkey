@@ -115,6 +115,7 @@
     postDelegateEmbedMessage,
     type DelegateEmbedMessage,
   } from '$lib/delegate-embed';
+  import { presetLinkHasPreparedFragment, presetLinkStop, presetRequestFields, presetRequestedPermissions, readPresetLink } from '$lib/delegate-preset';
   import {
     clearSessionToken,
     getSessionToken,
@@ -545,6 +546,8 @@
     } catch { return false; }
   });
   let reloadingFragment = false;
+  // The open address is a preset link with a prepared-request fragment, which stops with S1 (see `presetStop`).
+  let presetFragment = $state(false);
   function captureClientFragment(): boolean {
     if (reloadingFragment) return true;
     if (!location.hash.startsWith('#tv')) return false;
@@ -570,7 +573,8 @@
   }
   function dispatchClientNavigation(): boolean {
     if (approvalRequestMode || deviceRecord) return false;
-    if (captureClientFragment()) return true;
+    presetFragment = presetLinkHasPreparedFragment(location);
+    if (!presetFragment && captureClientFragment()) return true;
     if (location.search === '?transportVersion=storage-error') {
       preparedStorageError = true;
       try { sessionStorage.removeItem('openkey.delegate.tv2.pending'); } catch { /* The error route cannot claim a stale request. */ }
@@ -631,6 +635,13 @@
     dispatchReady = true;
     return () => window.removeEventListener('hashchange', onHashChange);
   });
+  // A preset link (`?preset=<id>&did=<did:key>`) names its permissions by preset ID and its session key by `did`.
+  // It carries only the preset parameters; anything else stops the page with S1 before sign-in or key loading.
+  // svelte-ignore state_referenced_locally
+  const presetLink = !deviceRecord && !approvalRequestMode ? readPresetLink($page.url.searchParams, { embedActive: embedded }) : null;
+  const presetGrant = presetLink?.ok ? presetLink : null;
+  const presetStop = $derived(presetLink && !presetLink.ok ? presetLinkStop(presetLink.problem)
+    : presetFragment ? presetLinkStop('garbled') : null);
   // svelte-ignore state_referenced_locally
   let did = $state(deviceRecord?.sessionDid ?? ($page.url.searchParams.get('did') || ''));
   const jwkB64 = $page.url.searchParams.get('jwk') || '';
@@ -643,7 +654,9 @@
   // and clamping (30 days at most) are owned by the API to keep the source
   // of truth in one place; we just forward it.
   // svelte-ignore state_referenced_locally
-  let expiryParam = $state(deviceRecord ? `${deviceRequestDefaultSeconds(deviceRecord)}s` : ($page.url.searchParams.get('expiry') || ''));
+  let expiryParam = $state(deviceRecord
+    ? `${deviceRequestDefaultSeconds(deviceRecord)}s`
+    : presetGrant ? (presetGrant.expiry || presetGrant.preset.defaultExpiry) : ($page.url.searchParams.get('expiry') || ''));
   // `expiryChangeable=true` on a /delegate link: the CLI that built it accepts a delegation longer than the
   // link's `expiry`. Without it a pick can only be shorter (a CLI refuses a longer one and saves nothing).
   const linkExpiryChangeable = $page.url.searchParams.get('expiryChangeable') === 'true';
@@ -771,7 +784,7 @@
     }
   }
   // svelte-ignore state_referenced_locally
-  const deviceTransactionId = approvalRequestMode ? '' : (deviceRecord?.id ?? ($page.url.searchParams.get('deviceTransactionId') || ''));
+  const deviceTransactionId = approvalRequestMode || presetLink ? '' : (deviceRecord?.id ?? ($page.url.searchParams.get('deviceTransactionId') || ''));
   // svelte-ignore state_referenced_locally
   const deviceShareOrigin = deviceRecord?.shareOrigin ?? ($page.url.searchParams.get('deviceShareOrigin') || '');
   // svelte-ignore state_referenced_locally
@@ -794,9 +807,9 @@
 
   // Decode JWK from base64url (or use the verified device record directly).
   // svelte-ignore state_referenced_locally
-  let jwk = $state<object | null>(deviceRecord?.publicJwk ?? null);
+  let jwk = $state<object | null>(deviceRecord?.publicJwk ?? (presetGrant ? { ...presetGrant.jwk } : null));
   // svelte-ignore state_referenced_locally
-  if (!deviceRecord && jwkB64 && !approvalRequestMode) {
+  if (!deviceRecord && !presetLink && jwkB64 && !approvalRequestMode) {
     try {
       jwk = JSON.parse(atob(jwkB64.replace(/-/g, '+').replace(/_/g, '/')));
     } catch {
@@ -882,9 +895,13 @@
     actions: string[];
   }
   // svelte-ignore state_referenced_locally
-  let requestedPermissions = $state<RequestedPermission[]>(deviceRecord ? deviceRecord.permissions : []);
+  let requestedPermissions = $state<RequestedPermission[]>(deviceRecord
+    ? deviceRecord.permissions
+    : presetGrant ? presetRequestedPermissions(presetGrant) : []);
   // svelte-ignore state_referenced_locally
-  let requestReason = $state(deviceRecord ? normalizeReason(deviceRequestReason(deviceRecord)) : normalizeReason(reasonParam));
+  let requestReason = $state(deviceRecord
+    ? normalizeReason(deviceRequestReason(deviceRecord))
+    : presetGrant ? normalizeReason(presetGrant.preset.reason) : normalizeReason(reasonParam));
   // The signer of a one-tap request, as the API checked it at /load; it alone can name the requester.
   let approvalIssuer = $state('');
   // What the loaded request asks for, as `/load` returned it; a listed signer is named only for a request inside its policy.
@@ -894,7 +911,7 @@
   // default abilities, which apply only when the parameter is absent.
   let permissionsParamError = '';
   // svelte-ignore state_referenced_locally
-  if (!deviceRecord && !approvalRequestMode) {
+  if (!deviceRecord && !approvalRequestMode && !presetLink) {
     try {
       // UTF-8 JSON: `atob` alone would mangle non-ASCII reasons.
       const payload = readDelegatePermissionsParam($page.url.searchParams);
@@ -1416,6 +1433,7 @@
     // Every signing path starts here: never prepare the default abilities
     // for a request whose permissions could not be read.
     if (permissionsParamError) throw new OwnerMessageError(permissionsParamError);
+    if (presetStop) throw new OwnerMessageError(presetStop.body);
     if (approvalRequestMode && !approvalRequestLoaded) throw new OwnerMessageError('Open the approval link again.');
     if (linkPolicyError) throw new OwnerMessageError(linkPolicyError);
     if (requestOwnerError) throw new OwnerMessageError(requestOwnerError);
@@ -1432,12 +1450,17 @@
     }
     // CLI-driven flow (e.g. tc auth request): forward the requested caps
     // verbatim. The API uses these instead of the default abilities, so the
-    // baseline-edit UI surface is bypassed for CLI requests.
-    if (requestedPermissions.length > 0) {
-      body.permissions = requestedPermissions;
-    }
-    if (requestReason) {
-      body.reason = requestReason;
+    // baseline-edit UI surface is bypassed for CLI requests. A preset link sends
+    // its preset ID and `did` instead, and the API expands the same preset.
+    if (presetGrant) {
+      Object.assign(body, presetRequestFields(presetGrant));
+    } else {
+      if (requestedPermissions.length > 0) {
+        body.permissions = requestedPermissions;
+      }
+      if (requestReason) {
+        body.reason = requestReason;
+      }
     }
     const reviewedExpiry = forceFinite ? expiryParam : reviewedExpiryParam;
     if (reviewedExpiry) {
@@ -2014,11 +2037,15 @@
       if (permissionsEdited) {
         body.actionKeys = selectedActionKeys;
       }
-      if (requestedPermissions.length > 0) {
-        body.permissions = requestedPermissions;
-      }
-      if (requestReason) {
-        body.reason = requestReason;
+      if (presetGrant) {
+        Object.assign(body, presetRequestFields(presetGrant));
+      } else {
+        if (requestedPermissions.length > 0) {
+          body.permissions = requestedPermissions;
+        }
+        if (requestReason) {
+          body.reason = requestReason;
+        }
       }
       if (reviewedExpiryParam) {
         body.expiry = reviewedExpiryParam;
@@ -2178,12 +2205,15 @@
           host,
           jwk,
           edited,
-          reason: requestReason || undefined,
           // Forward the requested baseline so the server checks the signed
-          // SIWE against it; without it the server checks the own folder.
-          ...(requestedPermissions.length > 0
-            ? { permissions: requestedPermissions }
-            : {}),
+          // SIWE against it; without it the server checks the own folder. A
+          // preset link sends its preset ID and `did`, which the server expands.
+          ...(presetGrant
+            ? presetRequestFields(presetGrant)
+            : {
+                reason: requestReason || undefined,
+                ...(requestedPermissions.length > 0 ? { permissions: requestedPermissions } : {}),
+              }),
           // Versioned protocol: echo the /prepare token so the server can
           // re-verify every bound invariant (user, key, JWK, host, immutable
           // SIWE fields, allowed action set, required action set).
@@ -2518,6 +2548,7 @@
     keyName: selectedKey ? stopKeyName(selectedKey) : '',
   });
   const linkStop = $derived.by(() => {
+    if (presetStop) return presetStop;
     if (preparedStorageError) return approvalStop('S2');
     if (preparedMode) return null;
     if (preparedTransport) {

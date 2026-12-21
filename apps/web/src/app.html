@@ -231,7 +231,8 @@
           }
         }
         const pendingKey = 'openkey.delegate.tv2.pending';
-        if (location.pathname === '/delegate' && location.hash.startsWith('#tv')) {
+        // A preset link has no fragment form: /delegate stops it as it stands (presetLinkHasPreparedFragment).
+        if (location.pathname === '/delegate' && location.hash.startsWith('#tv') && !new URLSearchParams(location.search).has('preset')) {
           const fragment = location.hash;
           history.replaceState(history.state, '', location.pathname);
           document.documentElement.dataset.preparedHandoff = '1';

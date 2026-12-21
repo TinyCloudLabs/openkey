@@ -15,7 +15,8 @@ export const ALLOWED_DELEGATE_EMBED_ORIGINS: readonly string[] = [
   'https://tauri.localhost',
 ];
 
-const EMBED_QUERY_KEYS: ReadonlySet<string> = new Set(['embed', 'origin', 'requestId']);
+/** The query parameters an embedded approval page adds to its link. */
+export const EMBED_QUERY_KEYS: ReadonlySet<string> = new Set(['embed', 'origin', 'requestId']);
 const EMBED_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 export interface DelegateEmbedChannel {

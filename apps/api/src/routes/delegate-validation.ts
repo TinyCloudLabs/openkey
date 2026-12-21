@@ -2,7 +2,9 @@ export type DelegateErrorCode =
   | 'invalid_permissions'
   | 'invalid_expiry'
   | 'expiry_exceeds_link'
-  | 'delegation_prepare_failed';
+  | 'delegation_prepare_failed'
+  | 'invalid_preset'
+  | 'invalid_preset_request';
 
 export interface DelegateErrorDetail {
   path: string;
