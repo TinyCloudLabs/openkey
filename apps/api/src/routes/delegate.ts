@@ -25,7 +25,8 @@ import {
   makeSpaceId,
   siweToDelegationHeaders,
 } from '@tinycloud/node-sdk-wasm';
-import { buildOwnerRevocationSiwe, parseSiweFields, siweExpirationTime } from '@openkey/capability-review';
+import { buildOwnerRevocationSiwe, parseSiweFields, siweExpirationTime, type PermissionPreset } from '@openkey/capability-review';
+import { expandPermissionPreset } from './delegate-preset';
 import {
   canonicalizeServiceName,
   entriesForSelectedActions,
@@ -976,8 +977,9 @@ function resolveRequestExpiryMs(body: {
   expiryChangeable?: unknown;
   approvalRequestId?: unknown;
   deviceTransactionId?: unknown;
-}): number {
+}, preset: PermissionPreset | null = null): number {
   const picked = body.expiryChosen === true;
+  if (preset) return resolvePresetExpiryMs(body, picked, preset);
   // `null` and '' are not a signed request: only a real id puts the request under its own window check.
   const plainLink = !body.approvalRequestId && !body.deviceTransactionId;
   // A signed approval request or device transaction states its own longest lifetime and is held to it by
@@ -995,6 +997,39 @@ function resolveRequestExpiryMs(body: {
     }
   }
   return expiryMs;
+}
+
+/** An absent link or request time (missing, null or '') reads as the preset's `defaultExpiry`. */
+function presetExpiryOrDefault(value: unknown, preset: PermissionPreset): unknown {
+  return value === undefined || value === null || value === '' ? preset.defaultExpiry : value;
+}
+
+/**
+ * The lifetime of a preset approval. The link's own `expiry` (sent as `linkExpiry` once the owner picks a time)
+ * defaults to the preset's `defaultExpiry` and may not be longer than its `maxExpiry`: a longer link is refused,
+ * not shortened. A time the owner picked may be as long as the link's.
+ */
+function resolvePresetExpiryMs(
+  body: { expiry?: unknown; linkExpiry?: unknown },
+  picked: boolean,
+  preset: PermissionPreset,
+): number {
+  const maxMs = resolveDelegationExpiryMs(preset.maxExpiry, true);
+  const linkMs = resolveDelegationExpiryMs(presetExpiryOrDefault(picked ? body.linkExpiry : body.expiry, preset), true);
+  if (linkMs > maxMs) {
+    throw new DelegateRequestError(
+      'invalid_expiry',
+      `This approval link asks for longer than the ${preset.maxExpiry} it allows. Get a fresh link from the app or agent that sent it.`,
+    );
+  }
+  if (!picked) return linkMs;
+  const chosenMs = resolveDelegationExpiryMs(presetExpiryOrDefault(body.expiry, preset), true);
+  if (chosenMs > linkMs) {
+    const days = linkMs / 86_400_000;
+    const allowed = Number.isInteger(days) ? `${days}d` : `${Math.round(linkMs / 60_000)}m`;
+    throw new DelegateRequestError('expiry_exceeds_link', `This link allows an approval of up to ${allowed}. Pick a shorter time.`);
+  }
+  return chosenMs;
 }
 
 /**
@@ -1895,6 +1930,9 @@ delegateRouter.post('/', async (c) => {
     linkExpiry?: unknown;
     expiryChangeable?: unknown;
     reason?: unknown;
+    /** A preset approval link's preset ID and session key `did:key`; see `delegate-preset.ts`. */
+    preset?: unknown;
+    did?: unknown;
     /**
      * Blocker 1: versioned managed-approval path. When supplied together
      * with `authorizationContextToken` and `selectedActionIds`, the
@@ -1919,6 +1957,9 @@ delegateRouter.post('/', async (c) => {
   const privateMembers = hasPrivateJwkMember(body.jwk);
   logSessionJwk('/api/delegate', privateMembers);
   if (privateMembers && !body.deviceTransactionId) countPrivateSessionJwk('/api/delegate');
+  const presetExpansion = expandPermissionPreset(body);
+  if (!presetExpansion.ok) return c.json(presetExpansion.body, 400);
+  const preset = presetExpansion.preset;
   // Only the session key's public members are used, stored, or returned; a
   // malformed key counts as missing. A request naming a device transaction
   // keeps that flow's exact check of the key as sent, and one naming an
@@ -1978,7 +2019,7 @@ delegateRouter.post('/', async (c) => {
   let expiryMs: number;
   try {
     // A grant on secret keys lasts 7 days at most.
-    expiryMs = clampSecretExpiryMs(resolveRequestExpiryMs(body), permissions);
+    expiryMs = clampSecretExpiryMs(resolveRequestExpiryMs(body, preset), permissions);
   } catch (err) {
     return c.json(delegateErrorResponse(err, 'Invalid expiry', 'invalid_expiry'), 400);
   }
@@ -2555,6 +2596,9 @@ export type PrepareDelegationBody = {
   /** What a plain legacy link says about how it returns the delegation (`paste` or `callback`) and its callback URL. */
   linkDelivery?: unknown;
   linkCallback?: unknown;
+  /** A preset approval link's preset ID and session key `did:key`; see `delegate-preset.ts`. */
+  preset?: unknown;
+  did?: unknown;
 };
 
 export type PrepareDelegationKey = {
@@ -2625,6 +2669,9 @@ export async function prepareDelegationPreview(input: {
   const privateMembers = hasPrivateJwkMember(body.jwk);
   logSessionJwk('/api/delegate/prepare', privateMembers);
   if (privateMembers && !body.deviceTransactionId) countPrivateSessionJwk('/api/delegate/prepare');
+  const presetExpansion = expandPermissionPreset(body);
+  if (!presetExpansion.ok) return { ok: false, status: 400, body: presetExpansion.body };
+  const preset = presetExpansion.preset;
   // Only the session key's public members are used, stored, or returned; a
   // malformed key counts as missing. A request naming a device transaction
   // keeps that flow's exact check of the key as sent, and one naming an
@@ -2675,7 +2722,7 @@ export async function prepareDelegationPreview(input: {
   let expiryMs: number;
   try {
     // A grant on secret keys lasts 7 days at most.
-    expiryMs = clampSecretExpiryMs(resolveRequestExpiryMs(body), permissions);
+    expiryMs = clampSecretExpiryMs(resolveRequestExpiryMs(body, preset), permissions);
   } catch (err) {
     return { ok: false, status: 400, body: delegateErrorResponse(err, 'Invalid expiry', 'invalid_expiry') };
   }
@@ -3003,10 +3050,15 @@ delegateRouter.post('/complete', async (c) => {
      * superset, or unrelated) is rejected.
      */
     selectedActionIds?: unknown;
+    /** A preset approval link's preset ID and session key `did:key`; the baseline is the preset's permissions. */
+    preset?: unknown;
+    did?: unknown;
   }>(c);
   const privateMembers = hasPrivateJwkMember(body.jwk);
   logSessionJwk('/api/delegate/complete', privateMembers);
   if (privateMembers && !body.deviceTransactionId) countPrivateSessionJwk('/api/delegate/complete');
+  const presetExpansion = expandPermissionPreset(body);
+  if (!presetExpansion.ok) return c.json(presetExpansion.body, 400);
   // Only the session key's public members are used, stored, or returned; a
   // malformed key counts as missing. A request naming a device transaction
   // keeps that flow's exact check of the key as sent, and one naming an

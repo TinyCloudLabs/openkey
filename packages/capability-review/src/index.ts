@@ -35,3 +35,5 @@ export * from "./biometrics.js";
 export * from "./compute.js";
 export * from "./signing-keys.js";
 export * from "./courier.js";
+export * from "./did-key.js";
+export * from "./permission-presets.js";
