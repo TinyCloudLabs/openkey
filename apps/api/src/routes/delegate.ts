@@ -2250,6 +2250,10 @@ delegateRouter.post('/', async (c) => {
     if (!expirationTime) {
       return c.json({ error: 'prepared session must include a valid expirationTime or SIWE Expiration Time' }, 400);
     }
+    if (preset) {
+      const refusal = presetSignedExpiryRefusal(expirationTime, preset);
+      if (refusal) return c.json(delegateErrorResponse(refusal, refusal.message, 'invalid_expiry'), 400);
+    }
     // The read-only checks below start together; each is still judged in this order.
     const deviceWindowCheck = startCheck(() => deviceDelegationWindowError(body, { host, signedSiwe: bound.originalSiwe }));
     const approvalCheck = startCheck(() => checkApprovalDelegation(body, { signedSiwe: bound.originalSiwe }));

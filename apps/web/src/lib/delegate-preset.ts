@@ -74,6 +74,14 @@ export function readPresetLink(params: URLSearchParams, options: { embedActive: 
   return { ok: true, id, preset, did, jwk, expiry };
 }
 
+/**
+ * Whether this address is a preset link that also carries a prepared-request fragment (`#tv...`). A preset link has
+ * no fragment form, so the page stops it as it stands. `app.html` applies the same rule before the page loads.
+ */
+export function presetLinkHasPreparedFragment(address: { search: string; hash: string }): boolean {
+  return address.hash.startsWith('#tv') && new URLSearchParams(address.search).has('preset');
+}
+
 /** The S1 stop for a preset link that can't be used, in plain words for its problem. */
 export function presetLinkStop(problem: PresetLinkProblem): StopView {
   return { ...approvalStop('S1'), title: PRESET_STOP_COPY.title, body: PRESET_STOP_COPY[problem], extra: undefined };

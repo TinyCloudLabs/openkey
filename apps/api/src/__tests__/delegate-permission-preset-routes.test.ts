@@ -152,6 +152,17 @@ async function presetCompleteBody(prepared: Reply, extra: Record<string, unknown
   };
 }
 
+/** The versioned managed `POST /` body the web sends to finish a prepared preset link. */
+const versionedApproval = (prepared: Reply, fields: Record<string, unknown>) => ({
+  ...fields,
+  keyId: managedKey.id,
+  jwk: session.jwk,
+  protocolVersion: 1,
+  prepared: prepared.body.prepared,
+  authorizationContextToken: prepared.body.authorizationContext.token,
+  selectedActionIds: prepared.body.selectedActionKeys,
+});
+
 describe('a preset link prepares exactly what the full link prepares', () => {
   test('the same grants, the same plain words, and the session key from did', async () => {
     const fromPreset = await post('/prepare', presetBody());
@@ -303,6 +314,34 @@ describe('managed POST /', () => {
     const lasts = Date.parse(res.body.expiresAt) - Date.now();
     expect(lasts).toBeLessThanOrEqual(14 * day);
     expect(lasts).toBeGreaterThan(14 * day - 60_000);
+  });
+
+  test('approves the prepared preset message', async () => {
+    const prepared = await post('/prepare', presetBody({ keyId: managedKey.id }));
+    expect(prepared.status, prepared.text).toBe(200);
+    const res = await post('/', versionedApproval(prepared, presetBody()));
+    expect(res.status, res.text).toBe(200);
+    expect(res.body.siwe).toBe(prepared.body.prepared.siwe);
+    expect(res.body.expiresAt).toBe(expiryLine(prepared.body.prepared.siwe));
+    expect(res.body.jwk).toEqual(session.jwk);
+    expect(activateSessionWithHost).toHaveBeenCalledTimes(1);
+  });
+
+  test('refuses a prepared message that lasts longer than the preset allows and keeps its context', async () => {
+    const long = fullLinkBody({ keyId: managedKey.id, expiry: '31d', expiryChosen: true, expiryChangeable: true });
+    const prepared = await post('/prepare', long);
+    expect(prepared.status, prepared.text).toBe(200);
+    expect(lifetime(prepared)).toBeGreaterThan(30 * day);
+    const refused = await post('/', versionedApproval(prepared, presetBody()));
+    expect(refused.status, refused.text).toBe(400);
+    expect(refused.body.code).toBe('invalid_expiry');
+    expect(refused.body.error).not.toContain('\u2014');
+    expect(activateSessionWithHost).not.toHaveBeenCalled();
+    // The context is still there: the full link it was prepared for completes with the same token, once.
+    const completed = await post('/', versionedApproval(prepared, long));
+    expect(completed.status, completed.text).toBe(200);
+    expect(completed.body.siwe).toBe(prepared.body.prepared.siwe);
+    expect((await post('/', versionedApproval(prepared, long))).status).toBe(400);
   });
 });
 

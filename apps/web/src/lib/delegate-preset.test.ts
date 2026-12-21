@@ -1,7 +1,7 @@
 // @ts-expect-error bun:test is a runtime-only module; svelte-check doesn't ship types
 import { describe, expect, test } from 'bun:test';
 import { PERMISSION_PRESETS, encodeBase58btc, presetPermissionEntries } from '@openkey/capability-review';
-import { PRESET_STOP_COPY, presetLinkStop, presetRequestFields, presetRequestedPermissions, readPresetLink } from './delegate-preset';
+import { PRESET_STOP_COPY, presetLinkHasPreparedFragment, presetLinkStop, presetRequestFields, presetRequestedPermissions, readPresetLink } from './delegate-preset';
 import { approvalStop } from '@openkey/sdk/approval-copy';
 
 // The published did:key example (an Ed25519 key) and its JWK `x`.
@@ -126,6 +126,22 @@ describe('readPresetLink', () => {
     expect(read(embed, false)).toEqual({ ok: false, problem: 'garbled' });
     expect(read(`${embed}&jwk=e30`, true)).toEqual({ ok: false, problem: 'garbled' });
     expect(read(`${embed}&embed=1`, true)).toEqual({ ok: false, problem: 'garbled' });
+  });
+});
+
+describe('presetLinkHasPreparedFragment', () => {
+  const has = (search: string, hash: string) => presetLinkHasPreparedFragment({ search, hash });
+
+  test('is true for any `preset` parameter next to a prepared-request fragment', () => {
+    for (const search of [`?preset=${PRESET}&did=${DID}`, '?preset=', '?preset', `?preset=${PRESET}&preset=${PRESET}`, '?did=x&%70reset=y']) {
+      expect(has(search, '#tv2=e30')).toBe(true);
+      expect(has(search, '#tv1.reference')).toBe(true);
+    }
+  });
+
+  test('is false without a `preset` parameter or without such a fragment', () => {
+    for (const search of ['', '?transportVersion=2', `?did=${DID}&jwk=e30`, '?presets=x', '?reason=preset']) expect(has(search, '#tv2=e30')).toBe(false);
+    for (const hash of ['', '#', '#details']) expect(has(`?preset=${PRESET}`, hash)).toBe(false);
   });
 });
 

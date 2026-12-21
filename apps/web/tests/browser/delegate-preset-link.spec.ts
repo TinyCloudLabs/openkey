@@ -240,6 +240,57 @@ for (const [name, url, body] of STOP_CASES) {
   });
 }
 
+const PREPARED_FRAGMENT = `#tv2=${encodeBase64UrlJson({
+  transportVersion: 2,
+  request: { protocolVersion: 1, siwe: 'prepared message', jwk: DID_JWK, host: 'https://node.tinycloud.xyz', sessionDid: DID },
+  delivery: { handoffId: 'A'.repeat(43), state: 'B'.repeat(43), cancelSecret: 'C'.repeat(43) },
+})}`;
+const PENDING_KEY = 'openkey.delegate.tv2.pending';
+const requestCalls = (calls: Call[]) => calls.filter((call) => call.path === '/api/keys' || call.path.startsWith('/api/delegate') || call.path.includes('device'));
+
+async function expectPresetStop(page: Page, body = GARBLED_BODY) {
+  const stop = page.getByTestId('stop-page');
+  await expect(stop.getByRole('heading', { name: STOP_TITLE })).toBeVisible();
+  await expect(stop).toContainText(body);
+  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
+  expect(await page.evaluate((key) => sessionStorage.getItem(key), PENDING_KEY)).toBeNull();
+}
+
+const FRAGMENT_CASES: Array<[string, string]> = [
+  ['a preset link with a #tv2 fragment', `${presetLink()}${PREPARED_FRAGMENT}`],
+  ['a preset link with a #tv1 fragment', `${presetLink()}#tv1.reference`],
+  ['an empty preset with a #tv2 fragment', `/delegate?preset=${PREPARED_FRAGMENT}`],
+  ['a repeated preset with a #tv2 fragment', `${presetLink(`&preset=${PRESET}`)}${PREPARED_FRAGMENT}`],
+];
+
+for (const [name, url] of FRAGMENT_CASES) {
+  test(`${name} stops before any prepare or transaction request`, async ({ page }) => {
+    const calls = await mockApi(page);
+    await page.goto(url);
+    await expectPresetStop(page);
+    // A reload of the same address stops the same way.
+    await page.reload();
+    await expectPresetStop(page);
+    expect(requestCalls(calls)).toEqual([]);
+  });
+}
+
+test('a #tv2 fragment added to an open preset link stops it in place', async ({ page }) => {
+  const { calls } = await openReview(page, presetLink());
+  const before = requestCalls(calls).length;
+  await page.evaluate((fragment) => { location.hash = fragment; }, PREPARED_FRAGMENT);
+  await expectPresetStop(page);
+  expect(requestCalls(calls)).toHaveLength(before);
+});
+
+test('a #tv2 fragment on a link without a preset still opens the prepared request', async ({ page }) => {
+  await mockApi(page);
+  await page.goto(`/delegate?did=${encodeURIComponent(DID)}${PREPARED_FRAGMENT}`);
+  await expect.poll(() => new URL(page.url()).search).toBe('?transportVersion=2');
+  expect(new URL(page.url()).hash).toBe('');
+  await expect(page.getByRole('heading', { name: STOP_TITLE })).toHaveCount(0);
+});
+
 async function mountEmbedHost(page: Page, src: string) {
   await page.route(`${ORIGIN}/__test-embed-host`, (route) => route.fulfill({
     status: 200,

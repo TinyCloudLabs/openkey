@@ -115,7 +115,7 @@
     postDelegateEmbedMessage,
     type DelegateEmbedMessage,
   } from '$lib/delegate-embed';
-  import { presetLinkStop, presetRequestFields, presetRequestedPermissions, readPresetLink } from '$lib/delegate-preset';
+  import { presetLinkHasPreparedFragment, presetLinkStop, presetRequestFields, presetRequestedPermissions, readPresetLink } from '$lib/delegate-preset';
   import {
     clearSessionToken,
     getSessionToken,
@@ -546,6 +546,8 @@
     } catch { return false; }
   });
   let reloadingFragment = false;
+  // The open address is a preset link with a prepared-request fragment, which stops with S1 (see `presetStop`).
+  let presetFragment = $state(false);
   function captureClientFragment(): boolean {
     if (reloadingFragment) return true;
     if (!location.hash.startsWith('#tv')) return false;
@@ -571,7 +573,8 @@
   }
   function dispatchClientNavigation(): boolean {
     if (approvalRequestMode || deviceRecord) return false;
-    if (captureClientFragment()) return true;
+    presetFragment = presetLinkHasPreparedFragment(location);
+    if (!presetFragment && captureClientFragment()) return true;
     if (location.search === '?transportVersion=storage-error') {
       preparedStorageError = true;
       try { sessionStorage.removeItem('openkey.delegate.tv2.pending'); } catch { /* The error route cannot claim a stale request. */ }
@@ -637,7 +640,8 @@
   // svelte-ignore state_referenced_locally
   const presetLink = !deviceRecord && !approvalRequestMode ? readPresetLink($page.url.searchParams, { embedActive: embedded }) : null;
   const presetGrant = presetLink?.ok ? presetLink : null;
-  const presetStop = presetLink && !presetLink.ok ? presetLinkStop(presetLink.problem) : null;
+  const presetStop = $derived(presetLink && !presetLink.ok ? presetLinkStop(presetLink.problem)
+    : presetFragment ? presetLinkStop('garbled') : null);
   // svelte-ignore state_referenced_locally
   let did = $state(deviceRecord?.sessionDid ?? ($page.url.searchParams.get('did') || ''));
   const jwkB64 = $page.url.searchParams.get('jwk') || '';
