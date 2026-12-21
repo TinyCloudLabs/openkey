@@ -1032,6 +1032,16 @@ function resolvePresetExpiryMs(
   return chosenMs;
 }
 
+/** Room for clock differences when a signed Expiration Time is compared with a preset's `maxExpiry`. */
+const PRESET_EXPIRY_CLOCK_SKEW_MS = 5_000;
+
+/** The refusal for a signed preset approval that ends later than the preset's `maxExpiry` from now, or `null`. */
+function presetSignedExpiryRefusal(expirationTime: string, preset: PermissionPreset): DelegateRequestError | null {
+  const maxMs = resolveDelegationExpiryMs(preset.maxExpiry, true);
+  if (Date.parse(expirationTime) <= Date.now() + maxMs + PRESET_EXPIRY_CLOCK_SKEW_MS) return null;
+  return new DelegateRequestError('invalid_expiry', `This approval lasts longer than the ${preset.maxExpiry} its preset allows. Open the link and approve it again.`);
+}
+
 /**
  * Extract the immutable SIWE header fields whose digest binds the /prepare
  * context to /complete. Any change in any of these fields between prepare
@@ -3190,6 +3200,10 @@ delegateRouter.post('/complete', async (c) => {
   const expirationTime = siweExpirationTime(body.prepared.siwe);
   if (!expirationTime) {
     return c.json({ error: 'The signed SIWE must include a valid Expiration Time', code: 'missing_expiration_time' }, 400);
+  }
+  if (presetExpansion.preset) {
+    const refusal = presetSignedExpiryRefusal(expirationTime, presetExpansion.preset);
+    if (refusal) return c.json(delegateErrorResponse(refusal, refusal.message, 'invalid_expiry'), 400);
   }
   // Signed bytes cannot be shortened, so more than 7 days on secret keys is refused.
   const completeLifetimeReach = exceedsSecretLifetime(body.prepared.siwe, Date.now());

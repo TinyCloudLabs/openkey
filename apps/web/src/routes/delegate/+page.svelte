@@ -780,7 +780,7 @@
     }
   }
   // svelte-ignore state_referenced_locally
-  const deviceTransactionId = approvalRequestMode ? '' : (deviceRecord?.id ?? ($page.url.searchParams.get('deviceTransactionId') || ''));
+  const deviceTransactionId = approvalRequestMode || presetLink ? '' : (deviceRecord?.id ?? ($page.url.searchParams.get('deviceTransactionId') || ''));
   // svelte-ignore state_referenced_locally
   const deviceShareOrigin = deviceRecord?.shareOrigin ?? ($page.url.searchParams.get('deviceShareOrigin') || '');
   // svelte-ignore state_referenced_locally

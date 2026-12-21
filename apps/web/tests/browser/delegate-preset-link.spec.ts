@@ -70,7 +70,8 @@ function prepareResponse(body: Record<string, unknown>) {
 
 const KEY = { id: 'key_1', address: ADDRESS, publicKey: '0x', keyIndex: 0, label: 'Main', keyType: 'MANAGED', isPrimary: true, createdAt: '2026-12-01T00:00:00.000Z' };
 
-async function mockApi(page: Page, options: { bearer?: boolean } = {}) {
+async function mockApi(page: Page, options: { bearer?: boolean; external?: boolean } = {}) {
+  const key = options.external ? { ...KEY, keyType: 'EXTERNAL' } : KEY;
   const calls: Call[] = [];
   await page.route('**/api/**', (route) => {
     const request = route.request();
@@ -89,13 +90,13 @@ async function mockApi(page: Page, options: { bearer?: boolean } = {}) {
         authenticated: true,
         session: { session: { id: 's', userId: 'u', expiresAt: new Date(Date.now() + 3_600_000).toISOString() }, user: { id: 'u', email: 'owner@example.test' } },
         terms: TERMS_ACCEPTED,
-        keys: [KEY],
+        keys: [key],
       });
     }
     if (path === '/api/account/terms') return json(route, TERMS_ACCEPTED);
-    if (path === '/api/keys') return json(route, { keys: [KEY] });
+    if (path === '/api/keys') return json(route, { keys: [key] });
     if (path === '/api/delegate/prepare' && body) return json(route, prepareResponse(body));
-    if (path === '/api/delegate') return json(route, { hostActivated: true, delegationHeader: { Authorization: 'Bearer delegated' }, delegationCid: 'bafy-delegation', did: DID });
+    if (path === '/api/delegate' || path === '/api/delegate/complete') return json(route, { hostActivated: true, delegationHeader: { Authorization: 'Bearer delegated' }, delegationCid: 'bafy-delegation', did: DID });
     return json(route, { error: `Unmocked API: ${path}` }, 404);
   });
   return calls;
@@ -108,10 +109,10 @@ const fullLink = () => {
   return `/delegate?did=${encodeURIComponent(DID)}&jwk=${encodeBase64UrlJson(DID_JWK)}&permissions=${payload}&expiry=30d`;
 };
 
-async function openReview(page: Page, url: string) {
+async function openReview(page: Page, url: string, options: { external?: boolean } = {}) {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  const calls = await mockApi(page);
+  const calls = await mockApi(page, options);
   await page.goto(url);
   await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
   await expect(page.locator('.summary-statement').first()).toBeVisible();
@@ -165,6 +166,41 @@ test('approving a preset link sends the preset and did, not permissions', async 
   expect(approve).not.toHaveProperty('reason');
 });
 
+test('picking 14 days on a preset link with no expiry prepares and approves 14 days', async ({ page }) => {
+  const { calls } = await openReview(page, presetLink());
+  await page.getByText('Advanced details', { exact: true }).click();
+  await page.locator('.expiry-fold > summary').click();
+  await page.getByRole('textbox', { name: 'Or type a time' }).fill('14d');
+  await page.getByRole('button', { name: 'Set', exact: true }).click();
+  const picked = { preset: PRESET, did: DID, expiry: '1209600s', expiryChosen: true, linkExpiry: '30d' };
+  await expect.poll(() => prepareBodies(calls).at(-1)).toMatchObject(picked);
+  const approve = page.getByRole('button', { name: 'Approve', exact: true });
+  await expect(approve).toBeEnabled();
+  await approve.click();
+  await expect.poll(() => calls.some((call) => call.path === '/api/delegate')).toBe(true);
+  expect(calls.find((call) => call.path === '/api/delegate')!.body).toMatchObject(picked);
+});
+
+test('approving a preset link with an external wallet completes with the preset and did', async ({ page }) => {
+  await page.addInitScript((account) => {
+    Object.assign(window, { ethereum: {
+      on() {}, removeListener() {},
+      async request({ method }: { method: string }) {
+        if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [account];
+        if (method === 'eth_chainId') return '0x1';
+        return method === 'personal_sign' ? 'qa-signature' : null;
+      },
+    } });
+  }, ADDRESS);
+  const { calls } = await openReview(page, presetLink(), { external: true });
+  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect.poll(() => calls.some((call) => call.path === '/api/delegate/complete')).toBe(true);
+  const complete = calls.find((call) => call.path === '/api/delegate/complete')!.body!;
+  expect(complete).toMatchObject({ preset: PRESET, did: DID, jwk: DID_JWK, signature: 'qa-signature', authorizationContextToken: 'context-1' });
+  expect(complete).not.toHaveProperty('permissions');
+  expect(complete).not.toHaveProperty('reason');
+});
+
 const STOP_CASES: Array<[string, string, string]> = [
   ['an unknown extra parameter', presetLink('&utm_source=chat'), GARBLED_BODY],
   ['a jwk parameter', presetLink(`&jwk=${encodeBase64UrlJson(DID_JWK)}`), GARBLED_BODY],
@@ -173,6 +209,11 @@ const STOP_CASES: Array<[string, string, string]> = [
   ['a callback parameter', presetLink('&callback=http%3A%2F%2F127.0.0.1%3A9999%2Fcb'), GARBLED_BODY],
   ['an expiryChangeable parameter', presetLink('&expiryChangeable=true'), GARBLED_BODY],
   ['a relayJwk parameter', presetLink('&relayJwk=e30'), GARBLED_BODY],
+  ['transportVersion=1', presetLink('&transportVersion=1'), GARBLED_BODY],
+  ['transportVersion=2', presetLink('&transportVersion=2'), GARBLED_BODY],
+  ['transportVersion=storage-error', presetLink('&transportVersion=storage-error'), GARBLED_BODY],
+  ['a device transaction', presetLink('&deviceTransactionId=dev_12345678&deviceUserCode=ABCD-EFGH'), GARBLED_BODY],
+  ['an approval request ID', presetLink('&approvalRequestId=req_1'), GARBLED_BODY],
   ['embed parameters outside a frame', presetLink(`&embed=1&origin=${encodeURIComponent(ORIGIN)}&requestId=${REQUEST_ID}`), GARBLED_BODY],
   ['a repeated did', presetLink(`&did=${encodeURIComponent(DID)}`), GARBLED_BODY],
   ['an empty preset', `/delegate?preset=&did=${encodeURIComponent(DID)}`, GARBLED_BODY],
@@ -195,7 +236,7 @@ for (const [name, url, body] of STOP_CASES) {
     await expect(stop).toContainText(body);
     await expect(stop).not.toContainText('\u2014');
     await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
-    expect(calls.filter((call) => call.path === '/api/keys' || call.path.startsWith('/api/delegate'))).toEqual([]);
+    expect(calls.filter((call) => call.path === '/api/keys' || call.path.startsWith('/api/delegate') || call.path.includes('device'))).toEqual([]);
   });
 }
 

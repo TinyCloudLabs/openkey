@@ -260,6 +260,25 @@ describe('external-wallet /complete', () => {
     }
   });
 
+  test('refuses a signed approval that lasts longer than the preset allows', async () => {
+    const long = { expiry: '31d', expiryChosen: true, expiryChangeable: true };
+    const prepared = await post('/prepare', fullLinkBody(long));
+    expect(prepared.status, prepared.text).toBe(200);
+    expect(lifetime(prepared)).toBeGreaterThan(30 * day);
+    const completed = await post('/complete', await presetCompleteBody(prepared));
+    expect(completed.status, completed.text).toBe(400);
+    expect(completed.body.code).toBe('invalid_expiry');
+    expect(completed.body.error).not.toContain('\u2014');
+    expect(activateSessionWithHost).not.toHaveBeenCalled();
+  });
+
+  test('completes a 14-day pick on a link with no expiry', async () => {
+    const prepared = await post('/prepare', presetBody({ expiry: '1209600s', expiryChosen: true, linkExpiry: '30d' }));
+    const completed = await post('/complete', await presetCompleteBody(prepared));
+    expect(completed.status, completed.text).toBe(200);
+    expect(completed.body.expiresAt).toBe(expiryLine(prepared.body.prepared.siwe));
+  });
+
   test('refuses a jwk that is not the key did names', async () => {
     const prepared = await post('/prepare', presetBody());
     const completed = await post('/complete', await presetCompleteBody(prepared, { jwk: other.jwk }));
@@ -276,6 +295,14 @@ describe('managed POST /', () => {
     const lasts = Date.parse(res.body.expiresAt) - Date.now();
     expect(lasts).toBeLessThanOrEqual(30 * day);
     expect(lasts).toBeGreaterThan(30 * day - 60_000);
+  });
+
+  test('accepts picking 14 days on a link with no expiry', async () => {
+    const res = await post('/', presetBody({ keyId: managedKey.id, expiry: '1209600s', expiryChosen: true }));
+    expect(res.status, res.text).toBe(200);
+    const lasts = Date.parse(res.body.expiresAt) - Date.now();
+    expect(lasts).toBeLessThanOrEqual(14 * day);
+    expect(lasts).toBeGreaterThan(14 * day - 60_000);
   });
 });
 
