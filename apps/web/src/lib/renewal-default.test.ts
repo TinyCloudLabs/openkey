@@ -179,4 +179,48 @@ describe('initialApprovalRenewalStartsTicked (pre-SIWE default)', () => {
       },
     ])).toBe(false);
   });
+
+  test('exempts only the exact reserved bot-history key with decrypt/key.create', () => {
+    const network = `urn:tinycloud:encryption:${OWNER}:default`;
+    const botHistory = `${network}/secrets/scoped/tinychat-bot-history/bot-history`;
+    const otherOwner = `urn:tinycloud:encryption:did:pkh:eip155:${FIXTURE_META.chainId}:0x0000000000000000000000000000000000000001:default/secrets/scoped/tinychat-bot-history/bot-history`;
+
+    for (const actions of [
+      ['tinycloud.encryption/decrypt', 'tinycloud.encryption/key.create'],
+      ['tinycloud.encryption/decrypt'],
+      ['tinycloud.encryption/key.create'],
+    ]) {
+      const botGrants = grants({ [botHistory]: Object.fromEntries(actions.map((a) => [a, [{}]])) });
+      expect(isOnceTier(botGrants)).toBe(false);
+      expect(renewalNeedsSensitiveConfirm(botGrants)).toBe(false);
+      expect(renewalStartsTicked('standing', botGrants)).toBe(true);
+      expect(renewalStartsTicked('task', botGrants)).toBe(false);
+      expect(initialApprovalRenewalStartsTicked('standing', [
+        { service: 'tinycloud.encryption', space: 'encryption', path: botHistory, actions },
+      ])).toBe(true);
+      expect(initialApprovalRenewalStartsTicked('task', [
+        { service: 'tinycloud.encryption', space: 'encryption', path: botHistory, actions },
+      ])).toBe(false);
+    }
+
+    for (const [path, actions] of [
+      [`${network}/secrets/scoped/tinychat-bot-history/`, ['tinycloud.encryption/decrypt']],
+      [`${network}/secrets/scoped/tinychat-bot-history/other`, ['tinycloud.encryption/decrypt']],
+      [`${network}/secrets/bot-history`, ['tinycloud.encryption/decrypt']],
+      [`${network}/secrets/scoped/software-factory/foo`, ['tinycloud.encryption/decrypt']],
+      [botHistory, ['tinycloud.encryption/decrypt', 'tinycloud.encryption/key.delete']],
+      [botHistory, ['tinycloud.encryption/*']],
+    ] as const) {
+      const badGrants = grants({ [path]: Object.fromEntries(actions.map((a) => [a, [{}]])) });
+      expect(renewalNeedsSensitiveConfirm(badGrants), `${path} ${actions}`).toBe(true);
+      expect(renewalStartsTicked('standing', badGrants), `${path} ${actions}`).toBe(false);
+      expect(initialApprovalRenewalStartsTicked('standing', [
+        { service: 'tinycloud.encryption', space: 'encryption', path, actions: [...actions] },
+      ]), `${path} ${actions}`).toBe(false);
+    }
+
+    const foreignGrants = grants({ [otherOwner]: { 'tinycloud.encryption/decrypt': [{}], 'tinycloud.encryption/key.create': [{}] } });
+    expect(renewalNeedsSensitiveConfirm(foreignGrants)).toBe(true);
+    expect(renewalStartsTicked('standing', foreignGrants)).toBe(false);
+  });
 });
