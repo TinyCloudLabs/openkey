@@ -110,6 +110,8 @@ export type ConsentLinkInvite = {
   linkId: string;
   requesterDid: string;
   requesterName: string;
+  /** Private until approval. Older links and other apps may not supply a transcript name. */
+  recipientName?: string;
   requesterLegalEntity: string;
   purpose: ConsentLinkPurpose;
   processingSurface: ConsentLinkSurface;
@@ -199,6 +201,16 @@ function text(value: unknown, field: string, optional = false, max = MAX_TEXT): 
   return value.trim();
 }
 
+// Named peer links must yield a usable One transcript label, not a diarizer placeholder.
+function transcriptName(value: unknown, field: 'recipientName' | 'optionalDisplayName'): string {
+  const name = text(value, field, false, 80)!.replace(/\s+/g, ' ');
+  if (!/\p{L}/u.test(name) || name.includes('@') ||
+      /^(me|them\s*\d*|unknown( speaker)?|enrolled speaker|unnamed peer|speaker(\s*\d+|\s*[a-z])?|guest|host|participant\s*\d*)$/i.test(name)) {
+    return fail(400, 'invalid_request', { field });
+  }
+  return name;
+}
+
 function oneOf<T extends string>(values: readonly T[], value: unknown, field: string): T {
   if (typeof value === 'string' && (values as readonly string[]).includes(value)) return value as T;
   return fail(400, 'invalid_request', { field });
@@ -231,7 +243,7 @@ function allowInsecureLocalhost(env: Record<string, string | undefined> = proces
 const INVITE_FIELDS = new Set([
   'schema', 'requesterDid', 'requesterName', 'requesterLegalEntity', 'purpose', 'processingSurface', 'scopePreset',
   'durationSeconds', 'meetingId', 'groupName', 'callbackUrl', 'webhookUrl', 'state', 'capability',
-  'displayNameOnly', 'noAppInstall', 'biometricOnly', 'familyScope',
+  'displayNameOnly', 'noAppInstall', 'biometricOnly', 'familyScope', 'recipientName',
 ]);
 /** Fields that try to widen what is granted; refused with 403 rather than 400. */
 const WIDENING_FIELDS = new Set([
@@ -302,6 +314,9 @@ export function validateInviteRequest(body: unknown): InviteInput {
   const requesterName = text(body.requesterName, 'requesterName')!;
   const requesterLegalEntity = text(body.requesterLegalEntity, 'requesterLegalEntity')!;
   const purpose = oneOf(BIOMETRIC_CONSENT_LINK_PURPOSES, body.purpose, 'purpose');
+  if (body.recipientName !== undefined && purpose !== 'voiceprint_peer_match') {
+    return fail(400, 'invalid_request', { field: 'recipientName' });
+  }
   const processingSurface = oneOf(BIOMETRIC_CONSENT_LINK_SURFACES, body.processingSurface, 'processingSurface');
   if (body.familyScope !== undefined && (body.familyScope !== ONE_SCOPE || purpose !== 'voiceprint_peer_match'
     || processingSurface !== 'attested_tee')) return fail(400, 'invalid_request', { field: 'familyScope' });
@@ -327,6 +342,7 @@ export function validateInviteRequest(body: unknown): InviteInput {
     ...(body.familyScope === ONE_SCOPE ? { familyScope: ONE_SCOPE } : {}),
     requesterDid: body.requesterDid,
     requesterName,
+    ...(body.recipientName !== undefined ? { recipientName: transcriptName(body.recipientName, 'recipientName') } : {}),
     requesterLegalEntity,
     purpose,
     processingSurface,
@@ -372,6 +388,7 @@ export function publicInvite(invite: ConsentLinkInvite) {
     requesterName: invite.requesterName,
     requesterLegalEntity: invite.requesterLegalEntity,
     requesterVerified: false as const,
+    ...(invite.recipientName ? { hasRecipientName: true } : {}),
     appName: invite.appName ?? null,
     appOrigins: [...(invite.appOrigins ?? [])],
     callbackHost: invite.callbackUrl ? new URL(invite.callbackUrl).host : null,
@@ -436,6 +453,11 @@ export function validateApproval(body: unknown, invite: ConsentLinkInvite): Appr
       return fail(400, 'invalid_request', { field: 'optionalDisplayName' });
     }
     optionalDisplayName = trimmed || null;
+  }
+  if (invite.recipientName) {
+    optionalDisplayName = optionalDisplayName
+      ? transcriptName(optionalDisplayName, 'optionalDisplayName')
+      : invite.recipientName;
   }
   return { durationSeconds, optionalDisplayName };
 }
@@ -1445,7 +1467,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         const delegationCid = rawCidV1(`${siwe}\n${signature}`);
 
         // Consume the invite before recording the grant; both commit together or not at all.
-        await txStore.update({ ...invite, status: 'approved', delegationCid, answeredBy: userId });
+        await txStore.update({ ...invite, recipientName: undefined, status: 'approved', delegationCid, answeredBy: userId });
         if (invite.family) {
           // The owner lock also serializes distinct invites for the same requester.
           // Re-approval replaces only the family permission, never independent v1 grants.
@@ -1568,7 +1590,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         const locked = await openInvite(linkId, txStore);
         if (locked.status === 'approved') return fail(409, 'consent_link_already_answered', { status: locked.status });
         if (locked.status === 'pending') {
-          await txStore.update({ ...locked, status: 'declined', answeredBy: userId });
+          await txStore.update({ ...locked, recipientName: undefined, status: 'declined', answeredBy: userId });
           changed = true;
         }
         return locked;

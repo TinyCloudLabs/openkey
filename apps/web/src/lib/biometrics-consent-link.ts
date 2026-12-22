@@ -46,6 +46,7 @@ export type ConsentLinkInvite = {
   expiresAt: string;
   /** Always false: the requester name and legal entity are what the requester typed; OpenKey has not checked them. */
   requesterVerified: false;
+  hasRecipientName?: boolean;
   /** OpenKey's disclosure, never inferred from the app name or origins. */
   family?: BiometricFamily;
   /** Registered name of the OpenKey OAuth app that created the link, when one did. */
