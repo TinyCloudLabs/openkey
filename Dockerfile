@@ -54,10 +54,13 @@ RUN attempt=1; \
     rm -f /tmp/db-build.log
 RUN bun run build --filter @openkey/tee
 RUN bun run build --filter @openkey/capability-review
+RUN bun run build --filter @openkey/api
+# Keep only the packages the API can load: build tools, the Prisma CLI and the web framework stay out of
+# the runtime image. Nothing after this line in this stage can build.
+RUN bun scripts/prune-runtime-modules.ts
 # The runtime image ships this stage's node_modules and packages/tee/dist.
 # Refuse to build it if sealed-key derivation would change (TC-964).
 RUN OPENKEY_KAT_REQUIRE_DIST=1 bun test packages/tee/tests/dstack-key-derivation.kat.test.ts
-RUN bun run build --filter @openkey/api
 # The install can place a workspace's own copy of a package in that workspace's node_modules (it does for
 # packages/tee). Make sure each shipped workspace has the directory so the runner can always copy it.
 RUN mkdir -p apps/api/node_modules packages/tee/node_modules packages/db/node_modules \
