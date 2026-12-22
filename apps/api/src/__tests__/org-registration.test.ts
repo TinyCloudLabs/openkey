@@ -148,11 +148,12 @@ afterAll(() => {
   else process.env.ORG_KEY_CUSTODY_ENABLED = originalFlag;
 });
 
-function app(authenticated = true) {
+function app(authenticated = true, activeTerms: () => ({ version: string; requiredVersion: string; textSha256: string; whatChanged: string | null; privacyChanged: boolean } | null) = () => null) {
   return createRouter({
     prisma: db,
     tee: fakeTee(),
     webauthn: () => ({ rpID, origin }),
+    termsRelease: activeTerms,
     sessionMiddleware: createMiddleware(async (c, next) => {
       if (!authenticated) return c.json({ error: 'Unauthorized' }, 401);
       c.set('user', { id: actor.userId, email: `${actor.userId}@example.test` });
@@ -1073,5 +1074,98 @@ describe('org registration authenticated intent contract', () => {
     });
     expect(degraded.issuerReady).toBe(false);
     expect(degraded.registration.orgId).toBe(binding.orgId);
+  });
+
+  test('group creation records active Terms acceptance atomically, stays idempotent on repeat, and rejects stale versions', async () => {
+    const release = {
+      version: '2026-12-22',
+      requiredVersion: '2026-11-22',
+      textSha256: '8c6ee6bf428ef282a0e30c922a0aaad5df1aad9dae8d8be5c53ce710cc81043e',
+      whatChanged: 'Added acceptable-use rules for creating and administering a group.',
+      privacyChanged: false,
+    };
+    const router = app(true, () => release);
+
+    const firstIntent = await intent();
+    const challengeRes = await post(router, firstIntent.body);
+    expect(challengeRes.status).toBe(200);
+    const challengeJson = await challengeRes.json();
+    expect(challengeJson.terms).toEqual({
+      version: release.version,
+      url: 'https://tinycloud.xyz/terms#running-a-group',
+    });
+
+    const firstAssertion = assertionFor(passkey, challengeJson.registrationChallenge.challenge, { origin, rpID });
+    const badTypeRes = await post(router, {
+      ...firstIntent.body,
+      challengeNonce: challengeJson.registrationChallenge.challengeNonce,
+      assertion: firstAssertion,
+      acceptedTermsVersion: 123,
+    });
+    expect(badTypeRes.status).toBe(400);
+
+    const blankRes = await post(router, {
+      ...firstIntent.body,
+      challengeNonce: challengeJson.registrationChallenge.challengeNonce,
+      assertion: firstAssertion,
+      acceptedTermsVersion: '   ',
+    });
+    expect(blankRes.status).toBe(400);
+
+    const omittedRes = await post(router, {
+      ...firstIntent.body,
+      challengeNonce: challengeJson.registrationChallenge.challengeNonce,
+      assertion: firstAssertion,
+    });
+    expect(omittedRes.status).toBe(409);
+    expect(await omittedRes.json()).toMatchObject({ code: 'terms_version_mismatch', version: release.version });
+    expect(await db.ethereumKey.count()).toBe(0);
+    expect((await db.orgKeyRegistrationChallenge.findUniqueOrThrow({ where: { challengeNonce: challengeJson.registrationChallenge.challengeNonce } })).consumedAt).toBeNull();
+
+    const staleRes = await post(router, {
+      ...firstIntent.body,
+      challengeNonce: challengeJson.registrationChallenge.challengeNonce,
+      assertion: firstAssertion,
+      acceptedTermsVersion: '2026-11-22',
+    });
+    expect(staleRes.status).toBe(409);
+    expect(await staleRes.json()).toMatchObject({ code: 'terms_version_mismatch', version: release.version });
+    expect(await db.ethereumKey.count()).toBe(0);
+    expect((await db.orgKeyRegistrationChallenge.findUniqueOrThrow({ where: { challengeNonce: challengeJson.registrationChallenge.challengeNonce } })).consumedAt).toBeNull();
+
+    const okRes = await post(router, {
+      ...firstIntent.body,
+      challengeNonce: challengeJson.registrationChallenge.challengeNonce,
+      assertion: assertionFor(passkey, challengeJson.registrationChallenge.challenge, { origin, rpID }),
+      acceptedTermsVersion: release.version,
+    });
+    expect(okRes.status).toBe(201);
+    const created = await okRes.json();
+
+    const reg = await db.orgKeyRegistration.findUniqueOrThrow({ where: { registrationId: firstIntent.claims.registrationId } });
+    expect(reg.termsVersion).toBe(release.version);
+    expect(reg.termsTextSha256).toBe(release.textSha256);
+    expect(reg.termsAcceptedAt).toBeInstanceOf(Date);
+
+    const ownerGrant = await db.keyGrant.findUniqueOrThrow({ where: { id: created.key.grantId } });
+    expect(ownerGrant.termsVersion).toBe(release.version);
+    expect(ownerGrant.termsTextSha256).toBe(release.textSha256);
+    expect(ownerGrant.termsAcceptedAt).toBeInstanceOf(Date);
+
+    const acceptances = await db.termsAcceptance.findMany({ where: { userId: actor.userId, version: release.version } });
+    expect(acceptances).toHaveLength(1);
+    expect(acceptances[0]).toMatchObject({ textSha256: release.textSha256, surface: 'org-registration' });
+
+    // Repeat group creation after already accepting 2026-12-22 succeeds idempotently.
+    const secondIntent = await intent({ handle: 'second-group', orgId: `o${'b'.repeat(26)}` });
+    const secondChallenge = await (await post(router, secondIntent.body)).json();
+    const secondOk = await post(router, {
+      ...secondIntent.body,
+      challengeNonce: secondChallenge.registrationChallenge.challengeNonce,
+      assertion: assertionFor(passkey, secondChallenge.registrationChallenge.challenge, { origin, rpID, counter: 2 }),
+      acceptedTermsVersion: release.version,
+    });
+    expect(secondOk.status).toBe(201);
+    expect(await db.termsAcceptance.count({ where: { userId: actor.userId, version: release.version } })).toBe(1);
   });
 });

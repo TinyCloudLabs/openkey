@@ -109,6 +109,26 @@ if (process.env.OPENKEY_TEST_REAL_TERMS_RELEASE !== '1') {
     expect(await status.json()).toMatchObject({ version: shipped.version, requiresAcceptance: true, previouslyAccepted: false });
   });
 
+  test.skipIf(unreleased)('an account that already accepted 2026-11-22 is not forced to re-accept for the group-terms addition', async () => {
+    const { userId, cookie } = await account('prior');
+    await prisma.termsAcceptance.create({
+      data: {
+        id: randomUUID(),
+        userId,
+        documentId: 'terms',
+        version: '2026-11-22',
+        textSha256: '2bdaf7a5f3921c902c1d16135a543a67094802e3acaee308940dc4e7f72ae9cc',
+        surface: 'web',
+        appVersion: 'test',
+      },
+    });
+    const status = await get('/api/account/terms', cookie);
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({ version: shipped.version, requiresAcceptance: false, previouslyAccepted: true });
+    const keys = await get('/api/keys', cookie);
+    expect(keys.status, await keys.clone().text()).toBe(200);
+  });
+
   test.skipIf(unreleased)('an app-review account is recorded as accepting the shipped version at start', async () => {
     const { userId } = await account('reviewer');
     await prisma.reviewerAccount.update({ where: { store: 'apple' }, data: { userId } });

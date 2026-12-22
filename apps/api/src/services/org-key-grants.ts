@@ -3,6 +3,7 @@ import { verifyAuthenticationResponse, type AuthenticationResponseJSON } from '@
 import type { PrismaClient } from '@openkey/db';
 import { logError } from '../log';
 import { canonicalSignatureHash, OrgKeyRefusal } from './org-keys';
+import { recordTermsAcceptance, termsRelease, type TermsRelease } from './terms';
 import { createOrgKeyMailer, orgAdminInviteMail, type OrgKeyMailer } from './org-key-notifications';
 
 export const ORG_KEY_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -426,6 +427,8 @@ export async function acceptOrgKeyAdminInvite(
     assertion: AuthenticationResponseJSON;
     rpID: string;
     expectedOrigin: string;
+    acceptedTermsVersion?: unknown;
+    termsRelease?: TermsRelease | null;
     now?: Date;
   },
 ) {
@@ -435,6 +438,14 @@ export async function acceptOrgKeyAdminInvite(
   }
   if (typeof input.assertion?.id !== 'string' || typeof input.assertion.response?.signature !== 'string') {
     throw new OrgKeyRefusal(403, 'passkey_invalid', 'Passkey assertion is malformed');
+  }
+
+  const activeTerms = input.termsRelease === undefined ? termsRelease() : input.termsRelease;
+  if (
+    activeTerms
+    && (typeof input.acceptedTermsVersion !== 'string' || input.acceptedTermsVersion !== activeTerms.version)
+  ) {
+    throw new OrgKeyRefusal(409, 'terms_version_mismatch', 'Terms updated. Refresh and review the current terms before continuing.');
   }
 
   const pending = await validatePendingInviteForUser(prisma, { userId: input.userId, token: input.token, now });
@@ -551,7 +562,13 @@ export async function acceptOrgKeyAdminInvite(
 
       const updatedGrant = await tx.keyGrant.update({
         where: { id: pending.grantId },
-        data: { granteeUserId: input.userId, acceptedAt: now },
+        data: {
+          granteeUserId: input.userId,
+          acceptedAt: now,
+          ...(activeTerms
+            ? { termsVersion: activeTerms.version, termsTextSha256: activeTerms.textSha256, termsAcceptedAt: now }
+            : {}),
+        },
         select: {
           id: true,
           keyId: true,
@@ -560,8 +577,14 @@ export async function acceptOrgKeyAdminInvite(
           invitedEmail: true,
           invitedAt: true,
           acceptedAt: true,
+          termsVersion: true,
+          termsTextSha256: true,
+          termsAcceptedAt: true,
         },
       });
+      if (activeTerms) {
+        await recordTermsAcceptance(tx, input.userId, activeTerms, 'org-admin-invite');
+      }
 
       return {
         grant: updatedGrant,

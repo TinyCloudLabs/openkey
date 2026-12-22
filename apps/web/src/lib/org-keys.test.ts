@@ -143,6 +143,7 @@ describe('plain-words org signing consent formatter', () => {
   test('maps API error codes to plain user copy', () => {
     expect(orgKeyErrorMessage({ code: 'invite_email_mismatch' }, 'Fallback')).toContain('different email address');
     expect(orgKeyErrorMessage({ code: 'owner_required' }, 'Fallback')).toContain('organization owner');
+    expect(orgKeyErrorMessage({ code: 'terms_version_mismatch' }, 'Fallback')).toContain('Terms were updated');
     expect(orgKeyErrorMessage(new Error('HTTP 500'), 'Fallback')).toBe('Fallback');
   });
 });

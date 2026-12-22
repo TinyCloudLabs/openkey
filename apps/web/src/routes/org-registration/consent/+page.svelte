@@ -33,6 +33,7 @@
     unsupportedBrowser: "This browser can't use passkeys. Open credentials.org in a browser that supports passkeys to finish.",
     passkeyCancelled: 'Passkey confirmation was cancelled. Tap Approve with passkey to try again.',
     passkeyFailed: "Your passkey couldn't be verified. Tap Approve with passkey to try again.",
+    termsUpdated: 'The Terms were updated. Tap Try again to review the latest version.',
     cancelled: 'Registration cancelled.',
   } as const;
 
@@ -76,8 +77,13 @@
     return `https://credentials.org/groups/${encodeURIComponent(reg.handle)}?org=${encodeURIComponent(reg.orgId)}&created=1`;
   }
 
+  interface GroupTerms {
+    version: string;
+    url: string;
+  }
+
   let draft = $state<StoredDraft | null>(null);
-  let pending = $state<{ intent: IntentPublic; challenge: Challenge } | null>(null);
+  let pending = $state<{ intent: IntentPublic; challenge: Challenge; terms: GroupTerms | null } | null>(null);
   let registration = $state<Registration | null>(null);
   let issuerReady = $state(true);
   let busy = $state(false);
@@ -360,7 +366,7 @@
 
   async function submitOrgKeys(
     intent: IntentPublic,
-    consent?: { challengeNonce: string; assertion: AuthenticationResponseJSON },
+    consent?: { challengeNonce: string; assertion: AuthenticationResponseJSON; acceptedTermsVersion?: string },
   ): Promise<boolean> {
     let response: Response;
     try {
@@ -389,6 +395,7 @@
       registration?: Registration;
       issuerReady?: boolean;
       registrationChallenge?: Challenge;
+      terms?: GroupTerms | null;
     };
 
     if (response.status === 401) {
@@ -404,6 +411,12 @@
     }
     if (response.status === 410 || result.code === 'registration_intent_expired') {
       setTerminalError(copy.expired);
+      return false;
+    }
+    if (response.status === 409 && result.code === 'terms_version_mismatch') {
+      pending = null;
+      retryable = true;
+      error = copy.termsUpdated;
       return false;
     }
     if (response.status === 409) {
@@ -441,7 +454,7 @@
       return true;
     }
     if (result.registrationChallenge) {
-      pending = { intent, challenge: result.registrationChallenge };
+      pending = { intent, challenge: result.registrationChallenge, terms: result.terms ?? null };
       editing = false;
       retryable = false;
       passkeyRequired = false;
@@ -540,6 +553,7 @@
       await submitOrgKeys(bound.intent, {
         challengeNonce: bound.challenge.challengeNonce,
         assertion,
+        ...(bound.terms?.version ? { acceptedTermsVersion: bound.terms.version } : {}),
       });
     } finally {
       busy = false;
@@ -620,6 +634,15 @@
         </p>
         {#if statusHint}<p class="mt-4 break-words text-sm text-surface-700" role="status">{statusHint}</p>{/if}
         {#if error}<p class="mt-4 break-words text-sm text-red-700" role="alert">{error}</p>{/if}
+        <p class="mt-4 text-xs text-surface-600" data-testid="org-group-terms-notice">
+          By approving, you confirm you have permission to represent this group and agree to the
+          <a
+            href={pending.terms?.url?.startsWith('https://') ? pending.terms.url : 'https://tinycloud.xyz/terms#running-a-group'}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="underline underline-offset-2 hover:text-surface-900"
+          >Group Terms</a>: no impersonation, false or misleading credentials, unwanted invites, or illegal, fraudulent, or harmful activity.
+        </p>
         <Button onclick={approve} disabled={busy} class="mt-6 w-full">
           {busy ? 'Completing registration...' : 'Approve with passkey'}
         </Button>

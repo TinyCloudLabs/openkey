@@ -757,7 +757,7 @@ export const api = {
       }, true);
     },
 
-    async acceptInvite(input: { token: string; challengeNonce: string; assertion: unknown }): Promise<OrgInviteAcceptResponse> {
+    async acceptInvite(input: { token: string; challengeNonce: string; assertion: unknown; acceptedTermsVersion?: string }): Promise<OrgInviteAcceptResponse> {
       return fetchAPI('/api/org-keys/invites/accept', {
         method: 'POST',
         body: JSON.stringify(input),
