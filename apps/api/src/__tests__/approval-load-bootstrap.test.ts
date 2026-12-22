@@ -6,10 +6,12 @@ import { PGlite } from '@electric-sql/pglite';
 import { serializeSignedCookie } from 'better-call';
 import { createApprovalRequest, signerFromJwk } from '@tinycloud/share-envelope/links';
 import type { PrismaClient } from '@openkey/db';
+import { startFakeTinyCloudNode, type FakeTinyCloudNode } from './fake-tinycloud-node';
 
 const ROOT = resolve(import.meta.dir, '../../../..');
 const WEB_ORIGIN = 'http://localhost:5179';
 const API_ORIGIN = 'http://localhost:3325';
+const NODE_ORIGIN = 'https://node.tinycloud.xyz';
 const DAY = 86_400;
 
 const canonical = (value: unknown): string => Array.isArray(value)
@@ -74,6 +76,8 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
   let linksSeq = 0;
   const nextLinkId = () => `aaaaaaaaaaaaaaaaaaaaaaaaa${String.fromCharCode(97 + (linksSeq++))}`;
   let linksServer: ReturnType<typeof Bun.serve>;
+  let node: FakeTinyCloudNode;
+  const realFetch = globalThis.fetch;
 
   const localLinksFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
@@ -111,6 +115,15 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
     });
     process.env.APPROVAL_LINKS_LOCAL_TRANSPORT = `http://127.0.0.1:${linksServer.port}`;
 
+    // Approving activates the session on the request's node: the local stand-in answers for it.
+    node = startFakeTinyCloudNode();
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname === '127.0.0.1') return realFetch(input, init);
+      if (url.origin !== NODE_ORIGIN) throw new Error(`unexpected request to ${url.origin}`);
+      return realFetch(`${node.url}${url.pathname}${url.search}`, input instanceof Request ? input : init);
+    }) as typeof fetch;
+
     const database = new PGlite(join(directory, 'db'));
     try {
       const migrations = (await readdir(join(ROOT, 'packages/db/prisma/migrations'), { withFileTypes: true }))
@@ -142,15 +155,18 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
     recordTermsAcceptance = termsMod.recordTermsAcceptance;
     termsRelease = termsMod.termsRelease;
     app = (await import('../index')).default;
-  });
+  }, 120_000);
 
   afterAll(async () => {
+    globalThis.fetch = realFetch;
     linksServer?.stop(true);
+    node?.stop();
     await prisma?.$disconnect();
   });
 
   beforeEach(async () => {
     storedLinks.clear();
+    node.sessionPosts.length = 0;
     await prisma.approvalRequest.deleteMany();
   });
 
@@ -212,7 +228,7 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
           redirectUri: 'https://chatgpt.com/connector_platform_oauth_redirect',
           resource: 'https://mcp.tinycloud.xyz/chatgpt/mcp',
           callbackUri: 'https://mcp.tinycloud.xyz/chatgpt/connect/callback',
-          nodeHost: 'https://node.tinycloud.xyz',
+          nodeHost: NODE_ORIGIN,
           keyId: keys[0]!.id,
           spaceId: `tinycloud:pkh:eip155:1:${keys[0]!.address}:default`,
           seededAt: new Date(),
@@ -254,7 +270,7 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
         requestVersion: 1,
         targetDid: issuer.did,
         targetPublicJwk: { kty: 'OKP', crv: 'Ed25519', x: jwk.x },
-        nodeOrigin: opts.nodeOrigin ?? 'https://node.tinycloud.xyz',
+        nodeOrigin: opts.nodeOrigin ?? NODE_ORIGIN,
         permissions: [{ service: 'tinycloud.kv', space, path: 'notes/', actions: ['tinycloud.kv/get'] }],
         grantLifetimeSeconds: 30 * DAY,
         resultEncryptionPublicJwk: { kty: 'EC', crv: 'P-256', x: relay.x!, y: relay.y! },
@@ -405,6 +421,7 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
       expect(approveRes.status, await approveRes.clone().text()).toBe(200);
       const saved = await prisma.approvalRequest.findUniqueOrThrow({ where: { id: finiteReq.id } });
       expect(saved.delegationExpiresAt).not.toBeNull();
+      expect(node.sessionPosts.length).toBeGreaterThan(0);
     });
 
     test('a request for another node is not offered renewal: the prepared preview is finite and a lease is refused', async () => {
@@ -492,6 +509,7 @@ if (process.env.OPENKEY_LOAD_BOOTSTRAP_CHILD !== '1') {
         }),
       }));
       expect(approveRes.status, await approveRes.clone().text()).toBe(200);
+      expect(node.sessionPosts.length).toBeGreaterThan(0);
       const approved = await approveRes.json() as { approvalCode?: { code: string; expiresAt: string } };
       expect(approved.approvalCode?.code).toMatch(/^[A-Z2-7]{4}-[A-Z2-7]{4}$/);
       expect(Number.isFinite(Date.parse(approved.approvalCode!.expiresAt))).toBe(true);

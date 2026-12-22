@@ -13,9 +13,11 @@ const space = `tinycloud:pkh:eip155:${FIXTURE_META.chainId}:${FIXTURE_META.addre
 const grant = (att: Record<string, Record<string, unknown[]>>) => siweWithResources([makeRecapResource(att)]);
 const KV_GRANT = grant({ [`${space}/kv/courier/`]: { 'tinycloud.kv/get': [{}], 'tinycloud.kv/put': [{}] } });
 const DAY_MS = 86_400_000;
+/** One time for every fixture: the page lists leases newest first, so equal dates keep their order fixed. */
+const NOW = Date.now();
 const lease = (leaseCid: string, overrides: Record<string, unknown> = {}) => ({
-  leaseCid, originalCid: 'bafkr4ioriginal', nodeOrigin: 'https://node.tinycloud.xyz', approvedAt: new Date(Date.now() - 30 * DAY_MS).toISOString(),
-  leaseExpiresAt: new Date(Date.now() + 90 * DAY_MS).toISOString(), grantExpiresAt: new Date(Date.now() + 30 * DAY_MS).toISOString(), signer: 'openkey', reason: 'Courier keeps your inbox in sync',
+  leaseCid, originalCid: 'bafkr4ioriginal', nodeOrigin: 'https://node.tinycloud.xyz', approvedAt: new Date(NOW - 30 * DAY_MS).toISOString(),
+  leaseExpiresAt: new Date(NOW + 90 * DAY_MS).toISOString(), grantExpiresAt: new Date(NOW + 30 * DAY_MS).toISOString(), signer: 'openkey', reason: 'Courier keeps your inbox in sync',
   grantSiwe: KV_GRANT, ...overrides,
 });
 
