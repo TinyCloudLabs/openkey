@@ -5,7 +5,14 @@
 // read of the secrets vault (`get`, `list`, `metadata` or `sync` on `vault/secrets` or a path under it), and any action
 // of the `secrets` service; a whole network's `decrypt` joins them only while `OPENKEY_NETWORK_DECRYPT_CAP=enabled`.
 // A signed approval request (`/a/`) is held by its own window check (`approvalLifetimeCapSeconds`), network included.
-import { SECRET_GRANT_MAX_SECONDS, secretLifetimeCapApplies, siweExpirationTime } from '@openkey/capability-review';
+import {
+  SECRET_GRANT_MAX_SECONDS,
+  isBotHistoryKeyEntry,
+  parseEncryptionResource,
+  parseSiweFields,
+  secretLifetimeCapApplies,
+  siweExpirationTime,
+} from '@openkey/capability-review';
 import { recapResources } from './app-key-refusal';
 import { decodeHexUtf8 } from './siwe-origin';
 
@@ -81,7 +88,17 @@ function reachEntriesOf([resource, actions]: [string, string[]]): ReachEntry[] {
 function siweSecretReach(siwe: string): SecretLifetimeReach | null {
   const resources = recapResources(siwe);
   if (resources === null) return 'secrets';
-  return reachOf(resources.flatMap(reachEntriesOf));
+  const entries = resources.flatMap(reachEntriesOf);
+  const parsedSiwe = parseSiweFields(siwe);
+  const signerDid = parsedSiwe.ok ? `did:pkh:eip155:${parsedSiwe.fields.chainId}:${parsedSiwe.fields.address}`.toLowerCase() : null;
+  if (entries.some((entry) => {
+    if (!isBotHistoryKeyEntry(entry)) return false;
+    const parsed = parseEncryptionResource(entry.path);
+    return parsed === null || signerDid === null || parsed.ownerDid.toLowerCase() !== signerDid;
+  })) {
+    return 'secrets';
+  }
+  return reachOf(entries);
 }
 
 /** A lifetime for these permissions: `expiryMs`, or 7 days when they are held to 7 days and it is longer. */

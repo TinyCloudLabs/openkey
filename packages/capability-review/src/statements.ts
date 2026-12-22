@@ -65,7 +65,15 @@ import { isAppsKeyResource, parseKeyResource } from "./key-resource.js";
 import { isMetadataOnlyAccess } from "./action-semantics.js";
 import { feedGrantStatement } from "./feed-grant.js";
 import { sitePublishingStatement } from "./tinycloud-site.js";
-import { coversManySecrets, exactSecretKeyPath, secretKeyDisplayName, secretOfKvPath, secretScopeOfKeyPath } from "./secret-keys.js";
+import {
+  BOT_HISTORY_KEY_VERBS,
+  coversManySecrets,
+  exactSecretKeyPath,
+  isBotHistoryKeyParsed,
+  secretKeyDisplayName,
+  secretOfKvPath,
+  secretScopeOfKeyPath,
+} from "./secret-keys.js";
 import { KV_VERBS, SECRETS_KNOWN_VERBS, SQL_DATABASE_VERBS } from "./known-verbs.js";
 import {
   CANONICAL_APP_SCOPE_SECRET_ABILITIES,
@@ -2417,8 +2425,25 @@ function ownSecretKeyPath(grant: CapabilityGrant): string | null {
   return view.kind === "urn" ? exactSecretKeyPath(view.resource) : null;
 }
 
+/**
+ * Is this the signer's own exact reserved bot-history key (`default/secrets/scoped/tinychat-bot-history/bot-history`)
+ * with actions strictly in `decrypt` and/or `key.create`? Every other key, prefix, verb, owner, or mismatched service
+ * returns false.
+ */
+export function grantIsOwnBotHistoryKey(grant: CapabilityGrant): boolean {
+  if (grant.ownedBySelf !== true || grant.serviceMismatch === true) return false;
+  const view = canonicalEncryptionUrn(grant);
+  if (view.kind !== "urn" || !isBotHistoryKeyParsed(view.parsed)) return false;
+  return grant.actions.length > 0 && grant.actions.every((action) => {
+    const slash = action.ability.lastIndexOf("/");
+    if (slash >= 0 && !ENCRYPTION_SERVICES.has(action.ability.slice(0, slash))) return false;
+    return BOT_HISTORY_KEY_VERBS.has(verbOf(action.ability));
+  });
+}
+
 /** Does this grant decrypt one secret's own key in the signer's own account? */
 export function grantDecryptsOneSecret(grant: CapabilityGrant): boolean {
+  if (grantIsOwnBotHistoryKey(grant)) return false;
   return ownSecretKeyPath(grant) !== null && grant.actions.some((action) => namedKeyVerbOf(action.ability) === "decrypt");
 }
 
@@ -2441,6 +2466,14 @@ function secretKeyRows(
   decryptKeys: ReadonlySet<string>,
   readsAlone: boolean,
 ): StatementEntry[] | null {
+  if (grantIsOwnBotHistoryKey(grant)) {
+    return [{
+      primaryText: "Read and save your encrypted bot chat history",
+      service: grant.service,
+      resource: resourceOf(grant),
+      severity: "standard" as const,
+    }];
+  }
   const keyPath = ownSecretKeyPath(grant);
   const scope = keyPath === null ? null : secretScopeOfKeyPath(keyPath);
   if (keyPath !== null) {

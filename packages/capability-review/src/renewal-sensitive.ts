@@ -6,8 +6,9 @@ import { parseComputeResource, type ParsedComputeResource } from "./compute.js";
 import { elevatedAbilityVerb, encryptionResourceOfEntry, type ElevatedEntryLike } from "./elevated.js";
 import { parseEncryptionResource } from "./encryption-resource.js";
 import type { CapabilityGrant } from "./model.js";
+import { BOT_HISTORY_KEY_VERBS, isBotHistoryKeyParsed } from "./secret-keys.js";
 import { isSigningResourceUri, isSigningServiceName, parseSigningResource, signingResourceOfEntry } from "./signing-keys.js";
-import { grantIsBroadOnce, grantIsOwnShareFolder, grantReachesSecretDataOrDecryption } from "./statements.js";
+import { grantIsBroadOnce, grantIsOwnBotHistoryKey, grantIsOwnShareFolder, grantReachesSecretDataOrDecryption } from "./statements.js";
 
 /** The encryption key path under which secrets live. */
 const SECRETS_KEY_PREFIX = "secrets/";
@@ -114,6 +115,21 @@ export function renewalEntryVerdict(entry: RenewalEntryLike): RenewalEntryVerdic
   if (parsed.kind === "network") {
     return entry.actions.some((action) => ["decrypt", "*"].includes(elevatedAbilityVerb(action))) ? "confirm" : "none";
   }
+  if (
+    isBotHistoryKeyParsed(parsed) &&
+    (serviceLower === "" || serviceLower === "encryption" || serviceLower === "tinycloud.encryption") &&
+    entry.actions.length > 0 &&
+    entry.actions.every((action) => {
+      const slash = action.lastIndexOf("/");
+      if (slash >= 0) {
+        const ns = action.slice(0, slash).toLowerCase();
+        if (ns !== "encryption" && ns !== "tinycloud.encryption") return false;
+      }
+      return BOT_HISTORY_KEY_VERBS.has(elevatedAbilityVerb(action));
+    })
+  ) {
+    return "none";
+  }
   return parsed.keyPath.startsWith(SECRETS_KEY_PREFIX) ? "confirm" : "none";
 }
 
@@ -123,12 +139,13 @@ export function renewalEntryVerdict(entry: RenewalEntryLike): RenewalEntryVerdic
  * (`grantReachesSecretDataOrDecryption`), or `renewalEntryVerdict` does not call it `none` (encryption permissions such
  * as key.create on `secrets/`, key.describe on one secret, wildcard abilities on the whole network, signing keys,
  * compute bind/deploy/wildcard/sensitive-space grants, or an unreadable encryption/signing permission). The signer's own
- * `default/share/` folder (`grantIsOwnShareFolder`) is the app's working key and is not included. Shared between the
- * approval screen and the API's `leaseNeedsSensitiveConfirm` over the review model of the exact message.
+ * `default/share/` folder (`grantIsOwnShareFolder`) and exact reserved bot-history key (`grantIsOwnBotHistoryKey`) are
+ * not included. Shared between the approval screen and the API's `leaseNeedsSensitiveConfirm` over the review model of
+ * the exact message.
  */
 export function renewalNeedsSensitiveConfirm(grants: readonly CapabilityGrant[]): boolean {
   return grants.some(grantIsBroadOnce) || grants.some((grant) =>
-    !grantIsOwnShareFolder(grant) && (
+    !grantIsOwnShareFolder(grant) && !grantIsOwnBotHistoryKey(grant) && (
       grantReachesSecretDataOrDecryption(grant) ||
       renewalEntryVerdict({
         service: grant.service, space: grant.space, path: grant.path, actions: grant.actions.map((action) => action.ability),

@@ -7,9 +7,11 @@
 // server agree on the set.
 import {
   grantIsBroadOnce,
+  grantIsOwnBotHistoryKey,
   grantIsOwnShareFolder,
   grantOnceReach,
   grantReachesSecretDataOrDecryption,
+  isBotHistoryKeyEntry,
   renewalEntryVerdict,
   secretLifetimeCapApplies,
   type CapabilityGrant,
@@ -42,12 +44,13 @@ export function onceReachOf(grants: readonly CapabilityGrant[]): OnceReach | nul
  * Applies wherever any of three holds: the Once tier (`isOnceTier`), the grant reaches secret data or decryption
  * (`grantReachesSecretDataOrDecryption`), or the shared `renewalEntryVerdict` (the rule
  * `leaseReachesSecrets` in apps/api/src/services/renewal-lease.ts runs) does not call it `none`. The signer's own
- * `default/share/` folder (`grantIsOwnShareFolder`) is the app's working key and is not treated as sensitive here.
+ * `default/share/` folder (`grantIsOwnShareFolder`) and exact reserved bot-history key (`grantIsOwnBotHistoryKey`) are
+ * not treated as sensitive here.
  * Used only for renewal (box default and the 30-day caps), never for the expiry tier.
  */
 export function renewalNeedsSensitiveConfirm(grants: readonly CapabilityGrant[]): boolean {
   return isOnceTier(grants) || grants.some((grant) =>
-    !grantIsOwnShareFolder(grant) && (
+    !grantIsOwnShareFolder(grant) && !grantIsOwnBotHistoryKey(grant) && (
       grantReachesSecretDataOrDecryption(grant) ||
       renewalEntryVerdict({
         service: grant.service, space: grant.space, path: grant.path, actions: grant.actions.map((action) => action.ability),
@@ -73,6 +76,7 @@ export function initialApprovalRenewalStartsTicked(
   if (purpose !== 'standing' || entries.length === 0) return false;
   if (secretLifetimeCapApplies(entries, { networkDecrypt: true })) return false;
   return entries.every((entry) => {
+    if (isBotHistoryKeyEntry(entry)) return true;
     const service = entry.service.trim().toLowerCase();
     const path = entry.path.trim().toLowerCase();
     if (service === 'tinycloud.encryption' || service === 'encryption') return false;

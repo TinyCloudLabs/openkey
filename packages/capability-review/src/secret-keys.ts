@@ -24,6 +24,51 @@ const SECRETS_NETWORK = "default";
 const ALL_SECRETS_PREFIX = "secrets/";
 
 /**
+ * The exact reserved non-secret key TinyChat uses for encrypted bot chat history
+ * (matching `BOT_HISTORY_KEY_PATH` in `apps/api/src/services/reserved-secret-scopes.ts`).
+ */
+export const BOT_HISTORY_KEY_PATH = "secrets/scoped/tinychat-bot-history/bot-history";
+
+/** The exact verbs allowed on `BOT_HISTORY_KEY_PATH` for session-lifetime parity. */
+export const BOT_HISTORY_KEY_VERBS: ReadonlySet<string> = new Set(["decrypt", "key.create"]);
+
+function isBotHistoryKeyAction(action: { ability: string } | string): boolean {
+  const ability = typeof action === "string" ? action : action.ability;
+  const slash = ability.lastIndexOf("/");
+  if (slash >= 0) {
+    const ns = ability.slice(0, slash).toLowerCase();
+    if (ns !== "encryption" && ns !== "tinycloud.encryption") return false;
+  }
+  return BOT_HISTORY_KEY_VERBS.has(elevatedAbilityVerb(ability));
+}
+
+/**
+ * Is this parsed encryption resource the exact reserved bot-history key on the `default` network?
+ * Every prefix, sibling, unscoped path, and other network returns false.
+ */
+export function isBotHistoryKeyParsed(parsed: { kind: string; network?: string; keyPath?: string }): boolean {
+  return parsed.kind === "key" && parsed.network === SECRETS_NETWORK && parsed.keyPath === BOT_HISTORY_KEY_PATH;
+}
+
+/** Is this encryption URN the exact reserved bot-history key on the `default` network? */
+export function isBotHistoryKeyResource(resource: string): boolean {
+  const parsed = parseEncryptionResource(resource);
+  return parsed !== null && isBotHistoryKeyParsed(parsed);
+}
+
+/**
+ * Does this entry grant only `decrypt` and/or `key.create` on the exact reserved bot-history key
+ * under the encryption service? Owner matching is enforced separately where a signer is known.
+ */
+export function isBotHistoryKeyEntry(entry: SecretReachEntry): boolean {
+  if (!/^(?:tinycloud\.)?encryption$/i.test(entry.service ?? "")) return false;
+  if (entry.actions.length === 0) return false;
+  if (!entry.actions.every(isBotHistoryKeyAction)) return false;
+  const resource = encryptionResourceOfEntry(entry);
+  return resource !== null && isBotHistoryKeyResource(resource);
+}
+
+/**
  * Is this key or prefix on the `default` network shown as all secrets: the `secrets` key itself (no trailing `/`), or
  * any prefix under `secrets/` (`secrets/`, `secrets/scoped/`, `secrets/scoped/<scope>/`)? A prefix opens every secret
  * key beneath it. The node reads the bare `secrets` key as one exact key that covers no secret, so showing it as all
@@ -182,6 +227,9 @@ function capReachOf(entry: SecretReachEntry, verbs: readonly string[]): CapReach
   const parsed = resource === null ? null : parseEncryptionResource(resource);
   if (parsed === null) return "secrets";
   if (parsed.kind === "network") return "network";
+  if (isBotHistoryKeyParsed(parsed) && entry.actions.length > 0 && entry.actions.every(isBotHistoryKeyAction)) {
+    return null;
+  }
   return coversManySecrets(parsed) || (parsed.network === SECRETS_NETWORK && parsed.keyPath.toLowerCase().startsWith(ALL_SECRETS_PREFIX))
     ? "secrets"
     : null;
