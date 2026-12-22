@@ -111,7 +111,7 @@ test('with a Terms release a window whose status call fails shows Try again and 
   await signedInWindow(page);
   const calls = await termsStatus(page, (route) => route.abort('failed'));
   await page.goto('/dashboard');
-  await expect(page.getByTestId('terms-check-failed')).toContainText('Couldn’t check whether you’ve agreed to the Terms.');
+  await expect(page.getByTestId('terms-check-failed')).toContainText('Couldn’t reach OpenKey right now.');
   await expect(page.getByTestId('terms-check-failed').getByRole('button', { name: 'Try again' })).toBeVisible();
   await expect(page.locator('header')).toHaveCount(0);
   expect(calls.length).toBeGreaterThan(0);

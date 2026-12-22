@@ -124,6 +124,7 @@
         token,
         challengeNonce: challengeData.nonce,
         assertion,
+        ...(challengeData.terms?.version ? { acceptedTermsVersion: challengeData.terms.version } : {}),
       });
       clearStoredOrgInviteToken(sessionStorage);
       acceptedData = accepted;
@@ -132,8 +133,12 @@
       const code = (error as { code?: string })?.code ?? null;
       errorCode = code;
       errorMessage = orgKeyErrorMessage(error, 'Passkey verification failed. Try again to accept the invite.');
-      if ((code === 'challenge_expired' || code === 'challenge_consumed' || code === 'assertion_consumed') && $session.data?.user?.id) {
+      if ((code === 'challenge_expired' || code === 'challenge_consumed' || code === 'assertion_consumed' || code === 'terms_version_mismatch') && $session.data?.user?.id) {
         await loadInviteChallenge(token, $session.data.user.id);
+        if (code === 'terms_version_mismatch' && stateName === 'ready') {
+          errorCode = code;
+          errorMessage = orgKeyErrorMessage({ code }, 'The Terms were updated. Review the latest terms and try again.');
+        }
       }
     } finally {
       accepting = false;
@@ -239,6 +244,15 @@
           <Button href="/dashboard" variant="secondary">Back to dashboard</Button>
         </div>
       {:else}
+        <p class="mt-4 text-xs text-surface-600" data-testid="org-invite-group-terms-notice">
+          By accepting, you confirm you have permission to represent this group and agree to the
+          <a
+            href={challengeData.terms?.url?.startsWith('https://') ? challengeData.terms.url : 'https://tinycloud.xyz/terms#running-a-group'}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="underline underline-offset-2 hover:text-surface-900"
+          >Group Terms</a>: no impersonation, false or misleading credentials, unwanted invites, or illegal, fraudulent, or harmful activity.
+        </p>
         <div class="mt-6 flex flex-wrap gap-3">
           <Button onclick={acceptWithPasskey} disabled={accepting}>
             {accepting ? 'Confirming with passkey…' : 'Accept admin invite with passkey'}

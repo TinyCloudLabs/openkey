@@ -1149,4 +1149,153 @@ describe('Org Key K2b: Admin Invites, Roles, Org Signing, Audits, and Mail Notif
       body: JSON.stringify({ message: plainSiwe }),
     })).status).toBe(403);
   });
+
+  test('admin invite acceptance records active Terms atomically, stays idempotent on repeat, and rejects stale versions', async () => {
+    const release = {
+      version: '2026-12-22',
+      requiredVersion: '2026-11-22',
+      textSha256: '8c6ee6bf428ef282a0e30c922a0aaad5df1aad9dae8d8be5c53ce710cc81043e',
+      whatChanged: 'Added acceptable-use rules for creating and administering a group.',
+      privacyChanged: false,
+    };
+    const termsRouter = createOrgKeysRouter({
+      prisma: db,
+      tee,
+      termsRelease: () => release,
+      sessionMiddleware: async (c, next) => {
+        c.set('user', { id: activeUserId, email: activeUserEmail, name: activeUserEmail } as never);
+        c.set('session', { id: 'sess_k2b_terms', lastPasskeyAt: new Date() } as never);
+        await next();
+      },
+      webauthn: () => ({ rpID: RP_ID, origin: WEBAUTHN_ORIGIN }),
+      mailer: async (mail) => {
+        sentMails.push(mail);
+        return { id: `mail_${sentMails.length}` };
+      },
+    });
+    const termsApp = new Hono().route('/api/org-keys', termsRouter);
+
+    const owner = await createUser('terms-owner@example.com');
+    const admin = await createUser('terms-admin@example.com');
+    const org1 = await createOrg(owner.id, { handle: 'terms-org-1' });
+    const org2 = await createOrg(owner.id, { handle: 'terms-org-2' });
+
+    asUser(owner);
+    expect((await termsApp.request(`/api/org-keys/${org1.keyId}/invites`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: admin.email }),
+    })).status).toBe(201);
+    const token1 = extractInviteTokenFromMail(sentMails[sentMails.length - 1]!);
+
+    asUser(admin);
+    const challengeRes = await termsApp.request('/api/org-keys/invites/accept-challenge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: token1 }),
+    });
+    expect(challengeRes.status).toBe(200);
+    const challengeBody = await challengeRes.json() as {
+      nonce: string;
+      challenge: string;
+      terms: { version: string; url: string };
+    };
+    expect(challengeBody.terms).toEqual({
+      version: release.version,
+      url: 'https://tinycloud.xyz/terms#running-a-group',
+    });
+
+    // Malformed acceptedTermsVersion returns 400 without consuming invite or challenge.
+    const badTermsRes = await termsApp.request('/api/org-keys/invites/accept', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        token: token1,
+        challengeNonce: challengeBody.nonce,
+        assertion: makeAssertion(admin.passkey, challengeBody.challenge),
+        acceptedTermsVersion: '   ',
+      }),
+    });
+    expect(badTermsRes.status).toBe(400);
+
+    // Omitted acceptedTermsVersion fails 409 without consuming invite or challenge.
+    const omittedTermsRes = await termsApp.request('/api/org-keys/invites/accept', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        token: token1,
+        challengeNonce: challengeBody.nonce,
+        assertion: makeAssertion(admin.passkey, challengeBody.challenge),
+      }),
+    });
+    expect(omittedTermsRes.status).toBe(409);
+    expect(await omittedTermsRes.json()).toMatchObject({ code: 'terms_version_mismatch', version: release.version });
+    const challengeAfterOmitted = await db.orgKeyInviteChallenge.findUniqueOrThrow({ where: { nonce: challengeBody.nonce } });
+    expect(challengeAfterOmitted.consumedAt).toBeNull();
+
+    // Stale version fails 409 without consuming invite or challenge.
+    const staleRes = await termsApp.request('/api/org-keys/invites/accept', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        token: token1,
+        challengeNonce: challengeBody.nonce,
+        assertion: makeAssertion(admin.passkey, challengeBody.challenge),
+        acceptedTermsVersion: '2026-11-22',
+      }),
+    });
+    expect(staleRes.status).toBe(409);
+    expect(await staleRes.json()).toMatchObject({ code: 'terms_version_mismatch', version: release.version });
+    const storedChallenge = await db.orgKeyInviteChallenge.findUniqueOrThrow({ where: { nonce: challengeBody.nonce } });
+    expect(storedChallenge.consumedAt).toBeNull();
+
+    // Matching version succeeds and writes grant + terms_acceptance rows.
+    const okRes = await termsApp.request('/api/org-keys/invites/accept', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        token: token1,
+        challengeNonce: challengeBody.nonce,
+        assertion: makeAssertion(admin.passkey, challengeBody.challenge),
+        acceptedTermsVersion: release.version,
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    const okBody = await okRes.json() as { grant: { id: string } };
+    const storedGrant = await db.keyGrant.findUniqueOrThrow({ where: { id: okBody.grant.id } });
+    expect(storedGrant.termsVersion).toBe(release.version);
+    expect(storedGrant.termsTextSha256).toBe(release.textSha256);
+    expect(storedGrant.termsAcceptedAt).toBeInstanceOf(Date);
+    expect(await db.termsAcceptance.findMany({ where: { userId: admin.id, version: release.version } })).toMatchObject([
+      { textSha256: release.textSha256, surface: 'org-admin-invite' },
+    ]);
+
+    // Accepting a second invite when 2026-12-22 is already accepted succeeds idempotently.
+    asUser(owner);
+    expect((await termsApp.request(`/api/org-keys/${org2.keyId}/invites`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: admin.email }),
+    })).status).toBe(201);
+    const token2 = extractInviteTokenFromMail(sentMails[sentMails.length - 1]!);
+
+    asUser(admin);
+    const challenge2 = await (await termsApp.request('/api/org-keys/invites/accept', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: token2 }),
+    })).json() as { nonce: string; challenge: string };
+    const okRes2 = await termsApp.request('/api/org-keys/invites/accept', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        token: token2,
+        challengeNonce: challenge2.nonce,
+        assertion: makeAssertion(admin.passkey, challenge2.challenge),
+        acceptedTermsVersion: release.version,
+      }),
+    });
+    expect(okRes2.status).toBe(200);
+    expect(await db.termsAcceptance.count({ where: { userId: admin.id, version: release.version } })).toBe(1);
+  });
 });

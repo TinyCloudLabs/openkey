@@ -87,6 +87,17 @@ export async function termsStatus(database: TermsDatabase, userId: string, relea
   };
 }
 
+export const GROUP_TERMS_URL = 'https://tinycloud.xyz/terms#running-a-group';
+
+export type GroupTermsInfo = {
+  version: string;
+  url: string;
+};
+
+export function groupTermsInfo(release: TermsRelease | null = termsRelease()): GroupTermsInfo | null {
+  return release ? { version: release.version, url: GROUP_TERMS_URL } : null;
+}
+
 /** How an acceptance in the embedded frame showed that a person was present. */
 export type EmbedAcceptanceAudit = {
   sessionId: string;

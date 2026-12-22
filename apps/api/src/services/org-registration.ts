@@ -8,6 +8,7 @@ import { canonicalSignatureHash, controllerDidForAddress, OrgKeyRefusal } from '
 import { canonicalJcs, classifyOrgKeyMessage, ORG_ISSUER_AUTHORIZATION_TYPE, ORG_KEY_ORIGIN } from './org-key-signing';
 import { canonicalBytes, createIssuerMethodResolver, decodeObject, exactFields, IssuerDidUnavailable, issuerEd25519Jwk, ISSUER_DID, object, strictJson } from './issuer-jws';
 import { createSealingContext, deriveKeyForRecord } from './key-sealing';
+import { groupTermsInfo, recordTermsAcceptance, termsRelease, type GroupTermsInfo, type TermsRelease } from './terms';
 
 const INTENT_ISSUER = ISSUER_DID;
 const INTENT_AUDIENCE = 'https://api.openkey.so';
@@ -30,7 +31,7 @@ const RESERVED_HANDLES = new Set([
 ]);
 const INTENT_FIELDS = ['iss', 'aud', 'registrationId', 'orgId', 'nonce', 'handle', 'displayName', 'purpose', 'iat', 'exp'];
 const INTENT_RESPONSE_FIELDS = ['registrationId', 'orgId', 'nonce', 'handle', 'displayName', 'expiresAt', 'intentJws'];
-const REQUEST_FIELDS = ['registrationId', 'orgId', 'nonce', 'handle', 'orgName', 'challengeNonce', 'assertion'];
+const REQUEST_FIELDS = ['registrationId', 'orgId', 'nonce', 'handle', 'orgName', 'challengeNonce', 'assertion', 'acceptedTermsVersion'];
 
 export interface OrgRegistrationIntent {
   iss: string;
@@ -97,6 +98,7 @@ export type OrgRegistrationSigner = (claims: OrgRegistrationProof | OrgRegistrat
 export interface OrgRegistrationDependencies {
   fetch?: OrgRegistrationFetch;
   signProof: OrgRegistrationSigner;
+  termsRelease?: () => TermsRelease | null;
 }
 
 interface RegistrationRequest {
@@ -107,6 +109,7 @@ interface RegistrationRequest {
   orgName: string;
   challengeNonce?: string;
   assertion?: AuthenticationResponseJSON;
+  acceptedTermsVersion?: unknown;
 }
 interface RegistrationKey {
   keyId: string;
@@ -116,7 +119,8 @@ interface RegistrationKey {
   controllerDid: string;
 }
 export type OrgRegistrationResponse =
-  | { status: 200; body: { registrationChallenge: { challengeNonce: string; challenge: string; expiresAt: string; allowCredentials: { id: string; type: 'public-key' }[] } } }
+  | { status: 200; body: { registrationChallenge: { challengeNonce: string; challenge: string; expiresAt: string; allowCredentials: { id: string; type: 'public-key' }[] }; terms: GroupTermsInfo | null } }
+  | { status: 409; body: { error: string; code: 'terms_version_mismatch'; version: string } }
   | { status: 200 | 201; body: { key: RegistrationKey; registrationProof: string } };
 
 function refuse(status: 400 | 403 | 409 | 410 | 429 | 503, code: string, message: string): never {
@@ -168,6 +172,9 @@ function readRequest(raw: string): RegistrationRequest {
     if ('challengeNonce' in body && !canonicalBytes(body.challengeNonce, 32)) throw new Error('Malformed challenge nonce');
     if ('assertion' in body && !object(body.assertion)) throw new Error('Malformed assertion');
     if (('challengeNonce' in body) !== ('assertion' in body)) throw new Error('Incomplete consent');
+    if ('acceptedTermsVersion' in body && (typeof body.acceptedTermsVersion !== 'string' || !body.acceptedTermsVersion.trim())) {
+      throw new Error('Malformed acceptedTermsVersion');
+    }
     return body as unknown as RegistrationRequest;
   } catch {
     return refuse(400, 'registration_invalid', 'Exact registration fields are required');
@@ -433,6 +440,7 @@ export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClien
       return refuse(410, 'registration_intent_expired', 'Registration intent has expired');
     }
     await requireSession(prisma, actor);
+    const activeTerms = (dependencies.termsRelease ?? termsRelease)();
     if (!request.challengeNonce || !request.assertion) {
       const passkeys = await prisma.passkey.findMany({ where: { userId: actor.userId }, select: { credentialID: true } });
       if (!passkeys.length) return refuse(403, 'registration_passkey_required', 'A registered passkey is required for org registration');
@@ -446,7 +454,20 @@ export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClien
       return { status: 200, body: { registrationChallenge: {
         challengeNonce, challenge: orgRegistrationChallenge(intent, intentDigest, actor.userId, challengeNonce), expiresAt: expiresAt.toISOString(),
         allowCredentials: passkeys.map((passkey) => ({ id: passkey.credentialID, type: 'public-key' })),
-      } } };
+      }, terms: groupTermsInfo(activeTerms) } };
+    }
+    if (
+      activeTerms
+      && (typeof request.acceptedTermsVersion !== 'string' || request.acceptedTermsVersion !== activeTerms.version)
+    ) {
+      return {
+        status: 409,
+        body: {
+          error: 'Terms updated. Refresh and review the current terms before continuing.',
+          code: 'terms_version_mismatch',
+          version: activeTerms.version,
+        },
+      };
     }
     const challenge = await prisma.orgKeyRegistrationChallenge.findUnique({ where: { challengeNonce: request.challengeNonce } });
     if (!challenge || challenge.registrationId !== intent.registrationId || challenge.ownerSubject !== actor.userId
@@ -542,8 +563,13 @@ export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClien
             tier: 'free',
           },
         });
+        const acceptedAt = new Date();
+        const termsFields = activeTerms
+          ? { termsVersion: activeTerms.version, termsTextSha256: activeTerms.textSha256, termsAcceptedAt: acceptedAt }
+          : {};
         const grant = await tx.keyGrant.create({ data: {
-          keyId: key.id, role: 'OWNER', granteeUserId: actor.userId, invitedByUserId: actor.userId, acceptedAt: new Date(),
+          keyId: key.id, role: 'OWNER', granteeUserId: actor.userId, invitedByUserId: actor.userId, acceptedAt,
+          ...termsFields,
         } });
         const owner = await tx.keyGrant.findFirst({ where: { id: grant.id, keyId: key.id, role: 'OWNER', granteeUserId: actor.userId, revokedAt: null, acceptedAt: { not: null } }, select: { id: true } });
         if (!owner) return refuse(403, 'registration_owner_required', 'An active OWNER grant is required for registration');
@@ -553,7 +579,11 @@ export function createOrgRegistrationHandler(prisma: PrismaClient, tee: TeeClien
           registrationId: intent.registrationId, ownerSubject: actor.userId, intentDigest,
           orgId: intent.orgId, nonce: intent.nonce, handle: intent.handle, displayName: intent.displayName,
           keyId: key.id, grantId: owner.id, controllerDid, jti, proof,
+          ...termsFields,
         } });
+        if (activeTerms) {
+          await recordTermsAcceptance(tx, actor.userId, activeTerms, 'org-registration');
+        }
         return { status: 201, body: { key: { keyId: key.id, grantId: owner.id, address: key.address, label: key.label, controllerDid }, registrationProof: proof } };
       });
     } catch (error) {

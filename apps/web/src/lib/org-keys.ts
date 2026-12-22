@@ -67,6 +67,7 @@ export interface OrgInviteChallengeResponse {
     invitedEmail: string;
     expiresAt: string;
   };
+  terms?: { version: string; url: string } | null;
 }
 
 export interface OrgInviteAcceptResponse {
@@ -381,6 +382,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   binding_bytes_refused: 'Organization keys cannot sign account binding payloads.',
   credentials_capability_refused: 'This permission type is not valid for organization keys.',
   siwe_lifetime_exceeded: 'The requested permission duration exceeds the allowed limit.',
+  terms_version_mismatch: 'The Terms were updated. Review the latest terms and try again.',
 };
 
 export function orgKeyErrorMessage(error: unknown, fallback: string): string {

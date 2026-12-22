@@ -216,7 +216,7 @@ test('a Terms check that never answers shows Try again in a frame the host is to
   const failed = frame.getByTestId('terms-check-failed');
   await expect(failed).toBeVisible({ timeout: 15_000 });
   expect(Date.now() - started).toBeGreaterThan(6_000);
-  await expect(failed).toContainText('Couldn’t check whether you’ve agreed to the Terms.');
+  await expect(failed).toContainText('Couldn’t reach OpenKey right now.');
   await expect.poll(() => page.evaluate(() => (window as SdkHost).widgetEvents?.includes('openkey:layout-ready'))).toBe(true);
   expect(await page.evaluate(() => (window as SdkHost).signState)).toBe('pending');
 

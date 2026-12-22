@@ -24,6 +24,7 @@ import {
   resolveOrgSigningOrigin,
   signOrgKeyMessage,
 } from '../services/org-keys';
+import { groupTermsInfo, termsRelease, type TermsRelease } from '../services/terms';
 
 // auth.ts widens plugin inference; this is the existing Better Auth server-only JWT endpoint, not a signer.
 interface ExistingJwtApi {
@@ -43,6 +44,7 @@ export type OrgKeysRouterDeps = {
   webauthn?: () => { rpID: string; origin: string };
   registration?: Partial<OrgRegistrationDependencies>;
   mailer?: OrgKeyMailer;
+  termsRelease?: () => TermsRelease | null;
 };
 
 const defaultWebauthn = () => ({
@@ -65,8 +67,10 @@ async function readJson<T>(c: Context): Promise<T | null> {
 export function createOrgKeysRouter(deps: OrgKeysRouterDeps) {
   const { prisma, tee, sessionMiddleware } = deps;
   const webauthn = deps.webauthn ?? defaultWebauthn;
+  const resolveTermsRelease = deps.termsRelease ?? deps.registration?.termsRelease ?? termsRelease;
   const registerOrg = createOrgRegistrationHandler(prisma, tee, {
     fetch: deps.registration?.fetch,
+    termsRelease: resolveTermsRelease,
     signProof: deps.registration?.signProof ?? (async (payload) => {
       const { auth } = await import('../auth');
       return (await (auth.api as typeof auth.api & ExistingJwtApi).signJWT({ body: { payload } })).token;
@@ -115,6 +119,7 @@ export function createOrgKeysRouter(deps: OrgKeysRouterDeps) {
         expiresAt: issued.acceptChallenge.expiresAt.toISOString(),
       },
       invite: issued.invite,
+      terms: groupTermsInfo(resolveTermsRelease()),
     });
   });
 
@@ -122,12 +127,13 @@ export function createOrgKeysRouter(deps: OrgKeysRouterDeps) {
   // When called with only `{ token }`, issues the fresh-passkey challenge first.
   orgKeysRouter.post('/invites/accept', async (c) => {
     const user = c.get('user');
-    const body = await readJson<{ token?: unknown; challengeNonce?: unknown; assertion?: unknown }>(c);
+    const body = await readJson<{ token?: unknown; challengeNonce?: unknown; assertion?: unknown; acceptedTermsVersion?: unknown }>(c);
     if (!body || !isNonEmptyString(body.token)) {
       return c.json({ error: 'token is required' }, 400);
     }
     const hasNonce = body.challengeNonce !== undefined;
     const hasAssertion = body.assertion !== undefined;
+    const activeTerms = resolveTermsRelease();
     if (!hasNonce && !hasAssertion) {
       const issued = await issueOrgKeyInviteAcceptChallenge(prisma, {
         userId: user.id,
@@ -148,21 +154,37 @@ export function createOrgKeysRouter(deps: OrgKeysRouterDeps) {
           expiresAt: issued.acceptChallenge.expiresAt.toISOString(),
         },
         invite: issued.invite,
+        terms: groupTermsInfo(activeTerms),
       });
     }
     if (!isNonEmptyString(body.challengeNonce) || !body.assertion || typeof body.assertion !== 'object') {
       return c.json({ error: 'challengeNonce and assertion are required' }, 400);
     }
+    if (
+      body.acceptedTermsVersion !== undefined
+      && (typeof body.acceptedTermsVersion !== 'string' || !body.acceptedTermsVersion.trim())
+    ) {
+      return c.json({ error: 'acceptedTermsVersion must be a non-empty string' }, 400);
+    }
     const relyingParty = webauthn();
-    const accepted = await acceptOrgKeyAdminInvite(prisma, {
-      userId: user.id,
-      token: body.token,
-      challengeNonce: body.challengeNonce,
-      assertion: body.assertion as AuthenticationResponseJSON,
-      rpID: relyingParty.rpID,
-      expectedOrigin: relyingParty.origin,
-    });
-    return c.json(accepted);
+    try {
+      const accepted = await acceptOrgKeyAdminInvite(prisma, {
+        userId: user.id,
+        token: body.token,
+        challengeNonce: body.challengeNonce,
+        assertion: body.assertion as AuthenticationResponseJSON,
+        rpID: relyingParty.rpID,
+        expectedOrigin: relyingParty.origin,
+        acceptedTermsVersion: body.acceptedTermsVersion,
+        termsRelease: activeTerms,
+      });
+      return c.json(accepted);
+    } catch (error) {
+      if (error instanceof OrgKeyRefusal && error.code === 'terms_version_mismatch') {
+        return c.json({ error: error.message, code: error.code, version: activeTerms?.version ?? null }, error.status);
+      }
+      throw error;
+    }
   });
 
   orgKeysRouter.get('/:keyId', async (c) => {
@@ -222,6 +244,7 @@ export function createOrgKeysRouter(deps: OrgKeysRouterDeps) {
         expectedOrigin: relyingParty.origin,
       });
       if ('registrationChallenge' in result.body) return c.json(result.body, 200);
+      if (!('key' in result.body)) return c.json(result.body, result.status);
       const { registration, issuerReady } = await completeAndBootstrapOrgRegistration(prisma, tee, result.body.key.keyId, c.get('user').id, deps.registration?.fetch);
       return c.json({ key: result.body.key, registration, issuerReady }, result.status);
     } catch (error) {

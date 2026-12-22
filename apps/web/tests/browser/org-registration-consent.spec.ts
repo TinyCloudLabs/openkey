@@ -16,10 +16,12 @@ async function fixture(
     initiallySignedIn?: boolean;
     intentReplies?: IntentReply[];
     orgKeysReply?: IntentReply;
+    orgKeysReplies?: IntentReply[];
   } = {},
 ) {
   const initiallySignedIn = options.initiallySignedIn ?? true;
   const intentQueue = [...(options.intentReplies ?? [])];
+  const orgKeysQueue = [...(options.orgKeysReplies ?? [])];
   const state = {
     signedIn: initiallySignedIn,
     intentCalls: 0,
@@ -56,6 +58,10 @@ async function fixture(
       challenge: Buffer.alloc(32, 3).toString('base64url'),
       expiresAt: new Date(Date.now() + 300_000).toISOString(),
       allowCredentials: [{ id: 'ui-passkey', type: 'public-key' }],
+    },
+    terms: {
+      version: '2026-12-22',
+      url: 'https://tinycloud.xyz/terms#running-a-group',
     },
   };
 
@@ -124,7 +130,7 @@ async function fixture(
       }
       if (url.pathname === '/api/org-keys') {
         state.orgKeysCalls += 1;
-        const reply = options.orgKeysReply ?? { status: 200, body: defaultChallenge };
+        const reply = orgKeysQueue.shift() ?? options.orgKeysReply ?? { status: 200, body: defaultChallenge };
         await respond(reply.body, reply.status);
         return;
       }
@@ -154,6 +160,12 @@ test('scrubs fragment, prepares intent once, caches draft.v2.intent across reloa
   const flow = await fixture(page);
   await flow.start('acme', 'Acme Inc.');
   await expect(page.getByText('Confirm with your passkey to create this organization under your OpenKey account.')).toBeVisible();
+  const termsNotice = page.getByTestId('org-group-terms-notice');
+  await expect(termsNotice).toBeVisible();
+  const termsLink = termsNotice.getByRole('link', { name: 'Group Terms' });
+  await expect(termsLink).toHaveAttribute('href', 'https://tinycloud.xyz/terms#running-a-group');
+  await expect(termsLink).toHaveAttribute('target', '_blank');
+  await expect(termsLink).toHaveAttribute('rel', 'noopener noreferrer');
   expect(page.url()).toBe(`https://openkey.so${consentPath}`);
   expect(flow.state.intentCalls).toBe(1);
   expect(flow.state.orgKeysCalls).toBe(1);
@@ -184,6 +196,21 @@ test('inline edit recovery on 409 handle_taken allows fixing handle without retu
     { handle: 'taken-org', displayName: 'Acme Inc.' },
     { handle: 'available-org', displayName: 'Acme Inc.' },
   ]);
+});
+
+test('409 terms_version_mismatch shows updated-terms message instead of inline handle edit and retries cleanly', async ({ page }) => {
+  const flow = await fixture(page, {
+    orgKeysReplies: [
+      { status: 409, body: { code: 'terms_version_mismatch', error: 'Terms updated.', version: '2026-12-22' } },
+    ],
+  });
+  await flow.start('acme', 'Acme Inc.');
+  await expect(page.getByRole('alert')).toHaveText('The Terms were updated. Tap Try again to review the latest version.');
+  await expect(page.getByLabel('Handle')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Try again', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Approve with passkey', exact: true })).toBeVisible();
+  await expect(page.getByTestId('org-group-terms-notice')).toBeVisible();
+  expect(flow.state.orgKeysCalls).toBe(2);
 });
 
 test('403 registration_passkey_required keeps draft and links to Settings', async ({ page }) => {

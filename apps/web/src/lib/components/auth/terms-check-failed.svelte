@@ -11,6 +11,7 @@
     : 'flex min-h-screen flex-col items-center justify-center bg-surface-50 px-4 py-12 text-center'}
   data-testid="terms-check-failed"
 >
-  <p class="mb-4 text-sm text-surface-700" role="alert">Couldn’t check whether you’ve agreed to the Terms.</p>
+  <p class="mb-1 text-sm font-medium text-surface-900" role="alert">Couldn’t reach OpenKey right now.</p>
+  <p class="mb-4 max-w-xs text-xs text-surface-600">This looks like a temporary connection issue, not a problem with your account. Try again in a moment.</p>
   <Button onclick={onretry} class="rounded-xl">Try again</Button>
 </div>

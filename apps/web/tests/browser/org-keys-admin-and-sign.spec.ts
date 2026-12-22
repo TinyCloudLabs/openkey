@@ -80,6 +80,10 @@ test('admin invite fragment capture survives login redirect and accepts with pas
           invitedEmail: 'alice@acme.test',
           expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
         },
+        terms: {
+          version: '2026-12-22',
+          url: 'https://tinycloud.xyz/terms#running-a-group',
+        },
       });
     }
 
@@ -119,13 +123,85 @@ test('admin invite fragment capture survives login redirect and accepts with pas
   await page.goto(`${ORIGIN}/org/invites/accept`);
 
   await expect(page.getByText('Acme Credentials Corp')).toBeVisible();
+  const termsNotice = page.getByTestId('org-invite-group-terms-notice');
+  await expect(termsNotice).toBeVisible();
+  const termsLink = termsNotice.getByRole('link', { name: 'Group Terms' });
+  await expect(termsLink).toHaveAttribute('href', 'https://tinycloud.xyz/terms#running-a-group');
+  await expect(termsLink).toHaveAttribute('target', '_blank');
+  await expect(termsLink).toHaveAttribute('rel', 'noopener noreferrer');
   await page.getByRole('button', { name: 'Accept admin invite with passkey' }).click();
 
   await expect(page.getByText('Admin access is now active for Acme Credentials Corp.')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Open organization key' })).toHaveAttribute('href', '/org-keys/org-key-1');
   expect(captured.acceptPayload?.token).toBe('invite_token_playwright_aaaaa');
   expect(captured.acceptPayload?.challengeNonce).toBe('invite-nonce-1');
+  expect(captured.acceptPayload?.acceptedTermsVersion).toBe('2026-12-22');
   expect((captured.acceptPayload?.assertion as { id?: string } | undefined)?.id).toBeTruthy();
+});
+
+test('admin invite 409 terms_version_mismatch reloads challenge when ready and preserves fatal reload errors', async ({ page }) => {
+  await addVirtualPasskey(page);
+  let challengeCalls = 0;
+  let expireOnReload = false;
+  const challengeB64 = createHash('sha256').update('invite-terms-mismatch').digest().toString('base64url');
+
+  await page.context().addCookies([{ name: 'better-auth.session_token', value: 'cookie-admin', url: ORIGIN }]);
+  await page.context().route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/get-session') {
+      return json(route, { session: { id: 'sess-admin' }, user: { id: 'user-admin', email: 'alice@acme.test' } });
+    }
+    if (path === '/api/account/terms') return json(route, TERMS_ACCEPTED);
+    if (path === '/api/org-keys/invites/accept-challenge') {
+      challengeCalls += 1;
+      if (expireOnReload && challengeCalls >= 3) {
+        return json(route, { code: 'invite_expired', error: 'This invite has expired.' }, 410);
+      }
+      return json(route, {
+        nonce: `invite-nonce-${challengeCalls}`,
+        challenge: challengeB64,
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        allowCredentials: [{ id: credentialIdB64Url, type: 'public-key' }],
+        acceptChallenge: {
+          nonce: `invite-nonce-${challengeCalls}`,
+          challenge: challengeB64,
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        },
+        invite: {
+          id: 'invite-1',
+          grantId: 'grant-pending-1',
+          keyId: 'org-key-1',
+          orgId,
+          orgName: 'Acme Credentials Corp',
+          handle: 'acme',
+          role: 'ADMIN',
+          invitedEmail: 'alice@acme.test',
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        },
+        terms: {
+          version: '2026-12-22',
+          url: 'https://tinycloud.xyz/terms#running-a-group',
+        },
+      });
+    }
+    if (path === '/api/org-keys/invites/accept') {
+      return json(route, { code: 'terms_version_mismatch', error: 'Terms updated.', version: '2026-12-22' }, 409);
+    }
+    return json(route, {});
+  });
+
+  await page.goto(`${ORIGIN}/org/invites/accept#token=invite_token_playwright_bbbbb`);
+  await expect(page.getByTestId('org-invite-group-terms-notice')).toBeVisible();
+  await page.getByRole('button', { name: 'Accept admin invite with passkey' }).click();
+  await expect(page.getByText('The Terms were updated. Review the latest terms and try again.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Accept admin invite with passkey' })).toBeVisible();
+  expect(challengeCalls).toBe(2);
+
+  expireOnReload = true;
+  await page.getByRole('button', { name: 'Accept admin invite with passkey' }).click();
+  await expect(page.getByText('This admin invite link has expired. Ask an organization owner for a new invite.')).toBeVisible();
+  await expect(page.getByText('The Terms were updated. Review the latest terms and try again.')).toHaveCount(0);
+  expect(challengeCalls).toBe(3);
 });
 
 test('dashboard lists org keys and org key page manages admins and plain-words signing', async ({ page }) => {

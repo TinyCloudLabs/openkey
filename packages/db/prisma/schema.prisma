@@ -624,6 +624,9 @@ model KeyGrant {
   acceptedAt      DateTime?
   revokedAt       DateTime?
   revokedByUserId String?
+  termsVersion    String?
+  termsTextSha256 String?
+  termsAcceptedAt DateTime?
   createdAt       DateTime     @default(now())
 
   key             EthereumKey            @relation(fields: [keyId], references: [id], onDelete: Restrict)
@@ -1606,6 +1609,9 @@ model OrgKeyRegistration {
   controllerDid String
   jti String @unique(map: "org_key_registrations_jti_key")
   proof String
+  termsVersion String?
+  termsTextSha256 String?
+  termsAcceptedAt DateTime?
   createdAt DateTime @default(now())
 
   key EthereumKey @relation(fields: [keyId], references: [id], onDelete: Restrict)
