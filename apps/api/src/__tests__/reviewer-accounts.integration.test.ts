@@ -460,7 +460,11 @@ if (process.env.OPENKEY_REVIEWER_TEST_CHILD !== '1') {
       { service: 'sql', space, path: workouts + '/index', actions: [...sqlCopy].sort() },
     ]);
     const records = { service: 'tinycloud.kv', space: 'applications', path: workouts + '/', actions: kvRecords };
-    expect(await prepareStatus([{ ...records, path: 'xyz.tinycloud.tinyapps.goals-2027/' }])).toBe(200);
+    for (const app of ['goals-2027', 'healthlog', 'recipes']) {
+      expect(await prepareStatus([{ ...records, path: `xyz.tinycloud.tinyapps.${app}/` }])).toBe(200);
+      expect(await prepareStatus([{ ...records, path: `xyz.tinycloud.tinyapps.catalog/${app}/entry`, actions: ['tinycloud.kv/get', 'tinycloud.kv/put'] }])).toBe(200);
+      expect(await prepareStatus([{ service: 'tinycloud.sql', space: 'applications', path: `xyz.tinycloud.tinyapps.${app}/index`, actions: sqlCopy }])).toBe(200);
+    }
     // An app permission is the app root with its slash, or a path below it.
     expect(await prepareStatus([{ ...records, path: todos + '/' }])).toBe(200);
     expect(await prepareStatus([{ ...records, path: todos + '/todo/open/store-review-fixture' }])).toBe(200);
@@ -470,7 +474,7 @@ if (process.env.OPENKEY_REVIEWER_TEST_CHILD !== '1') {
     expect(await prepareStatus([{ ...records, path: 'xyz.tinycloud.tinyapps.catalo' }])).toBe(403);
     expect(await prepareStatus([{ ...records, path: 'xyz.tinycloud.tinyapps.catalog' }])).toBe(403);
     expect(await prepareStatus([{ ...records, path: 'xyz.tinycloud.tinyapps.todo' }])).toBe(403);
-    for (const app of ['healthlog', 'recipes', 'catalog', 'index-stale', 'Workouts', '1workouts', 'work_outs', '']) {
+    for (const app of ['catalog', 'index-stale', 'Workouts', '1workouts', 'work_outs', '']) {
       expect(await prepareStatus([{ ...records, path: `xyz.tinycloud.tinyapps.${app}/` }]), app).toBe(403);
       expect(await prepareStatus([{ ...records, path: `xyz.tinycloud.tinyapps.catalog/${app}/entry`, actions: ['tinycloud.kv/get', 'tinycloud.kv/put'] }]), app).toBe(403);
       expect(await prepareStatus([{ service: 'tinycloud.sql', space: 'applications', path: `xyz.tinycloud.tinyapps.${app}/index`, actions: sqlCopy }]), app).toBe(403);

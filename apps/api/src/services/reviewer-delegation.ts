@@ -79,7 +79,7 @@ const ACCOUNT_BOOTSTRAP = ['tinycloud.kv/get', 'tinycloud.kv/list'];
 
 /** A new-layout personal app name, as the hosted MCP accepts it (js-sdk `tc-apps/layout.ts`). */
 function reviewerApp(value: string): boolean {
-  return /^[a-z][a-z0-9-]*$/.test(value) && !['catalog', 'index-stale', 'healthlog', 'recipes'].includes(value);
+  return /^[a-z][a-z0-9-]*$/.test(value) && !['catalog', 'index-stale'].includes(value);
 }
 
 /**
