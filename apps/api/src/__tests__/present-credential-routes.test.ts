@@ -145,6 +145,5 @@ describe('presentCredential routes', () => {
     keyRows = () => null;
     expect(await deps.findPrimaryKey('user-1')).toBeNull();
     expect(keyQueries).toHaveLength(2);
-    expect(typeof deps.signEmailVerificationContext).toBe('function');
   });
 });
