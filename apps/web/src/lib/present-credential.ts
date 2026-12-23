@@ -6,7 +6,7 @@ import type { EthereumKey } from './api';
 export const PRESENT_CREDENTIAL_PROTOCOL_VERSION = 1;
 
 /** The frame keeps this one height in every state, and its content scrolls inside it. */
-export const PRESENT_CREDENTIAL_FRAME_HEIGHT = 560;
+export const PRESENT_CREDENTIAL_FRAME_HEIGHT = 460;
 
 /** Where an account without a registered credentials space finishes its TinyCloud setup. */
 export const TINYCLOUD_ONE_SETUP_URL = 'https://tinycloud.one/?finish-setup=registry';
@@ -290,6 +290,12 @@ function domainNotAccepted(domains: readonly string[]): string {
   return "This site doesn't accept that email domain.";
 }
 
+/** Short helper listing accepted domains on the verify screen (omitted when more than 3). */
+export function acceptsDomains(domains: readonly string[]): string | null {
+  if (domains.length === 0 || domains.length > 3) return null;
+  return `Accepts ${domains.map((d) => `@${d}`).join(', ')}`;
+}
+
 /** A pasted or typed code without spaces or hyphens. */
 export function cleanCode(raw: string): string {
   return raw.replace(/[\s-]/g, '');
@@ -406,38 +412,54 @@ export function consentLine(options: { requirement: PresentRequirement; email: s
 }
 
 export const presentCredentialCopy = {
+  brand: 'OpenKey',
+  fallbackTitle: 'Verify your access',
   sharedWith: (host: string) => `Shared with ${host}`,
   sharing: (label: string) => `Sharing: ${label}`,
+  sharingRow: 'Sharing',
+  accessRow: 'Access',
+  emailDomainPrivacy: 'Your full email stays private',
   noAccountAccess: 'No account access',
   confirm: 'Confirm',
   cancel: 'Cancel',
   close: 'Close',
   verifyDifferent: 'Verify a different email',
-  chooseEmail: 'Choose the email to share',
-  ownerLine: (host: string) => `You own ${host}. OpenKey signs you in as its owner.`,
+  chooseEmail: 'Choose an email',
+  ownerHeading: 'Open as site owner',
+  ownerLine: (_host: string) => 'You own this site. OpenKey opens it without sharing any email.',
   ownerButton: 'Open your own site as its owner',
+  notOwnerHeading: 'Owner access only',
   notOwner: (host: string) => `Only the owner of ${host} can open it here.`,
-  externalLine: (host: string) => `This account signs with your own wallet. ${host} will ask your wallet to sign.`,
+  externalHeading: 'Continue with your wallet',
+  externalLine: (host: string) => `This account signs with your own wallet. ${host} will ask your wallet to sign next.`,
   externalButton: (host: string, address: string) => `Continue to ${host} as ${shortAddress(address)}`,
+  noneHeading: 'No matching email',
   noneFound: (host: string) => `You don't have a saved email that ${host} accepts.`,
   verifyTitle: 'Verify your email',
   emailLabel: 'Email address',
   sendCode: 'Send code',
+  sendingCode: 'Sending code…',
   setupLink: 'Finish setting up your TinyCloud in TinyCloud One',
   emailInvalid: 'Enter a valid email address.',
   codeTitle: 'Enter the code',
   codeSent: (email: string) => `We sent an 8-digit code to ${email}.`,
   codeLabel: '8-digit code',
+  codeAriaLabel: '8-digit verification code',
   verify: 'Verify',
+  verifyingNow: 'Verifying…',
   changeEmail: 'Change email',
   sendNewCode: 'Send a new code',
   newCodeSent: 'We sent a new code.',
   notSaved: "Shared for this visit — couldn't save to your TinyCloud right now.",
   sharingNow: 'Sharing…',
   loading: 'Loading…',
+  signInHeading: 'Sign in to OpenKey',
+  signInEmbedPrompt: 'Sign in to OpenKey to continue.',
   signInPrompt: (host: string) => `Sign in to OpenKey to continue to ${host}.`,
   signIn: 'Sign in',
+  noKeyHeading: 'No key available',
   noKey: 'This OpenKey account has no key to use here.',
+  failedHeading: "Couldn't open this request",
   failed: 'OpenKey could not finish this. Try again.',
   invalidRequest: "This site's request can't be shown.",
   reopenInWindow: 'Continue in a new window to confirm.',

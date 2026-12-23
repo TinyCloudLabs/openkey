@@ -3,8 +3,10 @@ import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import type { EthereumKey } from './api';
 import {
+  PRESENT_CREDENTIAL_FRAME_HEIGHT,
   PRESENT_CREDENTIAL_PROFILE,
   PRESENT_CREDENTIAL_VCT,
+  acceptsDomains,
   accountDidOf,
   PRESENT_CREDENTIAL_DOMAIN,
   answeringKey,
@@ -315,5 +317,15 @@ describe('copy', () => {
     expect(presentCredentialCopy.passkeysUnavailable('shop.example.com'))
       .toBe("This browser can't use passkeys. Open shop.example.com in a browser that supports passkeys to confirm.");
     expect(presentCredentialCopy.openInBrowser('shop.example.com')).toBe('Open shop.example.com in a browser to confirm.');
+  });
+
+  test('frame height, domain helper, and updated owner/wallet copy', () => {
+    expect(PRESENT_CREDENTIAL_FRAME_HEIGHT).toBe(460);
+    expect(acceptsDomains(['acme.com'])).toBe('Accepts @acme.com');
+    expect(acceptsDomains(['a.com', 'b.com'])).toBe('Accepts @a.com, @b.com');
+    expect(acceptsDomains(['a.com', 'b.com', 'c.com', 'd.com'])).toBeNull();
+    expect(presentCredentialCopy.ownerLine('shop.example.com')).toBe('You own this site. OpenKey opens it without sharing any email.');
+    expect(presentCredentialCopy.externalLine('shop.example.com'))
+      .toBe('This account signs with your own wallet. shop.example.com will ask your wallet to sign next.');
   });
 });

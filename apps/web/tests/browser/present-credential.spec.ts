@@ -210,15 +210,15 @@ test.describe('framed on a site', () => {
       const messages = await received(tab);
       firstMessages.push(JSON.stringify(messages));
       const box = await tab.locator('#w').boundingBox();
-      expect(box!.height, state.name).toBe(560);
+      expect(box!.height, state.name).toBe(460);
       const inner = await frame.getByTestId('present-credential').boundingBox();
-      expect(inner!.height, state.name).toBe(560);
+      expect(inner!.height, state.name).toBe(460);
       await context.close();
     }
     expect(JSON.parse(firstMessages[0]!)).toEqual([
       { type: 'openkey:loading' },
       { type: 'openkey:ready', requestId: 'r1', protocolVersion: 1 },
-      { type: 'openkey:resize', height: 560, requestId: 'r1', protocolVersion: 1 },
+      { type: 'openkey:resize', height: 460, requestId: 'r1', protocolVersion: 1 },
     ]);
     expect(new Set(firstMessages).size).toBe(1);
   });
@@ -226,9 +226,11 @@ test.describe('framed on a site', () => {
   test('a returning visitor with one saved email shares it with one click, and the site learns the account only then', async ({ page }) => {
     const api = await mockApi(page);
     const frame = await openEmbed(page, domainRequest);
-    await expect(frame.getByText(`Shared with ${SITE_HOST}`)).toBeVisible();
-    await expect(frame.getByText('Sharing: @acme.com')).toBeVisible();
-    await expect(frame.getByText('No account access')).toBeVisible();
+    await expect(frame.getByTestId('present-host')).toHaveText(SITE_HOST);
+    await expect(frame.getByTestId('present-rows')).toContainText('Sharing');
+    await expect(frame.getByTestId('present-rows')).toContainText('@acme.com');
+    await expect(frame.getByTestId('present-rows')).toContainText('No account access');
+    await expect(frame.getByText('Your full email stays private')).toBeVisible();
     await page.waitForTimeout(800);
     // Nothing that names the account or the key has reached the site.
     const before = JSON.stringify(await received(page));
@@ -252,7 +254,7 @@ test.describe('framed on a site', () => {
   test('a domain rule with several saved emails shares the freshest without a picker, or the hinted one', async ({ page }) => {
     const api = await mockApi(page, { replies: { prepare: prepared([OLDER, NEWER]) } });
     const frame = await openEmbed(page, { ...domainRequest, emailHint: 'alex@acme.com' });
-    await expect(frame.getByText('Sharing: @acme.com')).toBeVisible();
+    await expect(frame.getByTestId('present-rows')).toContainText('@acme.com');
     await expect(frame.getByTestId('present-picker')).toHaveCount(0);
     await expect(frame.getByRole('radio')).toHaveCount(0);
     await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
@@ -263,7 +265,7 @@ test.describe('framed on a site', () => {
   test('an exact-email rule offers "Verify a different email", and an unsaved hint opens the verify screen without sending a code', async ({ page }) => {
     const api = await mockApi(page, { replies: { prepare: prepared([NEWER]) } });
     const frame = await openEmbed(page, { requirements: [EXACT_RULE] });
-    await expect(frame.getByText('Sharing: sam@acme.com')).toBeVisible();
+    await expect(frame.getByTestId('present-rows')).toContainText('sam@acme.com');
     await press(frame, frame.getByRole('button', { name: 'Verify a different email' }));
     await expect(frame.getByTestId('present-credential')).toHaveAttribute('data-screen', 'verify');
     await expect(frame.getByTestId('present-email')).toHaveValue('');
@@ -286,7 +288,6 @@ test.describe('framed on a site', () => {
     await expect(frame.getByTestId('present-host')).toHaveText(SITE_HOST);
     await expect(frame.getByRole('heading', { level: 1 })).toHaveText(SITE_HOST);
     await expect(frame.getByTestId('present-display-name')).toHaveText('accounts.google.com');
-    await expect(frame.getByText(`Shared with ${SITE_HOST}`)).toBeVisible();
     const hostSize = await frame.getByTestId('present-host').evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
     const nameSize = await frame.getByTestId('present-display-name').evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
     expect(hostSize).toBeGreaterThan(nameSize);
@@ -295,7 +296,7 @@ test.describe('framed on a site', () => {
   test('the owner of the site opens it as its owner with no read of saved emails', async ({ page }) => {
     const api = await mockApi(page, { replies: { sign: OWNER_RESULT } });
     const frame = await openEmbed(page, { requirements: [], ownerHint: OWNER_HINT }, OWNER_CHALLENGE);
-    await expect(frame.getByText(`You own ${SITE_HOST}. OpenKey signs you in as its owner.`)).toBeVisible();
+    await expect(frame.getByText('You own this site. OpenKey opens it without sharing any email.')).toBeVisible();
     await press(frame, frame.getByRole('button', { name: 'Open your own site as its owner' }));
     await expect.poll(() => response(page)).toMatchObject({ success: true, result: OWNER_RESULT });
     expect(api.paths()).toEqual(['offer', 'sign']);
@@ -610,6 +611,7 @@ test.describe('framed on a site', () => {
       const button = frame.getByRole('button', { name: each.button, exact: typeof each.button === 'string' });
       await expect(button).toBeVisible();
       await expect(button).toBeDisabled();
+      expect(await button.evaluate((el) => getComputedStyle(el).opacity)).toBe('1');
       const before = api.calls.length;
       await coverButton(page, button);
       await page.waitForTimeout(1200);
@@ -689,9 +691,123 @@ test.describe('in a window', () => {
     await expect.poll(async () => (await ofType(page, 'openkey:ready')).length).toBeGreaterThanOrEqual(1);
     expect(await ofType(page, 'openkey:resize')).toEqual([]);
     await send(page, presentRequest(domainRequest));
-    await expect(popup.getByText('Sharing: @acme.com')).toBeVisible();
+    await expect(popup.getByTestId('present-rows')).toContainText('@acme.com');
     await popup.getByRole('button', { name: 'Confirm', exact: true }).click();
     await expect.poll(() => response(page)).toMatchObject({ success: true, result: HELD_RESULT });
     expect(api.paths()).toEqual(['prepare', 'sign']);
+  });
+});
+
+test.describe('layout and input regressions', () => {
+  test('multi-email exactEmail picker fits at 460px with no scroll and supports click and arrow keys', async ({ page }) => {
+    const api = await mockApi(page, { replies: { prepare: prepared([OLDER, NEWER]) } });
+    const frame = await openEmbed(page, { requirements: [EXACT_RULE] });
+    await expect(frame.getByTestId('present-picker')).toBeVisible();
+    await expect(frame.getByRole('radio')).toHaveCount(2);
+    const overflow = await frame.getByTestId('present-body').evaluate((el) => el.scrollHeight > el.clientHeight);
+    expect(overflow).toBe(false);
+
+    const radios = frame.getByRole('radio');
+    await expect(radios.nth(0)).toBeChecked();
+    await radios.nth(0).focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(radios.nth(1)).toBeChecked();
+    await expect(frame.getByTestId('present-rows')).toContainText('alex@acme.com');
+    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
+    await expect.poll(() => api.paths()).toEqual(['prepare', 'sign']);
+    expect(api.calls[1]!.body).toMatchObject({ recordId: 'r-old' });
+  });
+
+  test('code input strips non-digit prefixes like "Code: 1234-5678" on paste and submits', async ({ page }) => {
+    const api = await mockApi(page, { replies: { prepare: prepared([]) } });
+    const frame = await openEmbed(page, { ...domainRequest, emailHint: 'alex@acme.com' });
+    await press(frame, frame.getByRole('button', { name: 'Send code' }));
+    await expect(frame.getByTestId('present-code')).toBeVisible();
+    await frame.getByTestId('present-code').evaluate((input) => {
+      const data = new DataTransfer();
+      data.setData('text/plain', 'Code: 1234-5678');
+      input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    });
+    await expect.poll(() => response(page)).toMatchObject({ success: true });
+    expect(api.calls[2]!.body).toEqual({ intentId: 'intent-1', code: '12345678' });
+  });
+
+  test('390px mobile viewport: no horizontal overflow and long external wallet label wraps cleanly', async ({ page }) => {
+    const longSite = 'https://ponyfarm-efm-2027.example.test';
+    const longHost = 'ponyfarm-efm-2027.example.test';
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockApi(page, { keys: [EXTERNAL_KEY] });
+    await page.route(`${longSite}/**`, (route) => route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: sitePage('embed', HELD_CHALLENGE)
+        .replaceAll(encodeURIComponent(SITE), encodeURIComponent(longSite))
+        .replace('width:420px;height:400px', 'width:100%;height:400px'),
+    }));
+    await page.goto(`${longSite}/`);
+    await expect.poll(async () => (await ofType(page, 'openkey:ready')).length).toBe(1);
+    await send(page, presentRequest({ ...domainRequest, keyId: 'wallet-1', displayName: 'PonyFarm EFM application' }));
+    const frame = page.frameLocator('#w');
+    const button = frame.getByRole('button', { name: `Continue to ${longHost} as 0x5a…ed` });
+    await expect(button).toBeVisible();
+    const rootOverflow = await frame.getByTestId('present-credential').evaluate((el) => el.scrollWidth > el.clientWidth);
+    expect(rootOverflow).toBe(false);
+    const bodyOverflow = await frame.getByTestId('present-body').evaluate((el) => el.scrollWidth > el.clientWidth);
+    expect(bodyOverflow).toBe(false);
+    const buttonClipped = await button.evaluate((el) => el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth);
+    expect(buttonClipped).toBe(false);
+    expect(await button.evaluate((el) => getComputedStyle(el).opacity)).toBe('1');
+  });
+
+  test('TermsGate scrolls inside present-body at 460px height so Agree and continue stays reachable', async ({ page }) => {
+    await page.context().addInitScript(() => sessionStorage.setItem('openkey_session_token', 'test-session'));
+    await page.context().route('**/api/**', async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (request.method() === 'OPTIONS') return route.fulfill({ status: 204 });
+      if (path === '/api/auth/get-session') {
+        return json(route, {
+          session: { id: 's', userId: 'u', expiresAt: new Date(Date.now() + 3_600_000).toISOString() },
+          user: { id: 'u', email: 'owner@example.test', name: 'Owner' },
+        });
+      }
+      if (path === '/api/account/terms') {
+        return json(route, {
+          ...TERMS_ACCEPTED,
+          requiresAcceptance: true,
+          previouslyAccepted: false,
+        });
+      }
+      return json(route, { keys: [MANAGED_KEY] });
+    });
+    const frame = await openEmbed(page, domainRequest);
+    const agree = frame.getByTestId('terms-agree');
+    await expect(agree).toBeAttached();
+    await agree.scrollIntoViewIfNeeded();
+    await expect(agree).toBeVisible();
+  });
+
+  test('verify present-once with setup link fits at 460px on 390px mobile without clipping', async ({ page }) => {
+    const longSite = 'https://ponyfarm-efm-2027.example.test';
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockApi(page, { replies: { prepare: prepared([], 'present-once', true) } });
+    await page.route(`${longSite}/**`, (route) => route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: sitePage('embed', HELD_CHALLENGE)
+        .replaceAll(encodeURIComponent(SITE), encodeURIComponent(longSite))
+        .replace('width:420px;height:400px', 'width:100%;height:400px'),
+    }));
+    await page.goto(`${longSite}/`);
+    await expect.poll(async () => (await ofType(page, 'openkey:ready')).length).toBe(1);
+    await send(page, presentRequest({
+      requirements: [{ ...DOMAIN_RULE, domains: ['tinycloud.xyz'] }],
+      emailHint: 'alex@tinycloud.xyz',
+      displayName: 'PonyFarm EFM application',
+    }));
+    const frame = page.frameLocator('#w');
+    await expect(frame.getByTestId('present-setup-link')).toBeVisible();
+    const bodyScrolls = await frame.getByTestId('present-body').evaluate((el) => el.scrollHeight > el.clientHeight);
+    expect(bodyScrolls).toBe(false);
   });
 });
