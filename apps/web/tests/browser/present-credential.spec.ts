@@ -227,10 +227,10 @@ test.describe('framed on a site', () => {
     const api = await mockApi(page);
     const frame = await openEmbed(page, domainRequest);
     await expect(frame.getByTestId('present-host')).toHaveText(SITE_HOST);
-    await expect(frame.getByTestId('present-rows')).toContainText('Sharing');
+    await expect(frame.getByRole('heading', { name: 'Share your email domain with this site?' })).toBeVisible();
+    await expect(frame.getByText("It will see only the part after the @, not your full email. It won't get access to your account.")).toBeVisible();
     await expect(frame.getByTestId('present-rows')).toContainText('@acme.com');
-    await expect(frame.getByTestId('present-rows')).toContainText('No account access');
-    await expect(frame.getByText('Your full email stays private')).toBeVisible();
+    await expect(frame.getByTestId('present-rows')).not.toContainText('sam@acme.com');
     await page.waitForTimeout(800);
     // Nothing that names the account or the key has reached the site.
     const before = JSON.stringify(await received(page));
@@ -239,7 +239,7 @@ test.describe('framed on a site', () => {
     expect(before).not.toContain('key-1');
     expect(await ofType(page, 'openkey:present-credential:challenge-request')).toEqual([]);
 
-    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
+    await press(frame, frame.getByRole('button', { name: 'Share and continue', exact: true }));
     await expect.poll(() => response(page)).toEqual({
       type: 'openkey:present-credential:response', success: true, result: HELD_RESULT, requestId: 'r1', protocolVersion: 1,
     });
@@ -257,18 +257,21 @@ test.describe('framed on a site', () => {
     await expect(frame.getByTestId('present-rows')).toContainText('@acme.com');
     await expect(frame.getByTestId('present-picker')).toHaveCount(0);
     await expect(frame.getByRole('radio')).toHaveCount(0);
-    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
+    await press(frame, frame.getByRole('button', { name: 'Share and continue', exact: true }));
     await expect.poll(() => api.paths()).toEqual(['prepare', 'sign']);
     expect(api.calls[1]!.body).toMatchObject({ recordId: 'r-old' });
   });
 
-  test('an exact-email rule offers "Verify a different email", and an unsaved hint opens the verify screen without sending a code', async ({ page }) => {
+  test('an exact-email rule offers "Use a different email", and an unsaved hint opens the verify screen without sending a code', async ({ page }) => {
     const api = await mockApi(page, { replies: { prepare: prepared([NEWER]) } });
     const frame = await openEmbed(page, { requirements: [EXACT_RULE] });
+    await expect(frame.getByRole('heading', { name: 'Share your email with this site?' })).toBeVisible();
+    await expect(frame.getByText("It will see your full email address. It won't get access to your account.")).toBeVisible();
     await expect(frame.getByTestId('present-rows')).toContainText('sam@acme.com');
-    await press(frame, frame.getByRole('button', { name: 'Verify a different email' }));
+    await press(frame, frame.getByRole('button', { name: 'Use a different email' }));
     await expect(frame.getByTestId('present-credential')).toHaveAttribute('data-screen', 'verify');
     await expect(frame.getByTestId('present-email')).toHaveValue('');
+    await expect(frame.getByRole('button', { name: 'Back', exact: true })).toBeVisible();
     expect(api.paths()).toEqual(['prepare']);
 
     const second = await page.context().browser()!.newContext();
@@ -277,6 +280,7 @@ test.describe('framed on a site', () => {
     const frame2 = await openEmbed(tab, { requirements: [EXACT_RULE], emailHint: 'New@Acme.com' });
     await expect(frame2.getByTestId('present-credential')).toHaveAttribute('data-screen', 'verify');
     await expect(frame2.getByTestId('present-email')).toHaveValue('new@acme.com');
+    await expect(frame2.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
     await tab.waitForTimeout(800);
     expect(api2.paths()).toEqual(['prepare']);
     await second.close();
@@ -297,7 +301,7 @@ test.describe('framed on a site', () => {
     const api = await mockApi(page, { replies: { sign: OWNER_RESULT } });
     const frame = await openEmbed(page, { requirements: [], ownerHint: OWNER_HINT }, OWNER_CHALLENGE);
     await expect(frame.getByText('You own this site. OpenKey opens it without sharing any email.')).toBeVisible();
-    await press(frame, frame.getByRole('button', { name: 'Open your own site as its owner' }));
+    await press(frame, frame.getByRole('button', { name: 'Open as owner' }));
     await expect.poll(() => response(page)).toMatchObject({ success: true, result: OWNER_RESULT });
     expect(api.paths()).toEqual(['offer', 'sign']);
     expect(api.calls[0]!.body).toEqual({ audience: SITE_HOST });
@@ -308,7 +312,7 @@ test.describe('framed on a site', () => {
     const otherHint = createHash('sha256').update('someone else').digest('base64url');
     const api = await mockApi(page);
     const frame = await openEmbed(page, { requirements: [], ownerHint: otherHint });
-    await expect(frame.getByTestId('present-not-owner')).toHaveText(`Only the owner of ${SITE_HOST} can open it here.`);
+    await expect(frame.getByTestId('present-not-owner')).toHaveText('Only the owner can open this site here.');
     expect(api.paths()).toEqual([]);
     await page.waitForTimeout(600);
     expect(await ofType(page, 'openkey:close')).toEqual([]);
@@ -319,7 +323,7 @@ test.describe('framed on a site', () => {
   test('saved emails only and none saved: the site hears nothing until the user closes', async ({ page }) => {
     await mockApi(page, { replies: { prepare: prepared([]) } });
     const frame = await openEmbed(page, { ...domainRequest, allowAcquire: false });
-    await expect(frame.getByTestId('present-none')).toHaveText(`You don't have a saved email that ${SITE_HOST} accepts.`);
+    await expect(frame.getByTestId('present-none')).toHaveText("You don't have a saved email this site accepts.");
     await page.waitForTimeout(1500);
     expect((await received(page)).map((m) => m.type)).toEqual(['openkey:loading', 'openkey:ready', 'openkey:resize']);
     await press(frame, frame.getByRole('button', { name: 'Close' }));
@@ -329,7 +333,7 @@ test.describe('framed on a site', () => {
   test('an account that signs with its own wallet: Continue names the account for the site, Cancel ends silently', async ({ page }) => {
     const api = await mockApi(page, { keys: [EXTERNAL_KEY] });
     const frame = await openEmbed(page, { ...domainRequest, keyId: 'wallet-1' });
-    await press(frame, frame.getByRole('button', { name: `Continue to ${SITE_HOST} as 0x5a…ed` }));
+    await press(frame, frame.getByRole('button', { name: 'Continue as 0x5a…ed' }));
     await expect.poll(() => response(page)).toEqual({
       type: 'openkey:present-credential:response', success: false,
       error: { code: 'EXTERNAL_WALLET_UNSUPPORTED', accountDid: ACCOUNT_DID, keyId: 'wallet-1' }, requestId: 'r1', protocolVersion: 1,
@@ -340,7 +344,7 @@ test.describe('framed on a site', () => {
     const tab = await second.newPage();
     await mockApi(tab, { keys: [EXTERNAL_KEY] });
     const frame2 = await openEmbed(tab, { ...domainRequest, keyId: 'wallet-1' });
-    await expect(frame2.getByRole('button', { name: /^Continue to / })).toBeVisible();
+    await expect(frame2.getByRole('button', { name: /^Continue as / })).toBeVisible();
     await press(frame2, frame2.getByRole('button', { name: 'Cancel' }));
     await expect.poll(async () => (await received(tab)).map((m) => m.type)).toEqual(['openkey:loading', 'openkey:ready', 'openkey:resize', 'openkey:close']);
     await second.close();
@@ -352,7 +356,7 @@ test.describe('framed on a site', () => {
     const email = frame.getByTestId('present-email');
     await email.fill('alex@acme.com');
     await expect(frame.getByTestId('present-consent')).toHaveText(
-      `Verify alex@acme.com, save it to your TinyCloud, and share only @acme.com with ${SITE_HOST}.`,
+      "We'll email you a code. Then OpenKey saves alex@acme.com to your TinyCloud and shares only @acme.com with this site.",
     );
     await expect(frame.getByTestId('present-setup-link')).toHaveCount(0);
     await press(frame, frame.getByRole('button', { name: 'Send code' }));
@@ -370,10 +374,10 @@ test.describe('framed on a site', () => {
     const frame = await openEmbed(page, domainRequest);
     await frame.getByTestId('present-email').fill('alex@acme.com');
     await expect(frame.getByTestId('present-consent')).toContainText(
-      `Verify alex@acme.com and share only @acme.com with ${SITE_HOST} for this visit (not saved to your TinyCloud).`,
+      "We'll email you a code. Then OpenKey shares only @acme.com with this site, for this visit. It won't be saved to your TinyCloud.",
     );
     const link = frame.getByTestId('present-setup-link');
-    await expect(link).toHaveText('Finish setting up your TinyCloud in TinyCloud One');
+    await expect(link).toHaveText('Finish setting up your TinyCloud');
     await expect(link).toHaveAttribute('target', '_blank');
     await expect(link).toHaveAttribute('rel', /noopener/);
     await expect(link).toHaveAttribute('href', 'https://tinycloud.one/?finish-setup=registry');
@@ -388,7 +392,7 @@ test.describe('framed on a site', () => {
     const frame = await openEmbed(page, domainRequest);
     await frame.getByTestId('present-email').fill('alex@acme.com');
     await expect(frame.getByTestId('present-consent')).toHaveText(
-      `Verify alex@acme.com and share only @acme.com with ${SITE_HOST} for this visit (not saved to your TinyCloud).`,
+      "We'll email you a code. Then OpenKey shares only @acme.com with this site, for this visit. It won't be saved to your TinyCloud.",
     );
     await expect(frame.getByTestId('present-setup-link')).toHaveCount(0);
     await press(frame, frame.getByRole('button', { name: 'Send code' }));
@@ -484,7 +488,7 @@ test.describe('framed on a site', () => {
     const api = await mockApi(page, { keys: [EXTERNAL_KEY] });
     const frame = await openEmbed(page, domainRequest);
     await expect(frame.getByTestId('present-credential')).toHaveAttribute('data-screen', 'external');
-    await press(frame, frame.getByRole('button', { name: `Continue to ${SITE_HOST} as 0x5a…ed` }));
+    await press(frame, frame.getByRole('button', { name: 'Continue as 0x5a…ed' }));
     await expect.poll(() => response(page)).toMatchObject({
       success: false, error: { code: 'EXTERNAL_WALLET_UNSUPPORTED', accountDid: ACCOUNT_DID, keyId: 'wallet-1' },
     });
@@ -494,7 +498,7 @@ test.describe('framed on a site', () => {
     const tab = await second.newPage();
     await mockApi(tab, { keys: [EXTERNAL_KEY] });
     const frame2 = await openEmbed(tab, { ...domainRequest, keyId: 'key-not-held' });
-    await expect(frame2.getByRole('button', { name: `Continue to ${SITE_HOST} as 0x5a…ed` })).toBeVisible();
+    await expect(frame2.getByRole('button', { name: 'Continue as 0x5a…ed' })).toBeVisible();
     await expect(frame2.getByText('This OpenKey account has no key to use here.')).toHaveCount(0);
     await second.close();
   });
@@ -505,7 +509,7 @@ test.describe('framed on a site', () => {
     const result = { ...HELD_RESULT, accountDid: otherDid, keyId: 'key-2' };
     await mockApi(page, { replies: { prepare: { ...prepared([NEWER]), keyId: 'key-2', accountDid: otherDid }, sign: result } });
     const frame = await openEmbed(page, domainRequest);
-    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
+    await press(frame, frame.getByRole('button', { name: 'Share and continue', exact: true }));
     await expect.poll(() => response(page)).toMatchObject({ success: true, result });
     expect(await ofType(page, 'openkey:present-credential:challenge-request')).toEqual([
       { type: 'openkey:present-credential:challenge-request', accountDid: otherDid, keyId: 'key-2', requestId: 'r1', protocolVersion: 1 },
@@ -517,12 +521,12 @@ test.describe('framed on a site', () => {
     const frame = await openEmbed(page, { requirements: [{ ...DOMAIN_RULE, acceptedIssuers: [{ issuerDid: 'did:web:issuer.example' }] }] });
     await expect.poll(() => response(page)).toMatchObject({ success: false, error: { code: 'ISSUER_NOT_ALLOWED' } });
     await expect(frame.getByText("This site's request can't be shown.")).toBeVisible();
-    await expect(frame.getByRole('button', { name: 'Confirm', exact: true })).toHaveCount(0);
+    await expect(frame.getByRole('button', { name: 'Share and continue', exact: true })).toHaveCount(0);
     await page.waitForTimeout(500);
     expect(api.paths()).toEqual([]);
   });
 
-  test('a share the passkey setting turns back names Confirm, the button on screen', async ({ page }) => {
+  test('a share the passkey setting turns back names Share and continue, the button on screen', async ({ page }) => {
     await mockApi(page, {
       replies: {
         sign: {
@@ -532,8 +536,8 @@ test.describe('framed on a site', () => {
       },
     });
     const frame = await openEmbed(page, domainRequest);
-    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
-    await expect(frame.getByTestId('present-problem')).toHaveText('This needs your passkey. Tap Confirm to try again.');
+    await press(frame, frame.getByRole('button', { name: 'Share and continue', exact: true }));
+    await expect(frame.getByTestId('present-problem')).toHaveText('This needs your passkey. Tap Share and continue to try again.');
     await expect(frame.getByTestId('present-credential')).toHaveAttribute('data-screen', 'confirm');
     await expect(frame.getByText(/Approve/)).toHaveCount(0);
     expect(await response(page)).toBeUndefined();
@@ -546,9 +550,9 @@ test.describe('framed on a site', () => {
     await expect(frame.getByTestId('present-passkeys-unavailable')).toHaveText(
       `This browser can't use passkeys. Open ${SITE_HOST} in a browser that supports passkeys to confirm.`,
     );
-    await expect(frame.getByRole('button', { name: 'Confirm', exact: true })).toHaveCount(0);
+    await expect(frame.getByRole('button', { name: 'Share and continue', exact: true })).toHaveCount(0);
     await expect(frame.getByRole('button')).toHaveText(['Close']);
-    await expect(frame.getByText('OpenKey could not finish this. Try again.')).toHaveCount(0);
+    await expect(frame.getByText("OpenKey couldn't finish this. Close this and try again from the site.")).toHaveCount(0);
     await press(frame, frame.getByRole('button', { name: 'Close' }));
     await expect.poll(async () => (await ofType(page, 'openkey:close')).length).toBe(1);
     expect(api.paths()).toEqual(['prepare']);
@@ -580,12 +584,12 @@ test.describe('framed on a site', () => {
     });
     const api = await mockApi(page, { replies: { prepare: { ...prepared([NEWER]), passkey: PASSKEY_NEEDED } } });
     const frame = await openEmbed(page, domainRequest);
-    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
+    await press(frame, frame.getByRole('button', { name: 'Share and continue', exact: true }));
     await expect(frame.getByTestId('present-passkeys-unavailable')).toHaveText(
       `This browser can't use passkeys. Open ${SITE_HOST} in a browser that supports passkeys to confirm.`,
     );
     await expect(frame.getByRole('button')).toHaveText(['Close']);
-    await expect(frame.getByText('OpenKey could not finish this. Try again.')).toHaveCount(0);
+    await expect(frame.getByText("OpenKey couldn't finish this. Close this and try again from the site.")).toHaveCount(0);
     expect(api.paths()).toEqual(['prepare']);
     expect(await ofType(page, 'openkey:present-credential:challenge-request')).toEqual([]);
   });
@@ -599,9 +603,9 @@ test.describe('framed on a site', () => {
   });
 
   const gated: Array<{ name: string; button: string | RegExp; keys?: unknown[]; replies?: Replies; request: Message }> = [
-    { name: 'Confirm', button: 'Confirm', request: domainRequest },
-    { name: 'the owner button', button: 'Open your own site as its owner', request: { requirements: [], ownerHint: OWNER_HINT } },
-    { name: 'the wallet button', button: /^Continue to /, keys: [EXTERNAL_KEY], request: { ...domainRequest, keyId: 'wallet-1' } },
+    { name: 'Share and continue', button: 'Share and continue', request: domainRequest },
+    { name: 'the owner button', button: 'Open as owner', request: { requirements: [], ownerHint: OWNER_HINT } },
+    { name: 'the wallet button', button: /^Continue as /, keys: [EXTERNAL_KEY], request: { ...domainRequest, keyId: 'wallet-1' } },
     { name: 'Send code', button: 'Send code', replies: { prepare: prepared([]) }, request: { ...domainRequest, emailHint: 'alex@acme.com' } },
   ];
   for (const each of gated) {
@@ -632,7 +636,7 @@ test.describe('framed on a site', () => {
     await expect.poll(async () => (await received(page)).map((m) => m.type))
       .toEqual(['openkey:loading', 'openkey:ready', 'openkey:resize', 'openkey:present-credential:reopen']);
     await expect(frame.getByText('Continue in a new window to confirm.')).toBeVisible();
-    const confirm = frame.getByRole('button', { name: 'Confirm', exact: true });
+    const confirm = frame.getByRole('button', { name: 'Share and continue', exact: true });
     await expect(confirm).toBeVisible();
     await page.waitForTimeout(1000);
     await expect(confirm).toBeDisabled();
@@ -692,7 +696,7 @@ test.describe('in a window', () => {
     expect(await ofType(page, 'openkey:resize')).toEqual([]);
     await send(page, presentRequest(domainRequest));
     await expect(popup.getByTestId('present-rows')).toContainText('@acme.com');
-    await popup.getByRole('button', { name: 'Confirm', exact: true }).click();
+    await popup.getByRole('button', { name: 'Share and continue', exact: true }).click();
     await expect.poll(() => response(page)).toMatchObject({ success: true, result: HELD_RESULT });
     expect(api.paths()).toEqual(['prepare', 'sign']);
   });
@@ -703,7 +707,7 @@ test.describe('layout and input regressions', () => {
     const api = await mockApi(page, { replies: { prepare: prepared([OLDER, NEWER]) } });
     const frame = await openEmbed(page, { requirements: [EXACT_RULE] });
     await expect(frame.getByTestId('present-picker')).toBeVisible();
-    await expect(frame.getByRole('group', { name: 'Choose an email' })).toBeVisible();
+    await expect(frame.getByRole('group', { name: 'Choose an email to share' })).toBeVisible();
     await expect(frame.getByRole('radio')).toHaveCount(2);
     const overflow = await frame.getByTestId('present-body').evaluate((el) => el.scrollHeight > el.clientHeight);
     expect(overflow).toBe(false);
@@ -714,9 +718,27 @@ test.describe('layout and input regressions', () => {
     await page.keyboard.press('ArrowDown');
     await expect(radios.nth(1)).toBeChecked();
     await expect(frame.getByTestId('present-rows')).toContainText('alex@acme.com');
-    await press(frame, frame.getByRole('button', { name: 'Confirm', exact: true }));
+    await press(frame, frame.getByRole('button', { name: 'Share and continue', exact: true }));
     await expect.poll(() => api.paths()).toEqual(['prepare', 'sign']);
     expect(api.calls[1]!.body).toMatchObject({ recordId: 'r-old' });
+  });
+
+  test('Use a different email then Back returns to confirm with the earlier selected email preserved', async ({ page }) => {
+    const api = await mockApi(page, { replies: { prepare: prepared([OLDER, NEWER]) } });
+    const frame = await openEmbed(page, { requirements: [EXACT_RULE] });
+    const radios = frame.getByRole('radio');
+    await expect(radios.nth(0)).toBeChecked();
+    await press(frame, frame.locator('label', { hasText: 'alex@acme.com' }));
+    await expect(radios.nth(1)).toBeChecked();
+
+    await press(frame, frame.getByRole('button', { name: 'Use a different email' }));
+    await expect(frame.getByTestId('present-credential')).toHaveAttribute('data-screen', 'verify');
+    await expect(frame.getByRole('button', { name: 'Back', exact: true })).toBeVisible();
+
+    await press(frame, frame.getByRole('button', { name: 'Back', exact: true }));
+    await expect(frame.getByTestId('present-credential')).toHaveAttribute('data-screen', 'confirm');
+    await expect(radios.nth(1)).toBeChecked();
+    expect(api.paths()).toEqual(['prepare']);
   });
 
   test('code input strips non-digit prefixes like "Code: 1234-5678" on paste and submits', async ({ page }) => {
@@ -753,9 +775,11 @@ test.describe('layout and input regressions', () => {
     await expect(emailInput).toHaveAttribute('aria-describedby', 'present-email-help');
     await emailInput.fill('alex@other.com');
     await press(frame, frame.getByRole('button', { name: 'Send code' }));
+    await expect(frame.getByTestId('present-problem')).toHaveCount(1);
     await expect(frame.getByTestId('present-problem')).toHaveText('Use an email address at @acme.com.');
+    await expect(frame.getByText('Accepts @acme.com')).toBeVisible();
     await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
-    await expect(emailInput).toHaveAttribute('aria-describedby', 'present-problem');
+    await expect(emailInput).toHaveAttribute('aria-describedby', 'present-email-help present-problem');
 
     await emailInput.fill('alex@acme.com');
     await press(frame, frame.getByRole('button', { name: 'Send code' }));
@@ -783,7 +807,7 @@ test.describe('layout and input regressions', () => {
     await expect.poll(async () => (await ofType(page, 'openkey:ready')).length).toBe(1);
     await send(page, presentRequest({ ...domainRequest, keyId: 'wallet-1', displayName: 'PonyFarm EFM application' }));
     const frame = page.frameLocator('#w');
-    const button = frame.getByRole('button', { name: `Continue to ${longHost} as 0x5a…ed` });
+    const button = frame.getByRole('button', { name: 'Continue as 0x5a…ed' });
     await expect(button).toBeVisible();
     const rootOverflow = await frame.getByTestId('present-credential').evaluate((el) => el.scrollWidth > el.clientWidth);
     expect(rootOverflow).toBe(false);
@@ -844,5 +868,68 @@ test.describe('layout and input regressions', () => {
     await expect(frame.getByTestId('present-setup-link')).toBeVisible();
     const bodyScrolls = await frame.getByTestId('present-body').evaluate((el) => el.scrollHeight > el.clientHeight);
     expect(bodyScrolls).toBe(false);
+  });
+
+  test('fullest verify screen (domain rule + present-once + setup link + inline error + Back) fits at 390x844 without scrolling', async ({ page }) => {
+    const longSite = 'https://ponyfarm-efm-2027.example.test';
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockApi(page, { replies: { prepare: prepared([NEWER], 'present-once', true) } });
+    await page.route(`${longSite}/**`, (route) => route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: sitePage('embed', HELD_CHALLENGE)
+        .replaceAll(encodeURIComponent(SITE), encodeURIComponent(longSite))
+        .replace('width:420px;height:400px', 'width:100%;height:400px'),
+    }));
+    await page.goto(`${longSite}/`);
+    await expect.poll(async () => (await ofType(page, 'openkey:ready')).length).toBe(1);
+    // Navigate from confirm -> verify to surface the Back button on verify.
+    await send(page, presentRequest({
+      requirements: [EXACT_RULE],
+      displayName: 'PonyFarm EFM application',
+    }));
+    const frame = page.frameLocator('#w');
+    await expect(frame.getByTestId('present-credential')).toHaveAttribute('data-screen', 'confirm');
+    await press(frame, frame.getByRole('button', { name: 'Use a different email' }));
+    await expect(frame.getByRole('button', { name: 'Back', exact: true })).toBeVisible();
+    await expect(frame.getByTestId('present-setup-link')).toBeVisible();
+    await frame.getByTestId('present-email').fill('not-an-email');
+    await press(frame, frame.getByRole('button', { name: 'Send code' }));
+    await expect(frame.getByTestId('present-problem')).toHaveText('Enter a valid email address.');
+    // Confirm -> verify with Back button + setup link + inline error on 390px mobile fits without scrolling.
+    const exactMetrics = await frame.getByTestId('present-body').evaluate((el) => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(exactMetrics.scrollHeight, JSON.stringify(exactMetrics)).toBeLessThanOrEqual(exactMetrics.clientHeight);
+    // Also verify the fullest domain-rule screen (domain rule + present-once + setup link + inline error) in a clean context.
+    const domainContext = await page.context().browser()!.newContext({ viewport: { width: 390, height: 844 } });
+    const domainPage = await domainContext.newPage();
+    await mockApi(domainPage, { replies: { prepare: prepared([], 'present-once', true) } });
+    await domainPage.route(`${longSite}/**`, (route) => route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: sitePage('embed', HELD_CHALLENGE)
+        .replaceAll(encodeURIComponent(SITE), encodeURIComponent(longSite))
+        .replace('width:420px;height:400px', 'width:100%;height:400px'),
+    }));
+    await domainPage.goto(`${longSite}/`);
+    await expect.poll(async () => (await ofType(domainPage, 'openkey:ready')).length).toBe(1);
+    await send(domainPage, presentRequest({
+      requirements: [{ ...DOMAIN_RULE, domains: ['tinycloud.xyz'] }],
+      displayName: 'PonyFarm EFM application',
+    }));
+    const domainFrame = domainPage.frameLocator('#w');
+    await domainFrame.getByTestId('present-email').fill('alex@example.com');
+    await press(domainFrame, domainFrame.getByRole('button', { name: 'Send code' }));
+    await expect(domainFrame.getByTestId('present-problem')).toHaveText('Use an email address at @tinycloud.xyz.');
+    await expect(domainFrame.getByText('Accepts @tinycloud.xyz')).toBeVisible();
+    await expect(domainFrame.getByTestId('present-setup-link')).toBeVisible();
+    const metrics = await domainFrame.getByTestId('present-body').evaluate((el) => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(metrics.scrollHeight, JSON.stringify(metrics)).toBeLessThanOrEqual(metrics.clientHeight);
+    await domainContext.close();
   });
 });

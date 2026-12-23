@@ -32,7 +32,7 @@
 
   function tileClass(index: number): string {
     if (disabled) {
-      return 'border-surface-200 bg-surface-100 text-surface-400';
+      return 'border-surface-300 bg-surface-100 text-surface-400';
     }
     const isActive = focused && index === activeIndex();
     if (hasError) {
@@ -44,9 +44,9 @@
       return 'border-surface-950 bg-white text-surface-950 shadow-[0_0_0_3px_rgba(10,10,10,0.08)]';
     }
     if (digits[index]) {
-      return 'border-surface-400 bg-white text-surface-950';
+      return 'border-surface-500 bg-white text-surface-950';
     }
-    return 'border-surface-200 bg-white text-surface-400';
+    return 'border-surface-400 bg-white text-surface-400';
   }
 
   function handleInput(event: Event & { currentTarget: HTMLInputElement }) {
@@ -84,7 +84,13 @@
       {#each group as index (index)}
         <span
           class="grid h-[46px] w-[34px] flex-none place-items-center rounded-[10px] border font-mono text-[20px] font-semibold tabular-nums transition-[border-color,background-color,box-shadow] duration-150 min-[400px]:h-[48px] min-[400px]:w-[36px] {tileClass(index)}"
-        >{digits[index] ?? ''}</span>
+        >
+          {#if digits[index]}
+            {digits[index]}
+          {:else if focused && !disabled && index === activeIndex()}
+            <span class="pc-caret h-5 w-[1.5px] rounded-full bg-surface-950" aria-hidden="true"></span>
+          {/if}
+        </span>
       {/each}
     {/each}
   </div>
@@ -107,3 +113,24 @@
     onblur={() => { focused = false; }}
   />
 </div>
+
+<style>
+  @keyframes pc-caret-blink {
+    0%, 49% {
+      opacity: 1;
+    }
+    50%, 100% {
+      opacity: 0;
+    }
+  }
+
+  .pc-caret {
+    animation: pc-caret-blink 1s step-end infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pc-caret {
+      animation: none;
+    }
+  }
+</style>

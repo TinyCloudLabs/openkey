@@ -228,11 +228,11 @@ describe('passkeys', () => {
   });
 
   test('a passkey refusal names the button on screen', () => {
-    expect(passkeyRetryButton('owner')).toBe('Open your own site as its owner');
-    expect(passkeyRetryButton('confirm')).toBe('Confirm');
+    expect(passkeyRetryButton('owner')).toBe('Open as owner');
+    expect(passkeyRetryButton('confirm')).toBe('Share and continue');
     expect(passkeyRetryButton('verify')).toBe('Send code');
     expect(passkeyRetryButton('code')).toBe('Verify');
-    expect(passkeyRefusalLine('passkey_approval_required', 'confirm')).toBe('This needs your passkey. Tap Confirm to try again.');
+    expect(passkeyRefusalLine('passkey_approval_required', 'confirm')).toBe('This needs your passkey. Tap Share and continue to try again.');
     expect(passkeyRefusalLine('passkey_approval_failed', 'code')).toBe("Your passkey didn't confirm this. Tap Verify to try again.");
     for (const screen of ['owner', 'confirm', 'verify', 'code'] as const) {
       expect(passkeyRefusalLine('passkey_approval_required', screen)).not.toContain('Approve');
@@ -294,22 +294,34 @@ describe('heldScreen', () => {
 describe('copy', () => {
   test('the consent line for an email saved to TinyCloud', () => {
     expect(consentLine({ requirement: DOMAIN_RULE, email: 'alex@acme.com', host: 'shop.example.com', plan: 'registered' }))
-      .toBe('Verify alex@acme.com, save it to your TinyCloud, and share only @acme.com with shop.example.com.');
+      .toBe("We'll email you a code. Then OpenKey saves alex@acme.com to your TinyCloud and shares only @acme.com with this site.");
     expect(consentLine({ requirement: EXACT_RULE, email: 'alex@acme.com', host: 'shop.example.com', plan: 'auto-register' }))
-      .toBe('Verify alex@acme.com, save it to your TinyCloud, and share alex@acme.com with shop.example.com.');
+      .toBe("We'll email you a code. Then OpenKey saves alex@acme.com to your TinyCloud and shares it with this site.");
   });
 
   test('the consent line for this visit only', () => {
     expect(consentLine({ requirement: DOMAIN_RULE, email: 'alex@acme.com', host: 'shop.example.com', plan: 'present-once' }))
-      .toBe('Verify alex@acme.com and share only @acme.com with shop.example.com for this visit (not saved to your TinyCloud).');
+      .toBe("We'll email you a code. Then OpenKey shares only @acme.com with this site, for this visit. It won't be saved to your TinyCloud.");
+    expect(consentLine({ requirement: DOMAIN_RULE, email: 'alex@other.com', host: 'shop.example.com', plan: 'present-once' }))
+      .toBe("We'll email you a code. Then OpenKey shares only @acme.com with this site, for this visit. It won't be saved to your TinyCloud.");
+    expect(consentLine({ requirement: EXACT_RULE, email: 'alex@acme.com', host: 'shop.example.com', plan: 'present-once' }))
+      .toBe("We'll email you a code. Then OpenKey shares alex@acme.com with this site, for this visit. It won't be saved to your TinyCloud.");
   });
 
-  test('the rows of the confirm screen', () => {
+  test('the confirm screen copy and buttons', () => {
     expect(presentCredentialCopy.sharing(sharingLabel(DOMAIN_RULE, 'alex@acme.com'))).toBe('Sharing: @acme.com');
     expect(presentCredentialCopy.sharing(sharingLabel(EXACT_RULE, 'alex@acme.com'))).toBe('Sharing: alex@acme.com');
-    expect(presentCredentialCopy.sharedWith('shop.example.com')).toBe('Shared with shop.example.com');
-    expect(presentCredentialCopy.noAccountAccess).toBe('No account access');
-    expect(presentCredentialCopy.externalButton('shop.example.com', ADDRESS)).toBe('Continue to shop.example.com as 0x5a…ed');
+    expect(presentCredentialCopy.confirm).toBe('Share and continue');
+    expect(presentCredentialCopy.back).toBe('Back');
+    expect(presentCredentialCopy.confirmEmailHeading).toBe('Share your email with this site?');
+    expect(presentCredentialCopy.confirmDomainHeading).toBe('Share your email domain with this site?');
+    expect(presentCredentialCopy.chooseEmailHeading).toBe('Choose an email to share');
+    expect(presentCredentialCopy.verifyDifferent).toBe('Use a different email');
+    expect(presentCredentialCopy.externalButton('shop.example.com', ADDRESS)).toBe('Continue as 0x5a…ed');
+    expect(presentCredentialCopy.notOwner('shop.example.com')).toBe('Only the owner can open this site here.');
+    expect(presentCredentialCopy.noneFound('shop.example.com')).toBe("You don't have a saved email this site accepts.");
+    expect(presentCredentialCopy.setupLink).toBe('Finish setting up your TinyCloud');
+    expect(presentCredentialCopy.failed).toBe("OpenKey couldn't finish this. Close this and try again from the site.");
     expect(presentCredentialCopy.notSaved).toBe("Shared for this visit — couldn't save to your TinyCloud right now.");
   });
 
@@ -324,8 +336,9 @@ describe('copy', () => {
     expect(acceptsDomains(['acme.com'])).toBe('Accepts @acme.com');
     expect(acceptsDomains(['a.com', 'b.com'])).toBe('Accepts @a.com, @b.com');
     expect(acceptsDomains(['a.com', 'b.com', 'c.com', 'd.com'])).toBeNull();
+    expect(presentCredentialCopy.ownerButton).toBe('Open as owner');
     expect(presentCredentialCopy.ownerLine('shop.example.com')).toBe('You own this site. OpenKey opens it without sharing any email.');
     expect(presentCredentialCopy.externalLine('shop.example.com'))
-      .toBe('This account signs with your own wallet. shop.example.com will ask your wallet to sign next.');
+      .toBe('This account signs with your own wallet. This site will ask your wallet to sign next.');
   });
 });

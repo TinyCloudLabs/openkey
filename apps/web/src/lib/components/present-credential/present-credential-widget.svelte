@@ -93,6 +93,7 @@
   let code = $state('');
   let note = $state('');
   let problem = $state('');
+  let verifyFromConfirm = $state(false);
   let notSaved = $state(false);
   let busy = $state(false);
   let armed = $state(!inFrame);
@@ -114,12 +115,18 @@
     screen, passkeysSupported, signPasskey, acquirePasskey, unavailable: passkeyUnavailable,
   }));
   const noWindowHere = $derived(inFrame && !visibility.coverUsable && !windowOffered && gatedScreen);
+  const topFlow = $derived(screen === 'confirm' || screen === 'verify' || screen === 'code');
   const topAlignedBody = $derived(
-    (screen === 'confirm' && choices.length > 2) ||
+    topFlow ||
     (Boolean(host) && signedIn && inFrame && $termsGate.phase !== 'open'),
   );
   const domainHelper = $derived(
     request?.requirement?.kind === 'emailDomain' ? acceptsDomains(request.requirement.domains) : null,
+  );
+  const emailDescribedBy = $derived(
+    [domainHelper ? 'present-email-help' : null, problem && !noPasskeyHere ? 'present-problem' : null]
+      .filter(Boolean)
+      .join(' ') || undefined,
   );
   const emailPlaceholder = $derived(
     request?.requirement?.kind === 'emailDomain' && request.requirement.domains.length === 1
@@ -451,9 +458,16 @@
   }
 
   function verifyDifferentEmail() {
+    verifyFromConfirm = true;
     problem = '';
     email = '';
     screen = 'verify';
+  }
+
+  function backToConfirm() {
+    problem = '';
+    note = '';
+    screen = 'confirm';
   }
 
   function signInWindow() {
@@ -462,7 +476,7 @@
 
   // Disabled gated buttons keep full opacity (solid muted fill with >= 4.5:1 contrast): never fade them.
   const primaryClass =
-    'inline-flex w-full min-h-11 h-auto items-center justify-center gap-2 rounded-xl border border-surface-950 bg-surface-950 px-4 py-2.5 text-center text-sm font-medium leading-snug text-white [overflow-wrap:anywhere] ' +
+    'inline-flex w-full min-h-11 h-auto items-center justify-center gap-2 rounded-xl border border-surface-950 bg-surface-950 px-4 py-2.5 text-center text-sm font-semibold leading-snug text-white [overflow-wrap:anywhere] ' +
     'transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ' +
     'hover:enabled:bg-surface-800 hover:enabled:border-surface-800 ' +
     'motion-safe:enabled:active:scale-[0.98] ' +
@@ -476,6 +490,19 @@
     'motion-safe:enabled:active:scale-[0.98] ' +
     'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-surface-500 ' +
     'disabled:opacity-100 disabled:bg-surface-100 disabled:text-surface-400 disabled:cursor-not-allowed';
+
+  const ghostFooterClass =
+    'inline-flex w-full min-h-11 h-auto items-center justify-center rounded-xl border-0 bg-transparent px-4 py-2.5 text-center text-sm font-medium leading-snug text-surface-600 cursor-pointer ' +
+    'transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ' +
+    'hover:enabled:bg-surface-100 hover:enabled:text-surface-950 ' +
+    'motion-safe:enabled:active:scale-[0.98] ' +
+    'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-surface-500 ' +
+    'disabled:opacity-100 disabled:text-surface-400 disabled:cursor-not-allowed';
+
+  const verifyDifferentClass =
+    'inline-flex min-h-11 items-center justify-center rounded-lg border-0 bg-transparent px-3 py-2 text-[13.5px] font-medium text-surface-600 underline decoration-surface-400 underline-offset-4 cursor-pointer ' +
+    'transition-colors duration-150 hover:text-surface-950 hover:decoration-surface-950 ' +
+    'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-surface-500';
 
   const ghostLinkClass =
     'inline-flex min-h-9 [@media(pointer:coarse)]:min-h-11 items-center justify-center gap-1.5 rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-[13px] font-medium text-surface-600 cursor-pointer ' +
@@ -507,20 +534,19 @@
   </svg>
 {/snippet}
 
+{#snippet lockIcon(sizeClass = 'h-5 w-5')}
+  <svg class="{sizeClass} flex-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="4" y="11" width="16" height="10" rx="2.5" />
+    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+  </svg>
+{/snippet}
+
 {#snippet walletIcon(sizeClass = 'h-5 w-5')}
   <svg class="{sizeClass} flex-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M4 7.5A2.5 2.5 0 0 1 6.5 5H18a2 2 0 0 1 2 2v1.5" />
     <rect x="4" y="8" width="16" height="11" rx="2.5" />
     <path d="M16 13.5h4" />
     <circle cx="16.25" cy="13.5" r="0.6" fill="currentColor" stroke="none" />
-  </svg>
-{/snippet}
-
-{#snippet externalIcon(sizeClass = 'h-3 w-3')}
-  <svg class="{sizeClass} flex-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="M14 5h5v5" />
-    <path d="M19 5l-9 9" />
-    <path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
   </svg>
 {/snippet}
 
@@ -532,22 +558,16 @@
 >
   <div class="flex min-h-0 flex-1 flex-col {inFrame ? 'w-full' : 'mx-auto w-full max-w-[420px]'}">
     <header class="flex shrink-0 flex-col items-center border-b border-surface-200 px-5 {inFrame ? 'pt-2' : 'pt-6'} pb-2.5 text-center">
-      <div class="mb-0.5 inline-flex items-center gap-1.5 text-[11.5px] font-medium leading-4 text-surface-500">
-        <Icon name="key" class="h-3 w-3 text-surface-400" />
+      <div class="mb-0.5 inline-flex items-center gap-1.5 text-[12px] font-semibold leading-4 text-surface-700">
+        <Icon name="key" class="h-3.5 w-3.5 text-surface-700" />
         <span>{copy.brand}</span>
       </div>
       {#if host}
         <h1
-          class="flex max-w-full items-center justify-center gap-1.5 text-[18px] font-semibold leading-[22px] tracking-[-0.018em] text-surface-950 text-balance [overflow-wrap:anywhere]"
+          class="max-w-full text-[18px] font-semibold leading-[22px] tracking-[-0.018em] text-surface-950 text-balance [overflow-wrap:anywhere]"
           data-testid="present-host"
           translate="no"
-        >
-          <svg class="h-3.5 w-3.5 shrink-0 text-surface-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="4" y="11" width="16" height="10" rx="2.5" />
-            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-          </svg>
-          <span class="min-w-0">{host}</span>
-        </h1>
+        >{host}</h1>
         {#if request?.displayName}
           <p class="mt-0.5 max-w-full truncate text-[12.5px] font-normal leading-[17px] text-surface-500" title={request.displayName} data-testid="present-display-name">
             {request.displayName}
@@ -558,7 +578,7 @@
       {/if}
     </header>
 
-    <main class="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-5 py-2" data-testid="present-body">
+    <main class="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-5 {topFlow ? 'pt-5 pb-2' : 'py-2'}" data-testid="present-body">
       <div class="w-full {topAlignedBody ? '' : 'my-auto'}">
         {#if screen === 'failed'}
           <div class="pc-enter flex flex-col items-center gap-3 text-center">
@@ -616,7 +636,7 @@
         {:else if screen === 'not-owner'}
           <div class="pc-enter flex flex-col items-center gap-3 text-center">
             <div class="{neutralTileClass} text-surface-500">
-              <Icon name="alert" class="h-5 w-5" />
+              {@render lockIcon('h-5 w-5')}
             </div>
             <div class="flex flex-col gap-1">
               <h2 class="text-[16px] font-semibold leading-[22px] tracking-[-0.012em] text-surface-950 text-balance">{copy.notOwnerHeading}</h2>
@@ -655,101 +675,92 @@
           </div>
         {:else if screen === 'confirm' && request?.requirement && chosen}
           <div class="pc-enter w-full">
-            <dl
-              class="divide-y divide-surface-200 rounded-xl border border-surface-200 bg-white shadow-[0_1px_2px_rgba(10,10,10,0.04)]"
-              data-testid="present-rows"
-            >
-              <div class="flex items-start justify-between gap-4 {choices.length > 1 ? 'px-3.5 py-2.5' : 'px-4 py-3'}">
-                <dt class="flex shrink-0 items-center gap-2 text-[13.5px] leading-[20px] text-surface-500">
-                  <span class="text-surface-400">{@render mailIcon('h-4 w-4')}</span>
-                  <span>{copy.sharingRow}</span>
-                </dt>
-                <dd class="min-w-0 text-right">
-                  <span class="block text-[13.5px] font-semibold leading-[20px] text-surface-950 [overflow-wrap:anywhere]">
-                    {sharingLabel(request.requirement, chosen.email)}
-                  </span>
-                  {#if request.requirement.kind === 'emailDomain'}
-                    <span class="mt-0.5 block text-[12px] font-normal leading-[16px] text-surface-500">
-                      {copy.emailDomainPrivacy}
-                    </span>
-                  {/if}
-                </dd>
-              </div>
-              <div class="flex items-center justify-between gap-4 {choices.length > 1 ? 'px-3.5 py-2.5' : 'px-4 py-3'}">
-                <dt class="flex shrink-0 items-center gap-2 text-[13.5px] leading-[20px] text-surface-500">
-                  <Icon name="shield" class="h-4 w-4 text-surface-400" />
-                  <span>{copy.accessRow}</span>
-                </dt>
-                <dd class="text-right text-[13.5px] font-medium leading-[20px] text-surface-900">
-                  {copy.noAccountAccess}
-                </dd>
-              </div>
-            </dl>
-
             {#if choices.length > 1}
-              <fieldset class="mt-3 border-0 p-0" aria-labelledby="present-picker-legend" data-testid="present-picker">
-                <div class="mb-1.5 flex items-center justify-between gap-2">
-                  <span id="present-picker-legend" class="text-[12.5px] font-medium leading-[17px] text-surface-500">{copy.chooseEmail}</span>
-                  {#if request.requirement.kind === 'exactEmail' && request.allowAcquire}
-                    <button
-                      type="button"
-                      class="-mr-1.5 inline-flex min-h-8 [@media(pointer:coarse)]:min-h-11 items-center rounded-lg border-0 bg-transparent px-1.5 py-1 text-[12.5px] font-medium text-surface-600 cursor-pointer transition-colors duration-150 hover:bg-surface-100 hover:text-surface-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-surface-500"
-                      onclick={verifyDifferentEmail}
-                    >
-                      {copy.verifyDifferent}
-                    </button>
-                  {/if}
-                </div>
-                <div class="flex flex-col gap-1.5">
-                  {#each choices as choice (choice.recordId)}
-                    {@const selected = chosenId === choice.recordId}
-                    <label
-                      class="group flex min-h-11 cursor-pointer items-center gap-2.5 rounded-[10px] border px-3 py-2.5 transition-[background-color,border-color,box-shadow] duration-150 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-surface-950 {selected
-                        ? 'border-surface-950 bg-white ring-1 ring-surface-950'
-                        : 'border-surface-200 bg-white hover:border-surface-300 hover:bg-surface-50'}"
-                    >
-                      <input
-                        type="radio"
-                        class="sr-only"
-                        name="present-email"
-                        value={choice.recordId}
-                        bind:group={chosenId}
-                      />
-                      <span
-                        class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors duration-150 {selected
-                          ? 'border-surface-950 bg-surface-950 text-white'
-                          : 'border-surface-300 bg-white group-hover:border-surface-400'}"
-                        aria-hidden="true"
+              <h2 id="present-picker-heading" class="text-center text-[16px] font-semibold leading-[22px] tracking-[-0.012em] text-surface-950 text-balance">
+                {copy.chooseEmailHeading}
+              </h2>
+              <p class="mt-1 text-center text-[14px] leading-[20px] text-surface-600 text-balance">
+                {copy.chooseEmailLine}
+              </p>
+              <div class="mt-4" data-testid="present-rows">
+                <fieldset class="border-0 p-0" aria-labelledby="present-picker-heading" data-testid="present-picker">
+                  <div class="flex flex-col gap-1.5">
+                    {#each choices as choice (choice.recordId)}
+                      {@const selected = chosenId === choice.recordId}
+                      <label
+                        class="group flex min-h-[46px] cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 transition-[background-color,border-color,box-shadow] duration-150 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-surface-950 {selected
+                          ? 'border-surface-950 bg-white ring-1 ring-surface-950'
+                          : 'border-surface-300 bg-white hover:border-surface-400 hover:bg-surface-50'}"
                       >
-                        {#if selected}
-                          <Icon name="check" class="h-2.5 w-2.5" />
-                        {/if}
-                      </span>
-                      <span class="min-w-0 flex-1 text-[13.5px] font-medium leading-[19px] text-surface-900 [overflow-wrap:anywhere]">
-                        {choice.email}
-                      </span>
-                    </label>
-                  {/each}
-                </div>
-              </fieldset>
-            {:else if request.requirement.kind === 'exactEmail' && request.allowAcquire}
-              <div class="mt-2.5 flex justify-center">
-                <button type="button" class={ghostLinkClass} onclick={verifyDifferentEmail}>
-                  {copy.verifyDifferent}
-                </button>
+                        <input
+                          type="radio"
+                          class="sr-only"
+                          name="present-email"
+                          value={choice.recordId}
+                          bind:group={chosenId}
+                        />
+                        <span
+                          class="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 {selected
+                            ? 'bg-surface-950'
+                            : 'border border-surface-400 bg-white group-hover:border-surface-500'}"
+                          aria-hidden="true"
+                        >
+                          {#if selected}
+                            <span class="h-[6px] w-[6px] rounded-full bg-white"></span>
+                          {/if}
+                        </span>
+                        <span class="min-w-0 flex-1 text-[14.5px] font-medium leading-[20px] text-surface-950 [overflow-wrap:anywhere]">
+                          {choice.email}
+                        </span>
+                      </label>
+                    {/each}
+                  </div>
+                </fieldset>
               </div>
+              {#if request.requirement.kind === 'exactEmail' && request.allowAcquire}
+                <div class="mt-1 flex justify-center">
+                  <button type="button" class={verifyDifferentClass} onclick={verifyDifferentEmail}>
+                    {copy.verifyDifferent}
+                  </button>
+                </div>
+              {/if}
+            {:else}
+              <h2 class="text-center text-[16px] font-semibold leading-[22px] tracking-[-0.012em] text-surface-950 text-balance">
+                {request.requirement.kind === 'emailDomain' ? copy.confirmDomainHeading : copy.confirmEmailHeading}
+              </h2>
+              <p class="mt-1 text-center text-[14px] leading-[20px] text-surface-600 text-balance">
+                {request.requirement.kind === 'emailDomain' ? copy.confirmDomainLine : copy.confirmEmailLine}
+              </p>
+              <div
+                class="mt-4 flex min-h-[60px] items-center gap-3 rounded-xl border border-surface-300 bg-white px-3.5 py-3"
+                data-testid="present-rows"
+              >
+                <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-100 text-surface-700" aria-hidden="true">
+                  {@render mailIcon('h-[18px] w-[18px]')}
+                </span>
+                <span class="min-w-0 text-[15px] font-semibold leading-[20px] text-surface-950 [overflow-wrap:anywhere]">
+                  {sharingLabel(request.requirement, chosen.email)}
+                </span>
+              </div>
+              {#if request.requirement.kind === 'exactEmail' && request.allowAcquire}
+                <div class="mt-1 flex justify-center">
+                  <button type="button" class={verifyDifferentClass} onclick={verifyDifferentEmail}>
+                    {copy.verifyDifferent}
+                  </button>
+                </div>
+              {/if}
             {/if}
           </div>
         {:else if screen === 'verify' && request?.requirement}
           <div class="pc-enter w-full">
-            <h2 class="text-[16px] font-semibold leading-[22px] tracking-[-0.012em] text-surface-950 text-balance">{copy.verifyTitle}</h2>
-            <form class="mt-2.5 flex flex-col gap-2.5" onsubmit={(event) => { event.preventDefault(); void sendCode(); }}>
-              <div class="flex flex-col gap-1.5">
+            <h2 class="text-center text-[16px] font-semibold leading-[22px] tracking-[-0.012em] text-surface-950 text-balance">{copy.verifyTitle}</h2>
+            <form class="mt-3 flex flex-col" onsubmit={(event) => { event.preventDefault(); void sendCode(); }}>
+              <div class="flex flex-col">
                 <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
                   <label for="present-email" class="text-[13px] font-medium leading-[18px] text-surface-700">
                     {copy.emailLabel}
                   </label>
-                  {#if domainHelper && !problem}
+                  {#if domainHelper}
                     <span id="present-email-help" class="text-[12px] leading-[16px] text-surface-500">{domainHelper}</span>
                   {/if}
                 </div>
@@ -761,32 +772,33 @@
                   autocapitalize="none"
                   spellcheck={false}
                   placeholder={emailPlaceholder}
-                  aria-invalid={problem ? 'true' : undefined}
-                  aria-describedby={problem ? 'present-problem' : domainHelper ? 'present-email-help' : undefined}
-                  class="h-11 w-full rounded-xl border border-surface-300 bg-white px-3.5 text-base text-surface-950 placeholder:text-surface-400 transition-[border-color,box-shadow] duration-150 focus:outline-none focus-visible:border-surface-950 focus-visible:ring-[3px] focus-visible:ring-surface-950/10 sm:text-sm"
+                  aria-invalid={problem && !noPasskeyHere ? 'true' : undefined}
+                  aria-describedby={emailDescribedBy}
+                  class="mt-1.5 h-11 w-full rounded-xl border border-surface-300 bg-white px-3.5 text-base text-surface-950 placeholder:text-surface-400 transition-[border-color,box-shadow] duration-150 focus:outline-none focus-visible:border-surface-950 focus-visible:ring-[3px] focus-visible:ring-surface-950/10 sm:text-sm"
                   bind:value={email}
                   oninput={() => { problem = ''; }}
                   data-testid="present-email"
                 />
-              </div>
-              <div
-                class="rounded-xl border border-surface-200 bg-surface-100/70 px-3 py-2 text-[12.5px] leading-[17.5px] text-surface-700"
-                data-testid="present-consent"
-              >
-                <p>{consentLine({ requirement: request.requirement, email, host, plan: savePlan })}</p>
-                {#if needsSetup && !savesToTinyCloud(savePlan)}
-                  <a
-                    class="mt-1.5 flex min-h-7 [@media(pointer:coarse)]:min-h-9 items-center gap-1 border-t border-surface-200 pt-1.5 text-[12.5px] font-medium text-surface-900 underline decoration-surface-300 underline-offset-4 transition-colors duration-150 hover:decoration-surface-900 focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-surface-500"
-                    href={TINYCLOUD_ONE_SETUP_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    data-testid="present-setup-link"
-                  >
-                    <span>{copy.setupLink}</span>
-                    {@render externalIcon('h-3 w-3 text-surface-500')}
-                  </a>
+                {#if problem && !noPasskeyHere}
+                  <p id="present-problem" data-testid="present-problem" role="alert" class="mt-1.5 text-[13px] leading-[18px] text-[#b91c1c]">
+                    {problem}
+                  </p>
                 {/if}
               </div>
+              <p class="mt-3 text-[13px] leading-[18px] text-surface-600" data-testid="present-consent">
+                {consentLine({ requirement: request.requirement, email, host, plan: savePlan })}
+              </p>
+              {#if needsSetup && !savesToTinyCloud(savePlan)}
+                <a
+                  class="mt-2 inline-flex min-h-9 self-start [@media(pointer:coarse)]:min-h-11 items-center text-[13px] font-medium text-surface-700 underline decoration-surface-400 underline-offset-4 transition-colors duration-150 hover:text-surface-950 hover:decoration-surface-950 focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-surface-500"
+                  href={TINYCLOUD_ONE_SETUP_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="present-setup-link"
+                >
+                  {copy.setupLink}
+                </a>
+              {/if}
             </form>
           </div>
         {:else if screen === 'code'}
@@ -848,7 +860,7 @@
             <Icon name="alert" class="mt-0.5 h-[15px] w-[15px] shrink-0" />
             <span>{copy.passkeysUnavailable(host)}</span>
           </div>
-        {:else if problem && screen !== 'failed'}
+        {:else if problem && screen !== 'failed' && screen !== 'verify'}
           <div
             id="present-problem"
             class="mt-2.5 flex items-start gap-2 rounded-xl border border-[var(--color-red-line)] bg-[var(--color-red-wash)] px-3 py-2.5 text-[13px] leading-[18px] text-[#9f2424]"
@@ -876,41 +888,45 @@
       </div>
     </main>
 
-    <footer class="flex shrink-0 flex-col gap-2 px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
+    <footer class="flex shrink-0 flex-col gap-1 px-5 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
       {#if screen === 'failed' || noPasskeyHere || noWindowHere}
         <button type="button" class={secondaryClass} onclick={cancel}>{copy.close}</button>
       {:else if host && !signedIn && !inFrame}
         <button type="button" class={primaryClass} onclick={signInWindow}>{copy.signIn}</button>
-        <button type="button" class={secondaryClass} onclick={cancel}>{copy.cancel}</button>
+        <button type="button" class={ghostFooterClass} onclick={cancel}>{copy.cancel}</button>
       {:else if screen === 'owner'}
         <button type="button" bind:this={gated} class={`${primaryClass} present-action`} disabled={!armed || busy} onclick={openAsOwner}>
           {#if busy}{@render spinnerIcon('h-4 w-4')}{/if}
           <span>{busy ? copy.sharingNow : copy.ownerButton}</span>
         </button>
-        <button type="button" class={secondaryClass} onclick={cancel}>{copy.cancel}</button>
+        <button type="button" class={ghostFooterClass} onclick={cancel}>{copy.cancel}</button>
       {:else if screen === 'external' && key}
         <button type="button" bind:this={gated} class={`${primaryClass} present-action text-balance`} disabled={!armed || busy} onclick={continueWithWallet}>
           {copy.externalButton(host ?? '', key.address)}
         </button>
-        <button type="button" class={secondaryClass} onclick={cancel}>{copy.cancel}</button>
+        <button type="button" class={ghostFooterClass} onclick={cancel}>{copy.cancel}</button>
       {:else if screen === 'confirm'}
         <button type="button" bind:this={gated} class={`${primaryClass} present-action`} disabled={!armed || busy || !chosen} onclick={confirmShare}>
           {#if busy}{@render spinnerIcon('h-4 w-4')}{/if}
           <span>{busy ? copy.sharingNow : copy.confirm}</span>
         </button>
-        <button type="button" class={secondaryClass} onclick={cancel}>{copy.cancel}</button>
+        <button type="button" class={ghostFooterClass} onclick={cancel}>{copy.cancel}</button>
       {:else if screen === 'verify'}
         <button type="button" bind:this={gated} class={`${primaryClass} present-action`} disabled={!armed || busy} onclick={() => sendCode()}>
           {#if busy}{@render spinnerIcon('h-4 w-4')}{/if}
           <span>{busy ? copy.sendingCode : copy.sendCode}</span>
         </button>
-        <button type="button" class={secondaryClass} onclick={cancel}>{copy.cancel}</button>
+        {#if verifyFromConfirm}
+          <button type="button" class={ghostFooterClass} onclick={backToConfirm}>{copy.back}</button>
+        {:else}
+          <button type="button" class={ghostFooterClass} onclick={cancel}>{copy.cancel}</button>
+        {/if}
       {:else if screen === 'code'}
         <button type="button" class={primaryClass} disabled={busy || !codeComplete(code)} onclick={submitCode}>
           {#if busy}{@render spinnerIcon('h-4 w-4')}{/if}
           <span>{busy ? copy.verifyingNow : copy.verify}</span>
         </button>
-        <button type="button" class={secondaryClass} onclick={cancel}>{copy.cancel}</button>
+        <button type="button" class={ghostFooterClass} onclick={cancel}>{copy.cancel}</button>
       {:else if screen === 'none' || screen === 'not-owner' || screen === 'no-key'}
         <button type="button" class={secondaryClass} onclick={cancel}>{copy.close}</button>
       {:else if screen !== 'working'}
@@ -934,5 +950,9 @@
 
   .pc-enter {
     animation: pc-enter 180ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  #present-email:focus-visible {
+    outline: none;
   }
 </style>

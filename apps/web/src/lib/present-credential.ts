@@ -394,21 +394,25 @@ export function passkeyRefusalLine(code: string | undefined, screen: PasskeyScre
 
 /** The one consent line of the first-time screen. */
 export function consentLine(options: { requirement: PresentRequirement; email: string; host: string; plan: SavePlan }): string {
-  const { requirement, host, plan } = options;
+  const { requirement, plan } = options;
   const email = options.email.trim().toLowerCase();
-  const valid = emailDomainOf(email) !== null;
+  const domain = emailDomainOf(email);
+  const valid = domain !== null;
   const shown = valid ? email : 'your email';
-  let shared: string;
-  if (requirement.kind === 'exactEmail') {
-    shared = valid ? email : 'it';
-  } else if (valid) {
-    shared = `only @${emailDomainOf(email)}`;
-  } else {
-    shared = requirement.domains.length === 1 ? `only @${requirement.domains[0]}` : 'only its domain';
+  if (requirement.kind === 'emailDomain') {
+    const acceptedDomain = domain && requirement.domains.includes(domain) ? domain : null;
+    const shared = acceptedDomain
+      ? `only @${acceptedDomain}`
+      : requirement.domains.length === 1
+        ? `only @${requirement.domains[0]}`
+        : 'only its domain';
+    return savesToTinyCloud(plan)
+      ? `We'll email you a code. Then OpenKey saves ${shown} to your TinyCloud and shares ${shared} with this site.`
+      : `We'll email you a code. Then OpenKey shares ${shared} with this site, for this visit. It won't be saved to your TinyCloud.`;
   }
   return savesToTinyCloud(plan)
-    ? `Verify ${shown}, save it to your TinyCloud, and share ${shared} with ${host}.`
-    : `Verify ${shown} and share ${shared} with ${host} for this visit (not saved to your TinyCloud).`;
+    ? `We'll email you a code. Then OpenKey saves ${shown} to your TinyCloud and shares it with this site.`
+    : `We'll email you a code. Then OpenKey shares ${shown} with this site, for this visit. It won't be saved to your TinyCloud.`;
 }
 
 export const presentCredentialCopy = {
@@ -420,26 +424,33 @@ export const presentCredentialCopy = {
   accessRow: 'Access',
   emailDomainPrivacy: 'Your full email stays private',
   noAccountAccess: 'No account access',
-  confirm: 'Confirm',
+  confirm: 'Share and continue',
+  confirmEmailHeading: 'Share your email with this site?',
+  confirmEmailLine: "It will see your full email address. It won't get access to your account.",
+  confirmDomainHeading: 'Share your email domain with this site?',
+  confirmDomainLine: "It will see only the part after the @, not your full email. It won't get access to your account.",
+  chooseEmailHeading: 'Choose an email to share',
+  chooseEmailLine: "This site will see the full address. It won't get access to your account.",
   cancel: 'Cancel',
+  back: 'Back',
   close: 'Close',
-  verifyDifferent: 'Verify a different email',
+  verifyDifferent: 'Use a different email',
   chooseEmail: 'Choose an email',
   ownerHeading: 'Open as site owner',
   ownerLine: (_host: string) => 'You own this site. OpenKey opens it without sharing any email.',
-  ownerButton: 'Open your own site as its owner',
+  ownerButton: 'Open as owner',
   notOwnerHeading: 'Owner access only',
-  notOwner: (host: string) => `Only the owner of ${host} can open it here.`,
+  notOwner: (_host: string) => 'Only the owner can open this site here.',
   externalHeading: 'Continue with your wallet',
-  externalLine: (host: string) => `This account signs with your own wallet. ${host} will ask your wallet to sign next.`,
-  externalButton: (host: string, address: string) => `Continue to ${host} as ${shortAddress(address)}`,
+  externalLine: (_host: string) => 'This account signs with your own wallet. This site will ask your wallet to sign next.',
+  externalButton: (_host: string, address: string) => `Continue as ${shortAddress(address)}`,
   noneHeading: 'No matching email',
-  noneFound: (host: string) => `You don't have a saved email that ${host} accepts.`,
+  noneFound: (_host: string) => "You don't have a saved email this site accepts.",
   verifyTitle: 'Verify your email',
   emailLabel: 'Email address',
   sendCode: 'Send code',
   sendingCode: 'Sending code…',
-  setupLink: 'Finish setting up your TinyCloud in TinyCloud One',
+  setupLink: 'Finish setting up your TinyCloud',
   emailInvalid: 'Enter a valid email address.',
   codeTitle: 'Enter the code',
   codeSent: (email: string) => `We sent an 8-digit code to ${email}.`,
@@ -460,7 +471,7 @@ export const presentCredentialCopy = {
   noKeyHeading: 'No key available',
   noKey: 'This OpenKey account has no key to use here.',
   failedHeading: "Couldn't open this request",
-  failed: 'OpenKey could not finish this. Try again.',
+  failed: "OpenKey couldn't finish this. Close this and try again from the site.",
   invalidRequest: "This site's request can't be shown.",
   reopenInWindow: 'Continue in a new window to confirm.',
   openInBrowser: (host: string) => `Open ${host} in a browser to confirm.`,
