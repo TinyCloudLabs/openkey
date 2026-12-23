@@ -50,6 +50,7 @@ model User {
   oauthAccessTokens              OauthAccessToken[]
   oauthRefreshTokens             OauthRefreshToken[]
   oauthConsents                  OauthConsent[]
+  mcpOAuthGrants                 McpOAuthGrant[]
   appSignInDays                  AppSignInDay[]
   tinyCloudManageKeyAppPreferences TinyCloudManageKeyAppPreference[]
   tinyCloudManageKeyControlEvents  TinyCloudManageKeyControlEvent[]
@@ -1210,6 +1211,29 @@ model OauthClientAssertion {
 
   @@index([expiresAt])
   @@map("oauth_client_assertion")
+}
+
+// Pre-approved TinyCloud bootstrap delegation signed during a single OAuth consent
+// for a hosted MCP resource server (TC-2170). Pulled by the registered resource server
+// on the client's first authenticated call, bound to the tenant's sessionDid.
+model McpOAuthGrant {
+  id         String   @id @default(cuid())
+  userId     String
+  clientId   String
+  resource   String
+  sessionDid String
+  ownerDid   String
+  delegation Json
+  renewal    Json?
+  approvedAt DateTime
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, clientId, resource])
+  @@index([userId, clientId])
+  @@map("mcp_oauth_grant")
 }
 
 // TC-773 native TinyCloud delegation. A pushed authorization request from a

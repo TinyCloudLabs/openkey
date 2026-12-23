@@ -8,6 +8,7 @@
   import NativeDelegationConsent from './NativeDelegationConsent.svelte';
   import { isTermsRequired } from '$lib/terms';
   import { termsRefused } from '$lib/terms-gate';
+  import { isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
 
   const session = authClient.useSession();
 
@@ -20,6 +21,17 @@
   let submitting = $state(false);
   let error = $state('');
   let fetched = $state(false);
+  type McpDelegationState = {
+    supported: true;
+    contextToken: string;
+    permissionLines: string[];
+    grantLifetimeSeconds: number;
+    renewalOffered: boolean;
+    leaseLifetimeSeconds?: number;
+    passkey?: ApprovalPasskeyNeed;
+  };
+  let mcpDelegation = $state<McpDelegationState | null>(null);
+  let mcpRenew = $state(true);
 
   // The signed query params (up to and including sig); the consent endpoint verifies them.
   function signedOAuthParams(search: string): URLSearchParams | undefined {
@@ -105,14 +117,72 @@
     // Session is resolved and user is authenticated - fetch client info
     fetched = true;
     if (nativeRequest) { loading = false; return; }
+    if (requestedScopes.has('tinycloud:mcp')) {
+      void prepareMcpDelegation();
+    }
     fetchClientInfo();
   });
+
+  async function prepareMcpDelegation() {
+    const oauthQuery = getOAuthQuery();
+    if (!oauthQuery) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/oauth/mcp-delegation/prepare`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oauth_query: oauthQuery }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.supported === true && typeof data.contextToken === 'string') {
+        mcpDelegation = data as McpDelegationState;
+        mcpRenew = Boolean(data.renewalOffered);
+      }
+    } catch {
+      // Fall back to standard OAuth consent when single-approval prep is unavailable.
+    }
+  }
 
   async function handleConsent(accept: boolean) {
     submitting = true;
     error = '';
 
     try {
+      if (accept && mcpDelegation?.supported) {
+        let passkeyPayload: Record<string, unknown> = {};
+        if (mcpDelegation.passkey?.required) {
+          const resolved = await resolveApprovalPasskey(mcpDelegation.passkey);
+          passkeyPayload = {
+            ...(resolved.passkeyAssertion ? { passkeyAssertion: resolved.passkeyAssertion } : {}),
+            ...(resolved.approvalStepUpId ? { approvalStepUpId: resolved.approvalStepUpId } : {}),
+          };
+        }
+        const approveRes = await fetch(`${API_BASE}/api/oauth/mcp-delegation/approve`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contextToken: mcpDelegation.contextToken,
+            renew: mcpDelegation.renewalOffered && mcpRenew,
+            ...passkeyPayload,
+          }),
+        });
+        const approveData = await approveRes.json().catch(() => null);
+        if (isTermsRequired(approveRes.status, approveData)) {
+          submitting = false;
+          termsRefused();
+          return;
+        }
+        if (!approveRes.ok) {
+          error = isPasskeyApprovalRefusal(approveData)
+            ? (approveData.error || 'Passkey verification failed')
+            : (approveData?.error || 'Could not approve TinyCloud access');
+          submitting = false;
+          return;
+        }
+      }
+
       const res = await fetch(`${API_BASE}/api/auth/oauth2/consent`, {
         method: 'POST',
         credentials: 'include',
@@ -235,12 +305,23 @@
             </li>
             {/if}
             {#if requestedScopes.has('tinycloud:mcp')}
-            <li class="flex items-center gap-2 text-surface-700">
-              <svg class="w-4 h-4 text-primary-600 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
-              </svg>
-              Connect to TinyCloud. You approve access to your data separately.
-            </li>
+              {#if mcpDelegation?.supported}
+                {#each mcpDelegation.permissionLines as line}
+                <li class="flex items-center gap-2 text-surface-700">
+                  <svg class="w-4 h-4 text-primary-600 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+                  </svg>
+                  {line}
+                </li>
+                {/each}
+              {:else}
+                <li class="flex items-center gap-2 text-surface-700">
+                  <svg class="w-4 h-4 text-primary-600 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+                  </svg>
+                  Connect to TinyCloud. You approve access to your data separately.
+                </li>
+              {/if}
             {/if}
             {#if requestedScopes.has('offline_access')}
             <li class="flex items-center gap-2 text-surface-700">
@@ -260,6 +341,12 @@
             {/each}
           </ul>
         </div>
+        {#if mcpDelegation?.supported && mcpDelegation.renewalOffered && mcpDelegation.leaseLifetimeSeconds}
+          <label class="mt-3 flex items-center gap-2 text-sm text-surface-700 cursor-pointer">
+            <input type="checkbox" bind:checked={mcpRenew} class="rounded border-surface-300 text-primary-600" />
+            <span>Keep connected automatically for up to {Math.round(mcpDelegation.leaseLifetimeSeconds / 86400)} days</span>
+          </label>
+        {/if}
         {#if everyScopeDescribed}
           <p class="mt-3 text-xs text-surface-500">
             {#if identityOnlyConsent}

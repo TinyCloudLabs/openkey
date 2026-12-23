@@ -45,6 +45,8 @@ import { termsRelease } from './services/terms';
 import { allowBeforeTerms, allowBeforeTermsWhen, allowBrowserBeforeTerms, createTermsSessionGuard, createTermsSubjectGuard } from './middleware/terms';
 import { oauthAdminRouter } from './routes/oauth-admin';
 import { createResourceIntrospectRouter } from './routes/oauth-resource-introspect';
+import { createResourceMcpGrantRouter } from './routes/oauth-resource-mcp-grant';
+import { createMcpOAuthDelegationRouter } from './routes/mcp-oauth-delegation';
 import { MCP_AUDIENCES, oauthValidAudiences } from './oauth-config';
 import { createOauthBrandingRouter } from './routes/oauth-branding';
 import { passkeyProxyRouter } from './routes/passkey-proxy';
@@ -312,7 +314,7 @@ app.post('/api/auth/oauth2/tinycloud/stepup', (c) => handleNativeStepUpRequest(c
 
 // The key set /api/auth/jwks serves, read server-side. Through auth.handler the read would share the
 // public /jwks rate-limit bucket, which any caller can fill, and every token check would then fail.
-const jwtApi = auth.api as unknown as { getJwks(): Promise<JSONWebKeySet> };
+const jwtApi = auth.api as unknown as { getJwks(): Promise<JSONWebKeySet>; signJWT(input: { body: { payload: Record<string, unknown> } }): Promise<{ token: string }> };
 const readSigningKeys = () => jwtApi.getJwks();
 const tokenAudiences = oauthValidAudiences(process.env.BETTER_AUTH_URL!);
 const reviewerTokenVerifier = createAccessTokenVerifier({ issuer: oauthIssuer, getJwks: readSigningKeys });
@@ -320,6 +322,12 @@ const reviewerTokenVerifier = createAccessTokenVerifier({ issuer: oauthIssuer, g
 // Token status check for registered resource servers (the hosted MCP server).
 // The provider's own /oauth2/introspect, further down, is untouched.
 app.route('/api/oauth/resource/introspect', createResourceIntrospectRouter({
+  prisma: authPrisma,
+  issuer: oauthIssuer,
+  validAudiences: tokenAudiences,
+  getJwks: readSigningKeys,
+}));
+app.route('/api/oauth/resource/mcp-grant', createResourceMcpGrantRouter({
   prisma: authPrisma,
   issuer: oauthIssuer,
   validAudiences: tokenAudiences,
@@ -533,6 +541,14 @@ app.route('/api/delegate/handoffs', preparedHandoffRouter);
 app.route('/api/delegate/owner-revocation', ownerRevocationRouter);
 app.route('/api/delegate', delegateRouter);
 app.route('/api/oauth/tinycloud/requests', createNativeDelegationConsentRouter(authPrisma));
+app.route('/api/oauth/mcp-delegation', createMcpOAuthDelegationRouter({
+  prisma: authPrisma,
+  sessionMiddleware: requireSession,
+  issuer: oauthIssuer,
+  authSecret: process.env.BETTER_AUTH_SECRET!,
+  validAudiences: tokenAudiences,
+  signJwt: async (payload) => (await jwtApi.signJWT({ body: { payload } })).token,
+}));
 app.route('/api/approval-step-up', createApprovalStepUpRouter(authPrisma));
 app.route('/api/oauth/tinycloud', createOauthBrandingRouter(authPrisma));
 app.route('/api/device-authorizations', deviceAuthorizationRouter);
