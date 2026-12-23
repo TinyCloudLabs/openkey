@@ -58,8 +58,8 @@
   function handlePaste(event: ClipboardEvent & { currentTarget: HTMLInputElement }) {
     const pasted = event.clipboardData?.getData('text') ?? '';
     const next = pasted.replace(/\D/g, '').slice(0, 8);
-    if (!next) return;
     event.preventDefault();
+    if (!next) return;
     event.currentTarget.value = next;
     onchange?.(next);
   }
@@ -84,13 +84,7 @@
       {#each group as index (index)}
         <span
           class="grid h-[46px] w-[34px] flex-none place-items-center rounded-[10px] border font-mono text-[20px] font-semibold tabular-nums transition-[border-color,background-color,box-shadow] duration-150 min-[400px]:h-[48px] min-[400px]:w-[36px] {tileClass(index)}"
-        >
-          {#if digits[index]}
-            {digits[index]}
-          {:else if !disabled && focused && index === activeIndex()}
-            <span class="h-5 w-[1.5px] rounded-full bg-surface-950 motion-safe:animate-pulse"></span>
-          {/if}
-        </span>
+        >{digits[index] ?? ''}</span>
       {/each}
     {/each}
   </div>

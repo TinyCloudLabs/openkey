@@ -115,7 +115,7 @@
   }));
   const noWindowHere = $derived(inFrame && !visibility.coverUsable && !windowOffered && gatedScreen);
   const topAlignedBody = $derived(
-    (screen === 'confirm' && choices.length > 1) ||
+    (screen === 'confirm' && choices.length > 2) ||
     (Boolean(host) && signedIn && inFrame && $termsGate.phase !== 'open'),
   );
   const domainHelper = $derived(
@@ -437,8 +437,9 @@
   }
 
   function handleCodeChange(digits: string) {
+    const changed = digits !== code;
     code = digits;
-    if (problem && digits.length > 0) problem = '';
+    if (problem && changed && digits.length > 0) problem = '';
     if (codeComplete(digits)) void submitCode();
   }
 
@@ -686,9 +687,9 @@
             </dl>
 
             {#if choices.length > 1}
-              <fieldset class="mt-3 m-0 border-0 p-0" data-testid="present-picker">
+              <fieldset class="mt-3 border-0 p-0" aria-labelledby="present-picker-legend" data-testid="present-picker">
                 <div class="mb-1.5 flex items-center justify-between gap-2">
-                  <legend class="p-0 text-[12.5px] font-medium leading-[17px] text-surface-500">{copy.chooseEmail}</legend>
+                  <span id="present-picker-legend" class="text-[12.5px] font-medium leading-[17px] text-surface-500">{copy.chooseEmail}</span>
                   {#if request.requirement.kind === 'exactEmail' && request.allowAcquire}
                     <button
                       type="button"
@@ -749,7 +750,7 @@
                     {copy.emailLabel}
                   </label>
                   {#if domainHelper && !problem}
-                    <span class="text-[12px] leading-[16px] text-surface-500">{domainHelper}</span>
+                    <span id="present-email-help" class="text-[12px] leading-[16px] text-surface-500">{domainHelper}</span>
                   {/if}
                 </div>
                 <input
@@ -760,6 +761,8 @@
                   autocapitalize="none"
                   spellcheck={false}
                   placeholder={emailPlaceholder}
+                  aria-invalid={problem ? 'true' : undefined}
+                  aria-describedby={problem ? 'present-problem' : domainHelper ? 'present-email-help' : undefined}
                   class="h-11 w-full rounded-xl border border-surface-300 bg-white px-3.5 text-base text-surface-950 placeholder:text-surface-400 transition-[border-color,box-shadow] duration-150 focus:outline-none focus-visible:border-surface-950 focus-visible:ring-[3px] focus-visible:ring-surface-950/10 sm:text-sm"
                   bind:value={email}
                   oninput={() => { problem = ''; }}
@@ -798,7 +801,7 @@
                 disabled={busy || noPasskeyHere}
                 hasError={Boolean(problem)}
                 label={copy.codeAriaLabel}
-                describedby="present-code-help"
+                describedby={problem ? 'present-code-help present-problem' : 'present-code-help'}
                 testid="present-code"
                 onchange={handleCodeChange}
               />
@@ -847,6 +850,7 @@
           </div>
         {:else if problem && screen !== 'failed'}
           <div
+            id="present-problem"
             class="mt-2.5 flex items-start gap-2 rounded-xl border border-[var(--color-red-line)] bg-[var(--color-red-wash)] px-3 py-2.5 text-[13px] leading-[18px] text-[#9f2424]"
             role="alert"
             data-testid="present-problem"
@@ -885,7 +889,7 @@
         </button>
         <button type="button" class={secondaryClass} onclick={cancel}>{copy.cancel}</button>
       {:else if screen === 'external' && key}
-        <button type="button" bind:this={gated} class={`${primaryClass} present-action`} disabled={!armed || busy} onclick={continueWithWallet}>
+        <button type="button" bind:this={gated} class={`${primaryClass} present-action text-balance`} disabled={!armed || busy} onclick={continueWithWallet}>
           {copy.externalButton(host ?? '', key.address)}
         </button>
         <button type="button" class={secondaryClass} onclick={cancel}>{copy.cancel}</button>

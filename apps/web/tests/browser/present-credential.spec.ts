@@ -703,6 +703,7 @@ test.describe('layout and input regressions', () => {
     const api = await mockApi(page, { replies: { prepare: prepared([OLDER, NEWER]) } });
     const frame = await openEmbed(page, { requirements: [EXACT_RULE] });
     await expect(frame.getByTestId('present-picker')).toBeVisible();
+    await expect(frame.getByRole('group', { name: 'Choose an email' })).toBeVisible();
     await expect(frame.getByRole('radio')).toHaveCount(2);
     const overflow = await frame.getByTestId('present-body').evaluate((el) => el.scrollHeight > el.clientHeight);
     expect(overflow).toBe(false);
@@ -722,14 +723,48 @@ test.describe('layout and input regressions', () => {
     const api = await mockApi(page, { replies: { prepare: prepared([]) } });
     const frame = await openEmbed(page, { ...domainRequest, emailHint: 'alex@acme.com' });
     await press(frame, frame.getByRole('button', { name: 'Send code' }));
-    await expect(frame.getByTestId('present-code')).toBeVisible();
-    await frame.getByTestId('present-code').evaluate((input) => {
+    const codeInput = frame.getByTestId('present-code');
+    await expect(codeInput).toBeVisible();
+    await codeInput.pressSequentially('48');
+    await codeInput.evaluate((input) => {
+      const data = new DataTransfer();
+      data.setData('text/plain', 'hello');
+      input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    });
+    await expect(codeInput).toHaveValue('48');
+    await codeInput.evaluate((input) => {
       const data = new DataTransfer();
       data.setData('text/plain', 'Code: 1234-5678');
       input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
     });
     await expect.poll(() => response(page)).toMatchObject({ success: true });
     expect(api.calls[2]!.body).toEqual({ intentId: 'intent-1', code: '12345678' });
+  });
+
+  test('email and code errors wire aria-invalid and aria-describedby to present-problem', async ({ page }) => {
+    await mockApi(page, {
+      replies: {
+        prepare: prepared([]),
+        'acquire-complete': { status: 400, body: { error: 'That code did not match. Try again.', code: 'code_rejected' } },
+      },
+    });
+    const frame = await openEmbed(page, domainRequest);
+    const emailInput = frame.getByTestId('present-email');
+    await expect(emailInput).toHaveAttribute('aria-describedby', 'present-email-help');
+    await emailInput.fill('alex@other.com');
+    await press(frame, frame.getByRole('button', { name: 'Send code' }));
+    await expect(frame.getByTestId('present-problem')).toHaveText('Use an email address at @acme.com.');
+    await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(emailInput).toHaveAttribute('aria-describedby', 'present-problem');
+
+    await emailInput.fill('alex@acme.com');
+    await press(frame, frame.getByRole('button', { name: 'Send code' }));
+    const codeInput = frame.getByTestId('present-code');
+    await expect(codeInput).toHaveAttribute('aria-describedby', 'present-code-help');
+    await codeInput.pressSequentially('12345678');
+    await expect(frame.getByTestId('present-problem')).toHaveText('That code did not match. Try again.');
+    await expect(codeInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(codeInput).toHaveAttribute('aria-describedby', 'present-code-help present-problem');
   });
 
   test('390px mobile viewport: no horizontal overflow and long external wallet label wraps cleanly', async ({ page }) => {
