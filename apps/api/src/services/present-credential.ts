@@ -12,7 +12,7 @@
 // State lives in memory for at most five minutes and is used once: the prepared request (the records read for the
 // screen) and the pending email verification. Credentials are read and written in their own short sessions
 // (credentials-space-client.ts).
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { getAddress, hexToBytes, isAddress, type Hex } from 'viem';
 import {
   composeOwnerAccessMessage,
@@ -56,6 +56,57 @@ import type { CredentialsSpaceLocation } from './credentials-space-client';
 
 /** The OpenCredentials witness: the only origin an email verification talks to. */
 export const PRESENT_CREDENTIAL_WITNESS_ORIGIN = 'https://witness.credentials.org';
+export const PRESENT_CREDENTIAL_ACQUISITIONS_URL = `${PRESENT_CREDENTIAL_WITNESS_ORIGIN}/v1/acquisitions`;
+export const EMAIL_VERIFICATION_CONTEXT_HEADER = 'X-OpenKey-Request-Context';
+export const EMAIL_VERIFICATION_CONTEXT_ISSUER = 'https://api.openkey.so/api/auth';
+export const EMAIL_VERIFICATION_CONTEXT_AUDIENCE = PRESENT_CREDENTIAL_WITNESS_ORIGIN;
+export const EMAIL_VERIFICATION_CONTEXT_PURPOSE = 'email-verification-context/v1';
+export const EMAIL_VERIFICATION_CONTEXT_REQUESTED_THROUGH = 'OpenKey';
+export const EMAIL_VERIFICATION_CONTEXT_TTL_SECONDS = 60;
+
+export interface EmailVerificationContextClaims {
+  iss: typeof EMAIL_VERIFICATION_CONTEXT_ISSUER;
+  aud: typeof EMAIL_VERIFICATION_CONTEXT_AUDIENCE;
+  purpose: typeof EMAIL_VERIFICATION_CONTEXT_PURPOSE;
+  jti: string;
+  iat: number;
+  exp: number;
+  requestedBy: string;
+  requestedThrough: typeof EMAIL_VERIFICATION_CONTEXT_REQUESTED_THROUGH;
+  holderDid: string;
+  emailSha256: string;
+}
+
+/**
+ * Normalizes a requesting site hostname (bare host or https:// URL without port/path/trailing dot)
+ * to lowercase ASCII DNS form, or returns null if invalid.
+ */
+export function normalizeRequestedByHost(audience: string): string | null {
+  if (typeof audience !== 'string' || audience.length === 0 || /[^\x21-\x7e]/.test(audience)) {
+    return null;
+  }
+  const lowered = audience.toLowerCase();
+  const host = lowered.startsWith('https://') ? lowered.slice('https://'.length) : lowered;
+  return DOMAIN.test(host) ? host : null;
+}
+
+/** Lowercase 64-hex SHA-256 digest of a canonical trimmed lowercase email address. */
+export function emailVerificationSha256(email: string): string {
+  return createHash('sha256').update(email.trim().toLowerCase(), 'utf8').digest('hex');
+}
+
+function withEmailVerificationContextHeader(base: typeof fetch, token: string): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const url = input instanceof Request ? input.url : String(input);
+    if (method === 'POST' && url === PRESENT_CREDENTIAL_ACQUISITIONS_URL) {
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      headers.set(EMAIL_VERIFICATION_CONTEXT_HEADER, token);
+      return await base(input, { ...init, headers });
+    }
+    return await base(input, init);
+  }) as typeof fetch;
+}
 /** The account binding a new credential is issued under. */
 export const PRESENT_CREDENTIAL_BINDING = Object.freeze({
   domain: ACCOUNT_BINDING_DOMAIN,
@@ -495,6 +546,7 @@ export interface PresentCredentialDeps {
     pending: EmailProofPending; code: string; holder: HolderSigner; fetch: typeof fetch; signal: AbortSignal;
   }): Promise<EmailProofResult>;
   witnessFetch?: typeof fetch;
+  signEmailVerificationContext?: (payload: EmailVerificationContextClaims) => Promise<string>;
   onEvent?(event: PresentCredentialEvent): void;
 }
 
@@ -871,9 +923,35 @@ export function createPresentCredentialService(deps: PresentCredentialDeps) {
     acquireUserLimiter.take(subject.userId, at);
     acquireEmailLimiter.take(emailKey, at);
     const key = await selectKey(subject.userId, intent.keyId);
+    let requestFetch = witnessFetch;
+    const requestedBy = normalizeRequestedByHost(intent.audience);
+    if (deps.signEmailVerificationContext && requestedBy !== null) {
+      const nowSec = Math.floor(at / 1000);
+      const claims: EmailVerificationContextClaims = {
+        iss: EMAIL_VERIFICATION_CONTEXT_ISSUER,
+        aud: EMAIL_VERIFICATION_CONTEXT_AUDIENCE,
+        purpose: EMAIL_VERIFICATION_CONTEXT_PURPOSE,
+        jti: randomUUID(),
+        iat: nowSec,
+        exp: nowSec + EMAIL_VERIFICATION_CONTEXT_TTL_SECONDS,
+        requestedBy,
+        requestedThrough: EMAIL_VERIFICATION_CONTEXT_REQUESTED_THROUGH,
+        holderDid: intent.accountDid,
+        emailSha256: emailVerificationSha256(email),
+      };
+      let token: string;
+      try {
+        token = await deps.signEmailVerificationContext(claims);
+        if (typeof token !== 'string' || token.length === 0) throw new Error('empty context token');
+      } catch {
+        event('acquire_failed');
+        throw new PresentCredentialError('verify_unavailable');
+      }
+      requestFetch = withEmailVerificationContextHeader(witnessFetch, token);
+    }
     let pending: EmailProofPending;
     try {
-      pending = await deps.requestEmailCode({ address: email, holder: holderFor(intent, key, () => false), fetch: witnessFetch, now });
+      pending = await deps.requestEmailCode({ address: email, holder: holderFor(intent, key, () => false), fetch: requestFetch, now });
     } catch (error) {
       event('acquire_failed');
       throw emailProofError(error);

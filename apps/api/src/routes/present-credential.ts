@@ -25,6 +25,7 @@ import {
   PRESENT_CREDENTIAL_PROFILE,
   PresentCredentialError,
   PresentCredentialPasskeyRefusal,
+  type EmailVerificationContextClaims,
   type PresentCredentialDeps,
   type PresentCredentialKey,
   type PresentCredentialService,
@@ -50,6 +51,10 @@ const KEY_SELECT = {
 function sealed(key: PresentCredentialKey): string {
   if (!key.sealedBlob) throw new Error('This key has no sealed private key.');
   return key.sealedBlob;
+}
+
+interface EmailVerificationContextJwtApi {
+  signJWT(input: { body: { payload: EmailVerificationContextClaims } }): Promise<{ token: string }>;
 }
 
 /** The live dependencies: OpenKey's database, key custody, passkey setting, the owner's storage and OpenCredentials. */
@@ -113,6 +118,10 @@ export function livePresentCredentialDeps(): PresentCredentialDeps {
       fetch: input.fetch,
       signal: input.signal,
     }),
+    signEmailVerificationContext: async (payload) => {
+      const { auth } = await import('../auth');
+      return (await (auth.api as typeof auth.api & EmailVerificationContextJwtApi).signJWT({ body: { payload } })).token;
+    },
     onEvent: (event) => log('info', `present_credential_${event}`),
   };
 }
