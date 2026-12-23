@@ -142,7 +142,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
         scope: 'openid email offline_access tinycloud:mcp',
       }),
     });
-    expect(registered.status, await registered.clone().text()).toBe(200);
+    expect(registered.status, await registered.clone().text()).toBe(201);
     const clientId = (await registered.json() as { client_id: string }).client_id;
     return { clientId, tokens: await walk(clientId, cookie, {}) };
   }

@@ -106,7 +106,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
   }
 
   /** Registers an app and walks authorize, consent and code exchange for the signed-in user. */
-  async function connect(cookie: string, scope: string, withResource: boolean, existing?: { clientId: string; headers: Record<string, string> }) {
+  async function connect(cookie: string, scope: string, withResource: boolean, existing?: { clientId: string; headers: Record<string, string>; extraBody?: Record<string, string> }) {
     let clientId = existing?.clientId;
     if (!clientId) {
       const registered = await call('/oauth2/register', {
@@ -135,6 +135,7 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
     const exchanged = await form('/oauth2/token', {
       client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: verifier,
       ...(withResource ? { resource } : {}),
+      ...(existing?.extraBody ?? {}),
     }, existing?.headers);
     expect(exchanged.status, await exchanged.clone().text()).toBe(200);
     return { clientId, tokens: await exchanged.json() as { access_token: string; refresh_token: string } };
@@ -143,14 +144,27 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
 
   const basic = (clientId: string, clientSecret: string) => ({ authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}` });
   /** A confidential MCP client with a stored (hashed) secret, connected under the signed-in session. */
-  async function connectConfidential(cookie: string, clientSecret: string) {
+  async function connectConfidential(
+    cookie: string,
+    clientSecret: string,
+    tokenEndpointAuthMethod: 'client_secret_basic' | 'client_secret_post' = 'client_secret_basic',
+  ) {
     const clientId = `guard-confidential-${++counter}`;
     await prisma.oauthClient.create({ data: {
       id: `row-${clientId}`, clientId, clientSecret: hashClientSecret(clientSecret), name: 'Confidential MCP app',
       redirectUris: [callback], scopes: ['openid', 'email', 'offline_access', 'tinycloud:mcp'], public: false, type: 'web',
-      tokenEndpointAuthMethod: 'client_secret_basic', grantTypes: ['authorization_code', 'refresh_token'], responseTypes: ['code'],
+      tokenEndpointAuthMethod, grantTypes: ['authorization_code', 'refresh_token'], responseTypes: ['code'],
     } });
-    return connect(cookie, 'openid email offline_access tinycloud:mcp', true, { clientId, headers: basic(clientId, clientSecret) });
+    return connect(
+      cookie,
+      'openid email offline_access tinycloud:mcp',
+      true,
+      {
+        clientId,
+        headers: tokenEndpointAuthMethod === 'client_secret_basic' ? basic(clientId, clientSecret) : {},
+        extraBody: tokenEndpointAuthMethod === 'client_secret_post' ? { client_secret: clientSecret } : {},
+      },
+    );
   }
 
   const refreshRows = (clientId: string) => prisma.oauthRefreshToken.findMany({ where: { clientId }, select: { revoked: true } });
@@ -244,7 +258,15 @@ if (process.env.OPENKEY_MCP_OAUTH_TEST_CHILD !== '1') {
       const right = await refresh(clientId, tokens.refresh_token, { resource }, basic(clientId, 'the-right-secret'));
       expect(right.status, await right.clone().text()).toBe(200);
       const next = (await right.json() as { refresh_token: string }).refresh_token;
-      const viaBody = await refresh(clientId, next, { resource, client_secret: 'the-right-secret' });
+      // Better Auth 1.7 enforces the registered auth method: client_secret_basic rejects client_secret_post.
+      const wrongMethod = await refresh(clientId, next, { resource, client_secret: 'the-right-secret' });
+      expect(wrongMethod.status).toBe(400);
+
+      // A client_secret_post confidential client refreshes via body after sign-out.
+      const postOwner = await signedIn();
+      const postClient = await connectConfidential(postOwner.cookie, 'the-post-secret', 'client_secret_post');
+      expect((await call('/sign-out', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, postOwner.cookie)).status).toBe(200);
+      const viaBody = await refresh(postClient.clientId, postClient.tokens.refresh_token, { resource, client_secret: 'the-post-secret' });
       expect(viaBody.status, await viaBody.clone().text()).toBe(200);
     });
 

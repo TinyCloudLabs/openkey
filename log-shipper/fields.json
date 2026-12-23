@@ -795,6 +795,8 @@
             "apple_notification_rejected",
             "apple_notification_failed",
             "locked_subject_guard_failed",
+          "mcp_connection_record_failed",
+          "mcp_connection_revoke_failed",
             "auth_passkey_enrolment_failed",
             "auth_social_email_review_refused",
             "auth_social_email_review_confirmed",

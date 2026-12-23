@@ -1,4 +1,4 @@
--- Manual rollback for 20261204_0001_mcp_connection (Prisma does not run down files).
+-- Manual rollback for 20261223_0001_mcp_connection (Prisma does not run down files).
 -- Also delete the row for this migration from "_prisma_migrations" if rolling back a deployed DB.
 -- ORDER MATTERS: roll the API image back FIRST, then run this file. The previous API does not know the table; it
 -- ends connections with their sign-in again, which is fail-closed. The reverse fails open: with the table gone while

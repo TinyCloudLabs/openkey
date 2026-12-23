@@ -472,7 +472,6 @@ export const auth = betterAuth({
             await tx.session.deleteMany({ where: { userId: session.user.id, token: { not: session.session.token } } });
             await tx.user.update({ where: { id: session.user.id }, data: { credentialEpoch: { increment: 1 } } });
           });
-          });
           return ctx.json({ status: true });
         }),
       },
