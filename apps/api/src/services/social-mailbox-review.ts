@@ -8,6 +8,7 @@ import type { PrismaClient } from '@openkey/db';
 import { Resend } from 'resend';
 import { log } from '../log';
 import { stopRenewalLeasesBestEffort } from './renewal-lease-revocation';
+import { endMcpConnections } from './mcp-connection';
 
 const COOKIE = '__Host-openkey_social_email_review';
 const PREFIX = 'openkey-social-email-review:';
@@ -116,7 +117,10 @@ export function socialMailboxReview(database: PrismaClient): BetterAuthPlugin {
             data: body.decision === 'continue' ? { socialEmailReviewedAt: now } : { lockedAt: now },
           });
           if (updated.count !== 1) throw invalid(); // Roll back the challenge consumption.
-          if (body.decision === 'not_mine') await tx.session.deleteMany({ where: { userId: row.userId! } });
+          if (body.decision === 'not_mine') {
+            await tx.session.deleteMany({ where: { userId: row.userId! } });
+            await endMcpConnections(tx, row.userId!);
+          }
           return true;
         });
         if (!accepted) throw invalid();

@@ -16,13 +16,15 @@ const mcpRow: Row = {
   clientId: 'app', userId: 'u', sessionId: 's', scopes: ['openid', 'tinycloud:mcp'],
   revoked: null, expiresAt: new Date(NOW.getTime() + 86_400_000), createdAt: new Date(NOW.getTime() - 3_600_000),
 };
+type Connection = { expiresAt: Date; user: { lockedAt: Date | null; reviewerHoldAt: Date | null; reviewerBinding: { installEpoch: number } | null } | null };
 type World = {
   row?: Row | null;
   client?: { disabled: boolean } | null;
   consent?: { scopes: string[]; createdAt: Date; reviewerEpoch?: number } | null;
   session?: { id: string; createdAt?: Date; reviewerEpoch?: number;
     user?: { reviewerBinding: { installEpoch: number; clientId: string; store: string } } } | null;
-  fail?: 'row' | 'client' | 'consent' | 'session';
+  connection?: Connection | null;
+  fail?: 'row' | 'client' | 'consent' | 'session' | 'connection';
 };
 const live: World = {
   row: mcpRow,
@@ -32,13 +34,14 @@ const live: World = {
 };
 
 function world(w: World) {
-  const queries: { session: unknown[]; others: string[] } = { session: [], others: [] };
+  const queries: { session: unknown[]; connection: unknown[]; others: string[] } = { session: [], connection: [], others: [] };
   const maybeFail = (what: NonNullable<World['fail']>) => { queries.others.push(what); if (w.fail === what) throw new Error('db down'); };
   const db = {
     reviewerAccount: { findUnique: async () => null },
     oauthRefreshToken: { findUnique: async () => { maybeFail('row'); return w.row ?? null; } },
     oauthClient: { findUnique: async () => { maybeFail('client'); return w.client ?? null; } },
     oauthConsent: { findUnique: async () => { maybeFail('consent'); return w.consent ?? null; } },
+    mcpConnection: { findFirst: async (query: unknown) => { queries.connection.push(query); if (w.fail === 'connection') throw new Error('db down'); return w.connection ?? null; } },
     session: { findFirst: async (query: unknown) => { queries.session.push(query); if (w.fail === 'session') throw new Error('db down'); return w.session ?? null; } },
   } as unknown as McpRefreshDatabase;
   return { db, queries };
@@ -106,7 +109,7 @@ describe('mcpRefreshRefusal: everything else is the provider\'s call, with no co
 });
 
 describe('mcpRefreshRefusal: an error', () => {
-  test.each(['row', 'client', 'consent', 'session'] as const)('a failed %s lookup is 503 temporarily_unavailable with a retry hint, never invalid_grant', async (fail) => {
+  test.each(['row', 'client', 'consent', 'session', 'connection'] as const)('a failed %s lookup is 503 temporarily_unavailable with a retry hint, never invalid_grant', async (fail) => {
     expect(await guard({ fail })).toEqual({
       status: 503, error: 'temporarily_unavailable', description: expect.any(String), retryAfter: 5,
     });
@@ -134,6 +137,45 @@ describe('mcpTokenStatus, shared with the token status check', () => {
       session: { id: 's', createdAt: new Date(NOW.getTime() - age * 1000), reviewerEpoch: 1,
         user: { reviewerBinding: { installEpoch: 1, clientId: 'app', store: 'openai' } } },
     })).toEqual(age < 3600 ? { active: true } : { active: false, reason: 'session' });
+  });
+});
+
+describe('a recorded connection (mcp_connection row) is the standing; the approving session is no longer asked', () => {
+  const recorded: Connection = { expiresAt: new Date(NOW.getTime() + 10 * 86_400_000), user: { lockedAt: null, reviewerHoldAt: null, reviewerBinding: null } };
+  const status = (w: World) => mcpTokenStatus(
+    world({ ...live, connection: recorded, session: null, ...w }).db as McpTokenStatusDatabase,
+    { userId: 'u', clientId: 'app', sessionId: 's', scopes: ['tinycloud:mcp'], issuedAtSeconds: Math.floor(mcpRow.createdAt.getTime() / 1000) }, NOW);
+
+  test('a standing row keeps the token active with no session at all, and the row is looked up for the token\'s own user, client and session', async () => {
+    const { db, queries } = world({ ...live, connection: recorded, session: null });
+    expect(await mcpRefreshRefusal(db, {}, 'refresh-token', 'app', null, NOW)).toBeNull();
+    expect(queries.session).toEqual([]);
+    expect(queries.connection).toEqual([{
+      where: { sessionId: 's', clientId: 'app', userId: 'u' },
+      select: { expiresAt: true, user: { select: { lockedAt: true, reviewerHoldAt: true, reviewerBinding: { select: { installEpoch: true } } } } },
+    }]);
+  });
+
+  test.each([
+    ['past its end', { ...recorded, expiresAt: new Date(NOW.getTime() - 1) }],
+    ['exactly at its end', { ...recorded, expiresAt: NOW }],
+    ['on a locked account', { ...recorded, user: { ...recorded.user!, lockedAt: new Date(NOW.getTime() - 1000) } }],
+    ['on an account on reviewer hold', { ...recorded, user: { ...recorded.user!, reviewerHoldAt: new Date(NOW.getTime() - 1000) } }],
+  ] as [string, Connection][])('a row %s ends it, even with a live approving session', async (_name, connection) => {
+    expect(await status({ connection, session: { id: 's' } })).toEqual({ active: false, reason: 'session' });
+    expect(await mcpRefreshRefusal(world({ ...live, connection, session: { id: 's' } }).db, {}, 'refresh-token', 'app', null, NOW)).toMatchObject(ended);
+  });
+
+  test('the client, consent, scope and issue-time guards still apply on top of the row', async () => {
+    expect(await status({ client: { disabled: true } })).toEqual({ active: false, reason: 'client' });
+    expect(await status({ consent: null })).toEqual({ active: false, reason: 'consent' });
+    expect(await status({ consent: { scopes: ['openid'], createdAt: live.consent!.createdAt } })).toEqual({ active: false, reason: 'scope' });
+    expect(await status({ consent: { ...live.consent!, createdAt: new Date(NOW.getTime() + 5 * SECOND) } })).toEqual({ active: false, reason: 'older_than_consent' });
+  });
+
+  test('a row on an app-review account is not a standing: that account still needs its live session', async () => {
+    const reviewer: Connection = { ...recorded, user: { ...recorded.user!, reviewerBinding: { installEpoch: 1 } } };
+    expect(await status({ connection: reviewer, session: null })).toEqual({ active: false, reason: 'session' });
   });
 });
 

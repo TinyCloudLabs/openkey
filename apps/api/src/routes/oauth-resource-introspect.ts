@@ -19,7 +19,7 @@ import { mcpTokenStatus } from '../services/mcp-token-status';
 import { JWT_SHAPE, MAX_TOKEN_LENGTH, createAccessTokenVerifier } from '../services/access-token-verifier';
 import { isAccessTokenRevoked } from '../services/revoked-access-token';
 
-export type ResourceIntrospectDatabase = Pick<PrismaClient, 'oauthClient' | 'oauthConsent' | 'session' | 'revokedAccessToken'>;
+export type ResourceIntrospectDatabase = Pick<PrismaClient, 'oauthClient' | 'oauthConsent' | 'session' | 'mcpConnection' | 'revokedAccessToken'>;
 
 export interface ResourceIntrospectLimits {
   /** Requests per window for an authenticated resource server whose registration sets no limit of its own. */
