@@ -71,6 +71,8 @@ export type NodeEgressOptions = {
   requestTimeoutMs?: number;
   maxRequestBytes?: number;
   maxResponseBytes?: number;
+  /** Called once a complete HTTP answer has arrived, whatever its status. */
+  onAnswer?: () => void;
 };
 
 export class NodeEgressError extends TypeError {
@@ -153,7 +155,7 @@ export async function vetUserNodeHost(raw: unknown, options: Pick<NodeEgressOpti
 }
 
 /** TLS to the vetted address, with the certificate checked against the hostname before the socket is used. */
-const tlsConnector: NodeEgressConnector = ({ address, port, hostname }, signal) => new Promise((resolve, reject) => {
+export const tlsConnector: NodeEgressConnector = ({ address, port, hostname }, signal) => new Promise((resolve, reject) => {
   if (signal.aborted) {
     reject(signal.reason);
     return;
@@ -244,6 +246,22 @@ export async function withVettedUserNode<T>(raw: string, fn: (host: VettedNodeHo
   const vetted = await vetUserNodeHost(raw, options);
   if (!vetted.ok) throw new NodeEgressError(vetted.reason);
   return await withUserNodeEgress(vetted.host, () => fn(vetted.host), options);
+}
+
+/**
+ * Whether a node of TinyCloud's gives any HTTP answer to GET `/info` over a user node's route: the same lookup, checks,
+ * TLS and a fresh connection. For telling a fault on OpenKey's side from a user node that does not answer. `origin` does
+ * not become a user node by this: ordinary requests to it go on as before.
+ */
+export async function egressAnswers(origin: string, options: NodeEgressOptions = {}): Promise<boolean> {
+  const vetted = await vetUserNodeHost(origin, options);
+  if (!vetted.ok) return false;
+  try {
+    await scopedFetch({ host: vetted.host, options, closed: false }, `${vetted.host.origin}/info`);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function linkSignals(signals: Array<AbortSignal | null | undefined>, timeoutMs: number): { signal: AbortSignal; done: () => void } {
@@ -354,6 +372,7 @@ async function scopedFetch(scope: EgressScope, input: RequestInfo | URL, init?: 
       if (value === undefined) continue;
       for (const item of Array.isArray(value) ? value : [value]) responseHeaders.append(name, item);
     }
+    options.onAnswer?.();
     const status = response.statusCode;
     const nullBody = status === 204 || status === 205 || status === 304 || bytes === null;
     // A 3xx goes back to the SDK as it is: nothing here follows a redirect.

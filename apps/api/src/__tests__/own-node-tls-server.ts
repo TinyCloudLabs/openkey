@@ -55,8 +55,11 @@ export function jsonAnswer(value: unknown): Buffer {
   return rawAnswer(200, JSON.stringify(value), { 'content-type': 'application/json' });
 }
 
-export async function startOwnNodeTlsServer(names: readonly string[], respond: NodeResponder): Promise<OwnNodeTlsServer> {
-  const { cert, key } = selfSignedCertificate(names);
+export async function startOwnNodeTlsServer(
+  names: readonly string[],
+  respond: NodeResponder,
+  { cert, key } = selfSignedCertificate(names),
+): Promise<OwnNodeTlsServer> {
   const sockets = new Set<tls.TLSSocket>();
   const state: OwnNodeTlsServer = { port: 0, ca: cert, requests: [], respond, stop: () => {} };
   const server = tls.createServer({ cert, key }, (socket) => {

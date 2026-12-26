@@ -253,7 +253,7 @@ async function installVoiceprintKey(
  * Reads the identity of the node for ledger host `storageHost`, once, from that node alone. A node of the owner's own
  * that states an identity of TinyCloud's is refused.
  */
-function storageNodeReader(
+export function storageNodeReader(
   deps: Pick<TinyCloudBiometricsSpaceWriterDeps, 'nodeUrl' | 'readNodeInfo'>,
   runUserNode: UserNodeRunner,
 ): (storageHost: string | null) => Promise<VoiceprintNodeInfo> {
