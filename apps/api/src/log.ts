@@ -70,6 +70,7 @@ const EVENTS = {
   session_cap_unapplied: true,
   reviewer_sign_in: true, reviewer_admin: true, reviewer_boot_failed: true, reviewer_cleanup: true,
   resource_introspect_failed: true, resource_introspect_rate_limited: true, mcp_userinfo_guard_failed: true,
+  mcp_connection_record_failed: true, mcp_connection_revoke_failed: true,
   mcp_oauth_session_key_failed: true, mcp_oauth_grant_failed: true,
   revoked_token_record_failed: true, revoked_token_sweep_failed: true,
   tinycloud_bootstrap_background_failed: true, tinycloud_bootstrap_background_completed: true,

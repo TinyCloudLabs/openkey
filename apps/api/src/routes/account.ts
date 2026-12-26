@@ -54,6 +54,7 @@ import {
   hasPendingBiometricEnrollment,
   purgeBiometricsForAccountDeletion,
 } from '../services/biometric-retention-sweeper';
+import { endMcpConnections } from '../services/mcp-connection';
 
 const prisma = createPrismaClient();
 
@@ -633,6 +634,7 @@ accountRouter.delete('/tinycloud-apps/mcp/:consentId', async (c) => {
     if (removed.count !== 1) return false;
     await tx.oauthAccessToken.deleteMany({ where: { userId, clientId: consent.clientId } });
     await tx.oauthRefreshToken.deleteMany({ where: { userId, clientId: consent.clientId } });
+    await endMcpConnections(tx, userId, { clientId: consent.clientId });
     await tx.mcpOAuthGrant.deleteMany({ where: { userId, clientId: consent.clientId } });
     return true;
   });
