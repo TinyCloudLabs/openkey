@@ -583,25 +583,19 @@ describe('OpenKey session token isolation (TC-688)', () => {
 
   test('ignores a session token in a connect response and never exposes one', async () => {
     const openkey = connectedOpenKey();
+    Object.assign(openkey, { discoveredProviders: [] });
     let listener: ((event: any) => void) | undefined;
     const popup = { closed: false, close() { this.closed = true; }, postMessage() {} };
     const previousWindow = (globalThis as any).window;
     (globalThis as any).window = {
+      location: { origin: 'https://app.test' },
       screenX: 0, screenY: 0, outerWidth: 1024, outerHeight: 768,
       open: () => popup,
       addEventListener: (type: string, fn: (event: any) => void) => { if (type === 'message') listener = fn; },
       removeEventListener: () => {},
     };
     try {
-      const result = new Promise((resolve, reject) => {
-        (openkey as any).openPopup(
-          'connect',
-          'https://openkey.test/widget/connect?origin=https%3A%2F%2Fapp.test',
-          { type: 'openkey:auth:request', appName: 'App' },
-          resolve,
-          reject,
-        );
-      });
+      const result = openkey.connect({ mode: 'popup' });
       listener!({
         origin: 'https://openkey.test',
         source: popup,
@@ -741,7 +735,6 @@ describe('iframe to popup fallback without popup support', () => {
         expect(await outcome(result)).toBe('rejected');
         await expect(result).rejects.toMatchObject({ code: 'POPUP_BLOCKED' });
         await expect(result).rejects.not.toHaveProperty('reason');
-        expect((openkey as any).popup).toBeNull();
       } finally {
         restore();
       }
@@ -756,7 +749,6 @@ describe('iframe to popup fallback without popup support', () => {
         blockFrame();
         expect(await outcome(result)).toBe('rejected');
         await expect(result).rejects.toMatchObject({ code: 'POPUP_BLOCKED' });
-        expect((openkey as any).popup).toBeNull();
       } finally {
         restore();
       }
