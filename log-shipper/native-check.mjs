@@ -99,6 +99,8 @@ export async function checkNativeVector(vector) {
         const level = ev === 'approval_passkey_flow_record_failed' ? 'warn' : ev === 'auth_passkey_enrolment_failed' ? 'error' : 'info';
         await send(frame({ ts: new Date().toISOString(), level, event: ev, request_id: goodId, error_name: 'Error', assertion: canary }));
       }
+      await send(frame({ ts: new Date().toISOString(), level: 'warn', event: 'biometric_retention_sweep_purge_failed', count: 7, error_code: 'own_node_unreachable', user_id: canary }));
+      await send(frame({ ts: new Date().toISOString(), level: 'warn', event: 'biometric_retention_sweep_purge_failed', count: 3, error_code: canary }));
       // Malformed GELF packet & canary envelope extras must never leak to wire or console.
       await send(frame(apiRequest({ route: '/health', status: 503, ms: 1 }), 'openkey-api', { level: canary, full_message: canary }));
       await send(`{"version":"1.1","short_message":"${canary}`);
@@ -131,6 +133,10 @@ export async function checkNativeVector(vector) {
     assert.equal(requests, expectedMinRequests);
     assert.equal(apiErrors, 1);
     assert.equal(passkeys, PASSKEY_EVENTS.length);
+    const purges = events.filter(e => e.event_code === 'biometric_retention_sweep_purge_failed');
+    assert.equal(purges.length, 2);
+    assert.equal(purges.find(e => e.error_code === 'own_node_unreachable')?.event_count, 7);
+    assert.equal(purges.find(e => !('error_code' in e))?.event_count, 3);
 
     return {
       status: 'passed',

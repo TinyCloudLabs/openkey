@@ -737,7 +737,8 @@
             "alert_email_bounced",
             "signature_mismatch",
             "totp_invalid",
-            "totp_locked"
+            "totp_locked",
+            "own_node_unreachable"
           ]
         },
         "error_name": {

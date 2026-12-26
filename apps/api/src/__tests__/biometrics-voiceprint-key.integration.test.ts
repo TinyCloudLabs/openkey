@@ -9,9 +9,20 @@ import {
   BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH as FORMER_PATH,
   BIOMETRICS_VOICEPRINT_TEMPLATE_PATH as PATH,
 } from '../services/biometrics-consent-link';
-import { purgeBiometricsForAccountDeletion } from '../services/biometric-retention-sweeper';
+import {
+  createNodeBiometricPurge, purgeBiometricsForAccountDeletion, runBiometricRetentionSweepOnce,
+} from '../services/biometric-retention-sweeper';
 import { appendBiometricEvent } from '../services/biometrics-consent';
-import { createTinyCloudBiometricsSpaceWriter, createTinyCloudBiometricsTemplateStore } from '../services/biometrics-space-writer';
+import {
+  createTinyCloudBiometricsSpaceWriter, createTinyCloudBiometricsTemplateStore,
+} from '../services/biometrics-space-writer';
+import * as storageService from '../services/biometrics-space-writer';
+import * as retentionService from '../services/biometric-retention-sweeper';
+const { ownVoiceprintNodeStatus } = storageService;
+const { logFailedPurges } = retentionService;
+import { ENROLL_NODE_WRITE_TIMEOUT_MS, ownerDidOf } from '../services/biometrics-consent-link';
+import { TEMPLATE_WRITE_LEASE_MS } from '../services/biometrics-template-erasure';
+import { NodeEgressError } from '../services/node-egress-gate';
 import { buildVoiceprintKeyDeleteSiwe, destroyVoiceprintKey, readVoiceprintNodeInfo } from '../services/biometrics-voiceprint-key';
 import { MEMORY_NODE_DID, memoryBiometricsNode, type MemoryBiometricsNode } from './memory-biometrics-node';
 import { DELETIONS, embedding, openLedgerDatabase, voiceprintOwners, type VoiceprintOwner, type VoiceprintOwners } from './voiceprint-owners';
@@ -61,6 +72,46 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
   const refusal = (run: Promise<unknown>) => run.then(() => 'ok', (error) => {
     const { status, body } = error.failure as { status: number; body: { error: string } };
     return `${status} ${body.error}`;
+  });
+
+  test('sign-in makes the space, never a voiceprint key without a recording; account deletion leaves none', async () => {
+    const owner = await owners.create();
+    const writer = createTinyCloudBiometricsSpaceWriter(node.deps);
+    await writer.ensureSpace!({ ownerDid: ownerDidOf(owner.key.address), keyRecord: owner.key, storageHost: null });
+    expect(await owners.remove(owner, 'account deletion')).toBe(true);
+    expect(node.key).toBeNull();
+    expect(node.entries.size).toBe(0);
+    expect(node.log).not.toContain('key.create');
+  });
+
+  test('a recording’s session ends well before its ledger lease, and cancellation while describing the key makes no key', async () => {
+    const lifetimes: number[] = [];
+    const create = node.deps.createNode!;
+    node.deps.createNode = (input) => { lifetimes.push(input.sessionExpirationMs!); return create(input); };
+    const controller = new AbortController();
+    node.before('key.describe', () => controller.abort(new Error('given up')));
+    const owner = await owners.create();
+    const writer = createTinyCloudBiometricsSpaceWriter(node.deps);
+    await expect(writer.provisionAndStoreTemplate({
+      userId: owner.userId, ownerDid: ownerDidOf(owner.key.address), keyRecord: owner.key,
+      storageHost: null, signal: controller.signal, space: 'biometrics', path: PATH,
+      template: { schema: 'tinycloud.biometrics.voiceprint/v1', embedding_fp32_b64: embedding(3), dim: 64, model_id: 'm', model_version: '1',
+        channel_type: 'close_talk', enrolled_speech_secs: 12, consent_record_id: owner.release.id },
+    })).rejects.toThrow('given up');
+    expect(lifetimes).toEqual([120_000]);
+    expect(lifetimes[0]! + ENROLL_NODE_WRITE_TIMEOUT_MS).toBeLessThan(TEMPLATE_WRITE_LEASE_MS);
+    expect(node.key).toBeNull();
+    expect(node.log).not.toContain('put');
+  });
+
+  test('a recording made in the former form during the rollout is deleted along with the new one', async () => {
+    const owner = await enrolled('own key');
+    node.seedFormer();
+    await owners.recordFormer(owner);
+    expect(await owners.match(owner, 3)).toBe('409 template_not_enrolled');
+    expect(await owners.remove(owner, 'account deletion')).toBe(true);
+    expect(node.entries.size).toBe(0);
+    expect(node.key?.state).toBe('deleted');
   });
 
   test('a new voiceprint is sealed under its own key, and matched with it', async () => {
@@ -375,6 +426,95 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
       };
     }
 
+    test('deletes on the owner’s node while the configured node gives 503, without asking it for /info', async () => {
+      const own = counted().owners;
+      const owner = await own.create();
+      node.identities.set(OWN_NODE, OWN_NODE_DID);
+      await own.enroll(owner, 3, { storageHost: OWN_NODE });
+      const reads: string[] = [];
+      const read = node.deps.readNodeInfo!;
+      node.deps.readNodeInfo = async (host) => {
+        reads.push(host);
+        if (host === node.deps.nodeUrl) throw new Error('503');
+        return await read(host);
+      };
+      const store = createTinyCloudBiometricsTemplateStore(node.deps);
+      expect(await store.deleteTemplate(owner.key, OWN_NODE)).toBe('deleted');
+      expect(reads).toEqual([OWN_NODE]);
+      expect(node.key?.state).toBe('deleted');
+    });
+
+    test('reports whether the stored voiceprint is on the owner’s own node, and whether it answers, without a key or a write', async () => {
+      const owner = await owners.create();
+      const runs: string[] = [];
+      const deps = {
+        nodeUrl: node.deps.nodeUrl,
+        runUserNode: async <T>(host: string, fn: (origin: string) => Promise<T>) => { runs.push(host); return await fn(host); },
+        readNodeInfo: node.deps.readNodeInfo,
+      };
+      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('not_on_own_node');
+      await owners.enroll(owner, 3);
+      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('not_on_own_node');
+      expect(runs).toEqual([]);
+      // An earlier entry on a person's own node: the ledger is the authority, not a registry lookup.
+      await appendBiometricEvent(prisma, owner.release, {
+        eventType: 'template_stored', signatureMethod: 'openkey_session', context: { surface: 'web', requestOrigin: null }, storageHost: OWN_NODE,
+      });
+      const before = await owners.events(owner);
+      node.log.length = 0;
+      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('answers');
+      expect(runs).toEqual([OWN_NODE]);
+      expect(node.log).toEqual(['info']);
+      deps.runUserNode = async () => { throw new NodeEgressError('dns_failed'); };
+      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('unreachable');
+      deps.runUserNode = async () => { throw new NodeEgressError('private_address'); };
+      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('refused');
+      expect(await owners.events(owner)).toEqual(before);
+    });
+
+    test('account deletion carries the reason for an own node that gives no answer, but not for a refused identity or an unconfirmed delete', async () => {
+      const owner = await owners.create();
+      node.identities.set(OWN_NODE, OWN_NODE_DID);
+      await owners.enroll(owner, 3, { storageHost: OWN_NODE });
+      let mode = 'offline';
+      const deps = {
+        ...node.deps,
+        runUserNode: async <T>(host: string, fn: (origin: string) => Promise<T>) => {
+          if (mode === 'offline') throw new NodeEgressError('connect_timeout');
+          return await fn(host);
+        },
+      };
+      const store = createTinyCloudBiometricsTemplateStore(deps);
+      const purgeNodeTemplate = createNodeBiometricPurge(prisma, () => store);
+      const purge = () => purgeBiometricsForAccountDeletion(prisma, owner.userId, { purgeNodeTemplate });
+      expect(await purge().catch((e) => ({ code: e.code, reason: e.reason })))
+        .toEqual({ code: 'biometric_purge_failed', reason: 'own_node_unreachable' });
+      const pass = await runBiometricRetentionSweepOnce(prisma, {
+        purgeNodeTemplate, now: () => new Date(Date.now() + 400 * 86_400_000), env: {},
+      });
+      expect(pass.actions[0]).toMatchObject({ errorCode: 'biometric_purge_failed', reason: 'own_node_unreachable' });
+      mode = 'online';
+      node.identities.set(OWN_NODE, 'did:key:z6MkjHi79SMX4doJyo2w7jDTM6Fa7iX6EVZWXNbJ6RzBm3Wi');
+      expect(await purge().catch((e) => ({ code: e.code, reason: e.reason })))
+        .toEqual({ code: 'biometric_purge_failed', reason: undefined });
+      node.identities.set(OWN_NODE, OWN_NODE_DID);
+      node.failOnce('key.delete');
+      expect(await purge().catch((e) => ({ code: e.code, reason: e.reason })))
+        .toEqual({ code: 'biometric_purge_failed', reason: undefined });
+      const lines: string[] = [];
+      const write = process.stdout.write;
+      try {
+        process.stdout.write = ((chunk: string) => { lines.push(chunk); return true; }) as typeof write;
+        logFailedPurges({ purgesFailed: 3, actions: [pass.actions[0]!, pass.actions[0]!, { ...pass.actions[0]!, reason: undefined }] });
+      } finally { process.stdout.write = write; }
+      expect(lines.map((line) => JSON.parse(line))).toMatchObject([
+        { event: 'biometric_retention_sweep_purge_failed', level: 'warn', count: 1 },
+        { event: 'biometric_retention_sweep_purge_failed', level: 'warn', count: 2, error_code: 'own_node_unreachable' },
+      ]);
+      expect(lines.join('')).not.toContain(owner.userId);
+      expect(await purge()).toMatchObject({ status: 'purged' });
+    });
+
     test('is used under its own identity, whatever that is by now', async () => {
       node.identities.set(OWN_NODE, OWN_NODE_DID);
       const own = counted().owners;
@@ -389,7 +529,6 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
     for (const [name, identity] of [
       ['the production node', 'did:key:z6MkjHi79SMX4doJyo2w7jDTM6Fa7iX6EVZWXNbJ6RzBm3Wi'],
       ['the production renewer', 'did:key:z6MkgWpiYdQV8pAr3dtHLdQsoZR3wF5wsS7fpkzAuX6q1PZj'],
-      ['the configured node', MEMORY_NODE_DID],
     ] as const) {
       test(`is refused with the identity of ${name}, before the owner's key is unsealed`, async () => {
         const own = counted();
@@ -451,6 +590,8 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
     const MALFORMED = [
       `${NODE_DID}\nURI: https://elsewhere.example`, `${NODE_DID}\n`, `${NODE_DID}\r`, ` ${NODE_DID}`, `${NODE_DID}#key-1`, `${NODE_DID}k`,
       'did:key:z6MkNode', 'did:web:node.example.org', 'did:', '',
+      // Same printed prefix and length, different decoded multicodec.
+      `did:key:z6Mk${'1'.repeat(44)}`, `did:key:z6Mk${'z'.repeat(44)}`,
     ];
     let answer: () => Response;
     let info: () => Response;

@@ -8,8 +8,10 @@ import { TinyCloudNode as FormerTinyCloudNode } from '@tinycloud/node-sdk';
 import { siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
 import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk-credentials';
 import { createNamedKeyClient } from '@tinycloud/node-sdk-credentials/encryption-keys';
-import { Wallet } from 'ethers';
+import { encodeBase58, Wallet } from 'ethers';
+import { generateKeyPairSync } from 'node:crypto';
 import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 import {
   BIOMETRICS_SPACE,
   BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH as FORMER_PATH,
@@ -17,6 +19,8 @@ import {
   BIOMETRICS_VOICEPRINT_TEMPLATE_PATH as PATH,
 } from '../services/biometrics-consent-link';
 import { biometricsSpaceWriterFromEnv, biometricsTemplateStoreFromEnv, LEDGER_NAMED_HOST } from '../services/biometrics-space-writer';
+import { createBiometricsSessionGrantService } from '../services/biometrics-session-grant';
+import { currentBiometricConsentCopy } from '../services/biometrics-consent-copy';
 import {
   buildVoiceprintKeyDeleteSiwe,
   destroyVoiceprintKey,
@@ -37,6 +41,7 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
       env: {
         ...process.env, OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD: '1', NODE_ENV: 'test', TEE_MODE: 'development',
         BIOMETRICS_ALLOW_INSECURE_LOCALHOST: 'true',
+        ...(existsSync('/dev/shm') ? { TMPDIR: '/dev/shm' } : {}),
       },
       stdout: 'pipe',
       stderr: 'pipe',
@@ -55,17 +60,13 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
   let ownersOnEarlier: VoiceprintOwners;
 
   beforeAll(async () => {
-    [current, earlier, database] = await Promise.all([
-      startRealNode(binary!, { namedKeys: true }),
-      startRealNode(binary!, { namedKeys: false }),
-      openLedgerDatabase(),
-    ]);
+    database = await openLedgerDatabase();
+    current = await startRealNode(binary!, { namedKeys: true });
     const on = (node: RealNode) => {
       const env = { ...process.env, TINYCLOUD_BIOMETRICS_NODE_URL: node.host };
       return voiceprintOwners(database.prisma, { writer: biometricsSpaceWriterFromEnv(env), store: () => biometricsTemplateStoreFromEnv(env) });
     };
     owners = on(current);
-    ownersOnEarlier = on(earlier);
   }, 180_000);
   afterAll(async () => { await Promise.all([current?.stop(), earlier?.stop(), database?.close()]); });
 
@@ -134,6 +135,69 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
     expect(await (await ownerSession(owner, 'documents')).vault.get('letters/two')).toMatchObject({ ok: true, data: { value: { text: 'also here' } } });
   }
 
+  test('grant at sign-in without a recording, then account deletion: no voiceprint key remains active', async () => {
+    const owner = await owners.create();
+    const env = { ...process.env, TINYCLOUD_BIOMETRICS_NODE_URL: current.host };
+    const grant = createBiometricsSessionGrantService(database.prisma, {
+      spaceWriter: biometricsSpaceWriterFromEnv(env),
+      signer: { async sign({ siwe }) { return await new Wallet(owner.privateKey).signMessage(siwe); } },
+    });
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const jwk = publicKey.export({ format: 'jwk' });
+    const did = `did:key:z${encodeBase58(Buffer.concat([Buffer.from([0xed, 0x01]), Buffer.from(jwk.x!, 'base64url')]))}`;
+    const at = new Date();
+    const siwe = [
+      'site.example wants you to sign in with your Ethereum account:', owner.key.address, '', 'Sign in.', '',
+      `URI: ${did}`, 'Version: 1', 'Chain ID: 1', 'Nonce: 12345678', `Issued At: ${at.toISOString()}`,
+      `Expiration Time: ${new Date(at.getTime() + 3_600_000).toISOString()}`,
+    ].join('\n');
+    const copy = currentBiometricConsentCopy();
+    expect(await grant.grant(owner.userId, {
+      siwe, signature: await new Wallet(owner.privateKey).signMessage(siwe), requestOrigin: 'https://site.example',
+      biometrics: { modality: 'voiceprint', actions: ['enroll', 'match'], purpose: 'Recognise you.', retention: 'Until deleted.',
+        exported: false, audioStored: false, durationSeconds: 86400 },
+      consent: { policyVersion: copy.policyVersion, copySha256: copy.copySha256, accepted: true, ageVerified18Plus: true },
+    }, { surface: 'web', requestOrigin: null })).toMatchObject({ status: 'granted' });
+    expect(await owners.remove(owner, 'account deletion')).toBe(true);
+    await database.prisma.user.delete({ where: { id: owner.userId } });
+    expect(await createNamedKeyClient(await ownerSession(owner)).describeKey(KEY, { ability: 'tinycloud.encryption/key.create' })).toBeNull();
+    expect(await entry(owner, PATH)).toBeNull();
+  });
+
+  test('the node refuses a write signed with a session that expired before the request arrived', async () => {
+    const owner = await owners.create();
+    const session = new TinyCloudNode({
+      ...config(current, owner, BIOMETRICS_SPACE, [
+        { service: 'tinycloud.kv', path: 'vault/late-test', actions: ['put'] },
+      ]),
+      sessionExpirationMs: 5_000,
+    });
+    await session.signIn();
+    expect(await session.kv.put('vault/late-test', 'first', { prefix: '' })).toMatchObject({ ok: true });
+    const expires = /Expiration Time: ([^\n]+)/.exec(session.session!.siwe)![1]!;
+    const original = globalThis.fetch;
+    let pending: Request | undefined;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).pathname === '/invoke') {
+        pending = request.clone();
+        return new Response('held until after expiry', { status: 503 });
+      }
+      return await original(input, init);
+    }, original);
+    try { await session.kv.put('vault/late-test', 'late', { prefix: '' }); }
+    finally { globalThis.fetch = original; }
+    expect(pending).toBeDefined();
+    // The node is a separate process checking its real clock; faking the test process's clock cannot expire its grant.
+    await Bun.sleep(Math.max(0, Date.parse(expires) - Date.now() + 1_100));
+    // A replay of the held signed request, not the SDK's already-aborted transport signal.
+    const refused = await original(new Request(pending!, { signal: AbortSignal.timeout(5_000) }));
+    expect([401, 403]).toContain(refused.status);
+    await refused.body?.cancel();
+    const raw = await (await ownerSession(owner)).kv.get('vault/late-test', { prefix: '', raw: true });
+    expect(raw).toMatchObject({ ok: true, data: { data: 'first' } });
+  });
+
   for (const how of DELETIONS) {
     test(`${how}: a saved copy no longer opens, other data does, and recording again works`, async () => {
       const owner = await owners.create();
@@ -194,6 +258,7 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
     const granted: Record<string, Record<string, unknown>> = {};
     const paths = new Set<string>();
     const origins = new Set<string>();
+    const writeLifetimes: number[] = [];
     const originalFetch = globalThis.fetch;
     globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
@@ -206,6 +271,11 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
           // The byte after the ReCap in the credential can look like one more base64 character.
           const recap = Buffer.from(encoded!, 'base64url').toString('latin1');
           const { att } = JSON.parse(recap.slice(0, recap.lastIndexOf('}') + 1)) as { att: Record<string, Record<string, unknown>> };
+          if (Object.values(att).some((abilities) => 'tinycloud.encryption/key.create' in abilities)) {
+            // The header holds a CBOR CACAO, whose iat/exp are ISO dates, not SIWE text labels.
+            const times = [...credential.matchAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z/g)].map(([time]) => Date.parse(time));
+            writeLifetimes.push(Math.max(...times) - Math.min(...times));
+          }
           for (const [resource, abilities] of Object.entries(att)) granted[resource] = { ...granted[resource], ...abilities };
         }
       }
@@ -218,6 +288,8 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
     } finally {
       globalThis.fetch = originalFetch;
     }
+    expect(writeLifetimes.length).toBeGreaterThan(0);
+    for (const lifetime of writeLifetimes) expect(lifetime).toBe(120_000);
     const encryption = Object.fromEntries(Object.entries(granted).filter(([resource]) => resource.startsWith('urn:tinycloud:encryption:'))
       .map(([resource, abilities]) => [resource, Object.keys(abilities).sort()]));
     expect(encryption).toEqual({
@@ -253,6 +325,13 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
   });
 
   describe('a node from before named keys', () => {
+    beforeAll(async () => {
+      // Only one node runs at a time: the tests above are finished, not concurrent with this group.
+      await current.stop();
+      earlier = await startRealNode(binary!, { namedKeys: false });
+      const env = { ...process.env, TINYCLOUD_BIOMETRICS_NODE_URL: earlier.host };
+      ownersOnEarlier = voiceprintOwners(database.prisma, { writer: biometricsSpaceWriterFromEnv(env), store: () => biometricsTemplateStoreFromEnv(env) });
+    }, 180_000);
     test('a new recording is refused, and a former voiceprint can still be deleted', async () => {
       const owner = await ownersOnEarlier.create();
       await enrollFormer(owner, earlier);

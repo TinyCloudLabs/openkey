@@ -13,7 +13,7 @@ const THROWAWAY_KEY = `0x${'1'.repeat(64)}`;
 
 /** `keyVersion` null: sealed under the owner's network key, as before TC-4655. */
 export type MemoryEntry = { value: Record<string, unknown>; keyVersion: number | null };
-type Step = 'info' | 'signIn' | 'key.create' | 'put' | 'get' | 'head' | 'key.delete' | `del ${string}`;
+type Step = 'info' | 'signIn' | 'key.describe' | 'key.create' | 'put' | 'get' | 'head' | 'key.delete' | `del ${string}`;
 
 export type MemoryBiometricsNode = {
   namedKeys: boolean;
@@ -103,6 +103,10 @@ export function memoryBiometricsNode(): MemoryBiometricsNode {
       namedKeys: () => ({
         async describeKey(path, { ability }) {
           allow('tinycloud.encryption', `:default/${path}`, ability.replace('tinycloud.encryption/', ''));
+          // A describe may take time too; it intentionally stays out of the ordinary request trace.
+          const hook = hooks.get('key.describe');
+          hooks.delete('key.describe');
+          await hook?.();
           return node.key ? { ...node.key } : null;
         },
         async createKey(path) {

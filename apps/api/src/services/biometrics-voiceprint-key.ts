@@ -9,7 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { ensureEip55, siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
 import { Wallet } from 'ethers';
 import { BIOMETRICS_VOICEPRINT_KEY_PATH } from './biometrics-consent-link';
-import { ED25519_DID_KEY } from './own-node-egress';
+import { ed25519KeyOfDid } from './did-key';
 
 /** What a node lists in `/info` when it serves named keys. */
 export const NAMED_KEYS_FEATURE = 'encryption-named-keys-v1';
@@ -30,12 +30,19 @@ export function voiceprintKeyUrn(address: string): string {
 
 export type VoiceprintNodeInfo = { nodeDid: string; namedKeys: boolean };
 
+/** The node is there but does not serve: a 5xx, from it or from a proxy in front of it. */
+export class NodeNotServingError extends Error {}
+
 /** The identity of the node at `host`, and whether it serves named keys. Throws when the node does not say. */
 export async function readVoiceprintNodeInfo(host: string): Promise<VoiceprintNodeInfo> {
   const response = await fetch(`${host}/info`, { redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`biometrics node info failed: ${response.status}`);
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (response.status >= 500) throw new NodeNotServingError(`biometrics node info failed: ${response.status}`);
+    throw new Error(`biometrics node info failed: ${response.status}`);
+  }
   const info = await response.json() as { nodeId?: unknown; features?: unknown } | null;
-  if (typeof info?.nodeId !== 'string' || !ED25519_DID_KEY.test(info.nodeId) || !Array.isArray(info.features)) {
+  if (typeof info?.nodeId !== 'string' || !ed25519KeyOfDid(info.nodeId) || !Array.isArray(info.features)) {
     throw new Error('biometrics node info is malformed');
   }
   return { nodeDid: info.nodeId, namedKeys: info.features.includes(NAMED_KEYS_FEATURE) };
@@ -46,7 +53,7 @@ export async function readVoiceprintNodeInfo(host: string): Promise<VoiceprintNo
  * `nodeDid` is an Ed25519 `did:key` and nothing else: it becomes a line of the text the owner's key signs.
  */
 export function buildVoiceprintKeyDeleteSiwe(input: { address: string; nodeDid: string; issuedAt: Date; nonce?: string }): string {
-  if (!ED25519_DID_KEY.test(input.nodeDid)) throw new Error('biometrics node identity is malformed');
+  if (!ed25519KeyOfDid(input.nodeDid)) throw new Error('biometrics node identity is malformed');
   const address = ensureEip55(input.address);
   const key = voiceprintKeyUrn(address);
   const recap = { att: { [key]: { [VOICEPRINT_KEY_DELETE]: [{}] } }, prf: [] };
@@ -100,6 +107,7 @@ export async function destroyVoiceprintKey(input: {
   }
   if (!response.ok) {
     await response.body?.cancel();
+    if (response.status >= 500) throw new NodeNotServingError(`biometrics key delete failed: ${response.status}`);
     throw new Error(`biometrics key delete failed: ${response.status}`);
   }
   const answer = await response.json().catch(() => null) as

@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,7 +23,8 @@ async function freePort(): Promise<number> {
 
 /** Starts `binary`. Without `namedKeys` it lists no `encryption-named-keys-v1`, as a node from before them does. */
 export async function startRealNode(binary: string, options: { namedKeys: boolean }): Promise<RealNode> {
-  const directory = mkdtempSync(join(tmpdir(), 'openkey-real-node-'));
+  // Each test has a disposable DB, not a durability test. Avoid a shared disk's fsync queue on Linux.
+  const directory = mkdtempSync(join(existsSync('/dev/shm') ? '/dev/shm' : tmpdir(), 'openkey-real-node-'));
   const dataDir = join(directory, 'data');
   mkdirSync(join(dataDir, 'blocks'), { recursive: true, mode: 0o700 });
   const port = await freePort();

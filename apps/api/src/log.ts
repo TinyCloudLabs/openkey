@@ -139,7 +139,7 @@ const ERROR_CODES: Record<string, true> = {
   key_export_timelock_not_elapsed: true, key_export_not_claimable: true, key_export_2fa_required: true,
   key_export_2fa_invalid: true, key_custody_mismatch: true, timelock_integrity_failed: true,
   notification_delivery_failed: true, alert_email_bounced: true, signature_mismatch: true, totp_invalid: true,
-  totp_locked: true,
+  totp_locked: true, own_node_unreachable: true,
 };
 const LEVELS: Record<string, true> = { debug: true, info: true, warn: true, error: true };
 const METHODS: Record<string, true> = {
@@ -271,9 +271,9 @@ export function logBiometricsEnrollmentCleanupFailed(error: unknown): void {
 export function logMetric(
   level: 'info' | 'warn' | 'error',
   event: EventName,
-  fields: { status?: number; count?: number },
+  fields: { status?: number; count?: number; error_code?: 'own_node_unreachable' },
 ): void {
-  emit(level, event, { status: fields.status, count: fields.count });
+  emit(level, event, { status: fields.status, count: fields.count, error_code: fields.error_code });
 }
 
 /** One line on a refused managed-key signing request: route template and why, never the origin value. */
