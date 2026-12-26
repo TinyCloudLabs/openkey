@@ -36,13 +36,8 @@ import {
   type BiometricStorageOutcome,
 } from './biometrics-consent';
 import { BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH, BIOMETRICS_VOICEPRINT_TEMPLATE_PATH } from './biometrics-consent-link';
-import {
-  BiometricTemplateEraseError,
-  clearBiometricEnrollmentMetadata,
-  nodeTemplateEraser,
-  templateWriteRunning,
-} from './biometrics-template-erasure';
-import { isOwnNodeUnreachable, type BiometricsTemplateStore } from './biometrics-space-writer';
+import { clearBiometricEnrollmentMetadata, nodeTemplateEraser, templateWriteRunning } from './biometrics-template-erasure';
+import type { BiometricsTemplateStore } from './biometrics-space-writer';
 import { withSweepLease, type SweepLeaseOptions } from './sweep-lease';
 
 export const DAY_MS = 86_400_000;
@@ -85,12 +80,8 @@ export type BiometricRetentionErrorCode =
   | 'biometric_review_notice_failed'
   | 'biometric_retention_failed';
 
-/** Why a `biometric_purge_failed` failed, where that is known: the owner's own node, which holds the template, gave no answer. */
-export type BiometricPurgeFailureReason = 'own_node_unreachable';
-
 export class BiometricRetentionError extends Error {
-  /** `reason` is for the code that runs the deletion; it is not in any HTTP answer. */
-  constructor(readonly code: BiometricRetentionErrorCode, readonly reason?: BiometricPurgeFailureReason) {
+  constructor(readonly code: BiometricRetentionErrorCode) {
     super(code);
     this.name = 'BiometricRetentionError';
   }
@@ -149,7 +140,6 @@ export interface BiometricRetentionAction {
   deletedPaths?: string[];
   delegationCidsRevoked: string[];
   errorCode?: BiometricRetentionErrorCode;
-  reason?: BiometricPurgeFailureReason;
 }
 
 export interface BiometricRetentionSweepReport {
@@ -460,9 +450,8 @@ export function createNodeBiometricPurge(
     let result: 'deleted' | 'absent';
     try {
       result = await erase({ userId, templateStored: templateStored !== false, storageHost });
-    } catch (error) {
-      const unreachable = error instanceof BiometricTemplateEraseError && isOwnNodeUnreachable(error.cause);
-      throw new BiometricRetentionError('biometric_purge_failed', unreachable ? 'own_node_unreachable' : undefined);
+    } catch {
+      throw new BiometricRetentionError('biometric_purge_failed');
     }
     return {
       deletedPaths: result === 'deleted' ? [BIOMETRICS_VOICEPRINT_TEMPLATE_PATH] : [],
@@ -646,8 +635,7 @@ async function purgeEnrollment(
     deletedPaths = result.deletedPaths;
     if (enrollment.templateStored) storageOutcome = result.outcome ?? (deletedPaths.length > 0 ? 'deleted' : 'absent');
   } catch (error) {
-    const reason = error instanceof BiometricRetentionError ? error.reason : undefined;
-    throw new FailedPurge({ ...action, errorCode: errorCodeOf(error, 'biometric_purge_failed'), ...(reason ? { reason } : {}) });
+    throw new FailedPurge({ ...action, errorCode: errorCodeOf(error, 'biometric_purge_failed') });
   }
 
   const committed = await db.$transaction(async (tx: Transaction): Promise<PurgeResult | 'superseded'> => {
@@ -684,7 +672,7 @@ async function purgeEnrollment(
 
 class FailedPurge extends BiometricRetentionError {
   constructor(readonly action: BiometricRetentionAction) {
-    super(action.errorCode ?? 'biometric_purge_failed', action.reason);
+    super(action.errorCode ?? 'biometric_purge_failed');
   }
 }
 
@@ -874,14 +862,6 @@ export function biometricRetentionSweepEnabled(env: Env = process.env): boolean 
   return env.OPENKEY_BIOMETRIC_RETENTION_SWEEP !== 'off';
 }
 
-/** One warning for the accounts whose own node gives no answer, and one for every other failure; none for none. */
-export function logFailedPurges({ purgesFailed, actions }: Pick<BiometricRetentionSweepReport, 'purgesFailed' | 'actions'>): void {
-  const unreachable = actions.filter((action) => action.reason === 'own_node_unreachable').length;
-  const event = 'biometric_retention_sweep_purge_failed';
-  if (purgesFailed > unreachable) logMetric('warn', event, { count: purgesFailed - unreachable });
-  if (unreachable > 0) logMetric('warn', event, { count: unreachable, error_code: 'own_node_unreachable' });
-}
-
 let timer: ReturnType<typeof setInterval> | undefined;
 let first: ReturnType<typeof setTimeout> | undefined;
 
@@ -901,7 +881,7 @@ export function startBiometricRetentionSweep(
           if (report.usersScanned === 0) return;
           logMetric('info', 'biometric_retention_sweep_purged', { count: report.purgesSucceeded });
           logMetric('info', 'biometric_retention_sweep_review_notices', { count: report.reviewNoticesSent });
-          logFailedPurges(report);
+          if (report.purgesFailed > 0) logMetric('warn', 'biometric_retention_sweep_purge_failed', { count: report.purgesFailed });
         }))
         .catch((error) => withScheduledLogContext(() => logError('error', 'biometric_retention_sweep_failed', error)))
         .finally(() => { running = false; });
