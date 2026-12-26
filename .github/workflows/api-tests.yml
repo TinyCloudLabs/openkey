@@ -9,6 +9,7 @@ on:
   push:
     branches:
       - main
+      - release/sdk-0.12.x
 
 permissions:
   contents: read

@@ -1,0 +1,70 @@
+name: Stable SDK checks
+
+on:
+  push:
+    branches: [release/sdk-0.12.x]
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-package:
+    name: Stable SDK package tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test .github/scripts/require-green.test.mjs
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run build --filter @openkey/sdk --filter @openkey/core --filter @openkey/types
+      - run: bun run --cwd packages/sdk typecheck
+      - run: bun test packages/sdk packages/core packages/types scripts/release/github-releases.test.mjs
+      - run: bash scripts/pack-stable-sdk.sh "$RUNNER_TEMP/package"
+
+  browser:
+    name: Web browser specs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENKEY_TEST_LINE: stable
+      OPENKEY_MATRIX_WIDTHS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run build --filter @openkey/sdk --filter @openkey/core --filter @openkey/types
+      - run: bunx playwright install --with-deps chromium firefox webkit
+      - run: bunx playwright test -c apps/web/tests/browser/sdk-maintenance.config.ts
+      - run: bunx playwright test -c apps/web/tests/browser/playwright.config.ts sdk-sign-handshake.spec.ts
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/security/install-tool.mjs gitleaks "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+      - name: Scan changes from the published stable source
+        run: |
+          set -euo pipefail
+          base=e64dc99e3850d5269940f1063ce946d1d35fdc49
+          git merge-base --is-ancestor "$base" "$GITHUB_SHA"
+          gitleaks git --config .gitleaks.toml --ignore-gitleaks-allow --log-opts="$base..$GITHUB_SHA" --redact --no-banner --exit-code 1 .

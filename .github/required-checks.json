@@ -1,0 +1,11 @@
+{
+  "description": "Exact-commit checks for the 0.12.x SDK-only publish. This branch does not ship the website, API image, renewal sweeper or log shipper.",
+  "checks": [
+    "API test suite",
+    "dstack key-derivation known answer",
+    "TEE mode fails closed",
+    "Stable SDK package tests",
+    "Web browser specs",
+    "gitleaks"
+  ]
+}
