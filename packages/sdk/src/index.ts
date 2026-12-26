@@ -838,9 +838,50 @@ export function resolveAuthorizeTinyCloudRouting(state: {
   };
 }
 
+const TOP_LAYER_DIALOG_STYLE = `
+  dialog{position:fixed;inset:0;margin:0;padding:0;border:0;width:auto;height:auto;max-width:none;max-height:none;overflow:visible;background:transparent}
+  dialog::backdrop{background:transparent}
+`;
+
+function promoteCoveredCard(
+  root: HTMLElement,
+  shadow: ShadowRoot,
+  card: HTMLElement,
+  label: string,
+  cancel: () => void,
+): HTMLDialogElement | undefined {
+  if (typeof window.HTMLDialogElement?.prototype.showModal !== 'function') return;
+
+  const backdrop = card.parentElement;
+  const { offsetParent, offsetLeft, offsetTop, offsetWidth, offsetHeight } = card;
+  if (!backdrop || offsetParent !== backdrop || !offsetWidth || !offsetHeight) return;
+  // Hit-test the layout center rather than the card's transient animated bounds.
+  const { left, top } = backdrop.getBoundingClientRect();
+  const hit = document.elementFromPoint(left + offsetLeft + offsetWidth / 2, top + offsetTop + offsetHeight / 2);
+  if (!hit || hit === root) return;
+
+  const dialog = document.createElement('dialog');
+  dialog.setAttribute('aria-label', label);
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    cancel();
+  });
+  shadow.appendChild(dialog);
+  dialog.appendChild(backdrop);
+  try {
+    dialog.showModal();
+    if (!dialog.open) throw new DOMException('OpenKey dialog did not open', 'InvalidStateError');
+    return dialog;
+  } catch (error) {
+    dialog.close();
+    throw error;
+  }
+}
+
 class IframeModal {
   private root: HTMLDivElement;
   private shadow: ShadowRoot;
+  private dialog?: HTMLDialogElement;
   private iframe: HTMLIFrameElement;
   private card: HTMLDivElement;
   private onClose: () => void;
@@ -867,6 +908,7 @@ class IframeModal {
     this.onMessage = opts.onMessage;
 
     const isMobile = window.matchMedia('(max-width: 639px)').matches;
+    const iframeHeight = 400;
 
     this.root = document.createElement('div');
     this.shadow = this.root.attachShadow({ mode: 'closed' });
@@ -874,16 +916,18 @@ class IframeModal {
     const style = document.createElement('style');
     style.textContent = `
       :host{all:initial}
+      ${TOP_LAYER_DIALOG_STYLE}
       .ok-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.42);z-index:999999;display:flex;align-items:${isMobile ? 'flex-end' : 'center'};justify-content:center;animation:ok-fade-in 150ms ease-out}
       .ok-card{position:relative;background:#fafafa;width:${isMobile ? '100%' : '400px'};border-radius:${isMobile ? '16px 16px 0 0' : '16px'};box-shadow:0 25px 50px -12px rgba(0,0,0,0.25);overflow:hidden;overflow-y:auto;animation:${isMobile ? 'ok-slide-up 250ms ease-out' : 'ok-scale-in 200ms ease-out'};max-height:90vh}
       .ok-strip{position:relative;display:flex;align-items:flex-start;justify-content:flex-end;box-sizing:border-box;height:32px;padding:8px 8px 0}
+      .ok-strip:only-child{margin-bottom:${iframeHeight}px}
       .ok-close{width:24px;height:24px;border:none;background:transparent;color:#6b7280;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;border-radius:4px}
       .ok-close:hover{color:#111827}
       .ok-handle{position:absolute;top:8px;left:50%;width:40px;height:4px;margin-left:-20px;background:#d4d4d4;border-radius:2px}
       .ok-new-window{padding:12px 16px 16px;text-align:center;font:14px/1.4 system-ui,sans-serif;color:#4b5563}
       .ok-new-window button{border:none;background:none;padding:0;color:#2563eb;font:inherit;text-decoration:underline;cursor:pointer}
       .ok-new-window p{margin:4px 0 0;font-size:13px}
-      iframe{border:none;width:100%;height:400px;display:block;transition:height 200ms ease}
+      iframe{border:none;width:100%;height:${iframeHeight}px;display:block;transition:height 200ms ease}
       .ok-backdrop.ok-exit{animation:ok-fade-out 150ms ease-in}
       .ok-backdrop.ok-exit .ok-card{animation:${isMobile ? 'ok-slide-down 200ms ease-in' : 'ok-scale-out 150ms ease-in'}}
       @keyframes ok-fade-in{from{opacity:0}to{opacity:1}}
@@ -937,7 +981,6 @@ class IframeModal {
       this.iframe.style.opacity = '0';
       this.iframe.style.pointerEvents = 'none';
     }
-    this.card.appendChild(this.iframe);
 
     backdrop.appendChild(this.card);
     this.shadow.appendChild(style);
@@ -999,8 +1042,15 @@ class IframeModal {
       // ready, close or response to the phase-scoped flow.
       this.onMessage(data);
     };
-    window.addEventListener('message', this.messageHandler);
+  }
+
+  attach() {
     document.body.appendChild(this.root);
+    // The strip reserves the iframe's height until placement is final. Moving
+    // an already connected frame would replace its browsing context.
+    this.dialog = promoteCoveredCard(this.root, this.shadow, this.card, 'OpenKey', () => this.close());
+    this.card.appendChild(this.iframe);
+    window.addEventListener('message', this.messageHandler);
   }
 
   activatePhase(requestId: string, protocolVersion: 2): void {
@@ -1086,6 +1136,8 @@ class IframeModal {
   destroy() {
     clearTimeout(this.revealTimer);
     window.removeEventListener('message', this.messageHandler);
+    if (this.dialog?.open && this.shadow.activeElement === this.iframe) this.dialog.focus({ preventScroll: true });
+    this.dialog?.close();
     this.root.remove();
   }
 
@@ -1107,6 +1159,7 @@ class IframeModal {
 class WalletPicker {
   private root: HTMLDivElement;
   private shadow: ShadowRoot;
+  private dialog?: HTMLDialogElement;
 
   constructor(opts: { providers: EIP6963ProviderDetail[]; onSelect: (provider: EIP1193Provider) => void; onCancel: () => void }) {
     this.root = document.createElement('div');
@@ -1115,6 +1168,7 @@ class WalletPicker {
     const style = document.createElement('style');
     style.textContent = `
       :host{all:initial}
+      ${TOP_LAYER_DIALOG_STYLE}
       .wp-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.42);z-index:1000000;display:flex;align-items:center;justify-content:center;animation:wp-fade 150ms ease-out}
       .wp-card{background:#fff;width:340px;border-radius:16px;box-shadow:0 25px 50px -12px rgba(0,0,0,0.25);padding:20px;animation:wp-scale 200ms ease-out}
       .wp-title{font:600 16px/1.3 system-ui,sans-serif;color:#111;margin:0 0 12px}
@@ -1138,9 +1192,10 @@ class WalletPicker {
       }
     `;
 
+    const cancelSelection = () => { this.destroy(); opts.onCancel(); };
     const backdrop = document.createElement('div');
     backdrop.className = 'wp-backdrop';
-    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) { this.destroy(); opts.onCancel(); } });
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) cancelSelection(); });
 
     const card = document.createElement('div');
     card.className = 'wp-card';
@@ -1180,16 +1235,22 @@ class WalletPicker {
     const cancel = document.createElement('button');
     cancel.className = 'wp-cancel';
     cancel.textContent = 'Cancel';
-    cancel.addEventListener('click', () => { this.destroy(); opts.onCancel(); });
+    cancel.addEventListener('click', cancelSelection);
     card.appendChild(cancel);
 
     backdrop.appendChild(card);
     this.shadow.appendChild(style);
     this.shadow.appendChild(backdrop);
     document.body.appendChild(this.root);
+    try {
+      this.dialog = promoteCoveredCard(this.root, this.shadow, card, title.textContent, cancelSelection);
+    } catch {
+      cancelSelection();
+    }
   }
 
   destroy() {
+    this.dialog?.close();
     this.root.remove();
   }
 }
@@ -1567,6 +1628,11 @@ export class OpenKey {
         const loadingTimeout = setTimeout(() => {
           if (!ready) offerWindow();
         }, IFRAME_LOADING_TIMEOUT);
+        teardown = () => {
+          clearTimeout(loadingTimeout);
+          modal?.destroy();
+          modal = null;
+        };
         const driver = session(requestId, (message) => modal?.postMessage(message), offerWindow, () => {
           ready = true;
           modal?.withdrawNewWindowOffer();
@@ -1580,11 +1646,7 @@ export class OpenKey {
         });
         // Every resize from this frame must carry this request's id and version.
         modal.setExpectedCorrelation(requestId, 1);
-        teardown = () => {
-          clearTimeout(loadingTimeout);
-          modal?.destroy();
-          modal = null;
-        };
+        modal.attach();
       };
 
       const overallTimeout = setTimeout(() => {
@@ -1593,7 +1655,13 @@ export class OpenKey {
       signal?.addEventListener('abort', onAbort, { once: true });
       this.activeFlowCancellations.add(cancelFlow);
       if (mode === 'popup') startPopup();
-      else startIframe();
+      else {
+        try {
+          startIframe();
+        } catch (error) {
+          finish({ ok: false, error });
+        }
+      }
     });
   }
 
@@ -2614,6 +2682,7 @@ export class OpenKey {
       let loadingReceived = false;
       let settled = false;
       let modal: IframeModal | null = null;
+      let walletPicker: WalletPicker | undefined;
       let cancel: () => void;
 
       const settle = (fn: () => void) => {
@@ -2629,12 +2698,13 @@ export class OpenKey {
         } catch { return; /* blockedURI is not a URL (e.g. 'inline'): not this frame. */ }
         fallBackToPopup(event.effectiveDirective);
       };
-      window.addEventListener('securitypolicyviolation', onSecurityPolicyViolation);
 
       const cleanup = () => {
         clearTimeout(loadingTimeout);
         clearTimeout(overallTimeout);
         window.removeEventListener('securitypolicyviolation', onSecurityPolicyViolation);
+        walletPicker?.destroy();
+        walletPicker = undefined;
         modal?.destroy();
         modal = null;
         this.activeFlowCancellations.delete(cancel);
@@ -2707,7 +2777,11 @@ export class OpenKey {
           }
 
           if (data.type === 'openkey:link-wallet:delegate') {
-            this.handleWalletLinkDelegation(modal!, modal?.isVersionedPhase() ? phase : null);
+            walletPicker?.destroy();
+            if (!modal) return;
+            const picker = this.handleWalletLinkDelegation(modal, modal.isVersionedPhase() ? phase : null);
+            if (modal) walletPicker = picker;
+            else picker.destroy();
             return;
           }
 
@@ -2830,6 +2904,16 @@ export class OpenKey {
         });
       };
       this.activeFlowCancellations.add(cancel);
+      try {
+        window.addEventListener('securitypolicyviolation', onSecurityPolicyViolation);
+        modal.attach();
+      } catch (error) {
+        settle(() => {
+          cleanup();
+          reject(error);
+        });
+        return;
+      }
       registerCancel?.(cancel);
     });
   }
@@ -2849,7 +2933,7 @@ export class OpenKey {
   private handleWalletLinkDelegation(modal: IframeModal, phase: { requestId: string; protocolVersion: 2 } | null = null) {
     const sendResult = (result: MessageType) => modal.postMessage({ ...result, ...phase });
 
-    new WalletPicker({
+    return new WalletPicker({
       providers: this.discoveredProviders,
       onCancel: () => {
         sendResult({ type: 'openkey:link-wallet:result', success: false, error: { code: 'USER_CANCELLED', message: 'Wallet linking cancelled' } });
@@ -3152,7 +3236,7 @@ export class OpenKey {
   }
 
   private cancelActiveFlows() {
-    for (const cancel of [...this.activeFlowCancellations]) cancel();
+    for (const cancel of [...this.activeFlowCancellations].reverse()) cancel();
   }
 
   /**

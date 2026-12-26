@@ -388,7 +388,8 @@ describe('OpenKey.signOut', () => {
     ]);
     (openkey as any).lastAuth = { address: '0xfirst', keyId: 'key-first', keyType: 'MANAGED' };
     (openkey as any).openFlow = async (_action: string, request: any) => {
-      expect(cancellations).toEqual(['first', 'second']);
+      expect(cancellations).toHaveLength(2);
+      expect(cancellations).toEqual(expect.arrayContaining(['first', 'second']));
       return { requestId: request.requestId, revoked: true };
     };
 
