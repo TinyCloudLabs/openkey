@@ -19,14 +19,17 @@ const PREFIX_DECRYPT = {
 };
 
 async function open(page: Page, request: Record<string, unknown>, message: string = siwe) {
+  const now = new Date('2026-11-18T18:00:00.000Z');
+  const headers = { Date: now.toUTCString() };
   const previews: Array<Record<string, unknown>> = [];
+  await page.clock.setFixedTime(now);
   await page.addInitScript(() => sessionStorage.setItem('openkey_session_token', 'test-session'));
   await page.route('**/api/keys/**', (route) => route.fulfill({ json: { key: {
     id: 'selected-key', address, publicKey: '0x02', keyIndex: 0, label: 'Selected', keyType: 'MANAGED', createdAt: '2026-01-01T00:00:00Z',
   } } }));
   await page.route('**/api/auth/get-session**', (route) => route.fulfill({ json: { session: { id: 'test-session' }, user: { id: 'test-user' } } }));
   await page.route('**/api/account/terms', (route) => route.fulfill({ json: TERMS_ACCEPTED }));
-  await page.route('**/api/delegate/authorize-sign-prepare', (route) => route.fulfill({ headers: { Date: new Date().toUTCString() }, json: { authorizationContextToken: 'context-token', expiresAt: new Date(Date.now() + 300_000).toISOString() } }));
+  await page.route('**/api/delegate/authorize-sign-prepare', (route) => route.fulfill({ headers, json: { authorizationContextToken: 'context-token', expiresAt: new Date(now.getTime() + 300_000).toISOString() } }));
   await page.route('**/api/delegate/authorize-sign-preview', async (route) => {
     const body = route.request().postDataJSON() as Record<string, unknown>;
     previews.push(body);
@@ -38,7 +41,7 @@ async function open(page: Page, request: Record<string, unknown>, message: strin
     const signedMessage = typeof body.expirationTime === 'string'
       ? message.replace(/^Expiration Time:.*$/m, `Expiration Time: ${body.expirationTime}`)
       : message;
-    await route.fulfill({ headers: { Date: new Date().toUTCString() }, json: { signedMessage, authorizationContextToken: 'context-token', previewApprovalToken: 'preview-token', previewApprovalExpiresAt: new Date(Date.now() + 60_000).toISOString(), selectedActionKeys: ids, permissions } });
+    await route.fulfill({ headers, json: { signedMessage, authorizationContextToken: 'context-token', previewApprovalToken: 'preview-token', previewApprovalExpiresAt: new Date(now.getTime() + 60_000).toISOString(), selectedActionKeys: ids, permissions } });
   });
   await page.goto('/__parity_harness');
   await page.evaluate(() => {
