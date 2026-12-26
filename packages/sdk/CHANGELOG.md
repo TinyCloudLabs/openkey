@@ -1,5 +1,11 @@
 # @openkey/sdk
 
+## 0.13.0-beta.13
+
+### Patch Changes
+
+- 35c2301: OpenKey sign-in and wallet selection open above app dialogs and overlapping popovers, and opening above an auto popover closes it.
+
 ## 0.13.0-beta.12
 
 ### Minor Changes
