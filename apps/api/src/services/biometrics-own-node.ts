@@ -1,10 +1,10 @@
-// Whether a voiceprint can be deleted from the owner's own node now, decided through the deletion's own code: the ledger
-// replay (biometric-retention-sweeper.ts), the node egress session, and the identity check (biometrics-space-writer.ts).
+// Whether a voiceprint can be deleted from the owner's own node now, decided through the deletion's own code: what the
+// ledger says is stored and where, the node egress session, and the identity check (biometrics-space-writer.ts).
 import type { PrismaClient } from '@openkey/db';
-import { pendingEnrollment } from './biometric-retention-sweeper';
 import { biometricAuditLog, type BiometricConsentRecordRow } from './biometrics-consent';
 import { parseBiometricsNodeUrl, storageNodeReader } from './biometrics-space-writer';
-import { egressUserNodeRunner, ledgerStorageHost } from './biometrics-storage-host';
+import { egressUserNodeRunner, ledgerStorageHost, storedTemplateHost } from './biometrics-storage-host';
+import { hasStoredTemplate } from './biometrics-template-erasure';
 import { NodeEgressError, egressAnswers, type NodeEgressOptions } from './node-egress-gate';
 
 /** For the request to TinyCloud's node, on top of its name lookup (NODE_EGRESS_LIMITS.lookupTimeoutMs). */
@@ -29,10 +29,11 @@ function mayHaveOwnKey(records: readonly Pick<BiometricConsentRecordRow, 'eventT
  *   - `not_usable`: that node gives no answer, or one the deletion does not accept. One such answer proves nothing: a
  *     brief fault of OpenKey's, or one on the route to that single node, can still look like it. A node that serves no
  *     named keys (any more) is `not_usable` when a voiceprint sealed under its own key may be on it.
- * Throws when OpenKey's own side is at fault, and then says nothing about the node: no valid configured node, an
- * unreadable ledger, or an egress that cannot be set up or reach TinyCloud's node either. That node is asked only when
- * the owner's gave no answer. Reads the ledger and `/info`; signs, unseals, writes and logs nothing. Takes at most 30
- * seconds after the ledger read.
+ * Throws when OpenKey's own side is at fault, and then says nothing about the node: an unreadable ledger, no valid
+ * configured node, or an egress that cannot be set up or reach TinyCloud's node either. With no voiceprint stored
+ * anywhere only the ledger is needed, so the other two do not matter. TinyCloud's node is asked only when the owner's
+ * gave no answer. Reads the ledger and `/info`; signs, unseals, writes and logs nothing. Takes at most 30 seconds after
+ * the ledger read.
  */
 export async function checkOwnVoiceprintNode(
   database: Pick<PrismaClient, 'biometricConsentRecord'>,
@@ -40,10 +41,11 @@ export async function checkOwnVoiceprintNode(
   options: { env?: Record<string, string | undefined>; egress?: NodeEgressOptions } = {},
 ): Promise<'not_on_own_node' | 'usable' | 'not_usable'> {
   const { env = process.env, egress = {} } = options;
+  const records = await biometricAuditLog(database, userId);
+  if (!hasStoredTemplate(records)) return 'not_on_own_node';
   const nodeUrl = parseBiometricsNodeUrl(env.TINYCLOUD_BIOMETRICS_NODE_URL, env);
   if (!nodeUrl) throw new Error('biometrics node is not configured');
-  const records = await biometricAuditLog(database, userId);
-  const storageHost = pendingEnrollment(records)?.templateHost ?? null;
+  const storageHost = storedTemplateHost(records) ?? null;
   if (ledgerStorageHost(storageHost, nodeUrl) === null) return 'not_on_own_node';
 
   let answered = false;

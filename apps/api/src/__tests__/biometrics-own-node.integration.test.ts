@@ -8,16 +8,16 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { PrismaClient } from '@openkey/db';
 import { checkOwnVoiceprintNode } from '../services/biometrics-own-node';
-import { appendBiometricEvent } from '../services/biometrics-consent';
+import { appendBiometricEvent, biometricAuditLog } from '../services/biometrics-consent';
 import { BIOMETRICS_VOICEPRINT_TEMPLATE_PATH as PATH } from '../services/biometrics-consent-link';
-import { purgeBiometricsForAccountDeletion } from '../services/biometric-retention-sweeper';
+import { createNodeBiometricPurge, pendingEnrollment, purgeBiometricsForAccountDeletion } from '../services/biometric-retention-sweeper';
 import {
   biometricsTemplateStoreFromEnv,
   createTinyCloudBiometricsSpaceWriter,
   createTinyCloudBiometricsTemplateStore,
   type BiometricsTemplateStore,
 } from '../services/biometrics-space-writer';
-import { egressUserNodeRunner } from '../services/biometrics-storage-host';
+import { egressUserNodeRunner, storedTemplateHost } from '../services/biometrics-storage-host';
 import { tlsConnector, uninstallNodeEgressGate, type NodeEgressOptions } from '../services/node-egress-gate';
 import { memoryBiometricsNode, type MemoryBiometricsNode } from './memory-biometrics-node';
 import { jsonAnswer, rawAnswer, selfSignedCertificate, startOwnNodeTlsServer, type OwnNodeTlsServer } from './own-node-tls-server';
@@ -73,6 +73,9 @@ if (!certificatesDirectory) {
   let addresses: Record<string, () => string[]>;
   let ports: Record<string, () => number>;
   let egress: NodeEgressOptions;
+  /** How long the reader of `/info` waits before it aborts its own request; undefined: as it is. */
+  let abortAfter: number | undefined;
+  const abortTimeout = AbortSignal.timeout;
 
   const nodeInfo = (nodeId = OWN_NODE_DID, features = ['kv', 'encryption-named-keys-v1']) => jsonAnswer({ nodeId, features });
   const send = (answer: Answer, socket: { end(bytes: Buffer): void }) => { if (answer !== 'stall') socket.end(answer); };
@@ -88,6 +91,7 @@ if (!certificatesDirectory) {
     tinycloud = await startOwnNodeTlsServer([new URL(TINYCLOUD_NODE).hostname], (_request, socket) => send(tinycloudInfo(), socket), certificates[1]);
   }, 120_000);
   afterAll(async () => {
+    AbortSignal.timeout = abortTimeout;
     uninstallNodeEgressGate();
     for (const server of [own, untrusted, tinycloud]) server?.stop();
     await database?.close();
@@ -96,6 +100,8 @@ if (!certificatesDirectory) {
     node = memoryBiometricsNode();
     const store = createTinyCloudBiometricsTemplateStore(node.deps);
     recording = voiceprintOwners(prisma, { writer: createTinyCloudBiometricsSpaceWriter(node.deps), store: () => store });
+    abortAfter = undefined;
+    AbortSignal.timeout = (ms) => abortTimeout.call(AbortSignal, abortAfter ?? ms);
     info = () => nodeInfo();
     keyDelete = () => {
       if (node.key) node.key = { ...node.key, state: 'deleted' };
@@ -119,6 +125,9 @@ if (!certificatesDirectory) {
 
   /** The function's answer, with nothing but reads of the ledger to use. */
   async function check(userId: string, env: Record<string, string | undefined> = configured): Promise<string> {
+    // It and the deletion name the same host, whatever the ledger says.
+    const records = await biometricAuditLog(prisma, userId);
+    expect(storedTemplateHost(records) ?? null).toBe(pendingEnrollment(records)?.templateHost ?? null);
     const ledger = { biometricConsentRecord: { findMany: (query: never) => prisma.biometricConsentRecord.findMany(query) } };
     const output: unknown[] = [];
     const write = process.stdout.write;
@@ -158,6 +167,15 @@ if (!certificatesDirectory) {
       node.seedFormer();
       await stored(owner, host, null);
     }
+    return owner;
+  }
+
+  /** An owner whose recording on their own node failed, with nothing left of it. */
+  async function cleanedUp(): Promise<VoiceprintOwner> {
+    const owner = await recording.create();
+    node.failOnce('put');
+    await expect(recording.enroll(owner, 3, { storageHost: OWN_NODE })).rejects.toThrow();
+    expect((await recording.events(owner)).at(-1)).toBe('template_store_failed');
     return owner;
   }
 
@@ -209,6 +227,7 @@ if (!certificatesDirectory) {
       'name lookup failure': () => { addresses['node.example.org'] = () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }); }; },
       'no address for the name': () => { addresses['node.example.org'] = () => []; },
       timeout: () => { info = () => 'stall'; },
+      'a request given up by its caller': () => { info = () => 'stall'; egress.requestTimeoutMs = 10_000; abortAfter = 200; },
       'self-signed certificate': () => { ports['node.example.org'] = () => untrusted.port; },
       'an answer cut off': () => { info = () => rawAnswer(200, '{', { 'content-length': '50' }); },
     };
@@ -271,16 +290,34 @@ if (!certificatesDirectory) {
     });
   });
 
-  describe('a fault on OpenKey\'s side: throws', () => {
-    for (const [name, value] of [['missing', undefined], ['empty', ''], ['malformed', 'not a url']] as const) {
-      for (const [where, host, expected] of [
-        ['on the owner\'s own node', OWN_NODE, 'refused'], ['on TinyCloud\'s node', null, 'refused'], ['nowhere', undefined, 'deleted'],
-      ] as const) {
-        test(`the node setting ${name}, a voiceprint ${where}: throws; the deletion: ${expected}`, async () => {
+  describe('the node setting, and faults on OpenKey\'s side', () => {
+    /** Each account by what its ledger says; its id. */
+    const ledgers: Array<[name: string, make: () => Promise<string>, answer: string, deletion: 'succeeds' | 'refused']> = [
+      ['a voiceprint on the owner\'s own node', async () => (await recorded('new')).userId, 'throws: biometrics node is not configured', 'refused'],
+      ['a voiceprint on TinyCloud\'s node', async () => (await recorded('new', null)).userId, 'throws: biometrics node is not configured', 'refused'],
+      ['nothing in the ledger', async () => 'nobody', 'not_on_own_node', 'succeeds'],
+      ['consent only', async () => (await recording.create()).userId, 'not_on_own_node', 'succeeds'],
+      ['consent withdrawn before a recording', async () => {
+        const owner = await recording.create();
+        await appendBiometricEvent(prisma, owner.release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
+        return owner.userId;
+      }, 'not_on_own_node', 'succeeds'],
+      ['a failed recording that was cleaned up', async () => (await cleanedUp()).userId, 'not_on_own_node', 'succeeds'],
+      ['a confirmed deletion', async () => {
+        const owner = await recorded('new');
+        expect(await recording.remove(owner, 'account deletion')).toBe(true);
+        return owner.userId;
+      }, 'not_on_own_node', 'succeeds'],
+    ];
+    for (const [setting, value] of [['missing', undefined], ['empty', ''], ['malformed', 'not a url']] as const) {
+      for (const [name, make, answer, expected] of ledgers) {
+        test(`the node setting ${setting}, ${name}: ${answer}; the deletion: ${expected}`, async () => {
           const env = { TINYCLOUD_BIOMETRICS_NODE_URL: value };
-          const owner = host === undefined ? await recording.create() : await recorded('new', host);
-          expect(await check(owner.userId, env)).toBe('throws: biometrics node is not configured');
-          expect(await deletion(owner, () => biometricsTemplateStoreFromEnv(env))).toBe(expected);
+          const userId = await make();
+          expect(await check(userId, env)).toBe(answer);
+          const purgeNodeTemplate = createNodeBiometricPurge(prisma, () => biometricsTemplateStoreFromEnv(env));
+          const run = purgeBiometricsForAccountDeletion(prisma, userId, { env: {}, purgeNodeTemplate });
+          expect(await run.then(() => 'succeeds', () => 'refused')).toBe(expected);
           expect([...own.requests, ...tinycloud.requests]).toEqual([]);
         });
       }
@@ -343,6 +380,16 @@ if (!certificatesDirectory) {
       expect(own.requests).toEqual([]);
     });
 
+    for (const host of [TINYCLOUD_NODE, 'https://tee.node.tinycloud.xyz']) {
+      test(`on TinyCloud's node, named in the ledger as ${host}: not_on_own_node; the deletion: deleted, there`, async () => {
+        const owner = await recorded('new', host);
+        expect(await check(owner.userId)).toBe('not_on_own_node');
+        const store = createTinyCloudBiometricsTemplateStore({ ...node.deps, runUserNode: async () => { throw new Error('not a node of the owner\'s'); } });
+        expect(await deletion(owner, () => store)).toBe('deleted');
+        expect([...own.requests, ...tinycloud.requests]).toEqual([]);
+      });
+    }
+
     test('a deletion stopped halfway: usable; the deletion: deleted, and after that not_on_own_node', async () => {
       const owner = await recorded('new');
       node.failOnce(`del ${PATH}`);
@@ -384,10 +431,7 @@ if (!certificatesDirectory) {
     });
 
     test('a recording that failed and was cleaned up: not_on_own_node; the deletion: deleted', async () => {
-      const owner = await recording.create();
-      node.failOnce('put');
-      await expect(recording.enroll(owner, 3, { storageHost: OWN_NODE })).rejects.toThrow();
-      expect((await recording.events(owner)).at(-1)).toBe('template_store_failed');
+      const owner = await cleanedUp();
       expect(await check(owner.userId)).toBe('not_on_own_node');
       expect(await deletion(owner)).toBe('deleted');
     });
