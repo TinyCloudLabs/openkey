@@ -51,11 +51,6 @@ if ev == "request" && level == "info" {
   if includes(__ERROR_NAMES__, err_name) { out.error_name = err_name }
   err_code = string(j.error_code) ?? ""
   if includes(__ERROR_CODES__, err_code) { out.error_code = err_code }
-} else if level == "warn" && ev == "biometric_retention_sweep_purge_failed" && exists(j.count) {
-  count = int!(j.count)
-  if count < 1 || count > 9007199254740991 { abort }
-  out = {"event": "openkey_warning", "svc": "api", "level": "warn", "event_code": ev, "event_count": count}
-  if j.error_code == "own_node_unreachable" { out.error_code = "own_node_unreachable" }
 } else if includes(["warn", "error"], level) {
   code = "unlisted_event"
   if includes(__DIAGNOSTIC_EVENT_CODES__, ev) { code = ev }

@@ -30,17 +30,10 @@ export function voiceprintKeyUrn(address: string): string {
 
 export type VoiceprintNodeInfo = { nodeDid: string; namedKeys: boolean };
 
-/** The node is there but does not serve: a 5xx, from it or from a proxy in front of it. */
-export class NodeNotServingError extends Error {}
-
 /** The identity of the node at `host`, and whether it serves named keys. Throws when the node does not say. */
 export async function readVoiceprintNodeInfo(host: string): Promise<VoiceprintNodeInfo> {
   const response = await fetch(`${host}/info`, { redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-  if (!response.ok) {
-    await response.body?.cancel();
-    if (response.status >= 500) throw new NodeNotServingError(`biometrics node info failed: ${response.status}`);
-    throw new Error(`biometrics node info failed: ${response.status}`);
-  }
+  if (!response.ok) throw new Error(`biometrics node info failed: ${response.status}`);
   const info = await response.json() as { nodeId?: unknown; features?: unknown } | null;
   if (typeof info?.nodeId !== 'string' || !ed25519KeyOfDid(info.nodeId) || !Array.isArray(info.features)) {
     throw new Error('biometrics node info is malformed');
@@ -107,7 +100,6 @@ export async function destroyVoiceprintKey(input: {
   }
   if (!response.ok) {
     await response.body?.cancel();
-    if (response.status >= 500) throw new NodeNotServingError(`biometrics key delete failed: ${response.status}`);
     throw new Error(`biometrics key delete failed: ${response.status}`);
   }
   const answer = await response.json().catch(() => null) as

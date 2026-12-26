@@ -8,23 +8,15 @@ import type { PrismaClient } from '@openkey/db';
 import {
   BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH as FORMER_PATH,
   BIOMETRICS_VOICEPRINT_TEMPLATE_PATH as PATH,
+  ENROLL_NODE_WRITE_TIMEOUT_MS,
+  ownerDidOf,
 } from '../services/biometrics-consent-link';
-import {
-  createNodeBiometricPurge, purgeBiometricsForAccountDeletion, runBiometricRetentionSweepOnce,
-} from '../services/biometric-retention-sweeper';
+import { purgeBiometricsForAccountDeletion } from '../services/biometric-retention-sweeper';
 import { appendBiometricEvent } from '../services/biometrics-consent';
-import {
-  createTinyCloudBiometricsSpaceWriter, createTinyCloudBiometricsTemplateStore,
-} from '../services/biometrics-space-writer';
-import * as storageService from '../services/biometrics-space-writer';
-import * as retentionService from '../services/biometric-retention-sweeper';
-const { ownVoiceprintNodeStatus } = storageService;
-const { logFailedPurges } = retentionService;
-import { ENROLL_NODE_WRITE_TIMEOUT_MS, ownerDidOf } from '../services/biometrics-consent-link';
+import { createTinyCloudBiometricsSpaceWriter, createTinyCloudBiometricsTemplateStore } from '../services/biometrics-space-writer';
 import { TEMPLATE_WRITE_LEASE_MS } from '../services/biometrics-template-erasure';
-import { NodeEgressError } from '../services/node-egress-gate';
 import { buildVoiceprintKeyDeleteSiwe, destroyVoiceprintKey, readVoiceprintNodeInfo } from '../services/biometrics-voiceprint-key';
-import { MEMORY_NODE_DID, memoryBiometricsNode, type MemoryBiometricsNode } from './memory-biometrics-node';
+import { memoryBiometricsNode, type MemoryBiometricsNode } from './memory-biometrics-node';
 import { DELETIONS, embedding, openLedgerDatabase, voiceprintOwners, type VoiceprintOwner, type VoiceprintOwners } from './voiceprint-owners';
 
 if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
@@ -442,77 +434,6 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
       expect(await store.deleteTemplate(owner.key, OWN_NODE)).toBe('deleted');
       expect(reads).toEqual([OWN_NODE]);
       expect(node.key?.state).toBe('deleted');
-    });
-
-    test('reports whether the stored voiceprint is on the owner’s own node, and whether it answers, without a key or a write', async () => {
-      const owner = await owners.create();
-      const runs: string[] = [];
-      const deps = {
-        nodeUrl: node.deps.nodeUrl,
-        runUserNode: async <T>(host: string, fn: (origin: string) => Promise<T>) => { runs.push(host); return await fn(host); },
-        readNodeInfo: node.deps.readNodeInfo,
-      };
-      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('not_on_own_node');
-      await owners.enroll(owner, 3);
-      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('not_on_own_node');
-      expect(runs).toEqual([]);
-      // An earlier entry on a person's own node: the ledger is the authority, not a registry lookup.
-      await appendBiometricEvent(prisma, owner.release, {
-        eventType: 'template_stored', signatureMethod: 'openkey_session', context: { surface: 'web', requestOrigin: null }, storageHost: OWN_NODE,
-      });
-      const before = await owners.events(owner);
-      node.log.length = 0;
-      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('answers');
-      expect(runs).toEqual([OWN_NODE]);
-      expect(node.log).toEqual(['info']);
-      deps.runUserNode = async () => { throw new NodeEgressError('dns_failed'); };
-      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('unreachable');
-      deps.runUserNode = async () => { throw new NodeEgressError('private_address'); };
-      expect(await ownVoiceprintNodeStatus(prisma, owner.userId, deps)).toBe('refused');
-      expect(await owners.events(owner)).toEqual(before);
-    });
-
-    test('account deletion carries the reason for an own node that gives no answer, but not for a refused identity or an unconfirmed delete', async () => {
-      const owner = await owners.create();
-      node.identities.set(OWN_NODE, OWN_NODE_DID);
-      await owners.enroll(owner, 3, { storageHost: OWN_NODE });
-      let mode = 'offline';
-      const deps = {
-        ...node.deps,
-        runUserNode: async <T>(host: string, fn: (origin: string) => Promise<T>) => {
-          if (mode === 'offline') throw new NodeEgressError('connect_timeout');
-          return await fn(host);
-        },
-      };
-      const store = createTinyCloudBiometricsTemplateStore(deps);
-      const purgeNodeTemplate = createNodeBiometricPurge(prisma, () => store);
-      const purge = () => purgeBiometricsForAccountDeletion(prisma, owner.userId, { purgeNodeTemplate });
-      expect(await purge().catch((e) => ({ code: e.code, reason: e.reason })))
-        .toEqual({ code: 'biometric_purge_failed', reason: 'own_node_unreachable' });
-      const pass = await runBiometricRetentionSweepOnce(prisma, {
-        purgeNodeTemplate, now: () => new Date(Date.now() + 400 * 86_400_000), env: {},
-      });
-      expect(pass.actions[0]).toMatchObject({ errorCode: 'biometric_purge_failed', reason: 'own_node_unreachable' });
-      mode = 'online';
-      node.identities.set(OWN_NODE, 'did:key:z6MkjHi79SMX4doJyo2w7jDTM6Fa7iX6EVZWXNbJ6RzBm3Wi');
-      expect(await purge().catch((e) => ({ code: e.code, reason: e.reason })))
-        .toEqual({ code: 'biometric_purge_failed', reason: undefined });
-      node.identities.set(OWN_NODE, OWN_NODE_DID);
-      node.failOnce('key.delete');
-      expect(await purge().catch((e) => ({ code: e.code, reason: e.reason })))
-        .toEqual({ code: 'biometric_purge_failed', reason: undefined });
-      const lines: string[] = [];
-      const write = process.stdout.write;
-      try {
-        process.stdout.write = ((chunk: string) => { lines.push(chunk); return true; }) as typeof write;
-        logFailedPurges({ purgesFailed: 3, actions: [pass.actions[0]!, pass.actions[0]!, { ...pass.actions[0]!, reason: undefined }] });
-      } finally { process.stdout.write = write; }
-      expect(lines.map((line) => JSON.parse(line))).toMatchObject([
-        { event: 'biometric_retention_sweep_purge_failed', level: 'warn', count: 1 },
-        { event: 'biometric_retention_sweep_purge_failed', level: 'warn', count: 2, error_code: 'own_node_unreachable' },
-      ]);
-      expect(lines.join('')).not.toContain(owner.userId);
-      expect(await purge()).toMatchObject({ status: 'purged' });
     });
 
     test('is used under its own identity, whatever that is by now', async () => {
