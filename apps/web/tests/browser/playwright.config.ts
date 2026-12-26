@@ -52,8 +52,9 @@ export default defineConfig({
     // a developer's own dev instance. Vite's rolldown-driven dependency
     // optimization takes a while on cold start; 3 minutes accommodates
     // that plus SvelteKit sync.
-    command: 'vite dev --port 5779 --strictPort',
-    url: 'http://localhost:5779/__parity_harness',
+    // The cross-origin Sign iframe uses IPv4; localhost can bind to ::1 on CI.
+    command: 'vite dev --host 127.0.0.1 --port 5779 --strictPort',
+    url: 'http://127.0.0.1:5779/__parity_harness',
     cwd: '../..',
     reuseExistingServer: !process.env.CI,
     timeout: 180000,
