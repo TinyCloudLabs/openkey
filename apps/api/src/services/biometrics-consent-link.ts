@@ -956,7 +956,8 @@ async function undoReservation(
  * Writes `template` to the owner's `biometrics` space on the node for ledger host `storageHost` (null: TinyCloud's
  * configured node) and records it as `template_stored` under `release`. No lock or transaction is held across the node
  * write. A node that cannot give the voiceprint its own key is refused first, before anything is recorded or deleted.
- *   1. Reserve: under the account row lock, the release and the node are checked and `template_stored` is appended with
+ *   1. Reserve: under the account row lock, the account may still be used (else 403 `access_denied`), the release and the
+ *      node are checked, all before anything is recorded or deleted, and `template_stored` is appended with
  *      `write_started`, then the transaction commits. The row is recorded before the write, so a template that may exist
  *      always has its ledger row and every deletion finds it. One write at a time: another one is refused (409
  *      `enrollment_interrupted`) while the first may still be running.
@@ -1018,6 +1019,9 @@ export async function storeTemplateUnderRelease(
     }
     reservation = await database.$transaction(async (tx) => {
       await lockAccount(tx);
+      // The request was let in before this lock was taken: the account may have been locked since.
+      const user = await tx.user.findUnique({ where: { id: userId }, select: { lockedAt: true, reviewerHoldAt: true } });
+      if (!user || user.lockedAt || user.reviewerHoldAt) return fail(403, 'access_denied');
       const records = await biometricAuditLog(tx, userId);
       const current = deriveBiometricState(records, now()).activeRelease;
       if (!current || current.id !== release.id) return fail(403, 'biometric_release_required');

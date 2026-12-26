@@ -70,6 +70,8 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
   const reads: Array<string | null> = [];
   const ensured: Array<string | null> = [];
   const registered: Array<string | null> = [];
+  /** Runs once, after an enroll request's own checks and before its recording is reserved. */
+  let beforeReservation: (() => Promise<void>) | null = null;
   const TINYCLOUD_NODE = 'https://node.tinycloud.test';
   const OWN_NODE = 'https://node.example.org';
 
@@ -118,6 +120,7 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
           storageHost: input.storageHost,
         });
       },
+      async requireStorage() { await beforeReservation?.(); beforeReservation = null; },
       async storageOptions({ ownNode }) { return storageOptionsFor(ownNode, TINYCLOUD_NODE); },
       async ensureSpace({ storageHost: host }) { ensured.push(host); },
       async registerSpace({ storageHost: host }) { registered.push(host); },
@@ -406,6 +409,24 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       expect(await json(await invokeOp(key, result, 'enroll', { template: template(1) }), 200)).toEqual({ enrolled: true });
       expect(await json(await invokeOp(key, result, 'status', {}), 200)).toMatchObject({ enrolled: true, live: true });
       expect(await json(await invokeOp(key, result, 'match', probe(1)), 200)).toEqual({ match: true });
+    });
+
+    test('an account locked while an enroll request is running: refused as for a locked account, and nothing is written', async () => {
+      flag(true);
+      const owner = await signedIn();
+      const { key, result } = await grant(owner);
+      const ledger = () => prisma.biometricConsentRecord.count({ where: { userId: owner.userId } });
+      const [rowsBefore, writesBefore] = [await ledger(), writes.length];
+      let reached = false;
+      beforeReservation = async () => {
+        reached = true;
+        await prisma.user.update({ where: { id: owner.userId }, data: { lockedAt: new Date() } });
+      };
+      expect(await json(await invokeOp(key, result, 'enroll', { template: template(1) }), 403)).toEqual({ error: 'access_denied' });
+      // The request's first check had passed: this is the reservation's answer.
+      expect(reached).toBe(true);
+      expect(await ledger()).toBe(rowsBefore);
+      expect(writes).toHaveLength(writesBefore);
     });
 
     test('a match-only grant needs a voiceprint already enrolled, and cannot enroll', async () => {

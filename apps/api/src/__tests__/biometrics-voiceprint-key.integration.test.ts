@@ -194,6 +194,23 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
     expect((await owners.events(owner)).at(-1)).toBe('template_store_failed');
   });
 
+  for (const sealing of ['own key', 'former'] as const) {
+    test(`an account locked after the request was let in: the recording is refused and the voiceprint (${sealing}) stays`, async () => {
+      const owner = await enrolled(sealing);
+      const events = await owners.events(owner);
+      const entries = structuredClone([...node.entries]);
+      // Between the request's own checks and the reservation, which takes the account row.
+      node.before('info', async () => { await prisma.user.update({ where: { id: owner.userId }, data: { lockedAt: new Date() } }); });
+      expect(await refusal(owners.enroll(owner, 7))).toBe('403 access_denied');
+      expect(node.log).toEqual(['info']);
+      expect([...node.entries]).toEqual(entries);
+      if (sealing === 'own key') expect(node.key).toEqual({ state: 'active', keyVersion: 1 });
+      expect(await owners.events(owner)).toEqual(events);
+      // It can still be deleted.
+      expect(await owners.remove(owner, 'account deletion')).toBe(true);
+    });
+  }
+
   describe('a recording that is interrupted, late or fails', () => {
     /** Holds the node's write open; `finish` lets it land. */
     const heldWrite = () => {
