@@ -209,7 +209,7 @@ describe('POST /api/account/delete and organization_membership', () => {
 
 OpenKey hasn't deleted or changed anything, and no deletion is scheduled.
 
-If you came here from TinyCloud One, it may already have deleted recordings and transcripts held by our services, and disconnected Fireflies. TinyCloud One doesn't delete what is saved in your TinyCloud space.
+If you came from TinyCloud One, it may already have removed recordings or transcripts held by its recording services. It may also have removed Fireflies import permissions and any Fireflies sign-in saved on One's server. This step doesn't delete copies saved in TinyCloud or audio still on your device.
 
 Questions? Write to team@tinycloud.xyz.`;
   const past = new Date('2026-01-01T00:00:00Z');

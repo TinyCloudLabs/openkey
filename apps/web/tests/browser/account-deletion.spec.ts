@@ -175,7 +175,7 @@ test('an expired email step-up at delete time asks for a new code', async ({ pag
 const MEMBERSHIP_REFUSAL = [
   "This account can't be deleted yet, because it is or once was a member of an organization in the OpenKey Console. We're working on it.",
   "OpenKey hasn't deleted or changed anything, and no deletion is scheduled.",
-  "If you came here from TinyCloud One, it may already have deleted recordings and transcripts held by our services, and disconnected Fireflies. TinyCloud One doesn't delete what is saved in your TinyCloud space.",
+  "If you came from TinyCloud One, it may already have removed recordings or transcripts held by its recording services. It may also have removed Fireflies import permissions and any Fireflies sign-in saved on One's server. This step doesn't delete copies saved in TinyCloud or audio still on your device.",
   'Questions? Write to team@tinycloud.xyz.',
 ].join('\n\n');
 

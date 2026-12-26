@@ -707,7 +707,7 @@ function membershipRefusal(late: boolean) {
     error: [
       "This account can't be deleted yet, because it is or once was a member of an organization in the OpenKey Console. We're working on it.",
       late ? 'No deletion is scheduled.' : "OpenKey hasn't deleted or changed anything, and no deletion is scheduled.",
-      "If you came here from TinyCloud One, it may already have deleted recordings and transcripts held by our services, and disconnected Fireflies. TinyCloud One doesn't delete what is saved in your TinyCloud space.",
+      "If you came from TinyCloud One, it may already have removed recordings or transcripts held by its recording services. It may also have removed Fireflies import permissions and any Fireflies sign-in saved on One's server. This step doesn't delete copies saved in TinyCloud or audio still on your device.",
       'Questions? Write to team@tinycloud.xyz.',
     ].join('\n\n'),
     code: 'organization_membership_exists',
