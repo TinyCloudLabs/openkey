@@ -364,7 +364,8 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       const writesBefore = writes.length;
       expect(await json(await invokeOp(key, result, 'enroll', { template: template(2) }), 409)).toEqual({ error: 'template_exists' });
       expect(writes).toHaveLength(writesBefore);
-      expect((await prisma.biometricConsentRecord.findMany({ where: { userId: owner.userId, eventType: 'template_stored' } }))).toHaveLength(1);
+      expect((await prisma.biometricConsentRecord.findMany({ where: { userId: owner.userId, eventType: 'template_stored' } })).map((row) => row.storageOutcome).sort())
+        .toEqual(['own_key', 'write_started']);
 
       expect(await json(await invokeOp(key, result, 'match', probe(1)), 200)).toEqual({ match: true });
       expect(await json(await invokeOp(key, result, 'match', probe(7)), 200)).toEqual({ match: false });

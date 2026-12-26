@@ -39,6 +39,7 @@ import {
   readVoiceprintNodeInfo,
   VOICEPRINT_KEY_CREATE,
   voiceprintKeyUrn,
+  type VoiceprintNodeInfo,
 } from './biometrics-voiceprint-key';
 import {
   parseOwnerDid,
@@ -57,6 +58,7 @@ import {
   type UserNodeRunner,
 } from './biometrics-storage-host';
 import type { PrismaClient } from '@openkey/db';
+import { TINYCLOUD_NODE_DIDS } from './account-setup';
 import { logBiometricsSpaceRegistry, logBiometricsStorageHostsUnavailable } from '../log';
 
 const LOCALHOST = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -232,6 +234,28 @@ async function installVoiceprintKey(node: BiometricsNodeSession): Promise<{ keyV
   };
 }
 
+/**
+ * Reads the identity of the node for ledger host `storageHost`, once. A node that is not TinyCloud's and states an
+ * identity of TinyCloud's (a known one, or that of the configured node) is refused.
+ */
+function storageNodeReader(
+  deps: Pick<TinyCloudBiometricsSpaceWriterDeps, 'nodeUrl' | 'readNodeInfo'>,
+  runUserNode: UserNodeRunner,
+): (storageHost: string | null) => Promise<VoiceprintNodeInfo> {
+  const read = deps.readNodeInfo ?? readVoiceprintNodeInfo;
+  return async (storageHost) => {
+    const { info, userNode } = await onStorageNode(storageHost, deps.nodeUrl, runUserNode, async (host, userNode) => (
+      { info: await read(host), userNode }
+    ));
+    // Any other identity is taken as stated and not compared with an earlier one: a rebuilt node must still take a
+    // delete. An owner's node that states the identity of another node of the same owner is not told apart.
+    if (userNode && (TINYCLOUD_NODE_DIDS.has(info.nodeDid) || (await read(deps.nodeUrl)).nodeDid === info.nodeDid)) {
+      throw new Error('biometrics node identity is refused');
+    }
+    return info;
+  };
+}
+
 function stripHexPrefix(hex: string): string {
   return hex.startsWith('0x') || hex.startsWith('0X') ? hex.slice(2) : hex;
 }
@@ -249,18 +273,18 @@ export function createTinyCloudBiometricsSpaceWriter(
   const unsealKey = deps.unsealKey ?? (async (key, blob) => await unsealManagedKey(key, blob));
   const createNode = deps.createNode ?? defaultCreateNode;
   const runUserNode = deps.runUserNode ?? egressUserNodeRunner();
-  const readNodeInfo = deps.readNodeInfo ?? readVoiceprintNodeInfo;
+  const readStorageNode = storageNodeReader(deps, runUserNode);
   /** A voiceprint is stored only where it can have its own key. */
-  const requireNamedKeys = async (host: string) => {
-    if (!(await readNodeInfo(host)).namedKeys) throw new UnavailableError('template_storage_unavailable');
+  const requireStorage = async (storageHost: string | null) => {
+    if (!(await readStorageNode(storageHost)).namedKeys) throw new UnavailableError('template_storage_unavailable');
   };
 
   return {
     async requireStorage({ storageHost }) {
-      await onStorageNode(storageHost, deps.nodeUrl, runUserNode, requireNamedKeys);
+      await requireStorage(storageHost);
     },
 
-    async provisionAndStoreTemplate({ space, path, template, keyRecord, storageHost }) {
+    async provisionAndStoreTemplate({ space, path, template, keyRecord, storageHost, signal }) {
       if (space !== BIOMETRICS_SPACE) {
         throw new Error(`refusing to write voiceprint outside reserved ${BIOMETRICS_SPACE} space`);
       }
@@ -293,7 +317,10 @@ export function createTinyCloudBiometricsSpaceWriter(
           const node = createNode({ host, privateKey: rawPrivateKey, manifest, ...(userNode ? { userNode } : {}) });
           await node.signIn();
           await node.ensureEncryptionNetwork();
+          // Given up meanwhile: no key is made and nothing is written from here on.
+          signal?.throwIfAborted();
           const key = await installVoiceprintKey(node);
+          signal?.throwIfAborted();
           // Create-only: an earlier voiceprint is deleted before a new one is written, never written over.
           const result = await node.vault.put(path, record, { keyPath: BIOMETRICS_VOICEPRINT_KEY_PATH, ifNoneMatch: '*' });
           if (!result.ok) {
@@ -335,10 +362,10 @@ export function createTinyCloudBiometricsSpaceWriter(
       if (!owner || owner.address.toLowerCase() !== keyRecord.address.toLowerCase()) {
         throw new Error('biometrics space owner does not match the managed key');
       }
+      await requireStorage(storageHost);
       const rawPrivateKey = stripHexPrefix(await unsealKey(keyRecord, keyRecord.sealedBlob));
       const manifest = biometricsSpaceManifest(new Wallet(`0x${rawPrivateKey}`).address);
       await onStorageNode(storageHost, deps.nodeUrl, runUserNode, async (host, userNode) => {
-        await requireNamedKeys(host);
         const node = createNode({ host, privateKey: rawPrivateKey, manifest, ...(userNode ? { userNode } : {}) });
         await node.signIn();
         await node.ensureEncryptionNetwork();
@@ -457,6 +484,7 @@ export function createTinyCloudBiometricsTemplateStore(
   const createNode = deps.createNode ?? defaultCreateNode;
   const runUserNode = deps.runUserNode ?? egressUserNodeRunner();
   const destroyKey = deps.destroyKey ?? destroyVoiceprintKey;
+  const readStorageNode = storageNodeReader(deps, runUserNode);
 
   /** Runs `fn` in a signed-in session on the template's node. */
   async function withSession<T>(
@@ -509,6 +537,8 @@ export function createTinyCloudBiometricsTemplateStore(
       return value;
     },
     async deleteTemplate(keyRecord, storageHost) {
+      // Read and checked before the owner's key is unsealed; the message it signs names this identity.
+      const identity = await readStorageNode(storageHost);
       const { value: outcome, rawPrivateKey, ownerDid } = await withSession(
         keyRecord,
         storageHost,
@@ -516,7 +546,7 @@ export function createTinyCloudBiometricsTemplateStore(
         async (node, access): Promise<'deleted' | 'absent'> => {
           // The key goes first. A template sealed under it is deleted only once the node has confirmed that, so as
           // long as one is stored, a repeated delete still knows there is a key to destroy.
-          const key = await destroyKey(access);
+          const key = await destroyKey({ ...access, node: identity });
           if (key === 'unsupported' && await entryStored(node, BIOMETRICS_VOICEPRINT_TEMPLATE_PATH)) {
             throw new Error('biometrics key cannot be destroyed: the node serves no named keys');
           }

@@ -36,7 +36,7 @@ import {
   type BiometricStorageOutcome,
 } from './biometrics-consent';
 import { BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH, BIOMETRICS_VOICEPRINT_TEMPLATE_PATH } from './biometrics-consent-link';
-import { clearBiometricEnrollmentMetadata, nodeTemplateEraser } from './biometrics-template-erasure';
+import { clearBiometricEnrollmentMetadata, nodeTemplateEraser, templateWriteRunning } from './biometrics-template-erasure';
 import type { BiometricsTemplateStore } from './biometrics-space-writer';
 import { withSweepLease, type SweepLeaseOptions } from './sweep-lease';
 
@@ -178,6 +178,8 @@ export type BiometricEnrollment = {
   templateStored: boolean;
   /** The latest such `template_stored` row: a newer one means a template was written after this was read. */
   templateStoredId: string | null;
+  /** Whether that row's write may still be running. */
+  templateWriting: boolean;
   /** That row's ledger host: the node the template is on (null: TinyCloud's configured node). */
   templateHost: string | null;
 };
@@ -188,7 +190,7 @@ export type BiometricEnrollment = {
  * `template_purged`; its latest release is the one the schedule follows, and its delegations are every delegation
  * granted since that purge (a later release does not end an earlier delegation).
  */
-export function pendingEnrollment(records: readonly BiometricConsentRecordRow[]): BiometricEnrollment | null {
+export function pendingEnrollment(records: readonly BiometricConsentRecordRow[], now = new Date()): BiometricEnrollment | null {
   let release: BiometricConsentRecordRow | null = null;
   let withdrawal: BiometricConsentRecordRow | null = null;
   let delegations: BiometricConsentRecordRow[] = [];
@@ -235,7 +237,10 @@ export function pendingEnrollment(records: readonly BiometricConsentRecordRow[])
   }
   if (!release) return null;
   const openDelegations = delegations.filter((d) => d.delegationCid && !revokedAt.has(d.delegationCid));
-  return { release, withdrawal, delegations, openDelegations, revokedAt, templateStored, templateStoredId, templateHost };
+  return {
+    release, withdrawal, delegations, openDelegations, revokedAt,
+    templateStored, templateStoredId, templateHost, templateWriting: templateWriteRunning(records, now),
+  };
 }
 
 /**
@@ -579,7 +584,8 @@ type PurgeResult =
  * `delegation_revoked` for each revoked delegation and `template_purged` in one short transaction, which also deletes
  * the enrollment's leftover metadata rows. The commit is
  * refused (`biometric_purge_superseded`) when, meanwhile, a new release was granted or a new live delegation
- * landed: the next pass revokes and erases again for the current state. Throws `BiometricRetentionError`.
+ * landed: the next pass revokes and erases again for the current state. It is refused the same way, before anything is
+ * revoked or erased, while a template write may be running (`templateWriteRunning`). Throws `BiometricRetentionError`.
  */
 async function purgeEnrollment(
   db: BiometricRetentionDatabase,
@@ -591,6 +597,7 @@ async function purgeEnrollment(
 ): Promise<PurgeResult> {
   const env = deps.env ?? process.env;
   const action: BiometricRetentionAction = { userId, trigger, delegationCidsRevoked: [] };
+  if (enrollment.templateWriting) throw new FailedPurge({ ...action, errorCode: 'biometric_purge_superseded' });
   const live = liveDelegations(enrollment, now);
   const cids = live.map((d) => d.delegationCid!);
   if (cids.length > 0) {
@@ -696,7 +703,7 @@ async function sweepUserPhases(db: BiometricRetentionDatabase, userId: string, d
 
   // Phase 1: reads only, no lock.
   const records = await biometricAuditLog(db, userId);
-  const enrollment = pendingEnrollment(records);
+  const enrollment = pendingEnrollment(records, now);
   if (!enrollment) return { kind: alreadyPurged(records) ? 'already_purged' : 'none' };
   const releaseId = enrollment.release.id;
   const lastUsedAt = deps.getLastUsedAt
@@ -833,11 +840,11 @@ export async function purgeBiometricsNow(
   userId: string,
   deps: BiometricRetentionDeps = {},
 ): Promise<AccountDeletionPurge> {
-  const enrollment = pendingEnrollment(await biometricAuditLog(db, userId));
+  const now = (deps.now ?? (() => new Date()))();
+  const enrollment = pendingEnrollment(await biometricAuditLog(db, userId), now);
   if (!enrollment) return { status: 'none' };
   // A sweep pass running for the same account at the same time is safe: whichever commit lands second finds the
   // enrollment already purged and appends nothing.
-  const now = (deps.now ?? (() => new Date()))();
   const result = await purgeEnrollment(db, userId, enrollment, 'withdrawal_or_deletion', now, deps);
   return result.status === 'purged' ? result : { status: 'none' };
 }

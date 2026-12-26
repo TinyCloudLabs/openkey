@@ -218,6 +218,17 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
       const record = await release(cookie);
       await grant(userId, 'bafy-active-1');
       await grant(userId, 'bafy-expired-1', { expiresAt: new Date(Date.now() + 500) });
+      // A release alone is no voiceprint: "active" and the details come with one that is in use.
+      const before = await overview(cookie);
+      expect(before.status).toMatchObject({ voiceprint: 'none', recordAgain: false, hasActiveRelease: true });
+      expect(before.voiceprintMetadata).toBeNull();
+      const released = (await rows(userId)).find((row) => row.eventType === 'release_granted')!;
+      const { appendBiometricEvent } = await import('../services/biometrics-consent');
+      for (const storageOutcome of ['write_started', 'own_key'] as const) {
+        await appendBiometricEvent(prisma, released, {
+          eventType: 'template_stored', signatureMethod: 'openkey_session', context: { surface: 'web', requestOrigin: null }, storageOutcome,
+        });
+      }
       await management.recordBiometricUse(prisma, userId, { at: new Date('2026-12-01T10:00:00Z'), channelType: 'meeting' });
       await Bun.sleep(600);
       flag(false);
@@ -243,7 +254,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
           webhookRegistered: false,
         });
         expect(view.activityLog.map((entry: { eventType: string }) => entry.eventType))
-          .toEqual(['release_granted', 'delegation_granted', 'delegation_granted']);
+          .toEqual(['release_granted', 'delegation_granted', 'delegation_granted', 'template_stored']);
         expect(view.receipts.map((entry: { url: string }) => entry.url)[0]).toBe(`/api/biometrics/receipt/${record.id}`);
         for (const key of keysOf(view)) expect(key).not.toMatch(/embedding|vector|audio|template(?!Stored)|sample|float/i);
         expect(JSON.stringify(view)).not.toMatch(/embedding/i);
@@ -431,7 +442,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
         expect(purges).toHaveLength(0);
         expect(await hookRows()).toBe(1);
         const view = await overview(cookie);
-        expect(view.status).toMatchObject({ voiceprint: 'active', hasActiveRelease: true, activeDelegationCount: 1 });
+        expect(view.status).toMatchObject({ voiceprint: 'none', hasActiveRelease: true, activeDelegationCount: 1 });
         expect(view.delegations).toEqual([expect.objectContaining({ delegationCid: 'bafy-wd-1', webhookRegistered: true })]);
 
         // With no active delegation the node is not called, so a withdrawal still goes through.

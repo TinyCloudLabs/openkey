@@ -17,6 +17,7 @@ import {
 import { appendBiometricEvent, biometricAuditLog, recordRelease, type BiometricConsentRecordRow } from '../services/biometrics-consent';
 import { storeTemplateUnderRelease, type BiometricsSpaceWriter, type OwnerKey } from '../services/biometrics-consent-link';
 import {
+  biometricsOverview,
   deleteVoiceprint,
   ledgerBiometricNodeRevoker,
   nodeBiometricTemplatePurger,
@@ -71,14 +72,21 @@ export interface VoiceprintOwner {
 export const DELETIONS = ['withdrawal', 'delete my voiceprint', 'account deletion', 'retention sweep'] as const;
 export type Deletion = (typeof DELETIONS)[number];
 
+export type EnrollOptions = Partial<Pick<
+  Parameters<typeof storeTemplateUnderRelease>[3], 'nodeWriteTimeoutMs' | 'onReservationUndone' | 'createOnly' | 'storageHost'
+>>;
+
 export interface VoiceprintOwners {
   create(): Promise<VoiceprintOwner>;
   /** A new consent after a withdrawal, with a new permission under it. */
   consentAgain(owner: VoiceprintOwner): Promise<VoiceprintOwner>;
-  enroll(owner: VoiceprintOwner, seed: number): Promise<void>;
+  enroll(owner: VoiceprintOwner, seed: number, options?: EnrollOptions): Promise<void>;
   /** The ledger as it was for a voiceprint enrolled before TC-4655; the caller puts the entry on the node. */
   recordFormer(owner: VoiceprintOwner): Promise<void>;
   match(owner: VoiceprintOwner, seed: number): Promise<{ match: boolean } | string>;
+  /** One pass of the retention sweep, `after` from now; the accounts it purged. */
+  sweep(after?: number): Promise<string[]>;
+  overview(owner: VoiceprintOwner): ReturnType<typeof biometricsOverview>;
   /** Runs one way of deleting; whether it reported the voiceprint as gone. */
   remove(owner: VoiceprintOwner, how: Deletion): Promise<boolean>;
   events(owner: VoiceprintOwner): Promise<string[]>;
@@ -114,12 +122,14 @@ export function voiceprintOwners(
     async 'account deletion'({ userId }) {
       return await purgeBiometricsForAccountDeletion(prisma, userId, purge).then((result) => result.status === 'purged', () => false);
     },
-    async 'retention sweep'({ userId }) {
-      // Long after the last use: the inactivity limit.
-      const pass = await runBiometricRetentionSweepOnce(prisma, { ...purge, now: () => new Date(Date.now() + 400 * DAY_MS) });
-      return pass.actions.some((action) => action.userId === userId && !action.errorCode);
-    },
+    // Long after the last use: the inactivity limit.
+    'retention sweep': async ({ userId }) => (await sweep(400 * DAY_MS)).includes(userId),
   };
+
+  async function sweep(after = 0): Promise<string[]> {
+    const pass = await runBiometricRetentionSweepOnce(prisma, { ...purge, now: () => new Date(Date.now() + after) });
+    return pass.actions.filter((action) => !action.errorCode).map((action) => action.userId);
+  }
 
   async function consent(userId: string): Promise<Pick<VoiceprintOwner, 'release' | 'grant'>> {
     const release = await spaced(recordRelease(prisma, userId, {
@@ -151,9 +161,9 @@ export function voiceprintOwners(
       return { userId, privateKey, key, ...await consent(userId) };
     },
     consentAgain: async (owner) => ({ ...owner, ...await consent(owner.userId) }),
-    async enroll({ userId, key, release }, seed) {
+    async enroll({ userId, key, release }, seed, options = {}) {
       await spaced(storeTemplateUnderRelease(prisma, node.writer, () => new Date(), {
-        userId, release, key, context, storageHost: null, eraseTemplate,
+        userId, release, key, context, storageHost: null, eraseTemplate, ...options,
         template: {
           schema: 'tinycloud.biometrics.voiceprint/v1', embedding_fp32_b64: embedding(seed), dim: 64, model_id: 'm', model_version: '1',
           channel_type: 'close_talk', enrolled_speech_secs: 12, consent_record_id: release.id,
@@ -173,6 +183,8 @@ export function voiceprintOwners(
         throw error;
       }
     },
+    sweep,
+    overview: async ({ userId }) => await biometricsOverview(prisma, userId),
     remove: async (owner, how) => await spaced(removals[how](owner)),
     events: async ({ userId }) => (await biometricAuditLog(prisma, userId)).map((row) => row.eventType),
   };

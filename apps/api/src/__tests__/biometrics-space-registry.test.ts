@@ -156,6 +156,7 @@ function store(registry: ReturnType<typeof fakeRegistryNode>, deleteResult?: { o
     now: () => new Date('2026-12-10T10:00:00.000Z'),
     unsealKey: async () => TEST_PK,
     createNode: () => fakeBiometricsNode(deleteResult),
+    readNodeInfo: async () => ({ nodeDid: 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK', namedKeys: true }),
     destroyKey: async () => 'destroyed',
     createRegistryNode: registry.createNode,
   });

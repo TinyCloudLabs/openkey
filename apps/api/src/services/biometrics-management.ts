@@ -18,6 +18,8 @@ import {
   deriveBiometricState,
   serializeRecord,
   WITHDRAWAL_SIGNATURE_METHOD,
+  WRITE_STARTED,
+  WRITE_UNCONFIRMED,
   type BiometricConsentRecordRow,
   type BiometricStorageOutcome,
   type RequestContext,
@@ -31,7 +33,13 @@ import {
   type BiometricWebhookDeliveryReport,
 } from './biometric-webhooks';
 import { purgeBiometricsNow, type BiometricRetentionDatabase } from './biometric-retention-sweeper';
-import { clearBiometricEnrollmentMetadata, hasStoredTemplate, hasUsableTemplate, nodeTemplateEraser } from './biometrics-template-erasure';
+import {
+  clearBiometricEnrollmentMetadata,
+  hasStoredTemplate,
+  hasUsableTemplate,
+  nodeTemplateEraser,
+  templateWriteRunning,
+} from './biometrics-template-erasure';
 import { BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH, BIOMETRICS_VOICEPRINT_TEMPLATE_PATH } from './biometrics-consent-link';
 import type { BiometricsTemplateStore } from './biometrics-space-writer';
 import { lastTemplateHost } from './biometrics-storage-host';
@@ -390,10 +398,16 @@ export async function biometricsOverview(database: Database, userId: string, dep
   const use = stored ? await readBiometricUseMetadata(database, userId) : { lastUsedAt: null, channelType: null };
   const purged = lastOf(records, 'template_purged');
 
-  // Consent stands, but the voiceprint stored under it was enrolled before TC-4655: OpenKey does not use it.
-  const recordAgain = state.activeRelease !== null && hasStoredTemplate(records) && !hasUsableTemplate(records);
+  // The person's log says how a recording ended; the full ledger (`/audit-log`) also has the steps on the way.
+  const shown = records.filter((record) => !(
+    record.eventType === 'template_stored' && (record.storageOutcome === WRITE_STARTED || record.storageOutcome === WRITE_UNCONFIRMED)
+  ));
+
+  const usable = hasUsableTemplate(records);
+  // Something is stored that OpenKey does not use: a voiceprint from before TC-4655, or what a failed write may have left.
+  const recordAgain = !usable && hasStoredTemplate(records) && !templateWriteRunning(records, at);
   let voiceprintStatus: 'active' | 'withdrawn' | 'expired' | 'deleted' | 'none' = 'none';
-  if (state.activeRelease) voiceprintStatus = recordAgain ? 'none' : 'active';
+  if (state.activeRelease) voiceprintStatus = usable ? 'active' : 'none';
   else if (stored) {
     const withdrawnAfter = records.indexOf(lastOf(records, 'consent_withdrawn')!) > records.indexOf(stored);
     voiceprintStatus = withdrawnAfter ? 'withdrawn' : 'expired';
@@ -414,7 +428,7 @@ export async function biometricsOverview(database: Database, userId: string, dep
       lastEventType: state.lastEventType,
       activeDelegationCount: delegations.length,
     },
-    voiceprintMetadata: stored ? {
+    voiceprintMetadata: stored && usable ? {
       releaseId: stored.id,
       biometricType: stored.biometricType,
       modelId: stored.modelId,
@@ -426,8 +440,8 @@ export async function biometricsOverview(database: Database, userId: string, dep
       channelType: use.channelType,
     } : null,
     delegations: delegations.map(({ view }) => ({ ...view, webhookRegistered: registered.has(view.delegationCid) })),
-    activityLog: records.map(serializeRecord),
-    receipts: records.map((record) => ({
+    activityLog: shown.map(serializeRecord),
+    receipts: shown.map((record) => ({
       id: record.id,
       eventType: record.eventType,
       createdAt: record.createdAt.toISOString(),
@@ -567,8 +581,9 @@ export async function revokeBiometricDelegation(
 
 /**
  * "Delete my voiceprint": revoke every active delegation, withdraw the active release, erase the stored
- * templates, and record `template_purged` only once erasure is confirmed. If erasure fails, the revocations and
- * withdrawal still stand and the request answers 503; a retry erases and records the purge then.
+ * templates, and record `template_purged` only once erasure is confirmed. If erasure fails, or a recording may still be
+ * on its way to the node, the revocations and withdrawal still stand and the request answers 503; a retry, or the
+ * retention sweep, erases and records the purge then.
  */
 export async function deleteVoiceprint(
   database: Database,
@@ -608,8 +623,8 @@ export async function deleteVoiceprint(
         }));
       }
       let purged: BiometricConsentRecordRow | null = null;
-      let purgeFailed = false;
-      if (stored) {
+      let purgeFailed = templateWriteRunning(records, at);
+      if (stored && !purgeFailed) {
         try {
           const templateStored = hasStoredTemplate(records);
           const storageHost = templateStored ? lastTemplateHost(records) : null;

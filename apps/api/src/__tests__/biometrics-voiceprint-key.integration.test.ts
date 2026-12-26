@@ -10,10 +10,11 @@ import {
   BIOMETRICS_VOICEPRINT_TEMPLATE_PATH as PATH,
 } from '../services/biometrics-consent-link';
 import { purgeBiometricsForAccountDeletion } from '../services/biometric-retention-sweeper';
+import { appendBiometricEvent } from '../services/biometrics-consent';
 import { createTinyCloudBiometricsSpaceWriter, createTinyCloudBiometricsTemplateStore } from '../services/biometrics-space-writer';
-import { buildVoiceprintKeyDeleteSiwe, destroyVoiceprintKey } from '../services/biometrics-voiceprint-key';
-import { memoryBiometricsNode, type MemoryBiometricsNode } from './memory-biometrics-node';
-import { DELETIONS, openLedgerDatabase, voiceprintOwners, type VoiceprintOwner, type VoiceprintOwners } from './voiceprint-owners';
+import { buildVoiceprintKeyDeleteSiwe, destroyVoiceprintKey, readVoiceprintNodeInfo } from '../services/biometrics-voiceprint-key';
+import { MEMORY_NODE_DID, memoryBiometricsNode, type MemoryBiometricsNode } from './memory-biometrics-node';
+import { DELETIONS, embedding, openLedgerDatabase, voiceprintOwners, type VoiceprintOwner, type VoiceprintOwners } from './voiceprint-owners';
 
 if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
   test('a voiceprint under its own key, on PGlite', async () => {
@@ -89,7 +90,7 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
         const before = await owners.events(owner);
 
         expect(await owners.remove(owner, how)).toBe(true);
-        expect(node.log).toEqual(['signIn', 'key.delete', `del ${PATH}`, `del ${FORMER_PATH}`]);
+        expect(node.log).toEqual(['info', 'signIn', 'key.delete', `del ${PATH}`, `del ${FORMER_PATH}`]);
         expect(node.entries.size).toBe(0);
         expect(node.open(copy)).toBeNull();
         const after = await owners.events(owner);
@@ -170,7 +171,7 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
     test(`recording again over a voiceprint (${sealing}) deletes it first, and leaves an earlier permission as it was`, async () => {
       const owner = await enrolled(sealing);
       await owners.enroll(owner, 7);
-      expect(node.log).toEqual(['info', 'signIn', 'key.delete', `del ${PATH}`, `del ${FORMER_PATH}`, 'signIn', 'key.create', 'put']);
+      expect(node.log).toEqual(['info', 'info', 'signIn', 'key.delete', `del ${PATH}`, `del ${FORMER_PATH}`, 'signIn', 'key.create', 'put']);
       expect([...node.entries.keys()]).toEqual([PATH]);
       expect(await owners.match(owner, 7)).toEqual({ match: true });
       expect((await owners.events(owner)).filter((event) => event.startsWith('delegation'))).toEqual(['delegation_granted']);
@@ -191,6 +192,204 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
     expect(await refusal(owners.enroll(owner, 3))).toBe('502 template_storage_failed');
     expect(node.entries.size).toBe(0);
     expect((await owners.events(owner)).at(-1)).toBe('template_store_failed');
+  });
+
+  describe('a recording that is interrupted, late or fails', () => {
+    /** Holds the node's write open; `finish` lets it land. */
+    const heldWrite = () => {
+      const { promise: reached, resolve: arrive } = Promise.withResolvers<void>();
+      const { promise: released, resolve: finish } = Promise.withResolvers<void>();
+      node.before('put', async () => { arrive(); await released; });
+      return { reached, finish };
+    };
+    /** A recording whose caller has already given up on it, while the node's write is still open. */
+    async function timedOut(owner: VoiceprintOwner) {
+      const write = heldWrite();
+      let cleanUp!: Promise<void>;
+      expect(await refusal(owners.enroll(owner, 3, { nodeWriteTimeoutMs: 100, onReservationUndone: (undo) => { cleanUp = undo; } })))
+        .toBe('502 template_storage_failed');
+      await write.reached;
+      return { finish: async () => { write.finish(); await cleanUp; } };
+    }
+    const nothingLeft = () => {
+      expect(node.entries.size).toBe(0);
+      expect(node.key?.state).toBe('deleted');
+    };
+
+    test('the account gone during the recording: the clean-up uses the key the recording holds', async () => {
+      const owner = await owners.create();
+      node.before('put', async () => { await prisma.user.delete({ where: { id: owner.userId } }); });
+      expect(await refusal(owners.enroll(owner, 3))).toBe('409 enrollment_interrupted');
+      nothingLeft();
+    });
+
+    test('the account gone before a timed-out write lands: the same', async () => {
+      const owner = await owners.create();
+      const late = await timedOut(owner);
+      await prisma.user.delete({ where: { id: owner.userId } });
+      await late.finish();
+      nothingLeft();
+    });
+
+    test('account deletion waits for a recording to be over, and then deletes what it left', async () => {
+      const owner = await owners.create();
+      const late = await timedOut(owner);
+      expect(await owners.remove(owner, 'account deletion')).toBe(false);
+      expect(await owners.events(owner)).not.toContain('template_purged');
+      await late.finish();
+      expect(await owners.remove(owner, 'account deletion')).toBe(true);
+      nothingLeft();
+    });
+
+    for (const how of ['withdrawal', 'delete my voiceprint'] as const) {
+      test(`${how} during a recording whose clean-up fails: no purge is recorded until the next sweep has deleted it`, async () => {
+        const owner = await owners.create();
+        node.before('put', async () => {
+          expect(await owners.remove(owner, how)).toBe(false);
+          node.failOnce('key.delete');
+        });
+        expect(await refusal(owners.enroll(owner, 3))).toBe('409 enrollment_interrupted');
+        expect(node.entries.has(PATH)).toBe(true);
+        expect(await owners.events(owner)).not.toContain('template_purged');
+
+        expect(await owners.sweep()).toEqual([owner.userId]);
+        nothingLeft();
+        expect((await owners.events(owner)).at(-1)).toBe('template_purged');
+        // Recording again works the first time.
+        const again = await owners.consentAgain(owner);
+        await owners.enroll(again, 5);
+        expect(await owners.match(again, 5)).toEqual({ match: true });
+      });
+    }
+
+    test('a recording whose process stopped: the sweep leaves it alone while it may still be running, then deletes it', async () => {
+      const owner = await owners.create();
+      // As the stopped process left it: the write reached the node, and the ledger only says that it started.
+      await appendBiometricEvent(prisma, owner.release, {
+        eventType: 'template_stored', signatureMethod: 'openkey_session', context: { surface: 'web', requestOrigin: null }, storageOutcome: 'write_started',
+      });
+      node.key = { state: 'active', keyVersion: 1 };
+      node.entries.set(PATH, { value: { embedding_fp32_b64: embedding(3) }, keyVersion: 1 });
+      expect(await owners.match(owner, 3)).toBe('409 template_not_enrolled');
+      expect(await owners.remove(owner, 'withdrawal')).toBe(false);
+      expect(await owners.sweep()).toEqual([]);
+      expect(node.entries.has(PATH)).toBe(true);
+      expect(await owners.sweep(6 * 60_000)).toEqual([owner.userId]);
+      nothingLeft();
+    });
+
+    test('a first recording that ends late cannot delete a second one', async () => {
+      const owner = await owners.create();
+      const late = await timedOut(owner);
+      expect(await refusal(owners.enroll(owner, 7))).toBe('409 enrollment_interrupted');
+      await late.finish();
+      await owners.enroll(owner, 7);
+      expect(await owners.match(owner, 7)).toEqual({ match: true });
+      expect([...node.entries.keys()]).toEqual([PATH]);
+    });
+
+    test('given up before the key was made: no key is made and nothing is written', async () => {
+      const owner = await owners.create();
+      const { promise: released, resolve: go } = Promise.withResolvers<void>();
+      node.before('signIn', () => released);
+      let cleanUp!: Promise<void>;
+      expect(await refusal(owners.enroll(owner, 3, { nodeWriteTimeoutMs: 100, onReservationUndone: (undo) => { cleanUp = undo; } })))
+        .toBe('502 template_storage_failed');
+      go();
+      await cleanUp;
+      expect(node.log).not.toContain('key.create');
+      expect(node.log).not.toContain('put');
+    });
+
+    test('recording again fails after the earlier voiceprint was deleted: Settings shows none, and no details', async () => {
+      const owner = await enrolled('own key');
+      expect(await owners.overview(owner)).toMatchObject({ status: { voiceprint: 'active' }, voiceprintMetadata: { purpose: 'voiceprint_self' } });
+      node.failOnce('put');
+      expect(await refusal(owners.enroll(owner, 7))).toBe('502 template_storage_failed');
+      const view = await owners.overview(owner);
+      expect(view.status).toMatchObject({ voiceprint: 'none', recordAgain: false, hasActiveRelease: true });
+      expect(view.voiceprintMetadata).toBeNull();
+      // One line per recording: the first was saved, the second was not.
+      expect(view.activityLog.map((entry) => entry.eventType)).toEqual(['release_granted', 'delegation_granted', 'template_stored', 'template_store_failed']);
+    });
+
+    test('the same when its clean-up fails too: it does not count as enrolled, and a site can record it again', async () => {
+      const owner = await enrolled('own key');
+      node.before('put', () => { node.failOnce('put'); node.failOnce('key.delete'); });
+      expect(await refusal(owners.enroll(owner, 7))).toBe('502 template_storage_failed');
+      const view = await owners.overview(owner);
+      expect(view.status).toMatchObject({ voiceprint: 'none', recordAgain: true });
+      expect(view.voiceprintMetadata).toBeNull();
+      expect(await owners.match(owner, 7)).toBe('409 template_not_enrolled');
+      await owners.enroll(owner, 9, { createOnly: true });
+      expect(await owners.match(owner, 9)).toEqual({ match: true });
+    });
+  });
+
+  test('every way of deleting works while the feature is off', async () => {
+    const previous = process.env.BIOMETRICS_ENABLED;
+    process.env.BIOMETRICS_ENABLED = 'false';
+    try {
+      for (const how of DELETIONS) {
+        for (const sealing of ['own key', 'former'] as const) {
+          const owner = await enrolled(sealing);
+          expect([how, sealing, await owners.remove(owner, how)]).toEqual([how, sealing, true]);
+          expect(node.entries.size).toBe(0);
+          if (sealing === 'own key') expect(node.key?.state).toBe('deleted');
+        }
+      }
+    } finally {
+      if (previous === undefined) delete process.env.BIOMETRICS_ENABLED;
+      else process.env.BIOMETRICS_ENABLED = previous;
+    }
+  });
+
+  describe('the owner\'s own node', () => {
+    const OWN_NODE = 'https://node.example.org';
+    const OWN_NODE_DID = 'did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp';
+    /** Services whose unsealing of the owner's key is counted. */
+    function counted() {
+      let unsealed = 0;
+      const deps = { ...node.deps, unsealKey: async () => { unsealed += 1; return `0x${'1'.repeat(64)}`; } };
+      const store = createTinyCloudBiometricsTemplateStore(deps);
+      return {
+        owners: voiceprintOwners(prisma, { writer: createTinyCloudBiometricsSpaceWriter(deps), store: () => store }),
+        unsealed: () => unsealed,
+      };
+    }
+
+    test('is used under its own identity, whatever that is by now', async () => {
+      node.identities.set(OWN_NODE, OWN_NODE_DID);
+      const own = counted().owners;
+      const owner = await own.create();
+      await own.enroll(owner, 3, { storageHost: OWN_NODE });
+      // Rebuilt since: a new identity.
+      node.identities.set(OWN_NODE, 'did:key:z6MkuiHu3VFXniTnRoaLNuosvA2PF9Svu99PkdFasBq1L58i');
+      expect(await own.remove(owner, 'withdrawal')).toBe(true);
+      expect(node.key?.state).toBe('deleted');
+    });
+
+    for (const [name, identity] of [
+      ['the production node', 'did:key:z6MkjHi79SMX4doJyo2w7jDTM6Fa7iX6EVZWXNbJ6RzBm3Wi'],
+      ['the production renewer', 'did:key:z6MkgWpiYdQV8pAr3dtHLdQsoZR3wF5wsS7fpkzAuX6q1PZj'],
+      ['the configured node', MEMORY_NODE_DID],
+    ] as const) {
+      test(`is refused with the identity of ${name}, before the owner's key is unsealed`, async () => {
+        const own = counted();
+        const owner = await own.owners.create();
+        node.identities.set(OWN_NODE, identity);
+        expect(await refusal(own.owners.enroll(owner, 3, { storageHost: OWN_NODE }))).toBe('502 template_storage_failed');
+        expect(await own.owners.events(owner)).toEqual(['release_granted', 'delegation_granted']);
+
+        node.identities.set(OWN_NODE, OWN_NODE_DID);
+        await own.owners.enroll(owner, 3, { storageHost: OWN_NODE });
+        node.identities.set(OWN_NODE, identity);
+        const before = own.unsealed();
+        expect(await own.owners.remove(owner, 'delete my voiceprint')).toBe(false);
+        expect(own.unsealed()).toBe(before);
+        expect(node.key?.state).toBe('active');
+      });
+    }
   });
 
   describe('a node that serves no named keys', () => {
@@ -229,9 +428,17 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
   describe('destroying the key, over HTTP', () => {
     const wallet = Wallet.createRandom();
     const KEY = 'biometrics/voiceprint/v1';
+    const NODE_DID = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
+    const OTHER_DID = 'did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp';
+    /** One line of text that is an Ed25519 did:key, and nothing else, is an identity. */
+    const MALFORMED = [
+      `${NODE_DID}\nURI: https://elsewhere.example`, `${NODE_DID}\n`, `${NODE_DID}\r`, ` ${NODE_DID}`, `${NODE_DID}#key-1`, `${NODE_DID}k`,
+      'did:key:z6MkNode', 'did:web:node.example.org', 'did:', '',
+    ];
     let answer: () => Response;
     let info: () => Response;
     const requests: Array<{ path: string; body: string }> = [];
+    const signed: string[] = [];
     let server: ReturnType<typeof Bun.serve>;
     beforeAll(() => {
       server = Bun.serve({
@@ -240,6 +447,7 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
           const { pathname } = new URL(request.url);
           if (pathname === '/info') return info();
           requests.push({ path: decodeURIComponent(pathname), body: await request.text() });
+          signed.push(Buffer.from(request.headers.get('authorization') ?? '', 'base64url').toString('latin1'));
           return answer();
         },
       });
@@ -247,9 +455,13 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
     afterAll(() => server?.stop(true));
     beforeEach(() => {
       requests.length = 0;
-      info = () => Response.json({ nodeId: 'did:key:z6MkNode', features: ['encryption-named-keys-v1'] });
+      signed.length = 0;
+      info = () => Response.json({ nodeId: NODE_DID, features: ['encryption-named-keys-v1'] });
     });
-    const destroy = () => destroyVoiceprintKey({ host: `http://127.0.0.1:${server.port}`, privateKey: wallet.privateKey.slice(2) });
+    const destroy = async () => {
+      const host = `http://127.0.0.1:${server.port}`;
+      return await destroyVoiceprintKey({ host, privateKey: wallet.privateKey.slice(2), node: await readVoiceprintNodeInfo(host) });
+    };
     const deleted = (extra: Record<string, unknown> = {}) => Response.json({ keyPath: KEY, state: 'deleted', deleted: [KEY], alreadyDeleted: [], count: 1, ...extra });
 
     test('names exactly the voiceprint key, and nothing else', async () => {
@@ -257,10 +469,41 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
       expect(await destroy()).toBe('destroyed');
       const network = `urn:tinycloud:encryption:did:pkh:eip155:1:${wallet.address}:default`;
       expect(requests).toEqual([{ path: `/encryption/networks/${network}/key-actions/delete`, body: JSON.stringify({ keyPath: KEY }) }]);
-      const siwe = buildVoiceprintKeyDeleteSiwe({ address: wallet.address, nodeDid: 'did:key:z6MkNode', issuedAt: new Date() });
+      const siwe = buildVoiceprintKeyDeleteSiwe({ address: wallet.address, nodeDid: NODE_DID, issuedAt: new Date() });
       const recap = JSON.parse(Buffer.from(/urn:recap:(\S+)/.exec(siwe)![1]!, 'base64url').toString());
       expect(recap).toEqual({ att: { [`${network}/${KEY}`]: { 'tinycloud.encryption/key.delete': [{}] } }, prf: [] });
-      expect(siwe).toContain('URI: urn:tinycloud:encryption:key-delete:did:key:z6MkNode\n');
+      expect(siwe).toContain(`URI: urn:tinycloud:encryption:key-delete:${NODE_DID}\n`);
+    });
+
+    test('an identity of any other form is never put in the message, wherever it comes from', async () => {
+      for (const nodeDid of MALFORMED) {
+        expect(() => buildVoiceprintKeyDeleteSiwe({ address: wallet.address, nodeDid, issuedAt: new Date() })).toThrow('identity is malformed');
+        await expect(destroyVoiceprintKey({ host: 'http://127.0.0.1:1', privateKey: wallet.privateKey.slice(2), node: { nodeDid, namedKeys: true } }))
+          .rejects.toThrow('identity is malformed');
+        info = () => Response.json({ nodeId: nodeDid, features: ['encryption-named-keys-v1'] });
+        await expect(destroy()).rejects.toThrow('biometrics node info is malformed');
+      }
+      expect(requests).toEqual([]);
+    });
+
+    test('a node that answers differently each time: its identity is read once, and the message names that one', async () => {
+      const stated = [OTHER_DID, NODE_DID, NODE_DID];
+      let reads = 0;
+      info = () => Response.json({ nodeId: stated[reads++], features: ['encryption-named-keys-v1'] });
+      answer = () => deleted();
+      const store = createTinyCloudBiometricsTemplateStore({
+        ...node.deps,
+        // The configured node is another one, and says so.
+        readNodeInfo: async (host) => (host === node.deps.nodeUrl ? { nodeDid: NODE_DID, namedKeys: true } : await readVoiceprintNodeInfo(host)),
+        destroyKey: destroyVoiceprintKey,
+        runUserNode: async (_host, fn) => await fn(`http://127.0.0.1:${server.port}`),
+      });
+      const key = { id: 'k', userId: 'u', address: wallet.address, sealedBlob: 'sealed', sealingContext: null };
+      expect(await store.deleteTemplate(key, 'https://node.example.org')).toBe('absent');
+      expect(reads).toBe(1);
+      expect(signed).toHaveLength(1);
+      expect(signed[0]).toContain(`key-delete:${OTHER_DID}`);
+      expect(signed[0]).not.toContain(NODE_DID);
     });
 
     test('the node\'s own answers: already deleted, no such key, and no named keys', async () => {
@@ -271,7 +514,7 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
         expect(await destroy()).toBe('absent');
       }
       requests.length = 0;
-      info = () => Response.json({ nodeId: 'did:key:z6MkNode', features: ['kv', 'encryption'] });
+      info = () => Response.json({ nodeId: NODE_DID, features: ['kv', 'encryption'] });
       expect(await destroy()).toBe('unsupported');
       expect(requests).toEqual([]);
     });
@@ -292,7 +535,7 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_TEST_CHILD !== '1') {
         await expect(destroy()).rejects.toThrow('biometrics key delete');
       }
       answer = () => deleted();
-      for (const silent of [() => new Response('no', { status: 503 }), () => Response.json({}), () => Response.json({ nodeId: 'did:key:z6MkNode' })]) {
+      for (const silent of [() => new Response('no', { status: 503 }), () => Response.json({}), () => Response.json({ nodeId: NODE_DID })]) {
         info = silent;
         await expect(destroy()).rejects.toThrow('biometrics node info');
       }

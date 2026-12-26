@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { ensureEip55, siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
 import { Wallet } from 'ethers';
 import { BIOMETRICS_VOICEPRINT_KEY_PATH } from './biometrics-consent-link';
+import { ED25519_DID_KEY } from './own-node-egress';
 
 /** What a node lists in `/info` when it serves named keys. */
 export const NAMED_KEYS_FEATURE = 'encryption-named-keys-v1';
@@ -34,14 +35,18 @@ export async function readVoiceprintNodeInfo(host: string): Promise<VoiceprintNo
   const response = await fetch(`${host}/info`, { redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   if (!response.ok) throw new Error(`biometrics node info failed: ${response.status}`);
   const info = await response.json() as { nodeId?: unknown; features?: unknown } | null;
-  if (typeof info?.nodeId !== 'string' || !info.nodeId.startsWith('did:') || !Array.isArray(info.features)) {
+  if (typeof info?.nodeId !== 'string' || !ED25519_DID_KEY.test(info.nodeId) || !Array.isArray(info.features)) {
     throw new Error('biometrics node info is malformed');
   }
   return { nodeDid: info.nodeId, namedKeys: info.features.includes(NAMED_KEYS_FEATURE) };
 }
 
-/** The owner's message that destroys the voiceprint key, and only that key, on the node `nodeDid`. */
+/**
+ * The owner's message that destroys the voiceprint key, and only that key, on the node `nodeDid`. Throws unless
+ * `nodeDid` is an Ed25519 `did:key` and nothing else: it becomes a line of the text the owner's key signs.
+ */
 export function buildVoiceprintKeyDeleteSiwe(input: { address: string; nodeDid: string; issuedAt: Date; nonce?: string }): string {
+  if (!ED25519_DID_KEY.test(input.nodeDid)) throw new Error('biometrics node identity is malformed');
   const address = ensureEip55(input.address);
   const key = voiceprintKeyUrn(address);
   const recap = { att: { [key]: { [VOICEPRINT_KEY_DELETE]: [{}] } }, prf: [] };
@@ -63,7 +68,8 @@ export function buildVoiceprintKeyDeleteSiwe(input: { address: string; nodeDid: 
 }
 
 /**
- * Destroys the owner's voiceprint key on the node at `host`, and returns only once that node has answered for it:
+ * Destroys the owner's voiceprint key on the node at `host`. `node` is that node's identity as the caller read and
+ * checked it: the message names that one, and it is not read again. Returns only once the node has answered:
  *   - `destroyed`: the node deleted it now, or had already;
  *   - `absent`: the owner has no such key there;
  *   - `unsupported`: the node serves no named keys, so it can neither have used one nor destroy one now.
@@ -72,8 +78,9 @@ export function buildVoiceprintKeyDeleteSiwe(input: { address: string; nodeDid: 
 export async function destroyVoiceprintKey(input: {
   host: string;
   privateKey: string;
+  node: VoiceprintNodeInfo;
 }): Promise<'destroyed' | 'absent' | 'unsupported'> {
-  const { nodeDid, namedKeys } = await readVoiceprintNodeInfo(input.host);
+  const { nodeDid, namedKeys } = input.node;
   if (!namedKeys) return 'unsupported';
   const wallet = new Wallet(`0x${input.privateKey}`);
   const siwe = buildVoiceprintKeyDeleteSiwe({ address: wallet.address, nodeDid, issuedAt: new Date() });

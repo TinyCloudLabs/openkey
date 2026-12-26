@@ -232,7 +232,8 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
   test('only the owner\'s own key can destroy the voiceprint\'s key', async () => {
     const owner = await owners.create();
     await owners.enroll(owner, 3);
-    const { nodeDid } = await readVoiceprintNodeInfo(current.host);
+    const node = await readVoiceprintNodeInfo(current.host);
+    const { nodeDid } = node;
     const siwe = buildVoiceprintKeyDeleteSiwe({ address: owner.key.address, nodeDid, issuedAt: new Date() });
     const send = async (signature: string) => await fetch(
       `${current.host}/encryption/networks/${ownerEncryptionNetwork(owner.key.address)}/key-actions/delete`,
@@ -245,7 +246,7 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
     expect([stranger.status, (await stranger.text()).split(':')[0]]).toEqual([403, 'owner_only']);
     expect(await owners.match(owner, 3)).toEqual({ match: true });
 
-    const access = { host: current.host, privateKey: owner.privateKey.slice(2) };
+    const access = { host: current.host, privateKey: owner.privateKey.slice(2), node };
     expect(await destroyVoiceprintKey(access)).toBe('destroyed');
     expect(await destroyVoiceprintKey(access)).toBe('destroyed');
     expect(await destroyVoiceprintKey({ ...access, privateKey: Wallet.createRandom().privateKey.slice(2) })).toBe('absent');

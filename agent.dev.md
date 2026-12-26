@@ -144,6 +144,9 @@ bun dev:portless
 - A voiceprint is sealed under its own named key (`biometrics-voiceprint-key.ts`, TC-4655) at `BIOMETRICS_VOICEPRINT_TEMPLATE_PATH`;
   `template_stored` rows then carry `storageOutcome: 'own_key'`. `BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH` holds earlier ones:
   never read, only deleted. Use `hasUsableTemplate` to decide what can be matched, `hasStoredTemplate` for what must be deleted. A
-  delete destroys the key first and is recorded only once the node confirms key and entry. An API build from before this knows only
-  the former path, so turn off `BIOMETRICS_ENABLED` rather than going back to one. On a real node:
+  delete destroys the key first and is recorded only once the node confirms key and entry. A recording appends `template_stored`
+  twice: `write_started` before the node is written to, `own_key` once that write is confirmed. While one is running
+  (`templateWriteRunning`) no purge is recorded and no other recording starts. An API build from before this knows only the former
+  path and not the new key: do not go back to one once a voiceprint has been recorded, whatever `BIOMETRICS_ENABLED` says. Go back to
+  a build that has this, with the flag off. On a real node:
   `OPENKEY_TEST_TINYCLOUD_NODE_BINARY=… bun test apps/api/src/__tests__/biometrics-voiceprint-key.real-node.test.ts`.

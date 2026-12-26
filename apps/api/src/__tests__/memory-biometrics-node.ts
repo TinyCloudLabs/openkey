@@ -8,6 +8,7 @@ import {
 import type { CreateBiometricsNode, TinyCloudBiometricsSpaceWriterDeps } from '../services/biometrics-space-writer';
 
 export const MEMORY_NODE_URL = 'https://node.tinycloud.xyz';
+export const MEMORY_NODE_DID = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
 const THROWAWAY_KEY = `0x${'1'.repeat(64)}`;
 
 /** `keyVersion` null: sealed under the owner's network key, as before TC-4655. */
@@ -16,6 +17,8 @@ type Step = 'info' | 'signIn' | 'key.create' | 'put' | 'get' | 'head' | 'key.del
 
 export type MemoryBiometricsNode = {
   namedKeys: boolean;
+  /** The identity each address states; `MEMORY_NODE_DID` where none is set. */
+  identities: Map<string, string>;
   key: { state: 'active' | 'deleted'; keyVersion: number } | null;
   entries: Map<string, MemoryEntry>;
   /** Every step the node was asked for, in order. */
@@ -115,6 +118,7 @@ export function memoryBiometricsNode(): MemoryBiometricsNode {
 
   const node: MemoryBiometricsNode = {
     namedKeys: true,
+    identities: new Map(),
     key: null,
     entries: new Map(),
     log: [],
@@ -132,9 +136,9 @@ export function memoryBiometricsNode(): MemoryBiometricsNode {
       nodeUrl: MEMORY_NODE_URL,
       unsealKey: async () => THROWAWAY_KEY,
       createNode,
-      async readNodeInfo() {
+      async readNodeInfo(host) {
         await step('info');
-        return { nodeDid: 'did:key:z6MkNode', namedKeys: node.namedKeys };
+        return { nodeDid: node.identities.get(host) ?? MEMORY_NODE_DID, namedKeys: node.namedKeys };
       },
       async destroyKey() {
         if (!node.namedKeys) return 'unsupported';
