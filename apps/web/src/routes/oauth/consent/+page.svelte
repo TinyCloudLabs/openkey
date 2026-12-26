@@ -9,6 +9,8 @@
   import { isTermsRequired } from '$lib/terms';
   import { termsRefused } from '$lib/terms-gate';
   import { isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { formatDuration, SECRET_BLOCK_COPY } from '$lib/approval-expiry';
+  import { takeMcpConsentFlow, webSignFlowHeaders } from '$lib/web-sign-flow';
 
   const session = authClient.useSession();
 
@@ -21,17 +23,19 @@
   let submitting = $state(false);
   let error = $state('');
   let fetched = $state(false);
+  /** The TinyCloud access this page approves together with the sign-in; null when the MCP server asks for it later. */
   type McpDelegationState = {
-    supported: true;
     contextToken: string;
     permissionLines: string[];
-    grantLifetimeSeconds: number;
-    renewalOffered: boolean;
     leaseLifetimeSeconds?: number;
-    passkey?: ApprovalPasskeyNeed;
+    passkey: ApprovalPasskeyNeed;
   };
   let mcpDelegation = $state<McpDelegationState | null>(null);
   let mcpRenew = $state(true);
+  // Set once the access is approved, so a consent that fails after it is retried without approving again.
+  let mcpApproved = false;
+  // The passkey sign-in that led here, when there was one, covers Allow.
+  let mcpFlowId: string | null = null;
 
   // The signed query params (up to and including sig); the consent endpoint verifies them.
   function signedOAuthParams(search: string): URLSearchParams | undefined {
@@ -79,7 +83,6 @@
   async function fetchClientInfo() {
     if (!clientId) {
       error = 'Missing client_id';
-      loading = false;
       return;
     }
     try {
@@ -101,7 +104,6 @@
     } catch (e: unknown) {
       error = 'Failed to load application info';
     }
-    loading = false;
   }
 
   // Wait for session to resolve, then either redirect or fetch client info
@@ -117,31 +119,68 @@
     // Session is resolved and user is authenticated - fetch client info
     fetched = true;
     if (nativeRequest) { loading = false; return; }
-    if (requestedScopes.has('tinycloud:mcp')) {
-      void prepareMcpDelegation();
-    }
-    fetchClientInfo();
+    if (requestedScopes.has('tinycloud:mcp')) mcpFlowId = takeMcpConsentFlow();
+    void load();
   });
 
+  // Allow is offered only once the page knows what it approves; pressed earlier, it would leave a second approval.
+  async function load() {
+    if (requestedScopes.has('tinycloud:mcp')) await Promise.all([prepareMcpDelegation(), fetchClientInfo()]);
+    else await fetchClientInfo();
+    loading = false;
+  }
+
+  const mcpHeaders = () => ({ 'Content-Type': 'application/json', ...(mcpFlowId ? webSignFlowHeaders(mcpFlowId) : {}) });
+
   async function prepareMcpDelegation() {
+    mcpDelegation = null;
     const oauthQuery = getOAuthQuery();
     if (!oauthQuery) return;
     try {
       const res = await fetch(`${API_BASE}/api/oauth/mcp-delegation/prepare`, {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: mcpHeaders(),
         body: JSON.stringify({ oauth_query: oauthQuery }),
       });
       if (!res.ok) return;
       const data = await res.json();
-      if (data?.supported === true && typeof data.contextToken === 'string') {
-        mcpDelegation = data as McpDelegationState;
-        mcpRenew = Boolean(data.renewalOffered);
-      }
+      if (data?.supported === true) mcpDelegation = data as McpDelegationState;
     } catch {
       // Fall back to standard OAuth consent when single-approval prep is unavailable.
     }
+  }
+
+  /** Approves the TinyCloud access; false when the page shows an error or leaves for the Terms instead. */
+  async function approveMcpDelegation(delegation: McpDelegationState): Promise<boolean> {
+    const passkey = await resolveApprovalPasskey(delegation.passkey).catch(async (failure: unknown) => {
+      // The passkey offer expired; a prompt that was only closed keeps it.
+      if (isPasskeyApprovalRefusal(failure)) await prepareMcpDelegation();
+      throw failure;
+    });
+    const res = await fetch(`${API_BASE}/api/oauth/mcp-delegation/approve`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        contextToken: delegation.contextToken,
+        renew: delegation.leaseLifetimeSeconds !== undefined && mcpRenew,
+        ...passkey,
+      }),
+    });
+    if (res.ok) {
+      mcpApproved = true;
+      return true;
+    }
+    const refusal = await res.json().catch(() => null);
+    if (isTermsRequired(res.status, refusal)) {
+      termsRefused();
+      return false;
+    }
+    // A refused approval is spent: the next tap needs a new one.
+    await prepareMcpDelegation();
+    error = refusal?.error || 'Could not approve TinyCloud access.';
+    return false;
   }
 
   async function handleConsent(accept: boolean) {
@@ -149,38 +188,9 @@
     error = '';
 
     try {
-      if (accept && mcpDelegation?.supported) {
-        let passkeyPayload: Record<string, unknown> = {};
-        if (mcpDelegation.passkey?.required) {
-          const resolved = await resolveApprovalPasskey(mcpDelegation.passkey);
-          passkeyPayload = {
-            ...(resolved.passkeyAssertion ? { passkeyAssertion: resolved.passkeyAssertion } : {}),
-            ...(resolved.approvalStepUpId ? { approvalStepUpId: resolved.approvalStepUpId } : {}),
-          };
-        }
-        const approveRes = await fetch(`${API_BASE}/api/oauth/mcp-delegation/approve`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contextToken: mcpDelegation.contextToken,
-            renew: mcpDelegation.renewalOffered && mcpRenew,
-            ...passkeyPayload,
-          }),
-        });
-        const approveData = await approveRes.json().catch(() => null);
-        if (isTermsRequired(approveRes.status, approveData)) {
-          submitting = false;
-          termsRefused();
-          return;
-        }
-        if (!approveRes.ok) {
-          error = isPasskeyApprovalRefusal(approveData)
-            ? (approveData.error || 'Passkey verification failed')
-            : (approveData?.error || 'Could not approve TinyCloud access');
-          submitting = false;
-          return;
-        }
+      if (accept && mcpDelegation && !mcpApproved && !await approveMcpDelegation(mcpDelegation)) {
+        submitting = false;
+        return;
       }
 
       const res = await fetch(`${API_BASE}/api/auth/oauth2/consent`, {
@@ -305,7 +315,7 @@
             </li>
             {/if}
             {#if requestedScopes.has('tinycloud:mcp')}
-              {#if mcpDelegation?.supported}
+              {#if mcpDelegation}
                 {#each mcpDelegation.permissionLines as line}
                 <li class="flex items-center gap-2 text-surface-700">
                   <svg class="w-4 h-4 text-primary-600 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -341,10 +351,10 @@
             {/each}
           </ul>
         </div>
-        {#if mcpDelegation?.supported && mcpDelegation.renewalOffered && mcpDelegation.leaseLifetimeSeconds}
+        {#if mcpDelegation?.leaseLifetimeSeconds}
           <label class="mt-3 flex items-center gap-2 text-sm text-surface-700 cursor-pointer">
             <input type="checkbox" bind:checked={mcpRenew} class="rounded border-surface-300 text-primary-600" />
-            <span>Keep connected automatically for up to {Math.round(mcpDelegation.leaseLifetimeSeconds / 86400)} days</span>
+            <span>{SECRET_BLOCK_COPY.renewLabel(formatDuration(mcpDelegation.leaseLifetimeSeconds * 1000))}</span>
           </label>
         {/if}
         {#if everyScopeDescribed}

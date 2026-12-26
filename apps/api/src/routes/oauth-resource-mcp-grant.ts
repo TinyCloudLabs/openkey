@@ -13,6 +13,8 @@ import { FixedWindowCounter } from '../middleware/fixed-window-counter';
 import { isAccessTokenRevoked } from '../services/revoked-access-token';
 import { mcpTokenStatus } from '../services/mcp-token-status';
 import { clientSecretMatches, readResourceServerPolicy } from '../services/resource-server';
+import { mcpSessionDid } from '../services/mcp-oauth-delegation';
+import { reservedLeaseAuthorization } from '../services/renewal-lease-revocation';
 import { TINYCLOUD_MCP_SCOPE } from '../oauth-config';
 import { logError, logMetric } from '../log';
 
@@ -91,6 +93,17 @@ function requestCredentials(request: Request, form: URLSearchParams | null): { i
   return { id: ids[0], secret: secrets[0] };
 }
 
+/** The renewal with its signed lease, read back from the lease's record; null once the owner stopped that lease. */
+async function signedRenewal(prisma: PrismaClient, userId: string, stored: unknown): Promise<object | null> {
+  const renewal = stored as { receipt: { leaseCid: string } };
+  try {
+    const leaseAuthorization = await reservedLeaseAuthorization(prisma, userId, renewal.receipt.leaseCid);
+    return { ...renewal, receipt: { ...renewal.receipt, leaseAuthorization } };
+  } catch {
+    return null;
+  }
+}
+
 export function createResourceMcpGrantRouter(options: ResourceMcpGrantOptions): Hono {
   const limits = { ...DEFAULT_LIMITS, ...options.limits };
   const now = () => options.now?.() ?? Date.now();
@@ -143,10 +156,11 @@ export function createResourceMcpGrantRouter(options: ResourceMcpGrantOptions): 
 
       const token = form ? (form.getAll('token').length === 1 ? form.get('token') : null)
         : (typeof jsonBody?.token === 'string' ? jsonBody.token : null);
-      const sessionDid = form ? (form.getAll('session_did').length === 1 ? form.get('session_did') : null)
-        : (typeof jsonBody?.session_did === 'string' ? jsonBody.session_did : null);
+      const sessionDid = mcpSessionDid(form
+        ? (form.getAll('session_did').length === 1 ? form.get('session_did') : null)
+        : jsonBody?.session_did);
 
-      if (!token || token.length > MAX_TOKEN_LENGTH || !JWT_SHAPE.test(token) || !sessionDid || !sessionDid.startsWith('did:key:z')) {
+      if (!token || token.length > MAX_TOKEN_LENGTH || !JWT_SHAPE.test(token) || !sessionDid) {
         return c.json(NOT_GRANTED, 200, NO_STORE);
       }
 
@@ -183,17 +197,20 @@ export function createResourceMcpGrantRouter(options: ResourceMcpGrantOptions): 
           userId: sub,
           clientId: azp,
           resource: { in: matchedAudiences },
+          // Only the connection it was approved in: every token of a connection carries the approving session's id.
+          sessionId: sid,
           sessionDid,
           expiresAt: { gt: new Date(at) },
         },
       });
       if (!row) return c.json(NOT_GRANTED, 200, NO_STORE);
 
+      const renewal = row.renewal ? await signedRenewal(options.prisma, sub, row.renewal) : null;
       return c.json({
         granted: true,
         ownerDid: row.ownerDid,
         delegation: row.delegation,
-        ...(row.renewal ? { renewal: row.renewal } : {}),
+        ...(renewal ? { renewal } : {}),
       }, 200, NO_STORE);
     } catch (error) {
       logError('error', 'mcp_oauth_grant_failed', error);

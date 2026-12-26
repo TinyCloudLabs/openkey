@@ -1239,11 +1239,13 @@ model McpConnection {
 
 // Pre-approved TinyCloud bootstrap delegation signed during a single OAuth consent
 // for a hosted MCP resource server (TC-2170). Pulled by the registered resource server
-// on the client's first authenticated call, bound to the tenant's sessionDid.
+// on the client's first authenticated call, bound to the tenant's sessionDid and to the connection it was approved
+// in: `sessionId` is the approving web session (the token's `sid`), not a foreign key, as for McpConnection.
 model McpOAuthGrant {
   id         String   @id @default(cuid())
   userId     String
   clientId   String
+  sessionId  String
   resource   String
   sessionDid String
   ownerDid   String

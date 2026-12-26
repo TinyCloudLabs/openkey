@@ -95,7 +95,7 @@ export const requiredRuntimeMigrationChecksums = new Map<string, string>([
   ['20261221_0002_oauth_refresh_token_authorization_code_index', 'dc2503a231e9a710efc038ae342de19a4471ec3419b7b18a6a1620cd3a043e7d'],
   ['20261222_0001_org_group_terms_acceptance', '9124a26f9968b96ce199eb29aa7c1891dba8198ca81ff246c757d18545af0e7e'],
   ['20261223_0001_mcp_connection', '5e06894b76745d929800ba5d71c3a8fb08faa8edff8a873719b34490d4c999c5'],
-  ['20261223_0002_mcp_oauth_grant', '4d88b57f4312951a0cb4524755f6c9ef6fb8e7721983df77463cc1c795f4e140'],
+  ['20261223_0002_mcp_oauth_grant', 'ef17df234bdc597ac5f75defedf963de4da029aad35e12f5739e83261ae34d65'],
 ]);
 
 export type SchemaContractDatabase = {

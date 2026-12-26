@@ -464,7 +464,7 @@ if (process.env.OPENKEY_WEB_FLOW_PASSKEY_CHILD !== '1') {
       expect(await prisma.user.count({ where: { id: owner.userId } })).toBe(1);
     });
 
-    test('only the web sign routes and the native consent routes read a cover', async () => {
+    test('only the web sign routes, the native consent routes and the MCP consent routes read a cover', async () => {
       const files = [
         ...(await readdir(join(root, 'apps/api/src/routes'), { recursive: true })).filter((name) => name.endsWith('.ts')).map((name) => join('routes', name)),
         ...(await readdir(join(root, 'apps/api/src/services'), { recursive: true })).filter((name) => name.endsWith('.ts')).map((name) => join('services', name)),
@@ -476,11 +476,13 @@ if (process.env.OPENKEY_WEB_FLOW_PASSKEY_CHILD !== '1') {
         if (count > 0) readers[file] = count;
       }
       expect(Object.keys(readers).sort()).toEqual([
-        'routes/delegate.ts', 'routes/keys.ts', 'routes/native-delegation-consent.ts', 'services/approval-passkey.ts',
+        'routes/delegate.ts', 'routes/keys.ts', 'routes/mcp-oauth-delegation.ts', 'routes/native-delegation-consent.ts', 'services/approval-passkey.ts',
       ].sort());
       // delegate: authorize-sign-preview offer and authorize-sign check. keys: the exact-byte offer and signature.
       expect(readers['routes/delegate.ts']).toBe(2);
       expect(readers['routes/keys.ts']).toBe(2);
+      // mcp-oauth-delegation: the prepare offer and the approve check of one MCP app's consent page.
+      expect(readers['routes/mcp-oauth-delegation.ts']).toBe(2);
     });
   });
 

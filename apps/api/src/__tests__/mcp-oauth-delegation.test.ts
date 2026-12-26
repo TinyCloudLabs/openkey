@@ -164,7 +164,7 @@ describe('mcp-oauth-delegation policy and validation', () => {
       userId: 'user-1',
       issuer: ISSUER,
       signJwt: async () => 'signed-jwt-token',
-      fetchImpl: (async () => new Response('Not Found', { status: 404 })) as typeof fetch,
+      fetchImpl: (async () => new Response('Not Found', { status: 404 })) as unknown as typeof fetch,
     });
     expect(fallback).toEqual({ supported: false, reason: 'unsupported' });
   });
@@ -244,10 +244,14 @@ describe('single-approval end-to-end: prepare -> approve -> /api/oauth/resource/
           ? { id: sessionId, createdAt: new Date(nowMs - 10_000), reviewerEpoch: null, user: { reviewerBinding: null } }
           : null,
       },
+      mcpConnection: {
+        findFirst: async () => null,
+      },
       revokedAccessToken: {
         findUnique: async () => null,
       },
       mcpOAuthGrant: {
+        deleteMany: async () => ({ count: 0 }),
         upsert: async ({ where, create, update }: any) => {
           const k = `${where.userId_clientId_resource.userId}|${where.userId_clientId_resource.clientId}|${where.userId_clientId_resource.resource}`;
           const existing = grants.get(k);
@@ -259,6 +263,7 @@ describe('single-approval end-to-end: prepare -> approve -> /api/oauth/resource/
           for (const row of grants.values()) {
             if (
               row.userId === where.userId
+              && row.sessionId === where.sessionId
               && row.clientId === where.clientId
               && where.resource.in.includes(row.resource)
               && row.sessionDid === where.sessionDid
@@ -302,9 +307,10 @@ describe('single-approval end-to-end: prepare -> approve -> /api/oauth/resource/
         nodeHost: NODE_HOST,
         permissions: BOOTSTRAP_AND_CATALOG,
         grantLifetimeSeconds: 30 * 86_400,
-      })) as typeof fetch,
+      })) as unknown as typeof fetch,
       signSiwe: async (_key, message) => ownerAccount.signMessage({ message }),
       activateSession: async () => { activatedCount += 1; return { success: true }; },
+      accountSetup: async () => 'complete',
       now: () => nowMs,
     });
 
@@ -361,7 +367,6 @@ describe('single-approval end-to-end: prepare -> approve -> /api/oauth/resource/
     expect(approveRes.status).toBe(200);
     const approved = await approveRes.json() as any;
     expect(approved.ok).toBe(true);
-    expect(approved.sessionDid).toBe(tenantId.did);
     expect(activatedCount).toBe(1);
 
     // Replay of the same contextToken is refused

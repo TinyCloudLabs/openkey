@@ -105,14 +105,27 @@ function coversBootstrap(permissions: readonly McpOAuthPermissionEntry[]): boole
   return hasSpaces && hasApps;
 }
 
+/**
+ * The bare `did:key` of a tenant session key. The MCP server names it as a DID URL whose fragment repeats the key
+ * (`did:key:z6Mk…#z6Mk…`), the form the TinyCloud SDK gives a session DID; both spellings name the same key. Any
+ * other fragment, and anything that is not an Ed25519 `did:key`, is refused.
+ */
+export function mcpSessionDid(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const hash = value.indexOf('#');
+  const did = hash === -1 ? value : value.slice(0, hash);
+  if (hash !== -1 && `did:key:${value.slice(hash + 1)}` !== did) return null;
+  return ed25519JwkFromDidKey(did) ? did : null;
+}
+
 /** Validate and normalize a resource server's `/oauth/session-key` JSON payload. */
 export function validateMcpSessionKeyResponse(raw: unknown): ValidatedMcpSessionKeyAsk | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const body = raw as Record<string, unknown>;
 
-  if (typeof body.sessionDid !== 'string') return null;
-  const expectedJwk = ed25519JwkFromDidKey(body.sessionDid);
-  if (!expectedJwk) return null;
+  const sessionDid = mcpSessionDid(body.sessionDid);
+  const expectedJwk = ed25519JwkFromDidKey(sessionDid);
+  if (!sessionDid || !expectedJwk) return null;
 
   if (!body.sessionJwk || typeof body.sessionJwk !== 'object' || Array.isArray(body.sessionJwk)) return null;
   const jwkRecord = body.sessionJwk as Record<string, unknown>;
@@ -157,7 +170,7 @@ export function validateMcpSessionKeyResponse(raw: unknown): ValidatedMcpSession
   }
 
   return {
-    sessionDid: body.sessionDid,
+    sessionDid,
     sessionJwk: expectedJwk,
     nodeHost,
     permissions,
