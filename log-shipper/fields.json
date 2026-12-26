@@ -608,6 +608,7 @@
             "/api/keys/nostr/:keyId/sign-event",
             "/api/keys/nostr/grants/:grantId",
             "/api/oauth/resource/introspect",
+            "/api/oauth/resource/mcp-connection",
             "/api/oauth/tinycloud/clients/:clientId/branding",
             "/api/oauth/tinycloud/requests/:id/approve",
             "/api/oauth/tinycloud/requests/:id/deny",

@@ -44,6 +44,7 @@ import {
 import { termsRelease } from './services/terms';
 import { allowBeforeTerms, allowBeforeTermsWhen, allowBrowserBeforeTerms, createTermsSessionGuard, createTermsSubjectGuard } from './middleware/terms';
 import { oauthAdminRouter } from './routes/oauth-admin';
+import { createResourceMcpConnectionRouter } from './routes/oauth-resource-mcp-connection';
 import { createResourceIntrospectRouter } from './routes/oauth-resource-introspect';
 import { MCP_AUDIENCES, oauthValidAudiences } from './oauth-config';
 import { createOauthBrandingRouter } from './routes/oauth-branding';
@@ -316,6 +317,9 @@ const jwtApi = auth.api as unknown as { getJwks(): Promise<JSONWebKeySet> };
 const readSigningKeys = () => jwtApi.getJwks();
 const tokenAudiences = oauthValidAudiences(process.env.BETTER_AUTH_URL!);
 const reviewerTokenVerifier = createAccessTokenVerifier({ issuer: oauthIssuer, getJwks: readSigningKeys });
+
+// Connection status check for the hosted MCP server: a person and an app it names, without a token.
+app.route('/api/oauth/resource/mcp-connection', createResourceMcpConnectionRouter({ prisma: authPrisma }));
 
 // Token status check for registered resource servers (the hosted MCP server).
 // The provider's own /oauth2/introspect, further down, is untouched.
