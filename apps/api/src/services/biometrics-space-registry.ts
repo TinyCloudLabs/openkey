@@ -9,8 +9,9 @@
 // assumes it is the node holding the `:biometrics` space itself. The chain of the space id and the owner DID comes
 // from the owner's DID (`did:pkh:eip155:<chain>:<address>`).
 import { ACCOUNT_REGISTRY_SPACE, KV, SQL, makePkhSpaceId } from '@tinycloud/bootstrap';
-import { PrivateKeySigner, TinyCloudNode, type Manifest } from '@tinycloud/node-sdk';
+import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk';
 import { BIOMETRICS_SPACE } from './biometrics-consent-link';
+import { tinyCloudSigner } from './message-signing';
 import {
   markSpaceDeleted,
   normalizeSpaceHost,
@@ -105,7 +106,7 @@ function defaultCreateNode(input: Parameters<CreateSpaceRegistryNode>[0]): Space
   const node = new TinyCloudNode({
     host: input.host,
     // Signs for the owner's own chain, so the session's account is the owner DID's.
-    signer: new PrivateKeySigner(input.privateKey, input.chainId),
+    signer: tinyCloudSigner(input.privateKey, { chainId: input.chainId }),
     prefix: ACCOUNT_REGISTRY_SPACE,
     manifest: input.manifest,
     sessionExpirationMs: EPHEMERAL_SESSION_MS,

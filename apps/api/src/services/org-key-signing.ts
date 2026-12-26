@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { parseVerifiedRecapFromSiwe } from '@tinycloud/node-sdk-wasm';
-import { parseEncryptionResource, parseSiweFields } from '@openkey/capability-review';
+import { messageAsksSiteErase, parseEncryptionResource, parseSiweFields } from '@openkey/capability-review';
 import { getAddress } from 'viem';
 import { strictJson } from './issuer-jws';
 import { checkSiweOrigin, decodeHexUtf8, isSiweShaped } from './siwe-origin';
@@ -1171,6 +1171,9 @@ export function classifyOrgKeyMessage(
   }
   if (message.includes('tinycloud.credentials/')) {
     return refuse('credentials_capability_refused', 'Org keys never sign tinycloud.credentials/* capabilities');
+  }
+  if (messageAsksSiteErase(message)) {
+    return refuse('org_space_outside_org_refused', 'Org keys never sign tinycloud.site/erase');
   }
 
   const isIssuerHeadline =

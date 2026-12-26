@@ -7,7 +7,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { generateRandomString } from 'better-auth/crypto';
 import type { PrismaClient } from '@openkey/db';
 import { ensureEip55, completeSessionSetup } from '@tinycloud/node-sdk-wasm';
-import { createWalletFromPrivateKey } from '@openkey/tee';
+import { signMessageWithKey } from '../message-signing';
 import { primaryKeyWhere } from '../primary-key';
 import { unsealManagedKey } from '../managed-key-signing';
 import { prepareDelegationSession } from '../../routes/delegate-session';
@@ -164,7 +164,7 @@ async function renewStepUps(tx: any, input: {
       const prepared = prepareDelegationSession({ address: ensureEip55(input.key.address), chainId: 1, prefix: 'applications',
         jwk: input.grant.sessionJwk as { kty: string; crv: string; x: string }, permissions, expiryMs: input.ttlSeconds * 1000,
         domain: input.ceiling.siweDomain ?? 'openkey.so', nonce: randomBytes(12).toString('hex'), issuedAt: input.now });
-      const signature = await createWalletFromPrivateKey(input.privateKey!).signMessage({ message: prepared.prepared.siwe });
+      const signature = await signMessageWithKey(input.privateKey!, prepared.prepared.siwe);
       const delegation = completeSessionSetup({ ...prepared.prepared, signature });
       artifact = stepUpDelegationResponse({
         appId: row.appId, grantId: input.grant.id, address: input.grant.address, chainId: 1, ownerDid: `did:pkh:eip155:1:${input.grant.address}`, permissions,
@@ -393,7 +393,7 @@ export async function handleNativeRenewOrRevoke(request: Request, db: PrismaClie
             jwk: grant.sessionJwk as { kty: string; crv: string; x: string }, permissions, expiryMs: ttlSeconds * 1000,
             domain: ceiling.siweDomain ?? 'openkey.so', nonce: siweNonce, issuedAt: now });
           if (prepared.spaceId !== grant.spaceId || prepared.prepared.verificationMethod !== grant.sessionDid) return deny('consent_required', 'session_changed');
-          const signature = await createWalletFromPrivateKey(privateKey).signMessage({ message: prepared.prepared.siwe });
+          const signature = await signMessageWithKey(privateKey, prepared.prepared.siwe);
           const delegation = completeSessionSetup({ ...prepared.prepared, signature });
           // Each active step-up is re-signed for the same session key, inside the current ceiling only; one that
           // the ceiling no longer covers is not renewed (and reported), never widened or dropped silently.

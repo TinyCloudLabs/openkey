@@ -9,7 +9,9 @@ import {
   appKeyRefusalForSiwe,
   appKeyRefusalMessage,
   appKeyRefusalStatus,
+  permissionsAskSiteErase,
 } from '../services/app-key-refusal';
+import { messageAsksSiteErase } from '@openkey/capability-review';
 
 const ADDRESS = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
 const OWNER = `did:pkh:eip155:1:${ADDRESS}`;
@@ -183,6 +185,87 @@ describe('key.delete is refused under every spelling', () => {
 
   test('a lookalike ability is not key.delete', () => {
     expect(appKeyRefusalForSiwe(withRecapJson(base, att(urn('/secrets/x'), ['tinycloud.encryption/key.deleted'])))).toBeNull();
+  });
+});
+
+describe('tinycloud.site/erase is refused under every spelling', () => {
+  const SITE = `tinycloud:site:${OWNER}/*`;
+
+  test.each([
+    ['alone', SITE, ['tinycloud.site/erase']],
+    ['among publishing abilities', SITE, ['tinycloud.site/claim', 'tinycloud.site/delete', 'tinycloud.site/erase', 'tinycloud.site/publish']],
+    ['on one site', `tinycloud:site:${OWNER}/sites/blog`, ['tinycloud.site/erase']],
+    ['on a resource that is not a site', `${SPACE}/kv/x`, ['tinycloud.site/erase']],
+    ['upper-case', SITE, ['TINYCLOUD.SITE/ERASE']],
+    ['through every site ability', SITE, ['tinycloud.site/*']],
+    ['through a partial wildcard', SITE, ['tinycloud.site/er*']],
+    ['through a wildcard namespace', SITE, ['*/erase']],
+    ['through any ability', SITE, ['*']],
+    ['through any ability on any resource', 'tinycloud:*', ['*/*']],
+    ['through any ability on tinycloud:site*', 'tinycloud:site*', ['*']],
+    ['through any ability on tinycloud:s*', 'tinycloud:s*', ['*']],
+    ['through any ability on tinycloud*', 'tinycloud*', ['*']],
+    ['through any ability on t*', 't*', ['*']],
+  ])('%s', (_name, resource, abilities) => {
+    const siwe = withRecapJson(base, att(resource, abilities));
+    const refusal = appKeyRefusalForSiwe(siwe);
+    expect(refusal).toEqual({ reason: 'owner_only' });
+    expect(appKeyRefusalStatus(refusal!)).toBe(403);
+    expect(appKeyRefusalBody(refusal!, 'browser')).toEqual({
+      error: "Apps can't be given this permission, so OpenKey didn't approve this request.", code: 'app_key_grant_refused',
+    });
+    const hex = `0x${Buffer.from(siwe, 'utf8').toString('hex')}`;
+    expect(appKeyRefusalForMessage(hex)).toEqual({ reason: 'owner_only' });
+    expect([siwe, hex].map(messageAsksSiteErase)).toEqual([true, true]);
+  });
+
+  const withUri = (uri: string) => base.replace(/^URI: .*$/m, `URI: ${uri}`).replace(/\nResources:[\s\S]*$/, '');
+
+  test.each([
+    'https://tinycloud.site/api/v1/account/erase', 'https://TinyCloud.site./api/v1/account/erase', 'https://tinycloud.site:443/api/v1/account/erase?x=1#y',
+    'https://tinycloud.site//api/v1//account/erase', 'https://tinycloud.site/api/v1/account/x/../erase', 'https://tinycloud.site/api/v1/account/%65rase',
+    'https://tinycloud.site/api/v1/account/%2e%2E/account/erase/',
+  ])('named by its URI alone, without a ReCap: %s', (uri) => {
+    const siwe = withUri(uri);
+    expect(siwe).not.toContain('urn:recap');
+    expect(appKeyRefusalForSiwe(siwe)).toEqual({ reason: 'owner_only' });
+  });
+
+  test.each([
+    'https://tinycloud.site/api/v1/publish', 'https://tinycloud.site/api/v1/account/erase-history', 'https://tinycloud.site/api/v1/account/erase/history',
+    'https://mytinycloud.site/api/v1/account/erase', 'https://tinycloud.site.example/api/v1/account/erase', 'https://tinycloud.site/%', 'did:key:z6Mk',
+  ])('another URI is not meant: %s', (uri) => {
+    expect(messageAsksSiteErase(withUri(uri))).toBe(false);
+  });
+
+  test('in requested permissions, before anything is prepared', () => {
+    const entry = (service: string, actions: string[], space = `tinycloud:site:${OWNER}`) => [{ service, space, path: '*', actions }];
+    for (const permissions of [
+      entry('tinycloud.site', ['tinycloud.site/publish', 'tinycloud.site/erase']), entry('site', ['erase']),
+      entry('tinycloud.site', ['*']), entry('tinycloud.kv', ['TINYCLOUD.SITE/erase'], SPACE),
+    ]) expect(permissionsAskSiteErase(permissions)).toBe(true);
+    for (const permissions of [entry('tinycloud.site', ['tinycloud.site/publish']), entry('tinycloud.kv', ['tinycloud.kv/*'], SPACE), [null], undefined]) {
+      expect(permissionsAskSiteErase(permissions)).toBe(false);
+    }
+  });
+
+  test('on a later ReCap line, and in the parsed entries alone', () => {
+    const second = `- urn:recap:${b64(att(SITE, ['tinycloud.site/erase']))}`;
+    expect(appKeyRefusalForSiwe(base.replace(RECAP_LINE, (line) => `${line}\n${second}`))).toEqual({ reason: 'owner_only' });
+    expect(appKeyRefusalForSiwe(base, [{ service: 'tinycloud.site', space: `tinycloud:site:${OWNER}`, path: '*', actions: ['tinycloud.site/erase'] }]))
+      .toEqual({ reason: 'owner_only' });
+  });
+
+  test.each([
+    ['the publishing approval', SITE, ['tinycloud.site/claim', 'tinycloud.site/delete', 'tinycloud.site/publish']],
+    ['a wildcard that cannot mean it', SITE, ['tinycloud.site/pub*']],
+    ['opening and listing sites', SITE, ['tinycloud.site/list', 'tinycloud.site/open']],
+    ['a wildcard on a space', `${SPACE}/kv/x`, ['tinycloud.kv/*']],
+    ['any ability on a space', `${SPACE}/kv/x`, ['*/*']],
+  ])('still passes %s', (_name, resource, abilities) => {
+    const siwe = withRecapJson(base, att(resource, abilities));
+    expect(appKeyRefusalForSiwe(siwe)).toBeNull();
+    expect(messageAsksSiteErase(siwe)).toBe(false);
   });
 });
 

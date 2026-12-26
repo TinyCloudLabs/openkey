@@ -37,6 +37,8 @@ import { isTinyCloudSiweForSigner, parseTinyCloudSiwe, requestedOwnSpaceForSiwe 
 import { mayProvision, retryableStoredAuthorities, storedProvisionAuthority, type ProvisionAuthority, type StoredProvisionAuthority } from './provision-authority';
 import { autoBootstrapRegistryPublisher, scheduleAutoBootstrapLocationRecord } from './tinycloud-bootstrap-registry';
 import { lookupAccountSpacePlacement, type AccountSpacePlacement } from './tinycloud-registry-placement';
+import { signMessageWithKey } from './message-signing';
+import type { Hex } from 'viem';
 
 // The SIWE reading lives in tinycloud-siwe.ts (the signing route reads it without loading this module).
 export { isTinyCloudSiweForSigner, parseTinyCloudSiwe };
@@ -1025,7 +1027,7 @@ async function createBootstrapSession(
     abilities: abilitiesFromRequest(step.request),
     ...(step.rawAbilities ? { rawAbilities: step.rawAbilities } : {}),
   });
-  const signature = await signEthereumMessage(input.privateKey, prepared.siwe);
+  const signature = await signMessageWithKey(input.privateKey as Hex, prepared.siwe);
   const session = completeSessionSetup({ ...prepared, signature });
   return { space: step.space, spaceId: step.spaceId, session };
 }
@@ -1043,15 +1045,8 @@ async function createHostDelegation(
     spaceId: step.spaceId,
     peerId,
   });
-  const signature = await signEthereumMessage(input.privateKey, siwe);
+  const signature = await signMessageWithKey(input.privateKey as Hex, siwe);
   return siweToDelegationHeaders({ siwe, signature }) as Record<string, string>;
-}
-
-async function signEthereumMessage(privateKey: string, message: string): Promise<string> {
-  const teePackage = '@openkey/tee';
-  const { createWalletFromPrivateKey } = await import(teePackage);
-  const account = createWalletFromPrivateKey(privateKey);
-  return account.signMessage({ message });
 }
 
 function abilitiesFromRequest(request?: ComposedManifestRequest): Record<string, Record<string, string[]>> {

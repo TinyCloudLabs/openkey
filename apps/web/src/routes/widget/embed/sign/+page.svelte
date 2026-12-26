@@ -42,8 +42,10 @@
     type CapabilityReviewModel,
     type DeclaredAppScope,
     checkSiweOrigin,
+    messageAsksSiteErase,
     REGISTRY_RECORD_SIGN_REFUSED,
     registryRecordSignRefusal,
+    SITE_ERASE_SIGN_REFUSED,
     isSiweShaped,
     siweExpirationTime,
     parseCredentialSigningMessage,
@@ -1516,13 +1518,15 @@
   // TC-1486: a SIWE-shaped message that does not name the verified requesting
   // origin (or arrives unattributed) is never signed and has no override.
   // Hardening: registry record signing is refused the same way, unless the requester is TinyCloud One / Home.
+  // `tinycloud.site/erase` is refused for every origin, this one included.
   // Every signing path re-checks this; the server enforces it too.
   const siweRefusal = $derived.by(() => {
     if (!message) return null;
+    if (messageAsksSiteErase(message)) return { kind: 'site-erase' as const, code: SITE_ERASE_SIGN_REFUSED.code, message: SITE_ERASE_SIGN_REFUSED.embedBody };
     const registry = registryRecordSignRefusal(message, origin);
-    if (registry) return { registry: true as const, code: REGISTRY_RECORD_SIGN_REFUSED.code, message: registry.message };
+    if (registry) return { kind: 'registry' as const, code: REGISTRY_RECORD_SIGN_REFUSED.code, message: registry.message };
     const check = checkSiweOrigin(message, origin);
-    return check.siwe && !check.ok ? { registry: false as const, code: check.code, message: check.message } : null;
+    return check.siwe && !check.ok ? { kind: 'origin' as const, code: check.code, message: check.message } : null;
   });
   let refusalReported = false;
   $effect(() => {
@@ -1533,7 +1537,8 @@
       success: false,
       error: {
         code: 'UNKNOWN',
-        message: siweRefusal.registry ? 'REGISTRY_RECORD_SIGN_REFUSED' : `SIWE_ORIGIN_REFUSED: ${siweRefusal.code}`,
+        message: siweRefusal.kind === 'site-erase' ? 'APP_KEY_GRANT_REFUSED'
+          : siweRefusal.kind === 'registry' ? 'REGISTRY_RECORD_SIGN_REFUSED' : `SIWE_ORIGIN_REFUSED: ${siweRefusal.code}`,
       },
     });
   });
@@ -1807,8 +1812,8 @@
         ondecline={declineBiometrics}
       />
     {:else if siweRefusal}
-      {#if siweRefusal.registry}
-        <RegistryRecordRefusal variant="embed" onclose={closeRefused} />
+      {#if siweRefusal.kind !== 'origin'}
+        <RegistryRecordRefusal variant="embed" siteErase={siweRefusal.kind === 'site-erase'} onclose={closeRefused} />
       {:else}
         <SiweOriginRefusal reason={siweRefusal.message} code={siweRefusal.code} onclose={closeRefused} />
       {/if}

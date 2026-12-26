@@ -7,6 +7,7 @@ import type { PortableDelegation } from '@tinycloud/node-sdk';
 import type { PrismaClient } from '@openkey/db';
 import { prepareDelegationSession, parsePreparedRecap } from '../routes/delegate-session';
 import { signManagedKey } from './managed-key-signing';
+import { tinyCloudSigner } from './message-signing';
 import { lockReviewer } from './reviewer-accounts';
 import { recordReviewerWriter } from './reviewer-cleanup';
 import { appleReviewEnabled, reviewerSeedPermissions } from './reviewer-apple-policy';
@@ -113,7 +114,7 @@ export async function verifyReviewerSeed(database: PrismaClient, report: any) {
   const { TinyCloudNode } = await import('@tinycloud/node-sdk');
   const { unsealManagedKey } = await import('./managed-key-signing');
   // Its one read (TC-3443): the reviewer-seed marker in TinyChat's threads database.
-  const node = new TinyCloudNode({ host: binding.nodeHost, privateKey: await unsealManagedKey(key, key.sealedBlob),
+  const node = new TinyCloudNode({ host: binding.nodeHost, signer: tinyCloudSigner(await unsealManagedKey(key, key.sealedBlob)),
     prefix: 'applications', sessionExpirationMs: 60_000, autoCreateSpace: false,
     manifest: { app_id: 'so.openkey.reviewer', name: 'OpenKey', space: 'applications', prefix: '', defaults: false,
       includePublicSpace: false, permissions: [{ service: 'tinycloud.sql', path: 'xyz.tinycloud.tinychat/threads', actions: ['read'] }] },

@@ -15,6 +15,7 @@ import {
   type BiometricsConsentLinkDeps,
   type ConsentLinkPrincipal,
 } from '../services/biometrics-consent-link';
+import { SigningRefused } from '../services/message-signing';
 
 const NO_STORE = { 'Cache-Control': 'no-store' } as const;
 
@@ -56,6 +57,7 @@ export function createBiometricsConsentLinkRouter(
   });
 
   router.onError((error, c) => {
+    if (error instanceof SigningRefused) return error.getResponse();
     if (error instanceof ConsentLinkError) {
       return c.json(error.failure.body, error.failure.status);
     }
