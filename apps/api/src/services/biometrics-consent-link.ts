@@ -596,9 +596,9 @@ export interface BiometricsSpaceWriter {
    */
   storageOptions?(input: { ownNode: string | null }): Promise<BiometricStorageOptions>;
   /**
-   * Creates the owner's `:biometrics` space, its encryption network and the voiceprint's key on the node for ledger
-   * host `storageHost` (null: TinyCloud's node) without writing a template. Throws when the node cannot be reached or
-   * refuses, or serves no named keys.
+   * Creates the owner's `:biometrics` space and its encryption network on the node for ledger host `storageHost` (null:
+   * TinyCloud's node), without a template or the voiceprint's key: that one is made by the write that needs it. Throws
+   * when the node cannot be reached or refuses, or serves no named keys.
    */
   ensureSpace?(input: { ownerDid: string; keyRecord: OwnerKey; storageHost: string | null }): Promise<void>;
 }
@@ -1025,6 +1025,9 @@ export async function storeTemplateUnderRelease(
       const records = await biometricAuditLog(tx, userId);
       const current = deriveBiometricState(records, now()).activeRelease;
       if (!current || current.id !== release.id) return fail(403, 'biometric_release_required');
+      if (input.delegationCid && evaluateUserDelegations(records, new Set([input.delegationCid]), now()).get(input.delegationCid) !== 'active') {
+        return fail(403, 'delegation_inactive');
+      }
       if (input.createOnly && hasUsableTemplate(records)) return fail(409, 'template_exists');
       if (templateWriteRunning(records, now())) return fail(409, 'enrollment_interrupted');
       // A template stored meanwhile (another enrollment) fixes the node: this one goes nowhere else.

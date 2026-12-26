@@ -35,6 +35,7 @@ import { unsealManagedKey } from './managed-key-signing';
 import { biometricAuditLog } from './biometrics-consent';
 import {
   destroyVoiceprintKey,
+  NodeNotServingError,
   ownerEncryptionNetwork,
   readVoiceprintNodeInfo,
   VOICEPRINT_KEY_CREATE,
@@ -48,6 +49,7 @@ import {
 } from './biometrics-space-registry';
 import {
   egressUserNodeRunner,
+  ledgerStorageHost,
   onStorageNode,
   ownerChosenStorageNode,
   resolveStorageHost,
@@ -59,11 +61,18 @@ import {
 } from './biometrics-storage-host';
 import type { PrismaClient } from '@openkey/db';
 import { TINYCLOUD_NODE_DIDS } from './account-setup';
+import { OwnNodeError } from './own-node-egress';
 import { logBiometricsSpaceRegistry, logBiometricsStorageHostsUnavailable } from '../log';
 
 const LOCALHOST = new Set(['localhost', '127.0.0.1', '[::1]']);
 const ONE_YEAR_MS = 365 * 86_400 * 1000;
 const EPHEMERAL_SESSION_MS = 10 * 60 * 1000;
+/**
+ * How long the session that writes a voiceprint lasts. With the write's own deadline (ENROLL_NODE_WRITE_TIMEOUT_MS) it
+ * ends well before the ledger stops counting that write as running (TEMPLATE_WRITE_LEASE_MS), so the node itself refuses
+ * a request of that session that arrives later.
+ */
+const VOICEPRINT_WRITE_SESSION_MS = 2 * 60 * 1000;
 
 export interface StoredVoiceprintRecordV1 extends VoiceprintTemplateV1 {
   created_at: string;
@@ -97,6 +106,8 @@ export type CreateBiometricsNode = (input: {
   privateKey: string;
   manifest: Manifest;
   autoCreateSpace?: boolean;
+  /** Defaults to EPHEMERAL_SESSION_MS. */
+  sessionExpirationMs?: number;
   /** The owner's own node: the session talks to `host` alone (no registry lookup or fallback hosts). */
   userNode?: boolean;
 }) => BiometricsNodeSession;
@@ -201,7 +212,7 @@ function defaultCreateNode(input: Parameters<CreateBiometricsNode>[0]): Biometri
     privateKey: input.privateKey,
     prefix: BIOMETRICS_SPACE,
     manifest: input.manifest,
-    sessionExpirationMs: EPHEMERAL_SESSION_MS,
+    sessionExpirationMs: input.sessionExpirationMs ?? EPHEMERAL_SESSION_MS,
     autoCreateSpace: input.autoCreateSpace ?? true,
     includeAccountRegistryPermissions: false,
     autoBootstrapAccount: false,
@@ -218,12 +229,19 @@ function defaultCreateNode(input: Parameters<CreateBiometricsNode>[0]): Biometri
   };
 }
 
-/** The voiceprint's own key: created on first use, and again (a new version) after it was destroyed. */
-async function installVoiceprintKey(node: BiometricsNodeSession): Promise<{ keyVersion: number; stillActive(): Promise<boolean> }> {
+/**
+ * The voiceprint's own key: created on first use, and again (a new version) after it was destroyed. Not created once
+ * `signal` is aborted.
+ */
+async function installVoiceprintKey(
+  node: BiometricsNodeSession,
+  signal: AbortSignal | undefined,
+): Promise<{ keyVersion: number; stillActive(): Promise<boolean> }> {
   if (!node.namedKeys) throw new Error('biometrics named keys are not available');
   const keys = node.namedKeys();
   const describe = () => keys.describeKey(BIOMETRICS_VOICEPRINT_KEY_PATH, { ability: VOICEPRINT_KEY_CREATE });
   const found = await describe();
+  signal?.throwIfAborted();
   const { keyVersion } = found && found.state !== 'deleted' ? found : await keys.createKey(BIOMETRICS_VOICEPRINT_KEY_PATH);
   return {
     keyVersion,
@@ -234,9 +252,15 @@ async function installVoiceprintKey(node: BiometricsNodeSession): Promise<{ keyV
   };
 }
 
+/** The egress codes of a node that gave no answer. The others are an answer, or a host, that OpenKey refuses. */
+const NO_ANSWER: Record<string, true> = {
+  dns_failed: true, connect_timeout: true, request_failed: true, timeout: true, aborted: true,
+  NODE_NOT_RESPONDING: true, NETWORK_ERROR: true,
+};
+
 /**
- * Reads the identity of the node for ledger host `storageHost`, once. A node that is not TinyCloud's and states an
- * identity of TinyCloud's (a known one, or that of the configured node) is refused.
+ * Reads the identity of the node for ledger host `storageHost`, once, from that node alone. A node of the owner's own
+ * that states an identity of TinyCloud's is refused; one that gives no answer throws `own_node_unreachable`.
  */
 function storageNodeReader(
   deps: Pick<TinyCloudBiometricsSpaceWriterDeps, 'nodeUrl' | 'readNodeInfo'>,
@@ -244,16 +268,53 @@ function storageNodeReader(
 ): (storageHost: string | null) => Promise<VoiceprintNodeInfo> {
   const read = deps.readNodeInfo ?? readVoiceprintNodeInfo;
   return async (storageHost) => {
-    const { info, userNode } = await onStorageNode(storageHost, deps.nodeUrl, runUserNode, async (host, userNode) => (
-      { info: await read(host), userNode }
-    ));
+    const ownNode = ledgerStorageHost(storageHost, deps.nodeUrl) !== null;
+    let info: VoiceprintNodeInfo;
+    try {
+      info = await onStorageNode(storageHost, deps.nodeUrl, runUserNode, async (host) => await read(host));
+    } catch (error) {
+      if (ownNode && nodeNotAnswering(error)) {
+        throw new OwnNodeError('own_node_unreachable');
+      }
+      throw error;
+    }
     // Any other identity is taken as stated and not compared with an earlier one: a rebuilt node must still take a
     // delete. An owner's node that states the identity of another node of the same owner is not told apart.
-    if (userNode && (TINYCLOUD_NODE_DIDS.has(info.nodeDid) || (await read(deps.nodeUrl)).nodeDid === info.nodeDid)) {
-      throw new Error('biometrics node identity is refused');
-    }
+    if (ownNode && TINYCLOUD_NODE_DIDS.has(info.nodeDid)) throw new Error('biometrics node identity is refused');
     return info;
   };
+}
+
+function nodeNotAnswering(error: unknown): boolean {
+  if (error instanceof NodeNotServingError) return true;
+  return typeof error === 'object' && error !== null && 'code' in error
+    && typeof error.code === 'string' && Object.hasOwn(NO_ANSWER, error.code);
+}
+
+export function isOwnNodeUnreachable(error: unknown): boolean {
+  return error instanceof OwnNodeError && error.code === 'own_node_unreachable';
+}
+
+/**
+ * Whether the account's stored voiceprint is on a node of the owner's own, and whether that node answers now: the
+ * condition under which a deletion fails with the reason `own_node_unreachable`. Reads the ledger and the node's public
+ * `/info`; signs, unseals and changes nothing.
+ */
+export async function ownVoiceprintNodeStatus(
+  database: Pick<PrismaClient, 'biometricConsentRecord'>,
+  userId: string,
+  deps: Pick<TinyCloudBiometricsSpaceWriterDeps, 'nodeUrl' | 'readNodeInfo' | 'runUserNode'> = {
+    nodeUrl: parseBiometricsNodeUrl(process.env.TINYCLOUD_BIOMETRICS_NODE_URL) ?? '',
+  },
+): Promise<'not_on_own_node' | 'answers' | 'unreachable' | 'refused'> {
+  const storageHost = storedTemplateHost(await biometricAuditLog(database, userId)) ?? null;
+  if (ledgerStorageHost(storageHost, deps.nodeUrl) === null) return 'not_on_own_node';
+  try {
+    await storageNodeReader(deps, deps.runUserNode ?? egressUserNodeRunner())(storageHost);
+    return 'answers';
+  } catch (error) {
+    return isOwnNodeUnreachable(error) ? 'unreachable' : 'refused';
+  }
 }
 
 function stripHexPrefix(hex: string): string {
@@ -314,12 +375,14 @@ export function createTinyCloudBiometricsSpaceWriter(
         const wallet = new Wallet(`0x${rawPrivateKey}`);
         const manifest = biometricsSpaceManifest(wallet.address);
         await onStorageNode(storageHost, deps.nodeUrl, runUserNode, async (host, userNode) => {
-          const node = createNode({ host, privateKey: rawPrivateKey, manifest, ...(userNode ? { userNode } : {}) });
+          // Given up meanwhile: no session is started, no key is made and nothing is written from here on.
+          signal?.throwIfAborted();
+          const node = createNode({
+            host, privateKey: rawPrivateKey, manifest, sessionExpirationMs: VOICEPRINT_WRITE_SESSION_MS, ...(userNode ? { userNode } : {}),
+          });
           await node.signIn();
           await node.ensureEncryptionNetwork();
-          // Given up meanwhile: no key is made and nothing is written from here on.
-          signal?.throwIfAborted();
-          const key = await installVoiceprintKey(node);
+          const key = await installVoiceprintKey(node, signal);
           signal?.throwIfAborted();
           // Create-only: an earlier voiceprint is deleted before a new one is written, never written over.
           const result = await node.vault.put(path, record, { keyPath: BIOMETRICS_VOICEPRINT_KEY_PATH, ifNoneMatch: '*' });
@@ -369,7 +432,6 @@ export function createTinyCloudBiometricsSpaceWriter(
         const node = createNode({ host, privateKey: rawPrivateKey, manifest, ...(userNode ? { userNode } : {}) });
         await node.signIn();
         await node.ensureEncryptionNetwork();
-        await installVoiceprintKey(node);
       });
     },
 
@@ -559,12 +621,19 @@ export function createTinyCloudBiometricsTemplateStore(
             const result = await node.kv.delete(`vault/${path}`, { prefix: '' });
             if (result.ok) outcome = 'deleted';
             else if (result.error?.code !== 'KV_NOT_FOUND') {
-              throw new Error(`biometrics vault delete failed: ${result.error?.code ?? 'unknown error'}`);
+              throw Object.assign(new Error(`biometrics vault delete failed: ${result.error?.code ?? 'unknown error'}`), {
+                code: result.error?.code,
+              });
             }
           }
           return outcome;
         },
-      );
+      ).catch((error: unknown) => {
+        if (ledgerStorageHost(storageHost, deps.nodeUrl) !== null && nodeNotAnswering(error)) {
+          throw new OwnNodeError('own_node_unreachable');
+        }
+        throw error;
+      });
       // The node holds no template now (every purge path ends here). The record is marked `deleted`, never removed;
       // a missing record stays missing. A failure only logs and never blocks the erasure: the next enrollment sets
       // the record's host to the node it writes to (`registerSpace`), and the storage choices never come from it.

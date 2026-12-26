@@ -70,6 +70,7 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
   const reads: Array<string | null> = [];
   const ensured: Array<string | null> = [];
   const registered: Array<string | null> = [];
+  const erased: Array<string> = [];
   /** Runs once, after an enroll request's own checks and before its recording is reserved. */
   let beforeReservation: (() => Promise<void>) | null = null;
   const TINYCLOUD_NODE = 'https://node.tinycloud.test';
@@ -141,7 +142,7 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       ownerKey,
       storageHost,
       spaceWriter,
-      eraseTemplate: async () => 'absent' as const,
+      eraseTemplate: async ({ userId }) => { erased.push(userId); return 'absent' as const; },
       match: {
         threshold: () => 0.8,
         templateStore: () => ({
@@ -410,6 +411,40 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       expect(await json(await invokeOp(key, result, 'status', {}), 200)).toMatchObject({ enrolled: true, live: true });
       expect(await json(await invokeOp(key, result, 'match', probe(1)), 200)).toEqual({ match: true });
     });
+
+    for (const sealing of ['own_key', null] as const) {
+      for (const ending of ['withdrawal', 'revoked permission'] as const) {
+        for (const when of (sealing === null ? ['before request', 'before reservation'] : ['before request']) as Array<'before request' | 'before reservation'>) {
+          test(`${ending} ${when}: a stored template (${sealing ?? 'earlier'}) is not deleted or written by a refused enroll`, async () => {
+            flag(true);
+            const owner = await signedIn();
+            const { key, result } = await grant(owner);
+            const { appendBiometricEvent } = await import('../services/biometrics-consent');
+            const release = await prisma.biometricConsentRecord.findFirstOrThrow({ where: { userId: owner.userId, eventType: 'release_granted' } });
+            await appendBiometricEvent(prisma, release, {
+              eventType: 'template_stored', signatureMethod: 'openkey_session', storageOutcome: sealing,
+              context: { surface: 'web', requestOrigin: null },
+            });
+            const end = async () => {
+              await appendBiometricEvent(prisma, release, {
+                eventType: ending === 'withdrawal' ? 'consent_withdrawn' : 'delegation_revoked',
+                signatureMethod: 'openkey_session', context: { surface: 'web', requestOrigin: null },
+                ...(ending === 'revoked permission' ? { delegationCid: result.delegationCid } : {}),
+              });
+            };
+            // An in-use template is refused as template_exists by the early check; the unused one reaches the reservation.
+            if (when === 'before reservation') beforeReservation = end;
+            else await end();
+            const [written, deleted] = [writes.length, erased.length];
+            const response = await invokeOp(key, result, 'enroll', { template: template(7) });
+            const error = when === 'before reservation' && ending === 'withdrawal' ? 'biometric_release_required' : 'delegation_inactive';
+            expect(await json(response, 403)).toEqual({ error });
+            expect(writes).toHaveLength(written);
+            expect(erased).toHaveLength(deleted);
+          });
+        }
+      }
+    }
 
     test('an account locked while an enroll request is running: refused as for a locked account, and nothing is written', async () => {
       flag(true);

@@ -10,7 +10,6 @@
 //   - the delegation is live in the ledger, the owner's account may be used, and the site is not refused;
 //   - enroll stores a first template only, a few attempts a day per delegation.
 import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto';
-import { decodeBase58, encodeBase58, getBytes, toBeHex } from 'ethers';
 import type { PrismaClient } from '@openkey/db';
 import {
   appendBiometricEvent,
@@ -39,6 +38,7 @@ import { evaluateUserDelegations } from './biometrics-delegation-verify';
 import { hasUsableTemplate, nodeTemplateEraser, type EraseStoredTemplate } from './biometrics-template-erasure';
 import { storedTemplateHost } from './biometrics-storage-host';
 import { biometricsSpaceWriterFromEnv } from './biometrics-space-writer';
+import { ed25519KeyOfDid } from './did-key';
 import { createBiometricsMatchService, type BiometricsMatchDeps } from './biometrics-match';
 import {
   biometricsInvokeUrl,
@@ -59,7 +59,6 @@ const CLOCK_SKEW_S = 30;
 const MAX_TOKEN = 16_384;
 const CID = /^[A-Za-z0-9._:-]{1,128}$/;
 const NONCE = /^[\x21-\x7e]{8,128}$/;
-const DID_KEY = /^did:key:z[1-9A-HJ-NP-Za-km-z]{40,60}$/;
 const NONCE_IDENTIFIER_PREFIX = 'biometric:invocation-nonce:';
 /** Enroll attempts per delegation per day. */
 const ENROLL_DAILY_MAX = 5;
@@ -86,18 +85,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function decodeJson(segment: string): unknown {
   try {
     return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
-  } catch {
-    return null;
-  }
-}
-
-/** The Ed25519 public key a `did:key` names, or null when it names none. */
-export function ed25519KeyOfDid(did: string): Uint8Array | null {
-  if (!DID_KEY.test(did)) return null;
-  try {
-    const bytes = getBytes(toBeHex(decodeBase58(did.slice(9)), 34));
-    if (bytes[0] !== 0xed || bytes[1] !== 0x01 || `did:key:z${encodeBase58(bytes)}` !== did) return null;
-    return bytes.slice(2);
   } catch {
     return null;
   }

@@ -264,7 +264,7 @@ if !includes(${JSON.stringify(schema.fields.reason.values)}, reason) { reason = 
       diagnostic_reduce: {
         type: 'reduce',
         inputs: ['event_route.diagnostic'],
-        group_by: ['event', 'event_code', 'level', 'svc'],
+        group_by: ['event', 'event_code', 'level', 'svc', 'error_code'],
         end_every_period_ms: 60000,
         expire_after_ms: 75000,
         flush_period_ms: 1000,
@@ -272,7 +272,9 @@ if !includes(${JSON.stringify(schema.fields.reason.values)}, reason) { reason = 
       },
       diagnostic_output: remap(
         ['diagnostic_reduce'],
-        `. = {"ts": format_timestamp!(now(), format: "%Y-%m-%dT%H:%M:%S%.3fZ"), "level": .level, "event": .event, "svc": "api", "event_code": .event_code, "event_count": .event_count}`,
+        `code = .error_code
+. = {"ts": format_timestamp!(now(), format: "%Y-%m-%dT%H:%M:%S%.3fZ"), "level": .level, "event": .event, "svc": "api", "event_code": .event_code, "event_count": .event_count}
+if code == "own_node_unreachable" { .error_code = code }`,
       ),
       cap_openkey_diagnostic: flatCapTransform('openkey_diagnostic', ['diagnostic_output'], DIAGNOSTIC_CAP_PER_MINUTE),
       cap_source_global: flatCapTransform(
@@ -388,6 +390,7 @@ export function assertCapture(events, fields = load('fields.json').services['ope
       } else {
         assert.ok(Number.isSafeInteger(event.event_count) && event.event_count >= 1);
         allowed = ['ts', 'level', 'event', 'svc', 'event_code', 'event_count'];
+        if (event.event_code === 'biometric_retention_sweep_purge_failed' && event.error_code === 'own_node_unreachable') allowed.push('error_code');
       }
     } else if (event.event === 'logship_gate_summary_total') {
       assert.equal(event.svc, 'logship');
