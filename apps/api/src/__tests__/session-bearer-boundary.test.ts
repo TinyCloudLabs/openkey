@@ -32,6 +32,7 @@ const tx = {
     count: async (args: { where: unknown }) => { ownerGrantQueries.push(args); return ownerGrantCount; },
     updateMany: async (args: unknown) => { adminRevocations.push(args); return { count: 0 }; },
   },
+  organizationMembership: { count: async () => 0 },
   user: { delete: async ({ where }: { where: { id: string } }) => { deletedUsers.push(where.id); return {}; } },
   renewalLease: { findMany: async () => [], count: async () => 0 },
   // No biometric enrollment: deletion skips the template purge (TC-4609).
@@ -41,6 +42,7 @@ const tx = {
 const prisma = {
   $transaction: async (callback: (client: typeof tx) => Promise<unknown>) => callback(tx),
   keyGrant: tx.keyGrant,
+  organizationMembership: tx.organizationMembership,
   // user_1 has a passkey that counts for step-up, so deletion takes the
   // passkey step-up (TC-689, TC-1198).
   passkey: {

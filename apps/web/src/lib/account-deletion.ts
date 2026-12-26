@@ -24,6 +24,8 @@ export interface DeletionAccount {
   emailUndeliverable: boolean;
   /** The API serves the passkey step-up on the current session. */
   passkeyStepUpAvailable: boolean;
+  /** Why the API would refuse to delete this account now, in words for the page. */
+  refusal?: string;
 }
 
 export type DeletionSupport =
@@ -56,6 +58,7 @@ export function parseDeletionSupport(body: unknown): DeletionSupport {
       method: (stepUpPasskeys ?? passkeys) > 0 ? 'passkey' : 'email',
       emailUndeliverable: user.emailUndeliverable,
       passkeyStepUpAvailable: stepUpPasskeys !== null,
+      ...(typeof user.deletionRefusal === 'string' ? { refusal: user.deletionRefusal } : {}),
     },
   };
 }
@@ -103,6 +106,8 @@ async function failure(response: Response, fallback: string): Promise<DeletionEr
       ? 'Some renewing permissions need your wallet to stop. Stop them under Renewing permissions in Settings, then delete your account. Nothing was deleted.'
       : "OpenKey couldn't stop renewal for every permission. Nothing was deleted. Try again.", code, response.status);
   }
+  // Only the API knows whether something had changed before it refused.
+  if (code === 'organization_membership_exists' && typeof body?.error === 'string') return new DeletionError(body.error, code, response.status);
   if (response.status === 503) return new DeletionError('OpenKey is busy right now. Try again in a moment.', null, 503);
   if (response.status === 401) return new DeletionError('Your session ended. Sign in again to delete your account.', null, 401);
   return new DeletionError(fallback, null, response.status);

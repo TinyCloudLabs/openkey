@@ -53,6 +53,13 @@ describe('parseDeletionSupport', () => {
     });
   });
 
+  test('an account the API would refuse to delete is supported, with the reason', () => {
+    const support = parseDeletionSupport(user({ deletionRefusal: 'What the API says.' }));
+    expect(support.supported && support.account.refusal).toBe('What the API says.');
+    const free = parseDeletionSupport(user({ deletionRefusal: null }));
+    expect(free.supported && free.account.refusal).toBeUndefined();
+  });
+
   test('before the passkey step-up ships, a passkey account needs a passkey it cannot give', () => {
     const support = parseDeletionSupport(user({ _count: { ethereumKeys: 1, passkeys: 1 } }));
     expect(support.supported && support.account.method).toBe('passkey');
@@ -167,6 +174,11 @@ describe('deleteAccount', () => {
       const { impl } = fetchSequence([403, { error: 'x', code }]);
       expect(requiredMethod(await deleteAccount(API, impl).catch((cause) => cause))).toBe(method);
     }
+  });
+
+  test('a refusal because of a membership shows what the API says: only it knows whether something was changed', async () => {
+    const { impl } = fetchSequence([409, { error: 'What the API says.', code: 'organization_membership_exists' }]);
+    await expect(deleteAccount(API, impl)).rejects.toMatchObject({ code: 'organization_membership_exists', message: 'What the API says.' });
   });
 
   test('a response without success is never shown as deleted', async () => {

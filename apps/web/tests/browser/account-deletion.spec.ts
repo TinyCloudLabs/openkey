@@ -14,7 +14,7 @@ const session = { session: { id: 's', userId: 'u', expiresAt: new Date(Date.now(
 
 test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 
-type Account = { email?: string; passkeys?: number; stepUpPasskeys?: number; emailUndeliverable?: boolean | undefined; keys?: number };
+type Account = { email?: string; passkeys?: number; stepUpPasskeys?: number; emailUndeliverable?: boolean | undefined; keys?: number; deletionRefusal?: string };
 type Calls = { path: string; method: string; body: unknown; authorization: string | undefined }[];
 
 async function setup(page: Page, account: Account, overrides: Record<string, (route: Route) => unknown> = {}) {
@@ -33,6 +33,7 @@ async function setup(page: Page, account: Account, overrides: Record<string, (ro
     if (path === '/api/account' && request.method() === 'GET') {
       const user: Record<string, unknown> = {
         id: 'u', email: account.email ?? session.user.email, name: 'Owner', emailVerified: true,
+        deletionRefusal: account.deletionRefusal ?? null,
         _count: { ethereumKeys: account.keys ?? 2, passkeys: account.passkeys ?? 0 },
       };
       // An API without the deletion step-up omits emailUndeliverable: pass `emailUndeliverable: undefined`.
@@ -169,6 +170,43 @@ test('an expired email step-up at delete time asks for a new code', async ({ pag
   await expect(page.getByText('Verify with a new email code to continue.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Send code' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Your account was deleted' })).toHaveCount(0);
+});
+
+const MEMBERSHIP_REFUSAL = [
+  "This account can't be deleted yet, because it is or once was a member of an organization in the OpenKey Console. We're working on it.",
+  "OpenKey hasn't deleted or changed anything, and no deletion is scheduled.",
+  "If you came here from TinyCloud One, it may already have deleted recordings and transcripts held by our services, and disconnected Fireflies. TinyCloud One doesn't delete what is saved in your TinyCloud space.",
+  'Questions? Write to team@tinycloud.xyz.',
+].join('\n\n');
+
+test('an account that is or was a member of an organization is told why it stays before it confirms anything', async ({ page }) => {
+  const calls = await setup(page, { deletionRefusal: MEMBERSHIP_REFUSAL });
+  await page.goto('/dashboard/settings/delete-account');
+  const refusal = page.getByText(MEMBERSHIP_REFUSAL);
+  await expect(refusal).toBeVisible();
+  expect(await refusal.innerText()).toBe(MEMBERSHIP_REFUSAL);
+  await expect(page.getByRole('button', { name: 'Continue' })).toHaveCount(0);
+  expect(calls.filter(({ method, path }) => method === 'POST' && path.startsWith('/api/account'))).toEqual([]);
+  await noHorizontalScroll(page);
+  await shot(page, '9-organization-membership-at-once');
+});
+
+test('a membership the API finds only when deleting is explained, too', async ({ page }) => {
+  await setup(page, {}, {
+    '/api/account/delete': (route) => json(route, { error: MEMBERSHIP_REFUSAL, code: 'organization_membership_exists' }, 409),
+  });
+  await page.goto('/dashboard/settings/delete-account');
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByLabel('Type DELETE MY ACCOUNT to confirm').fill('DELETE MY ACCOUNT');
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByRole('button', { name: 'Send code' }).click();
+  await page.getByLabel('Code from the email').fill('246810');
+  await page.getByRole('button', { name: 'Verify and delete account' }).click();
+  await expect(page.getByRole('alert')).toHaveText(MEMBERSHIP_REFUSAL);
+  expect(await page.getByRole('alert').innerText()).toBe(MEMBERSHIP_REFUSAL);
+  await expect(page.getByRole('heading', { name: 'Your account was deleted' })).toHaveCount(0);
+  await noHorizontalScroll(page);
+  await shot(page, '9-organization-membership');
 });
 
 test('a new code is offered only once the last one has expired', async ({ page }) => {

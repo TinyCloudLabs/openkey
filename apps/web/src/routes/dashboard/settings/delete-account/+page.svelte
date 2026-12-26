@@ -70,7 +70,7 @@
         return;
       }
       account = support.account;
-      step = 'explain';
+      step = account.refusal ? 'unavailable' : 'explain';
     } catch (cause) {
       loadError = cause instanceof Error ? cause.message : 'Could not load your account. Try again.';
     }
@@ -195,9 +195,7 @@
       {/if}
     {:else if step === 'unavailable'}
       <h1 bind:this={heading} tabindex="-1" class="text-2xl font-bold text-surface-900 outline-none">Delete account</h1>
-      <p class="mt-3 text-sm leading-6 text-surface-600">
-        Account deletion isn't available yet. Try again later.
-      </p>
+      <p class="mt-3 whitespace-pre-line text-sm leading-6 text-surface-600">{account?.refusal ?? "Account deletion isn't available yet. Try again later."}</p>
     {:else if step === 'explain' && account}
       <h1 bind:this={heading} tabindex="-1" class="text-2xl font-bold text-surface-900 outline-none">Delete your OpenKey account</h1>
       <p class="mt-3 text-sm leading-6 text-surface-600">
@@ -246,7 +244,7 @@
       <p class="mt-3 text-sm leading-6 text-surface-600">
         Your account is deleted as soon as you verify.
       </p>
-      {#if error}<p class="mt-4 text-sm text-red-700" role="alert">{error}</p>{/if}
+      {#if error}<p class="mt-4 whitespace-pre-line text-sm text-red-700" role="alert">{error}</p>{/if}
       {#if notice}<p class="mt-4 text-sm text-surface-600" role="status">{notice}</p>{/if}
 
       {#if account.method === 'passkey'}
