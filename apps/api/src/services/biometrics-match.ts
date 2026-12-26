@@ -21,7 +21,8 @@ import { biometricsTemplateStoreFromEnv, type BiometricsTemplateStore } from './
 
 const CID = /^[A-Za-z0-9._:-]{1,128}$/;
 const MODEL_TEXT = /^[A-Za-z0-9._:/@+-]{1,128}$/;
-export const DEFAULT_MATCH_THRESHOLD = 0.5;
+/** The least cosine similarity that is a match. Measured for `nemo-titanet-large`: another model needs its own measurement. */
+export const DEFAULT_MATCH_THRESHOLD = 0.65;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = 10;
 const DAY_MS = 86_400_000;
