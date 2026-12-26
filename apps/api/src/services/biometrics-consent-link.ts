@@ -22,6 +22,10 @@ import {
   biometricAuditLog,
   biometricLedgerId,
   deriveBiometricState,
+  SEALED_UNDER_OWN_KEY,
+  WRITE_STARTED,
+  WRITE_UNCONFIRMED,
+  type TemplateSealing,
   WITHDRAWAL_SIGNATURE_METHOD,
   type BiometricConsentRecordRow,
   type RequestContext,
@@ -30,7 +34,7 @@ import { approvalPasskeyOffer, approvalRequestDigest, checkApprovalPasskey } fro
 import { enforceBiometricGuards, type BiometricRefusal, type BiometricReleaseProvider } from './biometric-guards';
 import { biometricsSpaceWriterFromEnv, ownStorageNodeOrNone } from './biometrics-space-writer';
 import { resolveStorageHost, storedTemplateHost, type BiometricStorageOptions } from './biometrics-storage-host';
-import { hasStoredTemplate, nodeTemplateEraser, type EraseStoredTemplate } from './biometrics-template-erasure';
+import { hasUsableTemplate, nodeTemplateEraser, templateWriteRunning, type EraseStoredTemplate } from './biometrics-template-erasure';
 import { logBiometricsEnrollmentCleanupFailed } from '../log';
 import { evaluateUserDelegations } from './biometrics-delegation-verify';
 import {
@@ -64,7 +68,10 @@ export const BIOMETRIC_CONSENT_LINK_PRESET_SECONDS = {
 
 export const BIOMETRICS_SPACE = 'biometrics';
 export const BIOMETRICS_VOICEPRINT_KEY_PATH = 'biometrics/voiceprint/v1';
-export const BIOMETRICS_VOICEPRINT_TEMPLATE_PATH = 'biometrics/voiceprint/v1/active.json';
+/** The voiceprint, sealed under its own key (`BIOMETRICS_VOICEPRINT_KEY_PATH`) and never under any other. */
+export const BIOMETRICS_VOICEPRINT_TEMPLATE_PATH = 'biometrics/voiceprint/v1/template.json';
+/** Where voiceprints enrolled before TC-4655 are, not sealed under that key. Never read or written, only deleted. */
+export const BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH = 'biometrics/voiceprint/v1/active.json';
 export const BIOMETRICS_VOICEPRINT_SERVICE = 'tinycloud.biometrics.voiceprint';
 export const BIOMETRICS_VOICEPRINT_MATCH = 'tinycloud.biometrics.voiceprint/match';
 /** Write-only: the holder sends a template OpenKey validates and stores; it never reads one back. */
@@ -555,7 +562,15 @@ export type VoiceprintTemplateV1 = {
 };
 
 export interface BiometricsSpaceWriter {
-  /** Creates the owner's `biometrics` space when missing and writes the encrypted template at `path`. */
+  /**
+   * Throws `UnavailableError` when the node for `storageHost` cannot give a voiceprint its own key (a node that serves
+   * no named keys). Writes nothing.
+   */
+  requireStorage?(input: { storageHost: string | null }): Promise<void>;
+  /**
+   * Creates the owner's `biometrics` space and the voiceprint's key when missing and writes the template, sealed under
+   * that key, at `path`. Refuses to write over a template already there.
+   */
   provisionAndStoreTemplate(input: {
     userId: string;
     ownerDid: string;
@@ -565,6 +580,8 @@ export interface BiometricsSpaceWriter {
     keyRecord: OwnerKey;
     /** The ledger host the template goes to: null for TinyCloud's configured node. Always named by the caller. */
     storageHost: string | null;
+    /** Aborted once the caller has given up: no key is made and nothing is written after that. */
+    signal?: AbortSignal;
   }): Promise<void>;
   /**
    * Records the `:biometrics` space in the owner's space registry after a stored template, with the node it is on.
@@ -579,8 +596,9 @@ export interface BiometricsSpaceWriter {
    */
   storageOptions?(input: { ownNode: string | null }): Promise<BiometricStorageOptions>;
   /**
-   * Creates the owner's `:biometrics` space (and its encryption network) on the node for ledger host `storageHost`
-   * (null: TinyCloud's node) without writing a template. Throws when the node cannot be reached or refuses.
+   * Creates the owner's `:biometrics` space and its encryption network on the node for ledger host `storageHost` (null:
+   * TinyCloud's node), without a template or the voiceprint's key: that one is made by the write that needs it. Throws
+   * when the node cannot be reached or refuses, or serves no named keys.
    */
   ensureSpace?(input: { ownerDid: string; keyRecord: OwnerKey; storageHost: string | null }): Promise<void>;
 }
@@ -845,44 +863,54 @@ export const BIOMETRIC_CONSENT_CALLBACK_FIELDS = [
   'delegationCid', 'delegation', 'ownerDid', 'optionalDisplayName', 'purpose', 'expiresAt', 'biometricOnly', 'linkId',
 ] as const;
 
-async function withinDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('template_write_timeout')), timeoutMs);
-  });
+/** Runs `work` and gives up on it, aborting its signal, after `timeoutMs`. `settled` resolves once it is over either way. */
+async function withinDeadline(
+  work: (signal: AbortSignal) => Promise<void>,
+  timeoutMs: number,
+): Promise<{ ok: true } | { ok: false; error: unknown; timedOut: boolean; settled: Promise<void> }> {
+  const controller = new AbortController();
+  const running = work(controller.signal);
+  const { promise: deadline, reject } = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    controller.abort(new Error('template_write_timeout'));
+    reject(controller.signal.reason);
+  }, timeoutMs);
   try {
-    return await Promise.race([work, deadline]);
+    await Promise.race([running, deadline]);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error, timedOut: controller.signal.aborted, settled: running.then(() => undefined, () => undefined) };
   } finally {
     clearTimeout(timer);
   }
 }
 
 /**
- * Whether the `template_stored` row `reservation` still stands in `records`: the release it was recorded under is
- * still the active one, and nothing after it purged the template, withdrew consent or recorded another node.
+ * Whether the write recorded as `reservation` still stands in `records`: the release it was recorded under is still
+ * the active one, and nothing else was recorded for the template since.
  */
 function reservationStands(
   records: readonly BiometricConsentRecordRow[],
   reservation: BiometricConsentRecordRow,
   releaseId: string,
-  storageHost: string | null,
   at: Date,
 ): boolean {
   const index = records.findIndex((record) => record.id === reservation.id);
   if (index < 0) return false;
-  for (const record of records.slice(index + 1)) {
-    if (record.eventType === 'template_purged' || record.eventType === 'consent_withdrawn') return false;
-  }
-  if (storedTemplateHost(records) !== storageHost) return false;
+  const since = records.slice(index + 1);
+  if (latestTemplateEvent(since) !== null || since.some((record) => record.eventType === 'consent_withdrawn')) return false;
   return deriveBiometricState(records, at).activeRelease?.id === releaseId;
 }
 
 /**
- * Undoes the `template_stored` reservation of a first template whose node write failed: the template is erased from
- * its node (best effort), then, once the node confirms, `template_store_failed` is recorded so the ledger no longer
- * shows a template as stored. The release stays active. If the erase is not confirmed, the reservation stays, so a
- * later voiceprint deletion, withdrawal or purge still erases the template from that node. Nothing is recorded when
- * anything has been recorded for the template since the reservation (another enrollment, a purge).
+ * Cleans up after a template write that failed, timed out or was overtaken, once it is over: the voiceprint's key is
+ * destroyed and the template deleted on its node, with the owner key the write already holds (the account may be gone).
+ *   - The write is first recorded as started anew, so no purge is recorded and no other write starts meanwhile. When
+ *     another write was recorded since, what is on the node is that one's and nothing is touched.
+ *   - Confirmed: `template_store_failed` is recorded, and none is stored. The release stays as it is.
+ *   - Not confirmed: `template_stored` with `write_unconfirmed`. It is not usable, the owner can record again, and every
+ *     deletion, and the retention sweep after a withdrawal, still goes to that node. Throws the node's error.
+ * Nothing is recorded when the template was purged, or the account deleted, since.
  */
 async function undoReservation(
   database: Pick<PrismaClient, '$transaction'>,
@@ -890,42 +918,55 @@ async function undoReservation(
     userId: string;
     release: BiometricConsentRecordRow;
     reservation: BiometricConsentRecordRow;
+    key: OwnerKey;
     context: RequestContext;
     storageHost: string | null;
     eraseTemplate: EraseStoredTemplate;
     lockAccount: (tx: ServiceTransaction) => Promise<void>;
   },
 ): Promise<void> {
-  const { userId, release, reservation, context, storageHost } = input;
-  const storageOutcome = await input.eraseTemplate({ userId, templateStored: true, storageHost });
-  await database.$transaction(async (tx) => {
+  const { userId, release, key, context, storageHost } = input;
+  let last = input.reservation;
+  const record = async (
+    event: Pick<Parameters<typeof appendBiometricEvent>[2], 'eventType' | 'storageOutcome'>,
+  ): Promise<'recorded' | 'replaced' | 'gone'> => await database.$transaction(async (tx) => {
     await input.lockAccount(tx);
     const records = await biometricAuditLog(tx, userId);
-    const index = records.findIndex((record) => record.id === reservation.id);
-    if (index < 0 || latestTemplateEvent(records.slice(index + 1)) !== null) return;
-    await appendBiometricEvent(tx, release, {
-      eventType: 'template_store_failed',
-      signatureMethod: WITHDRAWAL_SIGNATURE_METHOD,
-      context,
-      storageHost,
-      storageOutcome,
+    const index = records.findIndex((row) => row.id === last.id);
+    if (index < 0) return 'gone';
+    const since = latestTemplateEvent(records.slice(index + 1));
+    if (since !== null) return since === 'template_stored' ? 'replaced' : 'gone';
+    last = await appendBiometricEvent(tx, release, {
+      ...event, signatureMethod: WITHDRAWAL_SIGNATURE_METHOD, context, storageHost,
     });
+    return 'recorded';
   }, { timeout: ENROLL_TRANSACTION_TIMEOUT_MS, maxWait: 10_000 });
+  if (await record({ eventType: 'template_stored', storageOutcome: WRITE_STARTED }) === 'replaced') return;
+  let storageOutcome: 'deleted' | 'absent';
+  try {
+    storageOutcome = await input.eraseTemplate({ userId, templateStored: true, storageHost, key });
+  } catch (error) {
+    await record({ eventType: 'template_stored', storageOutcome: WRITE_UNCONFIRMED });
+    throw error;
+  }
+  await record({ eventType: 'template_store_failed', storageOutcome });
 }
 
 /**
- * Records `template_stored` under `release` and writes `template` to the owner's `biometrics` space on the node for
- * ledger host `storageHost` (null: TinyCloud's configured node). No lock or transaction is held across the node
- * write:
- *   1. Reserve: under the account row lock, the release and the node are checked and the `template_stored` row is
- *      appended, then the transaction commits. The row is recorded before the write, so a template that may exist
- *      always has its ledger row (a withdrawal, voiceprint deletion or purge erases it from that node), and it stays
- *      recorded when the write fails.
- *   2. Write: the node write, bounded as a whole by `nodeWriteTimeoutMs`. If it fails or times out, the reservation is
- *      undone (`undoReservation`) and the enrollment is refused.
- *   3. Confirm: under the account row lock again, the reservation must still stand (same release, same node, no
- *      purge or withdrawal since). Otherwise the template just written is erased from its node and the enrollment
- *      is refused (409 `enrollment_interrupted`).
+ * Writes `template` to the owner's `biometrics` space on the node for ledger host `storageHost` (null: TinyCloud's
+ * configured node) and records it as `template_stored` under `release`. No lock or transaction is held across the node
+ * write. A node that cannot give the voiceprint its own key is refused first, before anything is recorded or deleted.
+ *   1. Reserve: under the account row lock, the account may still be used (else 403 `access_denied`), the release and the
+ *      node are checked, all before anything is recorded or deleted, and `template_stored` is appended with
+ *      `write_started`, then the transaction commits. The row is recorded before the write, so a template that may exist
+ *      always has its ledger row and every deletion finds it. One write at a time: another one is refused (409
+ *      `enrollment_interrupted`) while the first may still be running.
+ *   2. Write: the node write, bounded as a whole by `nodeWriteTimeoutMs`. A voiceprint already stored is deleted first,
+ *      its key destroyed with it: the new one gets a new key and never overwrites. If any of it fails or times out,
+ *      it is cleaned up (`undoReservation`) and the enrollment is refused; no usable voiceprint is stored then.
+ *   3. Confirm: under the account row lock again, the reservation must still stand (same release, nothing recorded for
+ *      the template since). Then `template_stored` is appended with `own_key`, and only that makes the voiceprint
+ *      usable. Otherwise the template just written is cleaned up and the enrollment refused (409 `enrollment_interrupted`).
  * The embedding is cleared in every case.
  */
 export async function storeTemplateUnderRelease(
@@ -946,62 +987,76 @@ export async function storeTemplateUnderRelease(
     nodeWriteTimeoutMs?: number;
     /** Stores only when the owner has no template yet; one already stored is refused with 409 `template_exists`. */
     createOnly?: boolean;
-    /** Called with the undo of a reservation whose write failed or timed out (tests await it). */
+    /** Called with the clean-up of a write that failed or timed out (tests await it). */
     onReservationUndone?: (undo: Promise<void>) => void;
   },
 ): Promise<void> {
-  const { userId, release, key, template, context, storageHost } = input;
+  const { userId, release, key, template, context, storageHost, eraseTemplate } = input;
+  const transactionOptions = { timeout: ENROLL_TRANSACTION_TIMEOUT_MS, maxWait: 10_000 };
   const lockAccount = async (tx: ServiceTransaction) => {
     await tx.$queryRawUnsafe('SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE', userId);
   };
+  const recordStored = async (tx: ServiceTransaction, storageOutcome: TemplateSealing) => await appendBiometricEvent(tx, release, {
+    eventType: 'template_stored',
+    signatureMethod: WITHDRAWAL_SIGNATURE_METHOD,
+    context,
+    modelId: template.model_id,
+    storageHost,
+    storageOutcome,
+    ...(input.delegationCid ? { delegationCid: input.delegationCid } : {}),
+  });
+  const cleanUp = async (reservation: BiometricConsentRecordRow) => await undoReservation(database, {
+    userId, release, reservation, key, context, storageHost, eraseTemplate, lockAccount,
+  });
   let reservation: BiometricConsentRecordRow;
   let replacing = false;
   try {
+    try {
+      await spaceWriter.requireStorage?.({ storageHost });
+    } catch (error) {
+      if (error instanceof UnavailableError) return fail(503, error.code);
+      return fail(502, 'template_storage_failed');
+    }
     reservation = await database.$transaction(async (tx) => {
       await lockAccount(tx);
+      // The request was let in before this lock was taken: the account may have been locked since.
+      const user = await tx.user.findUnique({ where: { id: userId }, select: { lockedAt: true, reviewerHoldAt: true } });
+      if (!user || user.lockedAt || user.reviewerHoldAt) return fail(403, 'access_denied');
       const records = await biometricAuditLog(tx, userId);
       const current = deriveBiometricState(records, now()).activeRelease;
       if (!current || current.id !== release.id) return fail(403, 'biometric_release_required');
-      if (input.createOnly && hasStoredTemplate(records)) return fail(409, 'template_exists');
+      if (input.delegationCid && evaluateUserDelegations(records, new Set([input.delegationCid]), now()).get(input.delegationCid) !== 'active') {
+        return fail(403, 'delegation_inactive');
+      }
+      if (input.createOnly && hasUsableTemplate(records)) return fail(409, 'template_exists');
+      if (templateWriteRunning(records, now())) return fail(409, 'enrollment_interrupted');
       // A template stored meanwhile (another enrollment) fixes the node: this one goes nowhere else.
       const stored = storedTemplateHost(records);
       if (stored !== undefined && stored !== storageHost) return fail(409, 'storage_host_fixed');
       replacing = stored !== undefined;
-      return await appendBiometricEvent(tx, release, {
-        eventType: 'template_stored',
-        signatureMethod: WITHDRAWAL_SIGNATURE_METHOD,
-        context,
-        modelId: template.model_id,
+      return await recordStored(tx, WRITE_STARTED);
+    }, transactionOptions);
+    const written = await withinDeadline(async (signal) => {
+      if (replacing) await eraseTemplate({ userId, templateStored: true, storageHost, key });
+      signal.throwIfAborted();
+      await spaceWriter.provisionAndStoreTemplate({
+        userId,
+        ownerDid: ownerDidOf(key.address),
+        space: BIOMETRICS_SPACE,
+        path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
+        template,
+        keyRecord: key,
         storageHost,
-        ...(input.delegationCid ? { delegationCid: input.delegationCid } : {}),
+        signal,
       });
-    }, { timeout: ENROLL_TRANSACTION_TIMEOUT_MS, maxWait: 10_000 });
-    const write = spaceWriter.provisionAndStoreTemplate({
-      userId,
-      ownerDid: ownerDidOf(key.address),
-      space: BIOMETRICS_SPACE,
-      path: BIOMETRICS_VOICEPRINT_TEMPLATE_PATH,
-      template,
-      keyRecord: key,
-      storageHost,
-    });
-    try {
-      await withinDeadline(write, input.nodeWriteTimeoutMs ?? ENROLL_NODE_WRITE_TIMEOUT_MS);
-    } catch (error) {
-      if (!replacing) {
-        // A write that timed out may still land: the reservation is undone once it has finished either way.
-        const settled = write.then(() => undefined, () => undefined);
-        const undo = settled.then(() => undoReservation(database, {
-          userId, release, reservation, context, storageHost, eraseTemplate: input.eraseTemplate, lockAccount,
-        }));
-        input.onReservationUndone?.(undo);
-        if (error instanceof Error && error.message === 'template_write_timeout') {
-          undo.catch(logBiometricsEnrollmentCleanupFailed);
-        } else {
-          await undo.catch(logBiometricsEnrollmentCleanupFailed);
-        }
-      }
-      if (error instanceof UnavailableError) return fail(503, error.code);
+    }, input.nodeWriteTimeoutMs ?? ENROLL_NODE_WRITE_TIMEOUT_MS);
+    if (!written.ok) {
+      // A write that timed out may still land: it is cleaned up once it has finished either way.
+      const undone = written.settled.then(async () => await cleanUp(reservation));
+      input.onReservationUndone?.(undone);
+      const logged = undone.catch(logBiometricsEnrollmentCleanupFailed);
+      if (!written.timedOut) await logged;
+      if (written.error instanceof UnavailableError) return fail(503, written.error.code);
       return fail(502, 'template_storage_failed');
     }
   } finally {
@@ -1009,15 +1064,12 @@ export async function storeTemplateUnderRelease(
   }
   const stands = await database.$transaction(async (tx) => {
     await lockAccount(tx);
-    return reservationStands(await biometricAuditLog(tx, userId), reservation, release.id, storageHost, now());
-  }, { timeout: ENROLL_TRANSACTION_TIMEOUT_MS, maxWait: 10_000 });
+    if (!reservationStands(await biometricAuditLog(tx, userId), reservation, release.id, now())) return false;
+    await recordStored(tx, SEALED_UNDER_OWN_KEY);
+    return true;
+  }, transactionOptions);
   if (stands) return;
-  // A purge or withdrawal recorded during the write may have found the node still empty: the template is erased.
-  try {
-    await input.eraseTemplate({ userId, templateStored: true, storageHost });
-  } catch (error) {
-    logBiometricsEnrollmentCleanupFailed(error);
-  }
+  await cleanUp(reservation).catch(logBiometricsEnrollmentCleanupFailed);
   return fail(409, 'enrollment_interrupted');
 }
 
@@ -1124,13 +1176,17 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
     return deriveBiometricState(await biometricAuditLog(database, userId), now()).activeRelease;
   }
 
-  /** Metadata counts only while it was made under the release that is active now (a withdrawal or purge ends it). */
+  /**
+   * Metadata counts only while it was made under the release that is active now (a withdrawal or purge ends it), and
+   * while the voiceprint it describes is one OpenKey can match against.
+   */
   async function enrolledFor(
     userId: string,
     release: BiometricConsentRecordRow | null,
+    records: readonly BiometricConsentRecordRow[],
     from: ConsentLinkStore = store,
   ): Promise<EnrolledTemplateMetadata | null> {
-    if (!release) return null;
+    if (!release || !hasUsableTemplate(records)) return null;
     const metadata = await from.getEnrolled(userId);
     if (!metadata || metadata.consentRecordId !== release.id) return null;
     return metadata;
@@ -1228,7 +1284,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         const cid = grant.delegationCid;
         const ledger = ledgers.get(grant.userId);
         if (!consent || !includesMember(consent, member) || !cid || !grant.expiresAt || !ledger ||
-            !hasStoredTemplate(ledger) || evaluateUserDelegations(ledger, new Set([cid]), at).get(cid) !== 'active') continue;
+            !hasUsableTemplate(ledger) || evaluateUserDelegations(ledger, new Set([cid]), at).get(cid) !== 'active') continue;
         grants.push({
           delegationCid: cid, ownerDid: consent.ownerDid, optionalDisplayName: consent.optionalDisplayName,
           purpose: grant.purpose, expiresAt: grant.expiresAt.toISOString(),
@@ -1297,8 +1353,9 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         enrollment: { clientTemplate: true },
       };
       if (userId) {
-        const release = await activeRelease(userId);
-        const enrolled = await enrolledFor(userId, release);
+        const records = await biometricAuditLog(database, userId);
+        const release = deriveBiometricState(records, now()).activeRelease;
+        const enrolled = await enrolledFor(userId, release, records);
         const guest: GuestStatus = {
           signedIn: true,
           hasActiveRelease: release !== null,
@@ -1403,7 +1460,7 @@ export function createBiometricsConsentLinkService(database: ServiceDatabase, de
         const records = await biometricAuditLog(tx, userId);
         const release = deriveBiometricState(records, issuedAt).activeRelease;
         if (!release) return fail(403, 'biometric_release_required');
-        const enrolled = await enrolledFor(userId, release, txStore);
+        const enrolled = await enrolledFor(userId, release, records, txStore);
         if (!enrolled) return fail(409, 'enrollment_required');
         if (!key) return fail(409, 'managed_key_required');
         if (invite.family) {

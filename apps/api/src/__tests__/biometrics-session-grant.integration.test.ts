@@ -70,6 +70,9 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
   const reads: Array<string | null> = [];
   const ensured: Array<string | null> = [];
   const registered: Array<string | null> = [];
+  const erased: Array<string> = [];
+  /** Runs once, after an enroll request's own checks and before its recording is reserved. */
+  let beforeReservation: (() => Promise<void>) | null = null;
   const TINYCLOUD_NODE = 'https://node.tinycloud.test';
   const OWN_NODE = 'https://node.example.org';
 
@@ -118,6 +121,7 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
           storageHost: input.storageHost,
         });
       },
+      async requireStorage() { await beforeReservation?.(); beforeReservation = null; },
       async storageOptions({ ownNode }) { return storageOptionsFor(ownNode, TINYCLOUD_NODE); },
       async ensureSpace({ storageHost: host }) { ensured.push(host); },
       async registerSpace({ storageHost: host }) { registered.push(host); },
@@ -138,7 +142,7 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       ownerKey,
       storageHost,
       spaceWriter,
-      eraseTemplate: async () => 'absent' as const,
+      eraseTemplate: async ({ userId }) => { erased.push(userId); return 'absent' as const; },
       match: {
         threshold: () => 0.8,
         templateStore: () => ({
@@ -353,7 +357,7 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       const enrollment = template(1);
       expect(await json(await invokeOp(key, result, 'enroll', { template: enrollment }), 200)).toEqual({ enrolled: true });
       expect(writes.at(-1)).toMatchObject({
-        userId: owner.userId, ownerDid: `did:pkh:eip155:1:${address}`, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json',
+        userId: owner.userId, ownerDid: `did:pkh:eip155:1:${address}`, space: 'biometrics', path: 'biometrics/voiceprint/v1/template.json',
         modelId: 'nemo-titanet-large', dim: 192, embeddingAtWrite: enrollment.embedding_fp32_b64, storageHost: null,
       });
       const afterEnroll = await prisma.biometricConsentRecord.findMany({ where: { userId: owner.userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
@@ -364,7 +368,8 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       const writesBefore = writes.length;
       expect(await json(await invokeOp(key, result, 'enroll', { template: template(2) }), 409)).toEqual({ error: 'template_exists' });
       expect(writes).toHaveLength(writesBefore);
-      expect((await prisma.biometricConsentRecord.findMany({ where: { userId: owner.userId, eventType: 'template_stored' } }))).toHaveLength(1);
+      expect((await prisma.biometricConsentRecord.findMany({ where: { userId: owner.userId, eventType: 'template_stored' } })).map((row) => row.storageOutcome).sort())
+        .toEqual(['own_key', 'write_started']);
 
       expect(await json(await invokeOp(key, result, 'match', probe(1)), 200)).toEqual({ match: true });
       expect(await json(await invokeOp(key, result, 'match', probe(7)), 200)).toEqual({ match: false });
@@ -382,6 +387,81 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       const revoked = await prisma.biometricConsentRecord.findMany({ where: { userId: owner.userId, eventType: 'delegation_revoked' } });
       expect(revoked).toHaveLength(1);
       expect(revoked[0]).toMatchObject({ delegationCid: result.delegationCid, signatureMethod: 'requester_session_key' });
+    });
+
+    test('a voiceprint enrolled before it had its own key counts as none: the site can record it again', async () => {
+      flag(true);
+      const owner = await signedIn();
+      const { key, result } = await grant(owner);
+      const release = await prisma.biometricConsentRecord.findFirstOrThrow({ where: { userId: owner.userId, eventType: 'release_granted' } });
+      const { appendBiometricEvent } = await import('../services/biometrics-consent');
+      await appendBiometricEvent(prisma, release, {
+        eventType: 'template_stored', signatureMethod: 'openkey_session', context: { surface: 'web', requestOrigin: null },
+      });
+      const readsBefore = reads.length;
+      expect(await json(await invokeOp(key, result, 'status', {}), 200)).toMatchObject({ enrolled: false, live: true });
+      expect(await json(await invokeOp(key, result, 'match', probe(1)), 409)).toEqual({ error: 'template_not_enrolled' });
+      expect(reads).toHaveLength(readsBefore);
+      // A site that only matches is told to have the voice recorded first.
+      expect(await json(await postGrant(owner.cookie, {
+        ...(await signIn(owner.userId, sessionKey())), requestOrigin: site, biometrics: request({ actions: ['match'] }), consent: consent(),
+      }), 409)).toEqual({ error: 'enrollment_required' });
+
+      expect(await json(await invokeOp(key, result, 'enroll', { template: template(1) }), 200)).toEqual({ enrolled: true });
+      expect(await json(await invokeOp(key, result, 'status', {}), 200)).toMatchObject({ enrolled: true, live: true });
+      expect(await json(await invokeOp(key, result, 'match', probe(1)), 200)).toEqual({ match: true });
+    });
+
+    for (const sealing of ['own_key', null] as const) {
+      for (const ending of ['withdrawal', 'revoked permission'] as const) {
+        for (const when of (sealing === null ? ['before request', 'before reservation'] : ['before request']) as Array<'before request' | 'before reservation'>) {
+          test(`${ending} ${when}: a stored template (${sealing ?? 'earlier'}) is not deleted or written by a refused enroll`, async () => {
+            flag(true);
+            const owner = await signedIn();
+            const { key, result } = await grant(owner);
+            const { appendBiometricEvent } = await import('../services/biometrics-consent');
+            const release = await prisma.biometricConsentRecord.findFirstOrThrow({ where: { userId: owner.userId, eventType: 'release_granted' } });
+            await appendBiometricEvent(prisma, release, {
+              eventType: 'template_stored', signatureMethod: 'openkey_session', storageOutcome: sealing,
+              context: { surface: 'web', requestOrigin: null },
+            });
+            const end = async () => {
+              await appendBiometricEvent(prisma, release, {
+                eventType: ending === 'withdrawal' ? 'consent_withdrawn' : 'delegation_revoked',
+                signatureMethod: 'openkey_session', context: { surface: 'web', requestOrigin: null },
+                ...(ending === 'revoked permission' ? { delegationCid: result.delegationCid } : {}),
+              });
+            };
+            // An in-use template is refused as template_exists by the early check; the unused one reaches the reservation.
+            if (when === 'before reservation') beforeReservation = end;
+            else await end();
+            const [written, deleted] = [writes.length, erased.length];
+            const response = await invokeOp(key, result, 'enroll', { template: template(7) });
+            const error = when === 'before reservation' && ending === 'withdrawal' ? 'biometric_release_required' : 'delegation_inactive';
+            expect(await json(response, 403)).toEqual({ error });
+            expect(writes).toHaveLength(written);
+            expect(erased).toHaveLength(deleted);
+          });
+        }
+      }
+    }
+
+    test('an account locked while an enroll request is running: refused as for a locked account, and nothing is written', async () => {
+      flag(true);
+      const owner = await signedIn();
+      const { key, result } = await grant(owner);
+      const ledger = () => prisma.biometricConsentRecord.count({ where: { userId: owner.userId } });
+      const [rowsBefore, writesBefore] = [await ledger(), writes.length];
+      let reached = false;
+      beforeReservation = async () => {
+        reached = true;
+        await prisma.user.update({ where: { id: owner.userId }, data: { lockedAt: new Date() } });
+      };
+      expect(await json(await invokeOp(key, result, 'enroll', { template: template(1) }), 403)).toEqual({ error: 'access_denied' });
+      // The request's first check had passed: this is the reservation's answer.
+      expect(reached).toBe(true);
+      expect(await ledger()).toBe(rowsBefore);
+      expect(writes).toHaveLength(writesBefore);
     });
 
     test('a match-only grant needs a voiceprint already enrolled, and cannot enroll', async () => {
