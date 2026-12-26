@@ -103,6 +103,47 @@ export function popupSignFlowForLogin(redirect: string | null, pageOrigin: strin
   return peekPopupSignFlow(storage);
 }
 
+/** Where the tab keeps the flow id between a sign-in and the MCP consent page it leads to. */
+const MCP_CONSENT_FLOW_KEY = 'openkey_mcp_consent_flow';
+
+/**
+ * The flow id the login page names on a passkey sign-in that leads to the consent page of an MCP app, so Allow there
+ * asks for no second passkey; null for any other sign-in. Drawn once and kept in this tab for that page.
+ */
+export function mcpConsentFlowForLogin(
+  search: URLSearchParams, pageOrigin: string, storage: FlowStorage | null = tabStorage(),
+): string | null {
+  let scope = search.get('scope');
+  const redirect = search.get('redirect');
+  if (redirect) {
+    if (!URL.canParse(redirect, pageOrigin)) return null;
+    const target = new URL(redirect, pageOrigin);
+    if (target.origin !== pageOrigin || target.pathname !== '/oauth/consent') return null;
+    scope = target.searchParams.get('scope');
+  }
+  if (!scope?.split(' ').includes('tinycloud:mcp')) return null;
+  try {
+    const kept = storage?.getItem(MCP_CONSENT_FLOW_KEY);
+    if (isWebSignFlowId(kept)) return kept;
+    const flowId = newWebSignFlowId();
+    storage?.setItem(MCP_CONSENT_FLOW_KEY, flowId);
+    return flowId;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads the kept flow id and forgets it, so one sign-in serves one consent page. */
+export function takeMcpConsentFlow(storage: FlowStorage | null = tabStorage()): string | null {
+  try {
+    const kept = storage?.getItem(MCP_CONSENT_FLOW_KEY);
+    storage?.removeItem(MCP_CONSENT_FLOW_KEY);
+    return isWebSignFlowId(kept) ? kept : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Ends the passkey cover this page's sign-in recorded when the request is cancelled or refused. Best effort: the cover
  * also ends on its own after five minutes. The page's own credential goes with it, as for its other calls.

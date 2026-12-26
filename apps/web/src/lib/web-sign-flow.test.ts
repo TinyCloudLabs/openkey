@@ -4,10 +4,12 @@ import { embedSignInPasskey } from './embed-passkey';
 import {
   carryPopupSignFlow,
   isWebSignFlowId,
+  mcpConsentFlowForLogin,
   newWebSignFlowId,
   peekPopupSignFlow,
   popupSignFlowForLogin,
   releaseWebSignFlow,
+  takeMcpConsentFlow,
   takePopupSignFlow,
   WEB_SIGN_FLOW_HEADER,
   webSignFlowHeaders,
@@ -221,5 +223,29 @@ describe('the iframe passkey sign-in', () => {
     const requests = await signIn();
     expect(requests[1]!.url).toEndWith('/api/passkey/verify-authentication');
     expect(requests[1]!.headers[WEB_SIGN_FLOW_HEADER]).toBeUndefined();
+  });
+});
+
+describe('the flow id of a sign-in that leads to an MCP consent page', () => {
+  const login = (query: Record<string, string>) => new URLSearchParams(query);
+
+  test('is drawn once for an MCP authorize request and taken once by the consent page', () => {
+    const storage = memoryStorage();
+    const id = mcpConsentFlowForLogin(login({ client_id: 'app', scope: 'openid tinycloud:mcp' }), ORIGIN, storage);
+    expect(id).toMatch(SHAPE);
+    expect(mcpConsentFlowForLogin(login({ redirect: '/oauth/consent?client_id=app&scope=openid+tinycloud%3Amcp' }), ORIGIN, storage)).toBe(id);
+    expect(takeMcpConsentFlow(storage)).toBe(id);
+    expect(takeMcpConsentFlow(storage)).toBeNull();
+  });
+
+  test('no other sign-in names one', () => {
+    const storage = memoryStorage();
+    for (const query of [
+      {}, { client_id: 'app', scope: 'openid tinycloud:identity' }, { redirect: '/dashboard?scope=tinycloud:mcp' },
+      { redirect: 'https://evil.example/oauth/consent?scope=tinycloud:mcp' }, { redirect: 'https://', scope: 'tinycloud:mcp' },
+    ] as Record<string, string>[]) {
+      expect(mcpConsentFlowForLogin(login(query), ORIGIN, storage), JSON.stringify(query)).toBeNull();
+    }
+    expect(storage.values.size).toBe(0);
   });
 });

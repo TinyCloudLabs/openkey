@@ -887,6 +887,10 @@ sign-in made **for this sign request** counts as that request's approval passkey
   the request is approved or denied, so an approve that fails after the gate can be retried. A request that ends
   without approval (cancel, refusal, reconnect) calls `POST /api/delegate/authorize-sign-release` with the id, which
   deletes that session's cover for that id; otherwise it expires after five minutes.
+- The consent page of an MCP app (`/oauth/consent` with `tinycloud:mcp`) follows the same rule for its one Allow. The
+  login page draws the id for a passkey sign-in that leads there and keeps it in the tab (`openkey_mcp_consent_flow`);
+  the consent page takes it once and sends it on `POST /api/oauth/mcp-delegation/prepare` (offer) and
+  `POST /api/oauth/mcp-delegation/approve` (check, which spends the cover).
 - The digest, token and selection checks of the approval are unchanged. Account-level actions (lowering the
   approval setting, TinyCloud manage-key mode, enabling an app, account deletion, passkey enrolment and removal,
   key export or recovery) never read the cover.

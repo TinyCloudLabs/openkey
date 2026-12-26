@@ -19,7 +19,7 @@
     nativeSocialReturnUrls,
     type NativeSocialProvider,
   } from '$lib/native-mode';
-  import { popupSignFlowForLogin, webSignFlowHeaders } from '$lib/web-sign-flow';
+  import { mcpConsentFlowForLogin, popupSignFlowForLogin, webSignFlowHeaders } from '$lib/web-sign-flow';
   import {
     accountExistsMessage,
     confirmSocialContinuation,
@@ -563,10 +563,12 @@
   // One passkey per interaction: a passkey sign-in opened from a native request names it, so Approve for that
   // request asks for nothing more (TC-3596). The API accepts it only for a resolved request and a verified passkey.
   // A sign-in that returns the user to the web sign pop-up names that pop-up's own flow instead, so its Approve
-  // asks for nothing more. The API accepts it only for a verified passkey that counts for step-up.
+  // asks for nothing more, and one that leads to an MCP app's consent page covers its Allow the same way. The API
+  // accepts it only for a verified passkey that counts for step-up.
   function passkeyFlow() {
     if (native) return { fetchOptions: { headers: { 'x-openkey-passkey-flow': native.requestId } } };
-    const webFlow = popupSignFlowForLogin($page.url.searchParams.get('redirect'), $page.url.origin);
+    const webFlow = popupSignFlowForLogin($page.url.searchParams.get('redirect'), $page.url.origin)
+      ?? mcpConsentFlowForLogin($page.url.searchParams, $page.url.origin);
     return webFlow ? { fetchOptions: { headers: webSignFlowHeaders(webFlow) } } : undefined;
   }
 

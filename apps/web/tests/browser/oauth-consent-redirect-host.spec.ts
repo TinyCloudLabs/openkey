@@ -139,3 +139,54 @@ test.describe('consent permission lines', () => {
     await expect(page.getByText("This app can't sign anything or use your TinyCloud data.", { exact: true })).toBeVisible();
   });
 });
+
+test.describe('one approval for an MCP app', () => {
+  const prepared = {
+    supported: true, contextToken: 'context-1', leaseLifetimeSeconds: 90 * 86_400, passkey: { required: false },
+    permissionLines: ['See which TinyCloud spaces and apps you have', 'See the list of your personal record apps'],
+  };
+
+  async function openPrepared(page: Page, answers: { approve: { status: number; body: unknown }[] }) {
+    const calls: { path: string; body: unknown }[] = [];
+    await page.route('**/api/oauth/mcp-delegation/*', (route) => {
+      const path = new URL(route.request().url()).pathname.split('/').at(-1)!;
+      calls.push({ path, body: route.request().postDataJSON() });
+      if (path === 'prepare') return json(route, { ...prepared, contextToken: `context-${calls.filter((call) => call.path === 'prepare').length}` });
+      const { status, body } = answers.approve.shift()!;
+      return json(route, body, status);
+    });
+    await page.route('**/api/auth/oauth2/consent', (route) => {
+      calls.push({ path: 'consent', body: route.request().postDataJSON() });
+      return json(route, { url: 'http://127.0.0.1:9/cb?code=1' });
+    });
+    const params = new URLSearchParams({ client_id: 'sample-client', scope: 'openid tinycloud:mcp offline_access', redirect_uri: 'https://claude.ai/cb', sig: 'test' });
+    await page.goto(`/oauth/consent?${params}`);
+    return calls;
+  }
+
+  test('lists the access, and Allow approves it before the sign-in, retrying an expired request with a new one', async ({ page }) => {
+    await mockApi(page);
+    const calls = await openPrepared(page, { approve: [
+      { status: 409, body: { error: 'This request expired. Tap Allow again.', code: 'preparation_expired' } }, { status: 200, body: { ok: true } },
+    ] });
+    for (const line of prepared.permissionLines) await expect(page.getByText(line, { exact: true })).toBeVisible();
+    await expect(page.getByText('You approve access to your data separately.')).toHaveCount(0);
+    await expect(page.getByRole('checkbox', { name: 'Renew automatically for up to 90 days' })).toBeChecked();
+    await page.getByRole('button', { name: 'Allow' }).click();
+    await expect(page.getByText('This request expired. Tap Allow again.', { exact: true })).toBeVisible();
+    expect(calls.map((call) => call.path)).toEqual(['prepare', 'approve', 'prepare']);
+    await page.getByRole('checkbox', { name: 'Renew automatically for up to 90 days' }).uncheck();
+    await page.getByRole('button', { name: 'Allow' }).click();
+    await expect.poll(() => calls.at(-1)?.path).toBe('consent');
+    expect(calls.slice(3).map((call) => call.path)).toEqual(['approve', 'consent']);
+    expect(calls[3]!.body).toEqual({ contextToken: 'context-2', renew: false });
+  });
+
+  test('Deny approves nothing', async ({ page }) => {
+    await mockApi(page);
+    const calls = await openPrepared(page, { approve: [] });
+    await page.getByRole('button', { name: 'Deny' }).click();
+    await expect.poll(() => calls.at(-1)).toMatchObject({ path: 'consent', body: { accept: false } });
+    expect(calls.map((call) => call.path)).toEqual(['prepare', 'consent']);
+  });
+});

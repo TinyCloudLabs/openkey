@@ -8,6 +8,9 @@
   import NativeDelegationConsent from './NativeDelegationConsent.svelte';
   import { isTermsRequired } from '$lib/terms';
   import { termsRefused } from '$lib/terms-gate';
+  import { isPasskeyApprovalRefusal, resolveApprovalPasskey, type ApprovalPasskeyNeed } from '$lib/approval-passkey';
+  import { formatDuration, SECRET_BLOCK_COPY } from '$lib/approval-expiry';
+  import { takeMcpConsentFlow, webSignFlowHeaders } from '$lib/web-sign-flow';
 
   const session = authClient.useSession();
 
@@ -20,6 +23,19 @@
   let submitting = $state(false);
   let error = $state('');
   let fetched = $state(false);
+  /** The TinyCloud access this page approves together with the sign-in; null when the MCP server asks for it later. */
+  type McpDelegationState = {
+    contextToken: string;
+    permissionLines: string[];
+    leaseLifetimeSeconds?: number;
+    passkey: ApprovalPasskeyNeed;
+  };
+  let mcpDelegation = $state<McpDelegationState | null>(null);
+  let mcpRenew = $state(true);
+  // Set once the access is approved, so a consent that fails after it is retried without approving again.
+  let mcpApproved = false;
+  // The passkey sign-in that led here, when there was one, covers Allow.
+  let mcpFlowId: string | null = null;
 
   // The signed query params (up to and including sig); the consent endpoint verifies them.
   function signedOAuthParams(search: string): URLSearchParams | undefined {
@@ -67,7 +83,6 @@
   async function fetchClientInfo() {
     if (!clientId) {
       error = 'Missing client_id';
-      loading = false;
       return;
     }
     try {
@@ -89,7 +104,6 @@
     } catch (e: unknown) {
       error = 'Failed to load application info';
     }
-    loading = false;
   }
 
   // Wait for session to resolve, then either redirect or fetch client info
@@ -105,14 +119,80 @@
     // Session is resolved and user is authenticated - fetch client info
     fetched = true;
     if (nativeRequest) { loading = false; return; }
-    fetchClientInfo();
+    if (requestedScopes.has('tinycloud:mcp')) mcpFlowId = takeMcpConsentFlow();
+    void load();
   });
+
+  // Allow is offered only once the page knows what it approves; pressed earlier, it would leave a second approval.
+  async function load() {
+    if (requestedScopes.has('tinycloud:mcp')) await Promise.all([prepareMcpDelegation(), fetchClientInfo()]);
+    else await fetchClientInfo();
+    loading = false;
+  }
+
+  const mcpHeaders = () => ({ 'Content-Type': 'application/json', ...(mcpFlowId ? webSignFlowHeaders(mcpFlowId) : {}) });
+
+  async function prepareMcpDelegation() {
+    mcpDelegation = null;
+    const oauthQuery = getOAuthQuery();
+    if (!oauthQuery) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/oauth/mcp-delegation/prepare`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: mcpHeaders(),
+        body: JSON.stringify({ oauth_query: oauthQuery }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.supported === true) mcpDelegation = data as McpDelegationState;
+    } catch {
+      // Fall back to standard OAuth consent when single-approval prep is unavailable.
+    }
+  }
+
+  /** Approves the TinyCloud access; false when the page shows an error or leaves for the Terms instead. */
+  async function approveMcpDelegation(delegation: McpDelegationState): Promise<boolean> {
+    const passkey = await resolveApprovalPasskey(delegation.passkey).catch(async (failure: unknown) => {
+      // The passkey offer expired; a prompt that was only closed keeps it.
+      if (isPasskeyApprovalRefusal(failure)) await prepareMcpDelegation();
+      throw failure;
+    });
+    const res = await fetch(`${API_BASE}/api/oauth/mcp-delegation/approve`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        contextToken: delegation.contextToken,
+        renew: delegation.leaseLifetimeSeconds !== undefined && mcpRenew,
+        ...passkey,
+      }),
+    });
+    if (res.ok) {
+      mcpApproved = true;
+      return true;
+    }
+    const refusal = await res.json().catch(() => null);
+    if (isTermsRequired(res.status, refusal)) {
+      termsRefused();
+      return false;
+    }
+    // A refused approval is spent: the next tap needs a new one.
+    await prepareMcpDelegation();
+    error = refusal?.error || 'Could not approve TinyCloud access.';
+    return false;
+  }
 
   async function handleConsent(accept: boolean) {
     submitting = true;
     error = '';
 
     try {
+      if (accept && mcpDelegation && !mcpApproved && !await approveMcpDelegation(mcpDelegation)) {
+        submitting = false;
+        return;
+      }
+
       const res = await fetch(`${API_BASE}/api/auth/oauth2/consent`, {
         method: 'POST',
         credentials: 'include',
@@ -235,12 +315,23 @@
             </li>
             {/if}
             {#if requestedScopes.has('tinycloud:mcp')}
-            <li class="flex items-center gap-2 text-surface-700">
-              <svg class="w-4 h-4 text-primary-600 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
-              </svg>
-              Connect to TinyCloud. You approve access to your data separately.
-            </li>
+              {#if mcpDelegation}
+                {#each mcpDelegation.permissionLines as line}
+                <li class="flex items-center gap-2 text-surface-700">
+                  <svg class="w-4 h-4 text-primary-600 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+                  </svg>
+                  {line}
+                </li>
+                {/each}
+              {:else}
+                <li class="flex items-center gap-2 text-surface-700">
+                  <svg class="w-4 h-4 text-primary-600 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+                  </svg>
+                  Connect to TinyCloud. You approve access to your data separately.
+                </li>
+              {/if}
             {/if}
             {#if requestedScopes.has('offline_access')}
             <li class="flex items-center gap-2 text-surface-700">
@@ -260,6 +351,12 @@
             {/each}
           </ul>
         </div>
+        {#if mcpDelegation?.leaseLifetimeSeconds}
+          <label class="mt-3 flex items-center gap-2 text-sm text-surface-700 cursor-pointer">
+            <input type="checkbox" bind:checked={mcpRenew} class="rounded border-surface-300 text-primary-600" />
+            <span>{SECRET_BLOCK_COPY.renewLabel(formatDuration(mcpDelegation.leaseLifetimeSeconds * 1000))}</span>
+          </label>
+        {/if}
         {#if everyScopeDescribed}
           <p class="mt-3 text-xs text-surface-500">
             {#if identityOnlyConsent}

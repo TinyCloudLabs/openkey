@@ -635,6 +635,7 @@ accountRouter.delete('/tinycloud-apps/mcp/:consentId', async (c) => {
     await tx.oauthAccessToken.deleteMany({ where: { userId, clientId: consent.clientId } });
     await tx.oauthRefreshToken.deleteMany({ where: { userId, clientId: consent.clientId } });
     await endMcpConnections(tx, userId, { clientId: consent.clientId });
+    await tx.mcpOAuthGrant.deleteMany({ where: { userId, clientId: consent.clientId } });
     return true;
   });
   if (!disconnected) return c.json({ error: 'Connected MCP app not found' }, 404);
