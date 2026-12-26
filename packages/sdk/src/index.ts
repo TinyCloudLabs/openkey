@@ -305,7 +305,7 @@ type MessageType =
   | { type: 'openkey:ready'; requestId?: string; protocolVersion?: number }
   | { type: 'openkey:close'; requestId?: string; protocolVersion?: number };
 
-type WidgetResponseMessage = Extract<MessageType, { success: boolean }>;
+type WidgetResponseMessage = Exclude<Extract<MessageType, { success: boolean }>, { type: 'openkey:link-wallet:result' }>;
 
 const DEFAULT_HOST = 'https://openkey.so';
 /** A popup window opened in the caller's gesture, before the flow knows its URL. */
@@ -533,9 +533,126 @@ export function resolveAuthorizeTinyCloudRouting(state: {
   };
 }
 
+const TOP_LAYER_DIALOG_STYLE = `
+  dialog{position:fixed;inset:0;margin:0;padding:0;border:0;width:auto;height:auto;max-width:none;max-height:none;overflow:visible;background:transparent}
+  dialog::backdrop{background:transparent}
+`;
+
+function promoteCoveredCard(
+  root: HTMLElement,
+  shadow: ShadowRoot,
+  card: HTMLElement,
+  label: string,
+  cancel: () => void,
+): HTMLDialogElement | undefined {
+  if (typeof window.HTMLDialogElement?.prototype.showModal !== 'function') return;
+
+  const backdrop = card.parentElement;
+  const { offsetParent, offsetLeft, offsetTop, offsetWidth, offsetHeight } = card;
+  if (!backdrop || offsetParent !== backdrop || !offsetWidth || !offsetHeight) return;
+  // Hit-test the layout center rather than the card's transient animated bounds.
+  const { left, top } = backdrop.getBoundingClientRect();
+  const hit = document.elementFromPoint(left + offsetLeft + offsetWidth / 2, top + offsetTop + offsetHeight / 2);
+  if (!hit || hit === root) return;
+
+  const dialog = document.createElement('dialog');
+  dialog.setAttribute('aria-label', label);
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    cancel();
+  });
+  shadow.appendChild(dialog);
+  dialog.appendChild(backdrop);
+  try {
+    dialog.showModal();
+    if (!dialog.open) throw new DOMException('OpenKey dialog did not open', 'InvalidStateError');
+    return dialog;
+  } catch (error) {
+    dialog.close();
+    throw error;
+  }
+}
+
+type WidgetRequest<T> = {
+  readonly settled: boolean;
+  resolve(value: T): void;
+  reject(error: unknown): void;
+  setCleanup(cleanup: () => void): void;
+  leave(): boolean;
+};
+
+function runWidgetRequest<T>(cancellations: Set<() => void>, start: (request: WidgetRequest<T>) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let cleanup: (() => void) | undefined;
+    const leave = () => {
+      const close = cleanup;
+      cleanup = undefined;
+      close?.();
+      return !settled;
+    };
+    const finish = (complete: () => void) => {
+      if (settled) return;
+      settled = true;
+      cancellations.delete(cancel);
+      complete();
+      leave();
+    };
+    const request: WidgetRequest<T> = {
+      get settled() { return settled; },
+      resolve: (value) => finish(() => resolve(value)),
+      reject: (error) => finish(() => reject(error)),
+      setCleanup: (close) => {
+        if (settled) close();
+        else cleanup = close;
+      },
+      leave,
+    };
+    const cancel = () => request.reject({ code: 'USER_CANCELLED', message: 'Superseded by sign-out' });
+    cancellations.add(cancel);
+    try {
+      if (!settled) start(request);
+    } catch (error) {
+      request.reject(error);
+    }
+  });
+}
+
+function resolveWidgetResponse<T>(data: Extract<WidgetResponseMessage, { success: true }>, request: WidgetRequest<T>) {
+  switch (data.type) {
+    case 'openkey:auth:response':
+      request.resolve({ address: data.address, keyId: data.keyId, keyType: data.keyType || 'MANAGED' } as T);
+      break;
+    case 'openkey:link-wallet:response':
+      request.resolve({ address: data.address, keyId: data.keyId } as T);
+      break;
+    case 'openkey:sign-out:response':
+      request.resolve({ requestId: data.requestId, revoked: data.revoked } as T);
+      break;
+    case 'openkey:externalSign:approve':
+      request.resolve({
+        authorizationContextToken: data.authorizationContextToken,
+        previewApprovalToken: data.previewApprovalToken,
+        signedMessage: data.signedMessage,
+        selectedActionIds: data.selectedActionIds,
+        address: data.address,
+      } as T);
+      break;
+    default:
+      request.resolve({
+        signature: data.signature,
+        address: data.address,
+        signedMessage: 'signedMessage' in data ? data.signedMessage : undefined,
+        selectedActionKeys: 'selectedActionKeys' in data ? data.selectedActionKeys : undefined,
+        permissions: 'permissions' in data ? data.permissions : undefined,
+      } as T);
+  }
+}
+
 class IframeModal {
   private root: HTMLDivElement;
   private shadow: ShadowRoot;
+  private dialog?: HTMLDialogElement;
   private iframe: HTMLIFrameElement;
   private card: HTMLDivElement;
   private onClose: () => void;
@@ -561,6 +678,7 @@ class IframeModal {
     this.onMessage = opts.onMessage;
 
     const isMobile = window.matchMedia('(max-width: 639px)').matches;
+    const iframeHeight = 400;
 
     this.root = document.createElement('div');
     this.shadow = this.root.attachShadow({ mode: 'closed' });
@@ -568,12 +686,14 @@ class IframeModal {
     const style = document.createElement('style');
     style.textContent = `
       :host{all:initial}
+      ${TOP_LAYER_DIALOG_STYLE}
       .ok-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.42);z-index:999999;display:flex;align-items:${isMobile ? 'flex-end' : 'center'};justify-content:center;animation:ok-fade-in 150ms ease-out}
       .ok-card{position:relative;background:#fafafa;width:${isMobile ? '100%' : '400px'};border-radius:${isMobile ? '16px 16px 0 0' : '16px'};box-shadow:0 25px 50px -12px rgba(0,0,0,0.25);overflow:hidden;overflow-y:auto;animation:${isMobile ? 'ok-slide-up 250ms ease-out' : 'ok-scale-in 200ms ease-out'};max-height:90vh}
+      .ok-sizing::after{content:'';display:block;height:${iframeHeight}px}
       .ok-close{position:absolute;top:8px;right:8px;width:24px;height:24px;border:none;background:transparent;color:#6b7280;font-size:18px;cursor:pointer;z-index:1;display:flex;align-items:center;justify-content:center;border-radius:4px}
       .ok-close:hover{color:#111827}
       .ok-handle{width:40px;height:4px;background:#d4d4d4;border-radius:2px;margin:8px auto 0}
-      iframe{border:none;width:100%;height:400px;display:block;transition:height 200ms ease}
+      iframe{border:none;width:100%;height:${iframeHeight}px;display:block;transition:height 200ms ease}
       .ok-backdrop.ok-exit{animation:ok-fade-out 150ms ease-in}
       .ok-backdrop.ok-exit .ok-card{animation:${isMobile ? 'ok-slide-down 200ms ease-in' : 'ok-scale-out 150ms ease-in'}}
       @keyframes ok-fade-in{from{opacity:0}to{opacity:1}}
@@ -587,11 +707,11 @@ class IframeModal {
     const backdrop = document.createElement('div');
     backdrop.className = 'ok-backdrop';
     backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop) this.close();
+      if (e.target === backdrop) this.onClose();
     });
 
     this.card = document.createElement('div');
-    this.card.className = 'ok-card';
+    this.card.className = 'ok-card ok-sizing';
     if (opts.hideUntilLayout) {
       // Keep the iframe in the viewport and rendering: visibility:hidden
       // throttles its animation frames before the widget can measure review.
@@ -610,7 +730,7 @@ class IframeModal {
     const closeBtn = document.createElement('button');
     closeBtn.className = 'ok-close';
     closeBtn.textContent = '\u00d7';
-    closeBtn.addEventListener('click', () => this.close());
+    closeBtn.addEventListener('click', this.onClose);
     this.card.appendChild(closeBtn);
 
     this.iframe = document.createElement('iframe');
@@ -621,7 +741,6 @@ class IframeModal {
       this.iframe.style.opacity = '0';
       this.iframe.style.pointerEvents = 'none';
     }
-    this.card.appendChild(this.iframe);
 
     backdrop.appendChild(this.card);
     this.shadow.appendChild(style);
@@ -629,7 +748,8 @@ class IframeModal {
 
     this.messageHandler = (event: MessageEvent) => {
       if (event.origin !== this.host) return;
-      if (event.source !== this.iframe.contentWindow) return;
+      const frameWindow = this.iframe.contentWindow;
+      if (!frameWindow || event.source !== frameWindow) return;
       const data = event.data as MessageType;
       if (data.type === 'openkey:resize') {
         // Sol final continuation contract requirement 5: a versioned
@@ -681,8 +801,21 @@ class IframeModal {
       // ready, close or response to the phase-scoped flow.
       this.onMessage(data);
     };
+  }
+
+  attach() {
     window.addEventListener('message', this.messageHandler);
     document.body.appendChild(this.root);
+    // Size the card before connecting the iframe so moving the backdrop
+    // can't reload the widget or replace its browsing context.
+    this.dialog = promoteCoveredCard(this.root, this.shadow, this.card, 'OpenKey', this.onClose);
+    // Native dialog focus can synchronously trigger disconnect().
+    if (this.dialog && !this.root.isConnected) {
+      this.destroy();
+      return;
+    }
+    this.card.className = 'ok-card';
+    this.card.appendChild(this.iframe);
   }
 
   activatePhase(requestId: string, protocolVersion: 2): void {
@@ -737,30 +870,28 @@ class IframeModal {
     this.expectedProtocolVersion = protocolVersion;
   }
 
-  destroy() {
+  destroy(animate = false) {
     clearTimeout(this.revealTimer);
     window.removeEventListener('message', this.messageHandler);
-    this.root.remove();
+    if (animate) {
+      this.shadow.querySelector('.ok-backdrop')?.classList.add('ok-exit');
+      setTimeout(() => this.remove(), 200);
+    } else {
+      this.remove();
+    }
   }
 
-  private close() {
-    const backdrop = this.shadow.querySelector('.ok-backdrop');
-    if (backdrop) {
-      backdrop.classList.add('ok-exit');
-      setTimeout(() => {
-        this.destroy();
-        this.onClose();
-      }, 200);
-    } else {
-      this.destroy();
-      this.onClose();
-    }
+  private remove() {
+    if (this.dialog?.open && this.shadow.activeElement === this.iframe) this.dialog.focus({ preventScroll: true });
+    this.dialog?.close();
+    this.root.remove();
   }
 }
 
 class WalletPicker {
   private root: HTMLDivElement;
   private shadow: ShadowRoot;
+  private dialog?: HTMLDialogElement;
 
   constructor(opts: { providers: EIP6963ProviderDetail[]; onSelect: (provider: EIP1193Provider) => void; onCancel: () => void }) {
     this.root = document.createElement('div');
@@ -769,6 +900,7 @@ class WalletPicker {
     const style = document.createElement('style');
     style.textContent = `
       :host{all:initial}
+      ${TOP_LAYER_DIALOG_STYLE}
       .wp-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.42);z-index:1000000;display:flex;align-items:center;justify-content:center;animation:wp-fade 150ms ease-out}
       .wp-card{background:#fff;width:340px;border-radius:16px;box-shadow:0 25px 50px -12px rgba(0,0,0,0.25);padding:20px;animation:wp-scale 200ms ease-out}
       .wp-title{font:600 16px/1.3 system-ui,sans-serif;color:#111;margin:0 0 12px}
@@ -792,9 +924,10 @@ class WalletPicker {
       }
     `;
 
+    const cancelSelection = () => { opts.onCancel(); this.destroy(); };
     const backdrop = document.createElement('div');
     backdrop.className = 'wp-backdrop';
-    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) { this.destroy(); opts.onCancel(); } });
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) cancelSelection(); });
 
     const card = document.createElement('div');
     card.className = 'wp-card';
@@ -834,16 +967,22 @@ class WalletPicker {
     const cancel = document.createElement('button');
     cancel.className = 'wp-cancel';
     cancel.textContent = 'Cancel';
-    cancel.addEventListener('click', () => { this.destroy(); opts.onCancel(); });
+    cancel.addEventListener('click', cancelSelection);
     card.appendChild(cancel);
 
     backdrop.appendChild(card);
     this.shadow.appendChild(style);
     this.shadow.appendChild(backdrop);
     document.body.appendChild(this.root);
+    try {
+      this.dialog = promoteCoveredCard(this.root, this.shadow, card, title.textContent, cancelSelection);
+    } catch {
+      cancelSelection();
+    }
   }
 
   destroy() {
+    this.dialog?.close();
     this.root.remove();
   }
 }
@@ -871,7 +1010,7 @@ export class OpenKey {
   private mode: OpenKeyMode;
   private passkeysSupported: boolean;
   private config: OpenKeyConfig;
-  private popup: Window | null = null;
+  private popup: Window | null = null; // Legacy OAuth only; widget requests own their windows.
   private lastAuth: AuthResult | null = null;
   private discoveredProviders: EIP6963ProviderDetail[] = [];
   /** Cancels widget flows that could outlive a sign-out on this instance. */
@@ -1762,28 +1901,30 @@ export class OpenKey {
     const eoaFlag = action === 'connect' && this.hasDetectedEoa() ? '&hasEoa=true' : '';
     const passkeysFlag = passkeysQueryFlag(this.passkeysSupported);
 
-    if (mode === 'popup') {
-      const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}${passkeysFlag}`;
-      return new Promise((resolve, reject) => this.openPopup(action, url, message, resolve, reject, reserved ?? null));
-    }
-
     if (mode === 'redirect') {
       const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}${passkeysFlag}`;
       window.location.href = url;
       return new Promise(() => {}); // never resolves, page navigates
     }
 
-    // The URL binds a fresh phase before the widget boots. A deployed older
-    // widget can still answer with its legacy ready and keep the old protocol.
-    // Without a selected key the existing unversioned sign flow remains in use.
-    const selectedKeyId = action === 'sign' && 'keyId' in message ? message.keyId : null;
-    const phase = action === 'connect' || (action === 'sign' && typeof selectedKeyId === 'string')
-      ? { requestId: crypto.randomUUID(), protocolVersion: 2 as const }
-      : null;
-    const keyId = action === 'sign' && 'keyId' in message && typeof message.keyId === 'string'
-      ? `&keyId=${encodeURIComponent(message.keyId)}` : '';
-    const url = `${this.host}/widget/embed/${action}?origin=${origin}${eoaFlag}${passkeysFlag}${phase ? `&requestId=${encodeURIComponent(phase.requestId)}&protocolVersion=2${keyId}` : ''}`;
-    return this.openIframeModal<T>(url, action, message, origin, phase);
+    return runWidgetRequest<T>(this.activeFlowCancellations, (request) => {
+      if (mode === 'popup') {
+        const url = `${this.host}/widget/${action}?origin=${origin}${eoaFlag}${passkeysFlag}`;
+        this.openPopup(action, url, message, request, reserved);
+        return;
+      }
+      // The URL binds a fresh phase before the widget boots. A deployed older
+      // widget can still answer with its legacy ready and keep the old protocol.
+      // Without a selected key the existing unversioned sign flow remains in use.
+      const selectedKeyId = action === 'sign' && 'keyId' in message ? message.keyId : null;
+      const phase = action === 'connect' || (action === 'sign' && typeof selectedKeyId === 'string')
+        ? { requestId: crypto.randomUUID(), protocolVersion: 2 as const }
+        : null;
+      const keyId = action === 'sign' && 'keyId' in message && typeof message.keyId === 'string'
+        ? `&keyId=${encodeURIComponent(message.keyId)}` : '';
+      const url = `${this.host}/widget/embed/${action}?origin=${origin}${eoaFlag}${passkeysFlag}${phase ? `&requestId=${encodeURIComponent(phase.requestId)}&protocolVersion=2${keyId}` : ''}`;
+      this.openIframeModal(url, action, message, origin, phase, request);
+    });
   }
 
   private openIframeModal<T>(
@@ -1791,182 +1932,124 @@ export class OpenKey {
     action: string,
     message: object,
     origin: string,
-    phase: { requestId: string; protocolVersion: 2 } | null = null,
-  ): Promise<T> {
+    phase: { requestId: string; protocolVersion: 2 } | null,
+    request: WidgetRequest<T>,
+  ) {
     const outgoingRequestId = (message as { requestId?: unknown }).requestId;
     const outgoingProtocolVersion = (message as { protocolVersion?: unknown }).protocolVersion;
     const isVersionedRequest =
       typeof outgoingRequestId === 'string' &&
       typeof outgoingProtocolVersion === 'number' &&
       outgoingProtocolVersion >= 1;
-    return new Promise((resolve, reject) => {
-      let readyReceived = false;
-      let settled = false;
-      let modal: IframeModal | null = null;
-      let cancel: () => void;
+    let readyReceived = false;
+    let active = true;
+    let animateClose = false;
+    let linkedPicker: WalletPicker | undefined;
 
-      const settle = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        fn();
-      };
-
-      const cleanup = () => {
-        clearTimeout(readyTimeout);
-        clearTimeout(overallTimeout);
-        modal?.destroy();
-        modal = null;
-        this.activeFlowCancellations.delete(cancel);
-      };
-
-      modal = new IframeModal({
-        url,
-        host: this.host,
-        hideUntilLayout: action === 'sign' && !!phase,
-        onClose: () => {
-          settle(() => {
-            cleanup();
-            reject({ code: 'USER_CANCELLED', message: 'User cancelled the request' } as OpenKeyError);
-          });
-        },
-        onMessage: (data: MessageType) => {
-          if (settled) return;
-          if (data.type === 'openkey:ready') {
-            if (readyReceived) return;
-            if (phase && data.protocolVersion === 2) {
-              if (data.requestId !== phase.requestId) return;
-              modal?.activatePhase(phase.requestId, phase.protocolVersion);
-              modal?.postMessage({
-                ...message,
-                ...phase,
-                ...(action === 'sign' && isVersionedRequest && outgoingProtocolVersion === 1
-                  ? { authorizationProtocolVersion: 1 } : {}),
-              });
-            } else if (phase && data.protocolVersion !== undefined && data.protocolVersion !== 1) {
-              return;
-            } else {
-              // Pre-v2 widgets retain their existing independent modal flow.
-              modal?.setExpectedCorrelation(
-                isVersionedRequest ? outgoingRequestId as string : null,
-                isVersionedRequest ? outgoingProtocolVersion as number : null,
-              );
-              modal?.revealLegacy();
-              modal?.postMessage(message);
-            }
-            readyReceived = true;
-            return;
-          }
-          if (!readyReceived) return;
-          const activeRequestId = phase && modal?.isVersionedPhase()
-            ? phase.requestId : isVersionedRequest ? outgoingRequestId : null;
-          const activeVersion = phase && modal?.isVersionedPhase()
-            ? phase.protocolVersion : isVersionedRequest ? outgoingProtocolVersion : null;
-          if (activeRequestId !== null) {
-            if (!('requestId' in data) || data.requestId !== activeRequestId ||
-                !('protocolVersion' in data) || data.protocolVersion !== activeVersion) return;
-          }
-
-          if (data.type === 'openkey:close') {
-            settle(() => {
-              cleanup();
-              reject({ code: 'USER_CANCELLED', message: 'User cancelled the request' } as OpenKeyError);
+    const modal = new IframeModal({
+      url,
+      host: this.host,
+      hideUntilLayout: action === 'sign' && !!phase,
+      onClose: () => {
+        animateClose = true;
+        request.reject({ code: 'USER_CANCELLED', message: 'User cancelled the request' });
+      },
+      onMessage: (data: MessageType) => {
+        if (!active || request.settled) return;
+        if (data.type === 'openkey:ready') {
+          if (readyReceived) return;
+          if (phase && data.protocolVersion === 2) {
+            if (data.requestId !== phase.requestId) return;
+            modal.activatePhase(phase.requestId, phase.protocolVersion);
+            modal.postMessage({
+              ...message,
+              ...phase,
+              ...(action === 'sign' && isVersionedRequest && outgoingProtocolVersion === 1
+                ? { authorizationProtocolVersion: 1 } : {}),
             });
+          } else if (phase && data.protocolVersion !== undefined && data.protocolVersion !== 1) {
             return;
+          } else {
+            // Pre-v2 widgets retain their existing independent modal flow.
+            modal.setExpectedCorrelation(
+              isVersionedRequest ? outgoingRequestId as string : null,
+              isVersionedRequest ? outgoingProtocolVersion as number : null,
+            );
+            modal.revealLegacy();
+            modal.postMessage(message);
           }
-
-          if (data.type === 'openkey:link-wallet:delegate') {
-            this.handleWalletLinkDelegation(modal!, modal?.isVersionedPhase() ? phase : null);
-            return;
-          }
-
-          if (data.type === 'openkey:auth:use-external-wallet') {
-            cleanup();
-            this.handleExternalWalletConnect<T>(resolve, reject);
-            return;
-          }
-
-          // Consent is gated in the widget; do not discard an authorized
-          // result merely because its "Signing…" state invalidated geometry.
-          if (action === 'sign' && modal?.isVersionedPhase() &&
-              !modal.hasDisplayedCurrentPhase() && this.isResponseForAction(action, data)) return;
-          if (this.isResponseForAction(action, data)) {
-            settle(() => {
-              cleanup();
-              if (data.success) {
-                if (data.type === 'openkey:auth:response') {
-                  resolve({ address: data.address, keyId: data.keyId, keyType: data.keyType || 'MANAGED' } as T);
-                } else if (data.type === 'openkey:link-wallet:response') {
-                  resolve({ address: data.address, keyId: data.keyId } as T);
-                } else if (data.type === 'openkey:sign-out:response') {
-                  resolve({ requestId: data.requestId, revoked: data.revoked } as T);
-                } else if (data.type === 'openkey:externalSign:approve') {
-                  resolve({
-                    authorizationContextToken: (data as any).authorizationContextToken,
-                    previewApprovalToken: (data as any).previewApprovalToken,
-                    signedMessage: (data as any).signedMessage,
-                    selectedActionIds: (data as any).selectedActionIds,
-                    address: (data as any).address,
-                  } as T);
-                } else {
-                  resolve({
-                    signature: (data as any).signature,
-                    address: (data as any).address,
-                    signedMessage: (data as any).signedMessage,
-                    selectedActionKeys: (data as any).selectedActionKeys,
-                    permissions: (data as any).permissions,
-                  } as T);
-                }
-              } else {
-                reject(data.error);
-              }
-            });
-          }
-        },
-      });
-
-      // Sol final continuation contract requirement 5: bind a versioned
-      // request's correlation before the iframe can deliver any message,
-      // so every resize for it must carry the exact (requestId,
-      // protocolVersion) pair. Unversioned flows stay unbound and accept
-      // only uncorrelated resizes from this iframe (TC-647).
-      if (isVersionedRequest) {
-        modal.setExpectedCorrelation(
-          outgoingRequestId as string,
-          outgoingProtocolVersion as number,
-        );
-      }
-
-      // Auto-fallback: if no openkey:ready within 3s, fall back to popup
-      const readyTimeout = setTimeout(() => {
-        if (readyReceived || settled) return;
-        cleanup();
-        if (isEmbeddedAppWebView()) {
-          console.warn('OpenKey: iframe did not load in an embedded app WebView, which cannot open a popup. Add frame-src https://openkey.so to your CSP.');
-          settle(() => reject(popupUnavailableError(true)));
+          readyReceived = true;
           return;
         }
-        console.warn('OpenKey: iframe blocked by CSP, falling back to popup. Add frame-src https://openkey.so to your CSP.');
-        showToast();
-        const popupUrl = `${this.host}/widget/${action}?origin=${origin}${passkeysQueryFlag(this.passkeysSupported)}`;
-        this.openPopup(action, popupUrl, message, (val: any) => settle(() => resolve(val)), (err: any) => settle(() => reject(err)));
-      }, IFRAME_READY_TIMEOUT);
+        if (!readyReceived) return;
+        const activeRequestId = phase && modal.isVersionedPhase()
+          ? phase.requestId : isVersionedRequest ? outgoingRequestId : null;
+        const activeVersion = phase && modal.isVersionedPhase()
+          ? phase.protocolVersion : isVersionedRequest ? outgoingProtocolVersion : null;
+        if (activeRequestId !== null) {
+          if (!('requestId' in data) || data.requestId !== activeRequestId ||
+              !('protocolVersion' in data) || data.protocolVersion !== activeVersion) return;
+        }
+        if (data.type === 'openkey:close') {
+          request.reject({ code: 'USER_CANCELLED', message: 'User cancelled the request' });
+          return;
+        }
+        if (data.type === 'openkey:link-wallet:delegate') {
+          linkedPicker?.destroy();
+          if (!active) return;
+          const picker = this.handleWalletLinkDelegation(modal, modal.isVersionedPhase() ? phase : null, () => active);
+          if (active) linkedPicker = picker;
+          else picker.destroy();
+          return;
+        }
+        if (data.type === 'openkey:auth:use-external-wallet') {
+          this.handleExternalWalletConnect(request);
+          return;
+        }
 
-      // Overall 5-minute timeout
-      const overallTimeout = setTimeout(() => {
-        settle(() => {
-          cleanup();
-          reject({ code: 'TIMEOUT', message: 'Request timed out' } as OpenKeyError);
-        });
-      }, DEFAULT_TIMEOUT);
-
-      cancel = () => {
-        settle(() => {
-          cleanup();
-          reject({ code: 'USER_CANCELLED', message: 'Superseded by sign-out' } as OpenKeyError);
-        });
-      };
-      this.activeFlowCancellations.add(cancel);
+        // The widget must have displayed the versioned Sign phase before an approval counts.
+        if (this.isResponseForAction(action, data)) {
+          if (action === 'sign' && modal.isVersionedPhase() && !modal.hasDisplayedCurrentPhase()) return;
+          if (data.success) resolveWidgetResponse(data, request);
+          else request.reject(data.error);
+        }
+      },
     });
+
+    // Sol final continuation contract requirement 5: bind a versioned
+    // request's correlation before the iframe can deliver any message,
+    // so every resize for it must carry the exact (requestId,
+    // protocolVersion) pair. Unversioned flows stay unbound and accept
+    // only uncorrelated resizes from this iframe (TC-647).
+    if (isVersionedRequest) {
+      modal.setExpectedCorrelation(
+        outgoingRequestId as string,
+        outgoingProtocolVersion as number,
+      );
+    }
+
+    const openPopup = () => this.openPopup(action, `${this.host}/widget/${action}?origin=${origin}${passkeysQueryFlag(this.passkeysSupported)}`, message, request);
+    // Preserve 0.12's fallback when the widget doesn't announce ready within 3s.
+    const loadingTimeout = setTimeout(() => {
+      if (readyReceived || request.settled || !request.leave()) return;
+      if (isEmbeddedAppWebView()) {
+        console.warn('OpenKey: iframe did not load in an embedded app WebView, which cannot open a popup. Add frame-src https://openkey.so to your CSP.');
+        request.reject(popupUnavailableError(true));
+        return;
+      }
+      console.warn('OpenKey: iframe blocked by CSP, falling back to popup. Add frame-src https://openkey.so to your CSP.');
+      showToast();
+      openPopup();
+    }, IFRAME_READY_TIMEOUT);
+    const timeout = setTimeout(() => request.reject({ code: 'TIMEOUT', message: 'Request timed out' }), DEFAULT_TIMEOUT);
+    request.setCleanup(() => {
+      active = false;
+      clearTimeout(loadingTimeout);
+      clearTimeout(timeout);
+      linkedPicker?.destroy();
+      modal.destroy(animateClose);
+    });
+    modal.attach();
   }
 
   private isResponseForAction(action: string, data: MessageType): data is WidgetResponseMessage {
@@ -1979,17 +2062,21 @@ export class OpenKey {
     return false;
   }
 
-  private handleWalletLinkDelegation(modal: IframeModal, phase: { requestId: string; protocolVersion: 2 } | null = null) {
-    const sendResult = (result: MessageType) => modal.postMessage({ ...result, ...phase });
+  private handleWalletLinkDelegation(modal: IframeModal, phase: { requestId: string; protocolVersion: 2 } | null, isActive: () => boolean) {
+    const sendResult = (result: MessageType) => {
+      if (isActive()) modal.postMessage({ ...result, ...phase });
+    };
 
-    new WalletPicker({
+    return new WalletPicker({
       providers: this.discoveredProviders,
       onCancel: () => {
         sendResult({ type: 'openkey:link-wallet:result', success: false, error: { code: 'USER_CANCELLED', message: 'Wallet linking cancelled' } });
       },
       onSelect: async (provider) => {
+        if (!isActive()) return;
         try {
           const accounts = await provider.request({ method: 'eth_requestAccounts' }) as string[];
+          if (!isActive()) return;
           const address = accounts[0];
           if (!address) throw new Error('No account returned');
 
@@ -2000,6 +2087,7 @@ export class OpenKey {
           });
           if (!challengeRes.ok) throw new Error('Failed to get challenge');
           const { message } = await challengeRes.json();
+          if (!isActive()) return;
 
           // Sign challenge with wallet
           const hexMessage = this.toHex(message);
@@ -2007,6 +2095,7 @@ export class OpenKey {
             method: 'personal_sign',
             params: [hexMessage, address],
           }) as string;
+          if (!isActive()) return;
 
           // Submit to API
           const linkRes = await fetch(`${this.host}/api/keys/link`, {
@@ -2029,28 +2118,29 @@ export class OpenKey {
     });
   }
 
-  private handleExternalWalletConnect<T>(
-    resolve: (value: T) => void,
-    reject: (error: OpenKeyError) => void
-  ) {
-    new WalletPicker({
+  private handleExternalWalletConnect<T>(request: WidgetRequest<T>) {
+    if (!request.leave()) return;
+    const picker = new WalletPicker({
       providers: this.discoveredProviders,
-      onCancel: () => {
-        reject({ code: 'USER_CANCELLED', message: 'User cancelled wallet selection' });
-      },
+      onCancel: () => request.reject({ code: 'USER_CANCELLED', message: 'User cancelled wallet selection' }),
       onSelect: async (provider) => {
+        if (request.settled) return;
         try {
           const accounts = await provider.request({ method: 'eth_requestAccounts' }) as string[];
+          if (request.settled) return;
           const address = accounts[0];
           if (!address) throw new Error('No account returned');
           const result = { address, keyId: `external:${address}`, keyType: 'EXTERNAL' as const };
           this.lastAuth = result;
-          resolve(result as T);
-        } catch (e: any) {
-          reject({ code: 'UNKNOWN', message: e.message || 'Failed to connect wallet' });
+          request.resolve(result as T);
+        } catch (error) {
+          const message = error && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
+            ? error.message : '';
+          request.reject({ code: 'UNKNOWN', message: message || 'Failed to connect wallet' });
         }
       },
     });
+    request.setCleanup(() => picker.destroy());
   }
 
   /**
@@ -2073,9 +2163,8 @@ export class OpenKey {
     action: string,
     url: string,
     message: object,
-    resolve: (value: T) => void,
-    reject: (error: OpenKeyError) => void,
-    reserved: ReservedPopup | null = null,
+    request: WidgetRequest<T>,
+    reserved?: ReservedPopup | null,
   ) {
     // Calculate popup position
     const left = window.screenX + (window.outerWidth - POPUP_WIDTH) / 2;
@@ -2101,52 +2190,21 @@ export class OpenKey {
       );
     }
 
-    if (!isUsablePopup(popup)) {
-      this.popup = null;
-      const embedded = isEmbeddedAppWebView();
-      if (!embedded) showToast('Popup was blocked. Please allow popups for this site.', 'error');
-      reject(popupUnavailableError(embedded));
+    if (request.settled) {
+      popup?.close();
       return;
     }
-    this.popup = popup;
+    if (!isUsablePopup(popup)) {
+      const embedded = isEmbeddedAppWebView();
+      if (!embedded) showToast('Popup was blocked. Please allow popups for this site.', 'error');
+      request.reject(popupUnavailableError(embedded));
+      return;
+    }
 
-    let settled = false;
-    let cancel: () => void;
-    const cleanup = () => {
-      window.removeEventListener('message', handleMessage);
-      clearInterval(pollClosed);
-      clearTimeout(timeout);
-      this.activeFlowCancellations.delete(cancel);
-      if (this.popup === popup) this.popup = null;
-    };
-
-    const settle = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      fn();
-    };
-
-    // Poll to detect popup close
     const pollClosed = setInterval(() => {
-      if (popup.closed) {
-        settle(() => reject({
-          code: 'USER_CANCELLED',
-          message: 'User closed the popup',
-        }));
-      }
+      if (popup.closed) request.reject({ code: 'USER_CANCELLED', message: 'User closed the popup' });
     }, 500);
-
-    // Timeout
-    const timeout = setTimeout(() => {
-      settle(() => {
-        popup.close();
-        reject({
-          code: 'TIMEOUT',
-          message: 'Request timed out',
-        });
-      });
-    }, DEFAULT_TIMEOUT);
+    const timeout = setTimeout(() => request.reject({ code: 'TIMEOUT', message: 'Request timed out' }), DEFAULT_TIMEOUT);
 
     // Sol MAJOR-3: correlation IDs for versioned popups.
     const outgoingRequestId = (message as { requestId?: unknown }).requestId;
@@ -2157,6 +2215,7 @@ export class OpenKey {
       outgoingProtocolVersion >= 1;
     // Listen for messages
     const handleMessage = (event: MessageEvent) => {
+      if (request.settled) return;
       if (event.origin !== this.host) return;
       if (event.source !== popup) return;
 
@@ -2180,80 +2239,33 @@ export class OpenKey {
           if (closeRequestId !== outgoingRequestId) return;
           if (closeVersion !== outgoingProtocolVersion) return;
         }
-        settle(() => {
-          popup.close();
-          reject({
-          code: 'USER_CANCELLED',
-          message: 'User cancelled the request',
-          });
-        });
+        request.reject({ code: 'USER_CANCELLED', message: 'User cancelled the request' });
         return;
       }
 
       if (data.type === 'openkey:auth:use-external-wallet') {
-        settle(() => {
-          popup.close();
-          this.handleExternalWalletConnect<T>(resolve, reject);
-        });
+        this.handleExternalWalletConnect(request);
         return;
       }
 
-      // Handle responses
       if (this.isResponseForAction(action, data)) {
-        // Sol MAJOR-3: drop cross-correlated responses on versioned flows.
-        if (isVersionedRequest) {
-          const respRequestId = (data as { requestId?: unknown }).requestId;
-          const respVersion = (data as { protocolVersion?: unknown }).protocolVersion;
-          if (respRequestId !== outgoingRequestId) return;
-          if (respVersion !== outgoingProtocolVersion) return;
-        }
-        settle(() => {
-          popup.close();
-          if (data.success) {
-          if (data.type === 'openkey:auth:response') {
-            resolve({ address: data.address, keyId: data.keyId, keyType: data.keyType || 'MANAGED' } as T);
-          } else if (data.type === 'openkey:link-wallet:response') {
-            resolve({ address: data.address, keyId: data.keyId } as T);
-          } else if (data.type === 'openkey:sign-out:response') {
-            resolve({ requestId: data.requestId, revoked: data.revoked } as T);
-          } else if (data.type === 'openkey:externalSign:approve') {
-            // Sol MAJOR-3 (continuation): hand the preview payload back
-            // to authorizeTinyCloudExternal so it can invoke the wallet.
-            resolve({
-              authorizationContextToken: (data as any).authorizationContextToken,
-              previewApprovalToken: (data as any).previewApprovalToken,
-              signedMessage: (data as any).signedMessage,
-              selectedActionIds: (data as any).selectedActionIds,
-              address: (data as any).address,
-            } as T);
-          } else {
-            resolve({
-              signature: (data as any).signature,
-              address: (data as any).address,
-              signedMessage: (data as any).signedMessage,
-              selectedActionKeys: (data as any).selectedActionKeys,
-              permissions: (data as any).permissions,
-            } as T);
-          }
-          } else {
-            reject(data.error);
-          }
-        });
+        if (isVersionedRequest && (!('requestId' in data) || data.requestId !== outgoingRequestId || data.protocolVersion !== outgoingProtocolVersion)) return;
+        if (data.success) resolveWidgetResponse(data, request);
+        else request.reject(data.error);
       }
     };
 
     window.addEventListener('message', handleMessage);
-    cancel = () => {
-      settle(() => {
-        popup.close();
-        reject({ code: 'USER_CANCELLED', message: 'Superseded by sign-out' });
-      });
-    };
-    this.activeFlowCancellations.add(cancel);
+    request.setCleanup(() => {
+      window.removeEventListener('message', handleMessage);
+      clearInterval(pollClosed);
+      clearTimeout(timeout);
+      popup.close();
+    });
   }
 
   private cancelActiveFlows() {
-    for (const cancel of [...this.activeFlowCancellations]) cancel();
+    for (const cancel of [...this.activeFlowCancellations].reverse()) cancel();
   }
 
   /**
