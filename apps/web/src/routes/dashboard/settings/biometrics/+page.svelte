@@ -163,11 +163,12 @@
       <div class="flex items-center justify-between gap-3">
         <h2 class="text-xl font-semibold text-surface-900">{text.voiceprintHeading}</h2>
         <span class="rounded-full border border-surface-200 bg-surface-50 px-3 py-1 text-xs font-medium text-surface-700" data-testid="voiceprint-status">
-          {text.statusLabel(overview.status.voiceprint)}
+          {overview.status.recordAgain && overview.status.voiceprint === 'none' ? text.notInUse : text.statusLabel(overview.status.voiceprint)}
         </span>
       </div>
       {#if overview.status.recordAgain}
-        <p class="mt-3 text-sm text-surface-500">{text.recordAgain}</p>
+        <p class="mt-3 text-sm text-surface-500">{text.recordAgain[0]}<a href={text.recordSite.href} target="_blank" rel="noopener noreferrer"
+          class="font-medium text-surface-700 underline underline-offset-4 hover:text-surface-900">{text.recordSite.label}</a>{text.recordAgain[1]}</p>
       {:else if metadata}
         <dl class="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">
           <div><dt class="text-surface-500">{text.model}</dt><dd class="font-medium text-surface-900">{metadata.modelId ?? '—'}</dd></div>

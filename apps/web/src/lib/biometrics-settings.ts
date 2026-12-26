@@ -63,7 +63,7 @@ export interface BiometricsOverview {
     withdrawnAt: string | null;
     purgedAt: string | null;
     templateStored: boolean;
-    /** The stored voiceprint is an earlier one OpenKey no longer uses: the person records again. */
+    /** What is stored is not a voiceprint OpenKey uses: the person records again, or deletes it. */
     recordAgain?: boolean;
     lastEventType: string | null;
     activeDelegationCount: number;
@@ -220,7 +220,13 @@ export const biometricsCopy = {
   loadFailed: 'Could not load your biometric settings. Try again.',
   voiceprintHeading: 'Voiceprint',
   noVoiceprint: 'No voiceprint is stored for this account.',
-  recordAgain: 'Your earlier voiceprint is no longer used. To use voice matching again, record your voice when an app asks for it.',
+  notInUse: 'Not in use',
+  /** The site's name, a link, goes between the two. */
+  recordAgain: [
+    'Your earlier voiceprint is still stored but no longer used. You can delete it below. To use voice matching again, record your voice at ',
+    ". If that doesn't work, delete the earlier voiceprint first.",
+  ],
+  recordSite: { label: 'voiceprints.tinycloud.xyz', href: 'https://voiceprints.tinycloud.xyz' },
   model: 'Model',
   processing: 'Processed by',
   purpose: 'Purpose',

@@ -482,8 +482,11 @@ test('owner settings: an earlier voiceprint is not shown as in use, and can be d
   };
   await page.route('**/api/biometrics/manage/overview', (route) => route.fulfill({ json: overview }));
   await page.goto('/dashboard/settings/biometrics');
-  await expect(page.getByTestId('voiceprint-status')).toHaveText('No voiceprint');
-  await expect(page.getByText(/Your earlier voiceprint is no longer used/)).toBeVisible();
+  await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+  await expect(page.getByText(
+    'Your earlier voiceprint is still stored but no longer used. You can delete it below. To use voice matching again, record your voice at voiceprints.tinycloud.xyz. If that doesn\'t work, delete the earlier voiceprint first.',
+  )).toBeVisible();
+  await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveAttribute('href', 'https://voiceprints.tinycloud.xyz');
   await expect(page.getByText('titanet-test')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
 });
