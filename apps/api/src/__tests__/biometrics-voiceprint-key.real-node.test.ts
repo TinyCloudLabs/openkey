@@ -1,0 +1,265 @@
+// TC-4655 on a real tinycloud-node (opt-in): a voiceprint is sealed under its own key, and once it is deleted, by any of
+// the ways to delete it, a copy of the sealed entry opens for nobody, while the owner's other data still does. OpenKey's
+// own wiring (managed keys, SDK sessions, ledger on PGlite), throwaway owners, and private nodes on loopback.
+//
+//   OPENKEY_TEST_TINYCLOUD_NODE_BINARY=/path/to/tinycloud-node bun test apps/api/src/__tests__/biometrics-voiceprint-key.real-node.test.ts
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { TinyCloudNode as FormerTinyCloudNode } from '@tinycloud/node-sdk';
+import { siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
+import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk-credentials';
+import { createNamedKeyClient } from '@tinycloud/node-sdk-credentials/encryption-keys';
+import { Wallet } from 'ethers';
+import { resolve } from 'node:path';
+import {
+  BIOMETRICS_SPACE,
+  BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH as FORMER_PATH,
+  BIOMETRICS_VOICEPRINT_KEY_PATH as KEY,
+  BIOMETRICS_VOICEPRINT_TEMPLATE_PATH as PATH,
+} from '../services/biometrics-consent-link';
+import { biometricsSpaceWriterFromEnv, biometricsTemplateStoreFromEnv, LEDGER_NAMED_HOST } from '../services/biometrics-space-writer';
+import {
+  buildVoiceprintKeyDeleteSiwe,
+  destroyVoiceprintKey,
+  ownerEncryptionNetwork,
+  readVoiceprintNodeInfo,
+  voiceprintKeyUrn,
+} from '../services/biometrics-voiceprint-key';
+import { isNodeProtocolPath } from '../services/node-egress-gate';
+import { startRealNode, type RealNode } from './real-node';
+import { DELETIONS, embedding, openLedgerDatabase, voiceprintOwners, type VoiceprintOwner, type VoiceprintOwners } from './voiceprint-owners';
+
+const binary = process.env.OPENKEY_TEST_TINYCLOUD_NODE_BINARY;
+
+if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
+  test.skipIf(!binary)('a voiceprint under its own key, on a real node', async () => {
+    const child = Bun.spawn([process.execPath, 'test', '--timeout', '120000', import.meta.path], {
+      cwd: resolve(import.meta.dir, '../../../..'),
+      env: {
+        ...process.env, OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD: '1', NODE_ENV: 'test', TEE_MODE: 'development',
+        BIOMETRICS_ALLOW_INSECURE_LOCALHOST: 'true',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(exitCode, stdout + stderr).toBe(0);
+  }, 600_000);
+} else {
+  type Envelope = { v: number; keyPath?: string; keyVersion: number };
+  type Permissions = NonNullable<Manifest['permissions']>;
+  let current: RealNode;
+  /** A node from before named keys. */
+  let earlier: RealNode;
+  let database: Awaited<ReturnType<typeof openLedgerDatabase>>;
+  let owners: VoiceprintOwners;
+  let ownersOnEarlier: VoiceprintOwners;
+
+  beforeAll(async () => {
+    [current, earlier, database] = await Promise.all([
+      startRealNode(binary!, { namedKeys: true }),
+      startRealNode(binary!, { namedKeys: false }),
+      openLedgerDatabase(),
+    ]);
+    const on = (node: RealNode) => {
+      const env = { ...process.env, TINYCLOUD_BIOMETRICS_NODE_URL: node.host };
+      return voiceprintOwners(database.prisma, { writer: biometricsSpaceWriterFromEnv(env), store: () => biometricsTemplateStoreFromEnv(env) });
+    };
+    owners = on(current);
+    ownersOnEarlier = on(earlier);
+  }, 180_000);
+  afterAll(async () => { await Promise.all([current?.stop(), earlier?.stop(), database?.close()]); });
+
+  const config = (node: RealNode, owner: VoiceprintOwner, space: string, permissions: Permissions) => ({
+    host: node.host, privateKey: owner.privateKey.slice(2), prefix: space, autoCreateSpace: true,
+    manifest: { name: 'Test owner', app_id: 'so.openkey.test', space, prefix: '', defaults: false, includePublicSpace: false, permissions },
+    includeAccountRegistryPermissions: false, autoBootstrapAccount: false, registryVerdictCache: LEDGER_NAMED_HOST,
+  });
+
+  /** The owner's own session, with everything they can ask for: far more than OpenKey's sessions hold. */
+  async function ownerSession(owner: VoiceprintOwner, space = BIOMETRICS_SPACE, node = current): Promise<TinyCloudNode> {
+    const session = new TinyCloudNode(config(node, owner, space, [
+      { service: 'tinycloud.kv', path: 'vault/', actions: ['get', 'put', 'del', 'list', 'metadata'] },
+      { service: 'tinycloud.encryption', path: ownerEncryptionNetwork(owner.key.address), actions: ['decrypt', 'network.create'] },
+      ...(node === current ? [{ service: 'tinycloud.encryption', path: voiceprintKeyUrn(owner.key.address), actions: ['decrypt', 'key.create'] }] : []),
+    ]));
+    await session.signIn();
+    await session.ensureEncryptionNetwork();
+    return session;
+  }
+
+  async function entry(owner: VoiceprintOwner, path: string, node = current): Promise<Envelope | null> {
+    const result = await (await ownerSession(owner, BIOMETRICS_SPACE, node)).kv.get(`vault/${path}`, { prefix: '', raw: true });
+    if (result.ok) return JSON.parse(String(result.data.data)) as Envelope;
+    expect(result.error.code).toBe('KV_NOT_FOUND');
+    return null;
+  }
+
+  /** A voiceprint as OpenKey stored it before TC-4655: the SDK of that time, under the owner's network key. */
+  async function enrollFormer(owner: VoiceprintOwner, node = current): Promise<void> {
+    const session = new FormerTinyCloudNode({
+      ...config(node, owner, BIOMETRICS_SPACE, [
+        { service: 'tinycloud.kv', path: `vault/${FORMER_PATH}`, actions: ['put'] },
+        { service: 'tinycloud.encryption', path: ownerEncryptionNetwork(owner.key.address), actions: ['network.create'] },
+      ]),
+    } as never);
+    await session.signIn();
+    await session.ensureEncryptionNetwork();
+    expect((await session.vault.put(FORMER_PATH, { embedding_fp32_b64: embedding(3), dim: 64, model_id: 'm' })).ok).toBe(true);
+    await (node === current ? owners : ownersOnEarlier).recordFormer(owner);
+  }
+
+  /** Tries to open `copy` with everything the owner can ask the node for: the plaintext, or why it stays closed. */
+  async function openCopy(owner: VoiceprintOwner, copy: Envelope): Promise<string> {
+    const session = await ownerSession(owner);
+    try {
+      return new TextDecoder().decode(await createNamedKeyClient(session).decrypt(copy as never));
+    } catch (error) {
+      const { nodeCode, code } = error as { nodeCode?: string; code?: string };
+      // Nor does the network key open it, whether or not the copy still says which key it was sealed under.
+      for (const envelope of [copy, { ...copy, v: 1, keyPath: undefined }]) {
+        const viaNetwork = await session.encryption.decryptEnvelope(envelope as never, { proofs: [session.session!.delegationCid] });
+        expect(viaNetwork.ok).toBe(false);
+      }
+      return `closed: ${nodeCode ?? code}`;
+    }
+  }
+
+  /** The owner's other data: under the network key in the same space, and in another space. */
+  async function writeOtherData(owner: VoiceprintOwner): Promise<void> {
+    expect((await (await ownerSession(owner)).vault.put('notes/one', { text: 'still here' })).ok).toBe(true);
+    expect((await (await ownerSession(owner, 'documents')).vault.put('letters/two', { text: 'also here' })).ok).toBe(true);
+  }
+  async function expectOtherData(owner: VoiceprintOwner): Promise<void> {
+    expect(await (await ownerSession(owner)).vault.get('notes/one')).toMatchObject({ ok: true, data: { value: { text: 'still here' } } });
+    expect(await (await ownerSession(owner, 'documents')).vault.get('letters/two')).toMatchObject({ ok: true, data: { value: { text: 'also here' } } });
+  }
+
+  for (const how of DELETIONS) {
+    test(`${how}: a saved copy no longer opens, other data does, and recording again works`, async () => {
+      const owner = await owners.create();
+      await owners.enroll(owner, 3);
+      expect(await owners.match(owner, 3)).toEqual({ match: true });
+      expect(await owners.match(owner, 11)).toEqual({ match: false });
+      await writeOtherData(owner);
+      const copy = (await entry(owner, PATH))!;
+      expect(copy).toMatchObject({ v: 2, keyPath: KEY, keyVersion: 1 });
+      expect(await openCopy(owner, copy)).toContain(embedding(3));
+
+      expect(await owners.remove(owner, how)).toBe(true);
+      expect((await owners.events(owner)).at(-1)).toBe('template_purged');
+      expect(await entry(owner, PATH)).toBeNull();
+      expect(await openCopy(owner, copy)).toBe('closed: key_deleted');
+      await expectOtherData(owner);
+
+      // The key again, at a new version, which does not open the earlier copy either.
+      const again = await owners.consentAgain(owner);
+      await owners.enroll(again, 7);
+      expect(await owners.match(again, 7)).toEqual({ match: true });
+      expect(await entry(owner, PATH)).toMatchObject({ v: 2, keyPath: KEY, keyVersion: 2 });
+      expect(await openCopy(owner, copy)).toBe('closed: key_deleted');
+    });
+
+    test(`${how}: works for a person who has only a former voiceprint`, async () => {
+      const owner = await owners.create();
+      await enrollFormer(owner);
+      await writeOtherData(owner);
+      expect(await entry(owner, FORMER_PATH)).toMatchObject({ v: 1 });
+      expect(await owners.match(owner, 3)).toBe('409 template_not_enrolled');
+      expect(await owners.remove(owner, how)).toBe(true);
+      expect(await entry(owner, FORMER_PATH)).toBeNull();
+      expect((await owners.events(owner)).at(-1)).toBe('template_purged');
+      await expectOtherData(owner);
+    });
+  }
+
+  for (const sealing of ['own key', 'former'] as const) {
+    test(`recording again over a voiceprint (${sealing}) replaces it under a fresh key`, async () => {
+      const owner = await owners.create();
+      if (sealing === 'own key') await owners.enroll(owner, 3);
+      else await enrollFormer(owner);
+      const copy = (await entry(owner, sealing === 'own key' ? PATH : FORMER_PATH))!;
+      await owners.enroll(owner, 7);
+      expect(await owners.match(owner, 7)).toEqual({ match: true });
+      expect(await owners.match(owner, 3)).toEqual({ match: false });
+      expect(await entry(owner, FORMER_PATH)).toBeNull();
+      if (sealing === 'own key') {
+        expect(await entry(owner, PATH)).toMatchObject({ keyVersion: 2 });
+        expect(await openCopy(owner, copy)).toBe('closed: key_deleted');
+      }
+    });
+  }
+
+  test('OpenKey\'s sessions never ask to decrypt with the network key, and talk to the ledger\'s node alone', async () => {
+    const owner = await owners.create();
+    const granted: Record<string, Record<string, unknown>> = {};
+    const paths = new Set<string>();
+    const origins = new Set<string>();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const { origin, pathname } = new URL(request.url);
+      origins.add(origin);
+      if (origin === current.host) paths.add(pathname);
+      if (origin === current.host && pathname === '/delegate') {
+        const credential = Buffer.from(request.headers.get('authorization') ?? '', 'base64url').toString('latin1');
+        for (const [, encoded] of credential.matchAll(/urn:recap:([A-Za-z0-9_-]+)/g)) {
+          // The byte after the ReCap in the credential can look like one more base64 character.
+          const recap = Buffer.from(encoded!, 'base64url').toString('latin1');
+          const { att } = JSON.parse(recap.slice(0, recap.lastIndexOf('}') + 1)) as { att: Record<string, Record<string, unknown>> };
+          for (const [resource, abilities] of Object.entries(att)) granted[resource] = { ...granted[resource], ...abilities };
+        }
+      }
+      return await originalFetch(input, init);
+    }, originalFetch);
+    try {
+      await owners.enroll(owner, 3);
+      expect(await owners.match(owner, 3)).toEqual({ match: true });
+      expect(await owners.remove(owner, 'withdrawal')).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    const encryption = Object.fromEntries(Object.entries(granted).filter(([resource]) => resource.startsWith('urn:tinycloud:encryption:'))
+      .map(([resource, abilities]) => [resource, Object.keys(abilities).sort()]));
+    expect(encryption).toEqual({
+      [ownerEncryptionNetwork(owner.key.address)]: ['tinycloud.encryption/network.create'],
+      [voiceprintKeyUrn(owner.key.address)]: ['tinycloud.encryption/decrypt', 'tinycloud.encryption/key.create'],
+    });
+    // The ledger names the node: no location registry, no other node.
+    expect([...origins]).toEqual([current.host]);
+    expect([...paths].filter((path) => !isNodeProtocolPath(path))).toEqual([]);
+  });
+
+  test('only the owner\'s own key can destroy the voiceprint\'s key', async () => {
+    const owner = await owners.create();
+    await owners.enroll(owner, 3);
+    const { nodeDid } = await readVoiceprintNodeInfo(current.host);
+    const siwe = buildVoiceprintKeyDeleteSiwe({ address: owner.key.address, nodeDid, issuedAt: new Date() });
+    const send = async (signature: string) => await fetch(
+      `${current.host}/encryption/networks/${ownerEncryptionNetwork(owner.key.address)}/key-actions/delete`,
+      {
+        method: 'POST', headers: { ...(siweToDelegationHeaders({ siwe, signature }) as Record<string, string>), 'content-type': 'application/json' },
+        body: JSON.stringify({ keyPath: KEY }),
+      },
+    );
+    const stranger = await send(await Wallet.createRandom().signMessage(siwe));
+    expect([stranger.status, (await stranger.text()).split(':')[0]]).toEqual([403, 'owner_only']);
+    expect(await owners.match(owner, 3)).toEqual({ match: true });
+
+    const access = { host: current.host, privateKey: owner.privateKey.slice(2) };
+    expect(await destroyVoiceprintKey(access)).toBe('destroyed');
+    expect(await destroyVoiceprintKey(access)).toBe('destroyed');
+    expect(await destroyVoiceprintKey({ ...access, privateKey: Wallet.createRandom().privateKey.slice(2) })).toBe('absent');
+  });
+
+  describe('a node from before named keys', () => {
+    test('a new recording is refused, and a former voiceprint can still be deleted', async () => {
+      const owner = await ownersOnEarlier.create();
+      await enrollFormer(owner, earlier);
+      await expect(ownersOnEarlier.enroll(owner, 7)).rejects.toMatchObject({ failure: { status: 503, body: { error: 'template_storage_unavailable' } } });
+      expect(await entry(owner, FORMER_PATH, earlier)).toMatchObject({ v: 1 });
+      expect(await ownersOnEarlier.match(owner, 3)).toBe('409 template_not_enrolled');
+      expect(await ownersOnEarlier.remove(owner, 'delete my voiceprint')).toBe(true);
+      expect(await entry(owner, FORMER_PATH, earlier)).toBeNull();
+    });
+  });
+}

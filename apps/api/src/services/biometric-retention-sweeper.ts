@@ -16,10 +16,10 @@
 //   Phase 2 (short transaction, "user" row lock, 3-second lock timeout): re-read the ledger, confirm the same
 //     enrollment is still pending and no new live delegation appeared meanwhile, then append the rows
 //     (`delegation_revoked` for each revoked delegation, then `template_purged`) or the review marker.
-// The template is erased from the owner's `:biometrics` space with their managed key (no node call when the ledger
-// shows none was stored); with no revocation endpoint configured, the appended `delegation_revoked` rows are the
-// revocation. Every dependency fails closed: no notifier, a failed or unconfirmed erasure, or any unconfirmed
-// answer leaves the ledger untouched, and the next pass retries.
+// The template's own key is destroyed and the template erased from the owner's `:biometrics` space with their managed
+// key (no node call when the ledger shows none was stored); with no revocation endpoint configured, the appended
+// `delegation_revoked` rows are the revocation. Every dependency fails closed: no notifier, a failed or unconfirmed
+// erasure, or any unconfirmed answer leaves the ledger untouched, and the next pass retries.
 //
 // Account deletion calls `purgeBiometricsForAccountDeletion` before its own transaction; an account with no
 // pending enrollment returns at once without any network call.
@@ -35,8 +35,9 @@ import {
   type BiometricConsentRecordRow,
   type BiometricStorageOutcome,
 } from './biometrics-consent';
-import { BIOMETRICS_VOICEPRINT_TEMPLATE_PATH } from './biometrics-consent-link';
+import { BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH, BIOMETRICS_VOICEPRINT_TEMPLATE_PATH } from './biometrics-consent-link';
 import { clearBiometricEnrollmentMetadata, nodeTemplateEraser } from './biometrics-template-erasure';
+import type { BiometricsTemplateStore } from './biometrics-space-writer';
 import { withSweepLease, type SweepLeaseOptions } from './sweep-lease';
 
 export const DAY_MS = 86_400_000;
@@ -121,8 +122,9 @@ export interface BiometricRetentionDeps {
    */
   revokeActiveDelegations?: RevokeActiveDelegations;
   /**
-   * Defaults to the HTTP client when TINYCLOUD_BIOMETRIC_PURGE_URL is set; otherwise the template is deleted from
-   * the owner's space with their managed key, and nothing is called when no template was stored.
+   * Defaults to destroying the template's key and deleting the template from the owner's space with their managed
+   * key; nothing is called when no template was stored. With TINYCLOUD_BIOMETRIC_PURGE_URL set, the HTTP client
+   * erases first.
    */
   purgeNodeTemplate?: PurgeNodeTemplate;
   resolveOwnerDid?: (userId: string) => Promise<string | null>;
@@ -431,11 +433,14 @@ export function createHttpBiometricPurgeClient(options: {
 }
 
 /**
- * Deletes the template from the owner's `:biometrics` space with their managed key; no node call when the ledger
- * shows no template stored. Throws unless the node confirms the template is gone.
+ * Destroys the template's key and deletes the template from the owner's `:biometrics` space with their managed key; no
+ * node call when the ledger shows no template stored. Throws unless the node confirms both.
  */
-export function createNodeBiometricPurge(db: Pick<PrismaClient, 'ethereumKey'>): PurgeNodeTemplate {
-  const erase = nodeTemplateEraser(db);
+export function createNodeBiometricPurge(
+  db: Pick<PrismaClient, 'ethereumKey'>,
+  store?: () => BiometricsTemplateStore,
+): PurgeNodeTemplate {
+  const erase = nodeTemplateEraser(db, store);
   return async ({ userId, templateStored, storageHost }) => {
     let result: 'deleted' | 'absent';
     try {
@@ -535,11 +540,13 @@ export function defaultNotifyAnnualReview(env: Env = process.env, fetchImpl: typ
 
 /**
  * Template paths inside the `biometrics` space: BIOMETRIC_TEMPLATE_PATHS (comma-separated, `{type}` replaced by
- * the biometric type) when set, else the active template file.
+ * the biometric type) when set, else the two paths a voiceprint can be at.
  */
 export function defaultTemplatePaths(release: BiometricConsentRecordRow, env: Env = process.env): string[] {
   const configured = env.BIOMETRIC_TEMPLATE_PATHS?.split(',').map((p) => p.trim()).filter(Boolean);
-  const paths = configured && configured.length > 0 ? configured : ['biometrics/{type}/v1/active.json'];
+  const paths = configured && configured.length > 0
+    ? configured
+    : [BIOMETRICS_VOICEPRINT_TEMPLATE_PATH, BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH];
   return paths.map((p) => p.replaceAll('{type}', release.biometricType));
 }
 
@@ -602,11 +609,16 @@ async function purgeEnrollment(
   let storageOutcome: BiometricStorageOutcome = 'not_stored';
   try {
     // A template on the owner's own node is deleted there, with their key: the configured erasure endpoint only
-    // reaches TinyCloud's node.
+    // reaches TinyCloud's node. That endpoint destroys no key, so the owner's own delete always runs too.
+    const nodePurge = createNodeBiometricPurge(db as never);
     const purge = deps.purgeNodeTemplate
       ?? (env.TINYCLOUD_BIOMETRIC_PURGE_URL && storageHost === null
-        ? defaultPurgeNodeTemplate(env)
-        : createNodeBiometricPurge(db as never));
+        ? async (params: Parameters<PurgeNodeTemplate>[0]) => {
+          const erased = await defaultPurgeNodeTemplate(env)(params);
+          await nodePurge(params);
+          return erased;
+        }
+        : nodePurge);
     const ownerDid = deps.resolveOwnerDid ? await deps.resolveOwnerDid(userId) : null;
     const paths = deps.templatePaths ? deps.templatePaths(enrollment.release) : defaultTemplatePaths(enrollment.release, env);
     const result = await purge({

@@ -31,7 +31,9 @@ import {
   type BiometricWebhookDeliveryReport,
 } from './biometric-webhooks';
 import { purgeBiometricsNow, type BiometricRetentionDatabase } from './biometric-retention-sweeper';
-import { clearBiometricEnrollmentMetadata, hasStoredTemplate, nodeTemplateEraser } from './biometrics-template-erasure';
+import { clearBiometricEnrollmentMetadata, hasStoredTemplate, hasUsableTemplate, nodeTemplateEraser } from './biometrics-template-erasure';
+import { BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH, BIOMETRICS_VOICEPRINT_TEMPLATE_PATH } from './biometrics-consent-link';
+import type { BiometricsTemplateStore } from './biometrics-space-writer';
 import { lastTemplateHost } from './biometrics-storage-host';
 import { familyConsent, familyView, type FamilyDisclosure } from './biometrics-family';
 
@@ -39,7 +41,7 @@ type Database = Pick<PrismaClient, 'biometricConsentRecord' | 'verification' | '
 type Tx = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
 
 export const BIOMETRIC_TEMPLATE_SPACE = 'biometrics';
-export const BIOMETRIC_TEMPLATE_PATHS = ['biometrics/voiceprint/v1/active.json'] as const;
+export const BIOMETRIC_TEMPLATE_PATHS = [BIOMETRICS_VOICEPRINT_TEMPLATE_PATH, BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH] as const;
 const TX_OPTIONS = { maxWait: 10_000, timeout: 60_000 };
 const WEBHOOK_PREFIX = 'biometric-webhook:';
 const META_PREFIX = 'biometric-meta:';
@@ -117,9 +119,12 @@ export const ledgerBiometricNodeRevoker: BiometricNodeRevoker = {
   async revokeDelegation() {},
 };
 
-/** Deletes the template from the owner's `:biometrics` space; no node call when none was stored. */
-export function nodeBiometricTemplatePurger(database: Pick<PrismaClient, 'ethereumKey'>): BiometricTemplatePurger {
-  const erase = nodeTemplateEraser(database);
+/** Destroys the voiceprint's key and deletes the template from the owner's `:biometrics` space; no node call when none was stored. */
+export function nodeBiometricTemplatePurger(
+  database: Pick<PrismaClient, 'ethereumKey'>,
+  store?: () => BiometricsTemplateStore,
+): BiometricTemplatePurger {
+  const erase = nodeTemplateEraser(database, store);
   return {
     async purgeTemplates({ userId, templateStored, storageHost }) {
       if (templateStored === false) return 'not_stored';
@@ -385,8 +390,10 @@ export async function biometricsOverview(database: Database, userId: string, dep
   const use = stored ? await readBiometricUseMetadata(database, userId) : { lastUsedAt: null, channelType: null };
   const purged = lastOf(records, 'template_purged');
 
+  // Consent stands, but the voiceprint stored under it was enrolled before TC-4655: OpenKey does not use it.
+  const recordAgain = state.activeRelease !== null && hasStoredTemplate(records) && !hasUsableTemplate(records);
   let voiceprintStatus: 'active' | 'withdrawn' | 'expired' | 'deleted' | 'none' = 'none';
-  if (state.activeRelease) voiceprintStatus = 'active';
+  if (state.activeRelease) voiceprintStatus = recordAgain ? 'none' : 'active';
   else if (stored) {
     const withdrawnAfter = records.indexOf(lastOf(records, 'consent_withdrawn')!) > records.indexOf(stored);
     voiceprintStatus = withdrawnAfter ? 'withdrawn' : 'expired';
@@ -403,6 +410,7 @@ export async function biometricsOverview(database: Database, userId: string, dep
       withdrawnAt: state.withdrawnAt?.toISOString() ?? null,
       purgedAt: purged?.createdAt.toISOString() ?? null,
       templateStored: stored !== null,
+      recordAgain,
       lastEventType: state.lastEventType,
       activeDelegationCount: delegations.length,
     },

@@ -166,7 +166,9 @@
           {text.statusLabel(overview.status.voiceprint)}
         </span>
       </div>
-      {#if metadata}
+      {#if overview.status.recordAgain}
+        <p class="mt-3 text-sm text-surface-500">{text.recordAgain}</p>
+      {:else if metadata}
         <dl class="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">
           <div><dt class="text-surface-500">{text.model}</dt><dd class="font-medium text-surface-900">{metadata.modelId ?? '—'}</dd></div>
           <div><dt class="text-surface-500">{text.processing}</dt><dd class="font-medium text-surface-900">{text.surfaceLabel(metadata.processingSurface)}</dd></div>

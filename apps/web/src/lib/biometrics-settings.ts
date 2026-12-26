@@ -63,6 +63,8 @@ export interface BiometricsOverview {
     withdrawnAt: string | null;
     purgedAt: string | null;
     templateStored: boolean;
+    /** The stored voiceprint is an earlier one OpenKey no longer uses: the person records again. */
+    recordAgain?: boolean;
     lastEventType: string | null;
     activeDelegationCount: number;
   };
@@ -218,6 +220,7 @@ export const biometricsCopy = {
   loadFailed: 'Could not load your biometric settings. Try again.',
   voiceprintHeading: 'Voiceprint',
   noVoiceprint: 'No voiceprint is stored for this account.',
+  recordAgain: 'Your earlier voiceprint is no longer used. To use voice matching again, record your voice when an app asks for it.',
   model: 'Model',
   processing: 'Processed by',
   purpose: 'Purpose',

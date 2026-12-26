@@ -465,6 +465,29 @@ for (const target of ['family', 'individual'] as const) {
   });
 }
 
+test('owner settings: an earlier voiceprint is not shown as in use, and can be deleted', async ({ page }) => {
+  await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
+  const at = '2026-12-01T10:00:00Z';
+  const overview: BiometricsOverview = {
+    enabled: true, hasHistory: true,
+    status: {
+      voiceprint: 'none', hasActiveRelease: true, activeReleaseAt: at, withdrawnAt: null, purgedAt: null,
+      templateStored: true, recordAgain: true, lastEventType: 'template_stored', activeDelegationCount: 0,
+    },
+    voiceprintMetadata: {
+      releaseId: 'release', biometricType: 'voiceprint', modelId: 'titanet-test', processingSurface: 'on_device',
+      purpose: 'voiceprint_self', createdAt: at, expiresAt: null, lastUsedAt: null, channelType: 'close_talk',
+    },
+    delegations: [], activityLog: [], receipts: [],
+  };
+  await page.route('**/api/biometrics/manage/overview', (route) => route.fulfill({ json: overview }));
+  await page.goto('/dashboard/settings/biometrics');
+  await expect(page.getByTestId('voiceprint-status')).toHaveText('No voiceprint');
+  await expect(page.getByText(/Your earlier voiceprint is no longer used/)).toBeVisible();
+  await expect(page.getByText('titanet-test')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+});
+
 test.describe('at 390 px', () => {
   test.use({ viewport: { width: 390, height: 844 } });
 

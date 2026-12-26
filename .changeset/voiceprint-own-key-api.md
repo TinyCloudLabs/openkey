@@ -1,0 +1,7 @@
+---
+"@openkey/api": minor
+---
+
+Biometrics: a voiceprint is sealed under a key of its own, `biometrics/voiceprint/v1` on the owner's encryption network, at `vault/biometrics/voiceprint/v1/template.json` in the owner's `biometrics` space. Withdrawal, "Delete my voiceprint", account deletion, the retention sweep and recording again destroy that key and delete the voiceprint, and `template_purged` is recorded once the node confirms both; the owner's other keys and data are not touched. A voiceprint enrolled earlier is not matched against: a match answers `409 template_not_enrolled`, `enrolled` and `hasEnrolledVoiceprint` are `false`, and the person can record again, or delete it, as before. Permissions already given keep their own terms and end dates. Recording needs a storage node that serves named keys (`encryption-named-keys-v1`); another node answers `503 template_storage_unavailable`.
+
+Details: TC-4655

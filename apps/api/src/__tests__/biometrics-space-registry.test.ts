@@ -117,10 +117,11 @@ function fakeBiometricsNode(deleteResult: { ok: boolean; error?: { code?: string
     async signIn() {},
     async ensureEncryptionNetwork() {},
     kv: { async delete() { return deleteResult; } },
-    vault: {
-      async unlock() {},
-      async put() { return { ok: true }; },
-    },
+    vault: { async put() { return { ok: true }; } },
+    namedKeys: () => ({
+      async describeKey() { return { state: 'active', keyVersion: 1 }; },
+      async createKey() { return { state: 'active', keyVersion: 1 }; },
+    }),
   };
 }
 
@@ -155,6 +156,7 @@ function store(registry: ReturnType<typeof fakeRegistryNode>, deleteResult?: { o
     now: () => new Date('2026-12-10T10:00:00.000Z'),
     unsealKey: async () => TEST_PK,
     createNode: () => fakeBiometricsNode(deleteResult),
+    destroyKey: async () => 'destroyed',
     createRegistryNode: registry.createNode,
   });
 }

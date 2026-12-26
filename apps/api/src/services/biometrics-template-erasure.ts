@@ -2,7 +2,7 @@
 // "Delete my voiceprint", withdrawal purges, the retention sweep and account deletion. When the ledger shows no
 // template stored since the last purge, there is nothing on the node, and no node call is made.
 import type { PrismaClient } from '@openkey/db';
-import type { BiometricConsentRecordRow } from './biometrics-consent';
+import { SEALED_UNDER_OWN_KEY, type BiometricConsentRecordRow } from './biometrics-consent';
 import { biometricsTemplateStoreFromEnv, type BiometricsTemplateStore } from './biometrics-space-writer';
 
 /** Whether a template was stored since the last purge or withdrawal (a withdrawal is always followed by a purge). */
@@ -13,6 +13,19 @@ export function hasStoredTemplate(records: readonly BiometricConsentRecordRow[])
     if (record.eventType === 'template_purged' || record.eventType === 'template_store_failed') stored = false;
   }
   return stored;
+}
+
+/**
+ * Whether the stored template is one OpenKey can match against: sealed under its own key. One enrolled before TC-4655
+ * is not; it is never opened, counts as no voiceprint, and stays stored (`hasStoredTemplate`) until it is deleted.
+ */
+export function hasUsableTemplate(records: readonly Pick<BiometricConsentRecordRow, 'eventType' | 'storageOutcome'>[]): boolean {
+  let usable = false;
+  for (const record of records) {
+    if (record.eventType === 'template_stored') usable = record.storageOutcome === SEALED_UNDER_OWN_KEY;
+    if (record.eventType === 'template_purged' || record.eventType === 'template_store_failed') usable = false;
+  }
+  return usable;
 }
 
 /**
@@ -49,8 +62,8 @@ export type EraseStoredTemplate = (input: {
 }) => Promise<'deleted' | 'absent'>;
 
 /**
- * Deletes the template with the owner's managed key, on the node it was stored on; throws unless that node confirms
- * it is gone (an unreachable or refused node fails the purge, so nothing is recorded).
+ * Destroys the voiceprint's key and deletes the template with the owner's managed key, on the node it was stored on;
+ * throws unless that node confirms both (an unreachable or refused node fails the purge, so nothing is recorded).
  */
 export function nodeTemplateEraser(
   database: Pick<PrismaClient, 'ethereumKey'>,

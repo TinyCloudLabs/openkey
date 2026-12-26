@@ -36,7 +36,7 @@ import {
   type OwnerKey,
 } from './biometrics-consent-link';
 import { evaluateUserDelegations } from './biometrics-delegation-verify';
-import { hasStoredTemplate, nodeTemplateEraser, type EraseStoredTemplate } from './biometrics-template-erasure';
+import { hasUsableTemplate, nodeTemplateEraser, type EraseStoredTemplate } from './biometrics-template-erasure';
 import { storedTemplateHost } from './biometrics-storage-host';
 import { biometricsSpaceWriterFromEnv } from './biometrics-space-writer';
 import { createBiometricsMatchService, type BiometricsMatchDeps } from './biometrics-match';
@@ -308,7 +308,7 @@ export function createBiometricsInvokeService(database: InvokeDatabase, deps: Bi
       const release = deriveBiometricState(records, now()).activeRelease;
       if (!release) fail(403, 'biometric_release_required');
       // A site adds a first voiceprint only; replacing one is the owner's own action in OpenKey.
-      if (hasStoredTemplate(records)) fail(409, 'template_exists');
+      if (hasUsableTemplate(records)) fail(409, 'template_exists');
       if (!spaceWriterConfigured(spaceWriter)) fail(503, 'template_storage_unavailable');
       const key = await ownerKey(grant.userId);
       if (!key) fail(409, 'managed_key_required');
@@ -350,7 +350,7 @@ export function createBiometricsInvokeService(database: InvokeDatabase, deps: Bi
     const stored = storedTemplateHost(records);
     const ledgerHost = stored === undefined ? verified.grant.storageHost ?? null : stored;
     return {
-      enrolled: stored !== undefined,
+      enrolled: hasUsableTemplate(records),
       live: true,
       storageHost: ledgerHost ? new URL(ledgerHost).host : key ? await storageHost({ userId, ownerDid: ownerDidOf(key.address) }) : null,
     };

@@ -58,6 +58,8 @@ export const WITHDRAWAL_SIGNATURE_METHOD = 'openkey_session';
 export type BiometricEventType = typeof BIOMETRIC_EVENT_TYPES[number];
 /** The node's answer to a template delete: deleted, there was none, or no template was ever stored. */
 export type BiometricStorageOutcome = 'deleted' | 'absent' | 'not_stored';
+/** On `template_stored`: the voiceprint is sealed under its own key (TC-4655). Rows written before carry nothing. */
+export const SEALED_UNDER_OWN_KEY = 'own_key';
 export type BiometricPurpose = typeof BIOMETRIC_PURPOSES[number];
 
 type BiometricsDatabase = Pick<PrismaClient, 'biometricConsentRecord'>;
@@ -216,8 +218,8 @@ export async function appendBiometricEvent(
      * (null means that node).
      */
     storageHost?: string | null;
-    /** `template_purged` / `template_store_failed`: the node's answer to the delete. */
-    storageOutcome?: BiometricStorageOutcome | null;
+    /** `template_purged` / `template_store_failed`: the node's answer to the delete. `template_stored`: how it is sealed. */
+    storageOutcome?: BiometricStorageOutcome | typeof SEALED_UNDER_OWN_KEY | null;
   },
 ): Promise<BiometricConsentRecordRow> {
   return await database.biometricConsentRecord.create({

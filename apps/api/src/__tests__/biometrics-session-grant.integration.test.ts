@@ -353,7 +353,7 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       const enrollment = template(1);
       expect(await json(await invokeOp(key, result, 'enroll', { template: enrollment }), 200)).toEqual({ enrolled: true });
       expect(writes.at(-1)).toMatchObject({
-        userId: owner.userId, ownerDid: `did:pkh:eip155:1:${address}`, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json',
+        userId: owner.userId, ownerDid: `did:pkh:eip155:1:${address}`, space: 'biometrics', path: 'biometrics/voiceprint/v1/template.json',
         modelId: 'nemo-titanet-large', dim: 192, embeddingAtWrite: enrollment.embedding_fp32_b64, storageHost: null,
       });
       const afterEnroll = await prisma.biometricConsentRecord.findMany({ where: { userId: owner.userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
@@ -382,6 +382,29 @@ if (process.env.OPENKEY_BIOMETRICS_SESSION_TEST_CHILD !== '1') {
       const revoked = await prisma.biometricConsentRecord.findMany({ where: { userId: owner.userId, eventType: 'delegation_revoked' } });
       expect(revoked).toHaveLength(1);
       expect(revoked[0]).toMatchObject({ delegationCid: result.delegationCid, signatureMethod: 'requester_session_key' });
+    });
+
+    test('a voiceprint enrolled before it had its own key counts as none: the site can record it again', async () => {
+      flag(true);
+      const owner = await signedIn();
+      const { key, result } = await grant(owner);
+      const release = await prisma.biometricConsentRecord.findFirstOrThrow({ where: { userId: owner.userId, eventType: 'release_granted' } });
+      const { appendBiometricEvent } = await import('../services/biometrics-consent');
+      await appendBiometricEvent(prisma, release, {
+        eventType: 'template_stored', signatureMethod: 'openkey_session', context: { surface: 'web', requestOrigin: null },
+      });
+      const readsBefore = reads.length;
+      expect(await json(await invokeOp(key, result, 'status', {}), 200)).toMatchObject({ enrolled: false, live: true });
+      expect(await json(await invokeOp(key, result, 'match', probe(1)), 409)).toEqual({ error: 'template_not_enrolled' });
+      expect(reads).toHaveLength(readsBefore);
+      // A site that only matches is told to have the voice recorded first.
+      expect(await json(await postGrant(owner.cookie, {
+        ...(await signIn(owner.userId, sessionKey())), requestOrigin: site, biometrics: request({ actions: ['match'] }), consent: consent(),
+      }), 409)).toEqual({ error: 'enrollment_required' });
+
+      expect(await json(await invokeOp(key, result, 'enroll', { template: template(1) }), 200)).toEqual({ enrolled: true });
+      expect(await json(await invokeOp(key, result, 'status', {}), 200)).toMatchObject({ enrolled: true, live: true });
+      expect(await json(await invokeOp(key, result, 'match', probe(1)), 200)).toEqual({ match: true });
     });
 
     test('a match-only grant needs a voiceprint already enrolled, and cannot enroll', async () => {

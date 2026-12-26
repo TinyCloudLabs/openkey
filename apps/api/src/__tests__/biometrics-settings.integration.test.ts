@@ -506,7 +506,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
       expect(response.status, await response.clone().text()).toBe(200);
       expect(((await response.json()) as Record<string, any>).purged).toBe(true);
       expect((await rows(userId)).map((row) => row.eventType)).toEqual(['release_granted', 'consent_withdrawn', 'template_purged']);
-      expect(purges).toEqual([{ userId, space: 'biometrics', paths: ['biometrics/voiceprint/v1/active.json'], templateStored: false, storageHost: null }]);
+      expect(purges).toEqual([{ userId, space: 'biometrics', paths: ['biometrics/voiceprint/v1/template.json', 'biometrics/voiceprint/v1/active.json'], templateStored: false, storageHost: null }]);
       expect(await metadataRows(userId)).toEqual([]);
 
       // Erasure not confirmed: the withdrawal still stands, nothing is purged or deleted yet, and the sweep's next
@@ -578,7 +578,7 @@ if (process.env.OPENKEY_BIOMETRICS_SETTINGS_TEST_CHILD !== '1') {
       const done = await response.json() as Record<string, any>;
       expect(done.purged).toBe(true);
       expect(done.records.map((record: { eventType: string }) => record.eventType)).toEqual(['template_purged']);
-      expect(purges).toEqual([{ userId, space: 'biometrics', paths: ['biometrics/voiceprint/v1/active.json'], templateStored: false, storageHost: null }]);
+      expect(purges).toEqual([{ userId, space: 'biometrics', paths: ['biometrics/voiceprint/v1/template.json', 'biometrics/voiceprint/v1/active.json'], templateStored: false, storageHost: null }]);
       expect(done.webhooks).toHaveLength(2);
       for (const report of done.webhooks) expect(report).toMatchObject({ delivered: true, statusCode: 200, attempts: 1 });
       expect(received).toHaveLength(2);

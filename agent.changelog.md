@@ -3,6 +3,11 @@
 Track changes to agent-facing development guidance for OpenKey. Add a concise entry when
 `agent.dev.md` or related agent workflow expectations change.
 
+## 2026-12-26
+
+- `agent.dev.md` notes where voiceprints are kept, the key each is sealed under, and how to run the
+  real-node check (TC-4655).
+
 ## 2026-11-29
 
 - `agent.dev.md` notes that the API reaches an owner-typed node only through the own-node

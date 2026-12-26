@@ -4,7 +4,7 @@
 import type { PrismaClient } from '@openkey/db';
 import { biometricAuditLog } from './biometrics-consent';
 import { callingMember, familyConsent, includesMember, ONE_SCOPE, verifiedMembers } from './biometrics-family';
-import { hasStoredTemplate } from './biometrics-template-erasure';
+import { hasUsableTemplate } from './biometrics-template-erasure';
 import { storedTemplateHost } from './biometrics-storage-host';
 import {
   decodeEmbedding,
@@ -178,7 +178,7 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
 
     const records = await biometricAuditLog(database, grant.userId);
     if (evaluateUserDelegations(records, new Set([cid]), at).get(cid) !== 'active') fail(403, 'delegation_inactive');
-    if (!hasStoredTemplate(records)) fail(409, 'template_not_enrolled');
+    if (!hasUsableTemplate(records)) fail(409, 'template_not_enrolled');
 
     const owner = await database.user.findUnique({
       where: { id: grant.userId }, select: { lockedAt: true, reviewerHoldAt: true, tinyCloudManageKeyMode: true },
@@ -214,7 +214,7 @@ export function createBiometricsMatchService(database: MatchDatabase, deps: Biom
       if (familyPrincipal) {
         await authorizeFamily(grant, familyPrincipal);
         const latest = await biometricAuditLog(database, grant.userId);
-        if (!hasStoredTemplate(latest) || evaluateUserDelegations(latest, new Set([cid]), now()).get(cid) !== 'active') {
+        if (!hasUsableTemplate(latest) || evaluateUserDelegations(latest, new Set([cid]), now()).get(cid) !== 'active') {
           fail(403, 'delegation_inactive');
         }
       }
