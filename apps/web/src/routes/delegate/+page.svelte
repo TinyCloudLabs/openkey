@@ -707,7 +707,7 @@
     const leaseMs = Math.min(renewalLeaseMs, effectiveRenewalMaxLeaseMs ?? renewalLeaseMs);
     return { choice: 'leased', leaseLifetimeSeconds: Math.round(leaseMs / 1000) };
   }
-  const RENEWAL_NOT_SET_UP = "Renewal wasn't set up, so nothing was approved. Try again.";
+  const RENEWAL_NOT_SET_UP = "OpenKey couldn't set up renewal. Nothing was approved. Try again.";
   // While an external wallet signs the lease: how long renewal lasts, shown in the prompt.
   let renewalSigningMs = $state<number | null>(null);
   // A changed lease (and, for sensitive grants, the proposed 7-day window) is a new preview: prepare once with both.
