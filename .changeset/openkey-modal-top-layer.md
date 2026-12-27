@@ -2,4 +2,5 @@
 "@openkey/sdk": patch
 ---
 
-OpenKey sign-in and wallet selection open above app dialogs and overlapping popovers, and opening above an auto popover closes it.
+OpenKey sign-in and wallet selection open above an already-open app dialog or popover that covers the center of the card. Opening above an auto popover closes it.
+Disconnecting during wallet selection closes the picker and cancels the request.
