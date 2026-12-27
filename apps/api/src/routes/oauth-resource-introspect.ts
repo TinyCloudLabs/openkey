@@ -10,30 +10,15 @@
 // still stand. Anything else is `{ "active": false }`, never an error.
 
 import { Hono } from 'hono';
-import { FixedWindowCounter } from '../middleware/fixed-window-counter';
+import { NO_STORE, createResourceServerAuth, type ResourceServerLimits } from '../middleware/resource-server-auth';
 import type { JSONWebKeySet } from 'jose';
 import type { PrismaClient } from '@openkey/db';
-import { logError, logMetric } from '../log';
-import { DEFAULT_RESOURCE_RATE_LIMIT_PER_MINUTE, clientSecretMatches, readResourceServerPolicy } from '../services/resource-server';
+import { logError } from '../log';
 import { mcpTokenStatus } from '../services/mcp-token-status';
 import { JWT_SHAPE, MAX_TOKEN_LENGTH, createAccessTokenVerifier } from '../services/access-token-verifier';
 import { isAccessTokenRevoked } from '../services/revoked-access-token';
 
 export type ResourceIntrospectDatabase = Pick<PrismaClient, 'oauthClient' | 'oauthConsent' | 'session' | 'mcpConnection' | 'revokedAccessToken'>;
-
-export interface ResourceIntrospectLimits {
-  /** Requests per window for an authenticated resource server whose registration sets no limit of its own. */
-  authenticatedPerWindow: number;
-  /** Failed client authentications per window for one source address. */
-  failedAuthPerWindow: number;
-  windowMs: number;
-}
-
-export const DEFAULT_RESOURCE_INTROSPECT_LIMITS: ResourceIntrospectLimits = {
-  authenticatedPerWindow: DEFAULT_RESOURCE_RATE_LIMIT_PER_MINUTE,
-  failedAuthPerWindow: 20,
-  windowMs: 60_000,
-};
 
 export interface ResourceIntrospectOptions {
   prisma: ResourceIntrospectDatabase;
@@ -43,88 +28,16 @@ export interface ResourceIntrospectOptions {
   validAudiences: readonly string[];
   /** The issuer's public signing keys. */
   getJwks: () => Promise<JSONWebKeySet>;
-  limits?: Partial<ResourceIntrospectLimits>;
+  limits?: Partial<ResourceServerLimits>;
   /** Clock, in milliseconds; tests only. */
   now?: () => number;
 }
 
-const MAX_BODY_BYTES = 16 * 1024;
-
-const NO_STORE = { 'Cache-Control': 'no-store', Pragma: 'no-cache' } as const;
 const INACTIVE = { active: false } as const;
 
-/**
- * The key for the failed-authentication limit. The API's only other per-address limit (device
- * authorization) reads the same two headers inline; there is no shared helper. They are the
- * caller's own address only if the API is reachable solely through Cloudflare, which sets
- * `cf-connecting-ip`. With neither header the key is the shared string `unknown`: that bucket
- * counts failed authentications only, so it can answer failing requests with 429 but never
- * blocks a client that presents valid credentials.
- */
-function sourceAddress(headers: Headers): string {
-  return headers.get('cf-connecting-ip') ?? headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
-}
-
-function formDecode(value: string): string | null {
-  try { return decodeURIComponent(value.replace(/\+/g, '%20')); } catch { return null; }
-}
-
-/** RFC 6749 §2.3.1: the id and secret are form-urlencoded, joined by `:`, then base64. */
-function basicCredentials(header: string | null): { id: string; secret: string } | null {
-  if (!header || !/^basic\s/i.test(header)) return null;
-  let decoded: string;
-  try { decoded = Buffer.from(header.slice(6).trim(), 'base64').toString('utf8'); } catch { return null; }
-  const separator = decoded.indexOf(':');
-  if (separator <= 0) return null;
-  const id = formDecode(decoded.slice(0, separator));
-  const secret = formDecode(decoded.slice(separator + 1));
-  return id && secret ? { id, secret } : null;
-}
-
-async function readCappedText(request: Request, maxBytes: number): Promise<{ text: string; truncated: boolean }> {
-  const declared = Number(request.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) return { text: '', truncated: true };
-  const reader = request.body?.getReader();
-  if (!reader) return { text: '', truncated: false };
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      return { text: '', truncated: true };
-    }
-    chunks.push(value);
-  }
-  return { text: Buffer.concat(chunks).toString('utf8'), truncated: false };
-}
-
-interface ClientCredentials {
-  id: string;
-  secret: string;
-}
-
-/** The one credential set the request carries; null if it carries none or more than one kind. */
-function requestCredentials(request: Request, form: URLSearchParams | null): ClientCredentials | null {
-  const basic = basicCredentials(request.headers.get('authorization'));
-  const hasBasic = /^basic\s/i.test(request.headers.get('authorization') ?? '');
-  const ids = form?.getAll('client_id') ?? [];
-  const secrets = form?.getAll('client_secret') ?? [];
-  if (hasBasic) {
-    if (!basic || secrets.length > 0 || ids.some((id) => id !== basic.id)) return null;
-    return basic;
-  }
-  if (ids.length !== 1 || secrets.length !== 1 || !ids[0] || !secrets[0]) return null;
-  return { id: ids[0], secret: secrets[0] };
-}
-
 export function createResourceIntrospectRouter(options: ResourceIntrospectOptions): Hono {
-  const limits = { ...DEFAULT_RESOURCE_INTROSPECT_LIMITS, ...options.limits };
   const now = () => options.now?.() ?? Date.now();
-  const authenticated = new FixedWindowCounter(limits.windowMs);
-  const failedAuth = new FixedWindowCounter(limits.windowMs);
+  const authenticate = createResourceServerAuth({ prisma: options.prisma, realm: 'openkey-resource-introspect', limits: options.limits });
   const validAudiences = new Set(options.validAudiences);
 
   const verify = createAccessTokenVerifier({ issuer: options.issuer, getJwks: options.getJwks, now: options.now });
@@ -171,44 +84,11 @@ export function createResourceIntrospectRouter(options: ResourceIntrospectOption
   const router = new Hono();
 
   router.post('/', async (c) => {
-    const at = now();
-    const source = sourceAddress(c.req.raw.headers);
     try {
-      const contentType = c.req.raw.headers.get('content-type')?.toLowerCase() ?? '';
-      const body = await readCappedText(c.req.raw, MAX_BODY_BYTES);
-      const form = !body.truncated && contentType.startsWith('application/x-www-form-urlencoded')
-        ? new URLSearchParams(body.text)
-        : null;
-      const credentials = requestCredentials(c.req.raw, form);
-
-      const client = credentials
-        ? await options.prisma.oauthClient.findUnique({
-            where: { clientId: credentials.id },
-            select: { clientId: true, clientSecret: true, disabled: true, public: true, metadata: true },
-          })
-        : null;
-      // The secret is compared even for an unknown client, so the answer takes the same time.
-      const secretOk = clientSecretMatches(credentials?.secret ?? '', client?.clientSecret);
-      const policy = client ? readResourceServerPolicy(client.metadata) : null;
-      if (!credentials || !client || !secretOk || client.disabled || client.public || !policy) {
-        if (!failedAuth.hit(source, at, limits.failedAuthPerWindow)) {
-          logMetric('warn', 'resource_introspect_rate_limited', { status: 429 });
-          return c.json({ error: 'too_many_requests' }, 429, { ...NO_STORE, 'Retry-After': String(failedAuth.retryAfterSeconds(source, at)) });
-        }
-        return c.json(
-          { error_description: credentials ? 'invalid client credentials' : 'missing required credentials', error: 'invalid_client' },
-          401,
-          { ...NO_STORE, 'WWW-Authenticate': 'Basic realm="openkey-resource-introspect"' },
-        );
-      }
-
-      if (!authenticated.hit(client.clientId, at, policy.rateLimitPerMinute ?? limits.authenticatedPerWindow)) {
-        logMetric('warn', 'resource_introspect_rate_limited', { status: 429 });
-        return c.json({ error: 'too_many_requests' }, 429, { ...NO_STORE, 'Retry-After': String(authenticated.retryAfterSeconds(client.clientId, at)) });
-      }
-
-      const tokens = form?.getAll('token') ?? [];
-      return c.json(await status(policy.allowedResources, tokens.length === 1 ? tokens[0] : undefined), 200, NO_STORE);
+      const caller = await authenticate(c, now());
+      if ('refusal' in caller) return caller.refusal;
+      const tokens = caller.form?.getAll('token') ?? [];
+      return c.json(await status(caller.policy.allowedResources, tokens.length === 1 ? tokens[0] : undefined), 200, NO_STORE);
     } catch (error) {
       logError('error', 'resource_introspect_failed', error);
       return c.json({ error: 'temporarily_unavailable' }, 503, NO_STORE);
