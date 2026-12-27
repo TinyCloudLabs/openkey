@@ -23,6 +23,13 @@
   import Button from '$lib/components/ui/button.svelte';
   import Card from '$lib/components/ui/card.svelte';
 
+  // Where a plan can be cancelled. Every organization has a page of its own, which people choose from their list.
+  const PLAN_PAGES = [
+    { text: 'Check your TinyCloud plan', href: 'https://account.tinycloud.xyz/billing' },
+    { text: "Check an organization's plan at credentials.org", href: 'https://credentials.org/groups' },
+    { text: 'Check your developer plan', href: 'https://admin.openkey.so/billing' },
+  ];
+
   // Explain → typed confirmation → step-up → result. The step-up comes last
   // so the deletion runs straight after it, well inside its five minutes.
   type Step = 'loading' | 'unavailable' | 'explain' | 'confirm' | 'verify' | 'done';
@@ -212,6 +219,12 @@
         <li>Apps you connected with OpenKey lose access. Signatures and delegations already issued stay valid until they expire.</li>
         <li>OpenKey doesn't delete data that apps keep with other services, such as files in your TinyCloud spaces. To remove that data, delete it in those apps first.</li>
       </ul>
+      <div class="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm leading-6 text-amber-900">
+        <p>If you have a paid plan, cancel it first. Deleting your account doesn't cancel it. Your plan would go on, and you couldn't sign in to cancel.</p>
+        {#each PLAN_PAGES as { text, href } (href)}
+          <p class="mt-2"><a class="font-semibold underline" {href} target="_blank" rel="noopener noreferrer">{text}</a></p>
+        {/each}
+      </div>
       <p class="mt-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">This can't be undone.</p>
       {#if passkeyBlocked}
         <p class="mt-4 text-sm text-surface-600" role="status">{PASSKEY_UNAVAILABLE}</p>
