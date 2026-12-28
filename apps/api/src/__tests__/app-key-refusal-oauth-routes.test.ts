@@ -386,9 +386,12 @@ describe('CoordinationOS signer with an apps/ recap on an earlier line', () => {
     expect(decisions[0]).toMatchObject({ decision: 'DENY', reasonCode: 'wrong_capability' });
   });
 
-  test('when the policy lets the message through, key.delete is denied and recorded', async () => {
+  test.each([
+    ['key.delete', 'tinycloud.encryption/key.delete'],
+    ['tinycloud.site/erase', 'tinycloud.site/erase'],
+  ])('when the policy lets the message through, %s is denied and recorded', async (_name, ability) => {
     policyAllows = true;
-    const response = await sign(withEarlierAppsRecap(signingBody(), 'tinycloud.encryption/key.delete'));
+    const response = await sign(withEarlierAppsRecap(signingBody(), ability));
     expect(response.status).toBe(403);
     expect(await response.json()).toMatchObject({ code: 'wrong_capability' });
     expect(decisions.map((decision) => decision.reasonCode)).toEqual(['wrong_capability']);
@@ -409,18 +412,15 @@ describe('OAuth manage-key signer with an apps/ recap on an earlier line', () =>
   });
 
   test.each([
-    ['an app key', 'tinycloud.encryption/decrypt'],
-    ['key.delete', 'tinycloud.encryption/key.delete'],
-  ])('refuses %s before anything is signed', async (_name, ability) => {
+    ['an app key', 'tinycloud.encryption/decrypt', NON_BROWSER],
+    ['key.delete', 'tinycloud.encryption/key.delete', "Apps can't be given permission to delete keys, so OpenKey didn't approve this request."],
+    ['tinycloud.site/erase', 'tinycloud.site/erase', "Apps can't be given this permission, so OpenKey didn't approve this request."],
+  ])('refuses %s before anything is signed', async (_name, ability, reason) => {
     const response = await sign(withEarlierAppsRecap(signingBody(), ability));
     expect(response.status).toBe(400);
     const payload = await response.json() as { approved: boolean; code: string; reason: string };
     expect(payload).toMatchObject({ approved: false, code: 'message_rejected' });
-    expect(payload.reason).toBe(
-      ability.endsWith('key.delete')
-        ? "Apps can't be given permission to delete keys, so OpenKey didn't approve this request."
-        : NON_BROWSER,
-    );
+    expect(payload.reason).toBe(reason);
     expect(signerCalls).toBe(0);
     expect(manageKeySigningDecisions).toHaveLength(0);
   });

@@ -58,6 +58,7 @@ import { internalMetricsRouter } from './routes/internal-metrics';
 import { scoreboardMetricsRouter } from './routes/scoreboard-metrics';
 import { organizationsRouter } from './routes/organizations';
 import { createOrgKeysRouter } from './routes/org-keys';
+import { SigningRefused } from './services/message-signing';
 import { createOrgRegistrationRouter } from './routes/org-registration';
 import { createOrgOwnerCheckRouter } from './routes/org-owner-check';
 import { ORG_OWNER_CHECK_PATH } from './services/org-owner-check';
@@ -577,7 +578,7 @@ app.route(ORG_OWNER_CHECK_PATH, createOrgOwnerCheckRouter({ prisma: authPrisma }
 app.notFound((c) => c.json({ error: 'Not found' }, 404));
 
 // Error handler
-app.onError(apiErrorHandler);
+app.onError((error, c) => error instanceof SigningRefused ? error.getResponse() : apiErrorHandler(error, c));
 
 // One-time startup migration: ensure all OAuth clients have full scopes
 import { createPrismaClient } from '@openkey/db';

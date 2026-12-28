@@ -10,7 +10,7 @@ import { Prisma, type PrismaClient } from '@openkey/db';
 import { parseSiweFields, serializeSiwe } from '@openkey/capability-review';
 import { ensureEip55, generateHostSIWEMessage, completeSessionSetup, siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
 import { activateSessionWithHost, submitHostDelegation } from '@tinycloud/sdk-core';
-import { createWalletFromPrivateKey } from '@openkey/tee';
+import { signMessageWithKey } from '../services/message-signing';
 import type { SessionContext } from '../middleware/session';
 import {
   attachSetCookies,
@@ -328,7 +328,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
   // The node registered the skipped session delegation although the approval is being reopened. Revoke it,
   // once and best-effort: the outcome never changes the restart.
   async function revokeStaleSessionDelegation(artifact: { address: string; delegationCid: string; tinycloudHost: string }, domain: string, privateKey: `0x${string}`): Promise<boolean> {
-    return revokeOwnerDelegation(artifact, domain, (message) => createWalletFromPrivateKey(privateKey).signMessage({ message }), hostOps);
+    return revokeOwnerDelegation(artifact, domain, (message) => signMessageWithKey(privateKey, message), hostOps);
   }
   router.post('/:id/approve', async c => {
     const body = await c.req.json().catch(() => null) as { revision?: number; digest?: string; sessionSiwe?: string; hostSiwe?: string; passkeyAssertion?: unknown; approvalStepUpId?: unknown; renewal?: unknown } | null;
@@ -429,10 +429,9 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       if (reviewer && (hostPlan || revision.tinycloudHost !== reviewer.binding.nodeHost)) fail(403, 'reviewer_host_required');
       const rebuilt = prepareSiwe(row, permissions, key, ceiling, row.siweNonce, signedTtl, signedAt);
       if (!sameApprovedSiwe(revision.sessionSiwe, rebuilt.prepared.siwe)) fail(409, 'preparation_mismatch');
-      const wallet = createWalletFromPrivateKey(privateKey!);
       if (renewalChoice?.choice === 'leased') assertLeaseableGrant(rebuilt.prepared.siwe, renewalChoice.sensitiveConfirmed === true, renewalChoice.leaseLifetimeSeconds);
       await assertNativeBiometricGuards(rebuilt.prepared.siwe, userId, renewalChoice?.choice === 'leased');
-      const signature = await wallet.signMessage({ message: rebuilt.prepared.siwe });
+      const signature = await signMessageWithKey(privateKey!, rebuilt.prepared.siwe);
       const delegation = completeSessionSetup({ ...rebuilt.prepared, signature });
       const artifact = { version: 1, address: revision.address, chainId: 1, ownerDid: `did:pkh:eip155:1:${revision.address}`,
         sessionDid: row.sessionDid, sessionJkt: row.sessionJkt, issuedAt: signedAt.toISOString(),
@@ -446,7 +445,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
           renewal = await recordNativeRenewal(tx, {
             userId, requestId: row.id, host: artifact.tinycloudHost, delegation: artifact,
             leaseLifetimeSeconds: renewalChoice.leaseLifetimeSeconds, sensitiveConfirmed: renewalChoice.sensitiveConfirmed === true,
-          }, message => wallet.signMessage({ message }), hostOps.fetchRenewalIdentity);
+          }, message => signMessageWithKey(privateKey!, message), hostOps.fetchRenewalIdentity);
         } catch (error) {
           const { status, body } = signInRenewalFailure(error);
           throw new NativeConsentError(status, body.code, body.error);
@@ -621,7 +620,7 @@ export function createNativeDelegationConsentRouter(db: PrismaClient, hostOps: N
       const rebuilt = prepareSiwe(row, gate.permissions, gate.key, gate.ceiling, row.siweNonce, signedTtl, signedAt);
       if (!sameApprovedSiwe(revision.sessionSiwe, rebuilt.prepared.siwe)) fail(409, 'preparation_mismatch');
       await assertNativeBiometricGuards(rebuilt.prepared.siwe, userId, false);
-      const signature = await createWalletFromPrivateKey(privateKey).signMessage({ message: rebuilt.prepared.siwe });
+      const signature = await signMessageWithKey(privateKey, rebuilt.prepared.siwe);
       const delegation = completeSessionSetup({ ...rebuilt.prepared, signature });
       const spaces = rebuilt.requestedSpaces;
       const artifact = { version: 1, address: revision.address, chainId: 1, ownerDid: `did:pkh:eip155:1:${revision.address}`,

@@ -1,6 +1,8 @@
 import type { Hex } from 'viem';
 import { createTeeClient, unseal } from '@openkey/tee';
+import { messageAsksSiteErase } from '@openkey/capability-review';
 import { deriveKeyForRecord } from './key-sealing';
+import { SigningRefused, signMessageWithKey } from './message-signing';
 import { invalidSiweMessage } from './siwe-message-refusal';
 import { containsOrgIssuerAuthorizationPrefix } from './org-key-signing';
 
@@ -22,7 +24,6 @@ export async function signManagedKey(
   if (containsOrgIssuerAuthorizationPrefix(message)) {
     throw new Error('refusing to sign an org issuer authorization statement with a personal key');
   }
-  const privateKey = await unsealManagedKey(key, sealedBlob);
-  const { createWalletFromPrivateKey } = await import('@openkey/tee');
-  return createWalletFromPrivateKey(privateKey).signMessage({ message });
+  if (messageAsksSiteErase(message)) throw new SigningRefused();
+  return signMessageWithKey(await unsealManagedKey(key, sealedBlob), message);
 }
