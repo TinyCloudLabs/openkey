@@ -109,6 +109,7 @@ export interface CliSigningTransport {
     chosenMs: number | null;
     /** A one-time approval (secrets or decrypt) starts at one hour here (TC-3111); set by the real signing pages, not harnesses. */
     onceDefault?: boolean;
+    preparedNamedSecretLength?: { windowMs: number; endsAt: string } | null;
     bounded: boolean;
     /** A signed approval request can shorten its starting expiry. */
     shortenOnly?: ShortenOnlyExpiry | null;
