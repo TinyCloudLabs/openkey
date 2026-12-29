@@ -193,6 +193,8 @@
      */
     expiryMs?: number | null;
     onExpiryChange?: (ms: number | null) => void;
+    /** Prepared duration and exact end for a standalone signed link to one named secret. */
+    preparedNamedSecretLength?: { windowMs: number; endsAt: string } | null;
     /**
      * True where the requester signed the longest time it accepts (signed CLI
      * and device requests): the picker then offers nothing longer than asked.
@@ -291,6 +293,7 @@
     peerRecognition = null,
     expiryMs = null,
     onExpiryChange,
+    preparedNamedSecretLength = null,
     expiryBounded = false,
     expiryMaxMs = null,
     shortenOnlyExpiry = null,
@@ -507,7 +510,7 @@
     return secretCapMs === null ? bounded : Math.min(bounded ?? secretCapMs, secretCapMs);
   });
   // The length the closed "How long it lasts" fold shows: the one the chooser inside it has selected.
-  const expiryFoldShownMs = $derived(expiryMs ?? shortenOnlyExpiry?.startMs ?? requestedExpiry);
+  const expiryFoldShownMs = $derived(preparedNamedSecretLength?.windowMs ?? expiryMs ?? shortenOnlyExpiry?.startMs ?? requestedExpiry);
   // A signed request may be made longer than its start, up to the maximum its requester signed, unless it
   // can open all secrets or all encrypted data: then the start (the requester's own suggestion) stays the most.
   const expiryFoldMaxMs = $derived(shortenOnlyExpiry
@@ -595,6 +598,9 @@
   // The length toggle of the compact secret block: 1 hour, or the app's ask (the longest allowed when that is less).
   const compactChoice = $derived.by(() => {
     if (secretBlock === null) return null;
+    if (preparedNamedSecretLength) {
+      return { longer: null, caution: secretBlock.caution, name: secretBlock.name, endsAt: preparedNamedSecretLength.endsAt, explicit: false };
+    }
     const asked = shortenOnlyExpiry ? shortenOnlyExpiry.askedMs : requestedExpiry;
     // Where the one-time rules apply a signed request goes no higher than its start; otherwise it may be lengthened up to
     // the most the fold allows.
@@ -1198,6 +1204,24 @@
     </p>
   {/if}
 
+  {#snippet expiryFold()}
+    <details class="request-details expiry-fold">
+      <summary class="request-details-summary"><span>How long it lasts</span> <span class="fold-current" data-testid="approval-expiry-fold-current">{formatDuration(expiryFoldShownMs!)}</span></summary>
+      <ApprovalExpiryChooser
+        requestedMs={shortenOnlyExpiry?.startMs ?? requestedExpiry}
+        chosenMs={preparedNamedSecretLength?.windowMs ?? expiryMs}
+        maxMs={expiryFoldMaxMs}
+        limitNote={shortenOnlyExpiry?.limitNote}
+        disabled={approving}
+        endsAt={preparedNamedSecretLength?.endsAt}
+        explicitAsked={onceDefaultMs !== null}
+        onChange={chooseExpiry}
+        renewal={expiryRenewal}
+        sensitive={renewalSensitive}
+      />
+    </details>
+  {/snippet}
+
   <!--
     Count the badged rows only when mixed with unbadged rows. Not-granted
     informational rows are also unbadged; the individual badges always remain.
@@ -1498,7 +1522,7 @@
       {#if onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending}
         <ApprovalExpiryControl
           requestedMs={requestedExpiry}
-          chosenMs={expiryMs}
+          chosenMs={preparedNamedSecretLength?.windowMs ?? expiryMs}
           maxMs={unsignedMaxMs}
           disabled={approving}
           onChange={chooseExpiry}
@@ -1511,6 +1535,9 @@
           sensitive={renewalSensitive}
           chooser={false}
         />
+        {#if preparedNamedSecretLength}
+          {@render expiryFold()}
+        {/if}
       {:else if !onExpiryChange && signedAsWrittenMs !== null}
         <p class="summary-note" data-testid="approval-access-line">{spaceHost ? spaceHost.lastsLine(signedAsWrittenMs) : accessLastsLine("app", signedAsWrittenMs)}</p>
       {/if}
@@ -1721,21 +1748,8 @@
       </section>
     </details>
 
-    {#if !hasNeverApprovable && onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending && (expiryMs ?? requestedExpiry) !== null}
-      <details class="request-details expiry-fold">
-        <summary class="request-details-summary"><span>How long it lasts</span> <span class="fold-current" data-testid="approval-expiry-fold-current">{formatDuration(expiryFoldShownMs!)}</span></summary>
-        <ApprovalExpiryChooser
-          requestedMs={shortenOnlyExpiry?.startMs ?? requestedExpiry}
-          chosenMs={expiryMs}
-          maxMs={expiryFoldMaxMs}
-          limitNote={shortenOnlyExpiry?.limitNote}
-          disabled={approving}
-          explicitAsked={onceDefaultMs !== null}
-          onChange={chooseExpiry}
-          renewal={expiryRenewal}
-          sensitive={renewalSensitive}
-        />
-      </details>
+    {#if !preparedNamedSecretLength && !hasNeverApprovable && onExpiryChange && model.protocol === "tinycloud-siwe-recap" && !onceDefaultPending && (expiryMs ?? requestedExpiry) !== null}
+      {@render expiryFold()}
     {/if}
 
     {#if model.permissions.length > 0}
