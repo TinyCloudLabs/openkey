@@ -112,6 +112,7 @@
   expiryMs={transport.expiry?.chosenMs ?? null}
   onExpiryChange={transport.expiry?.onChange}
   onceExpiryDefault={transport.expiry?.onceDefault ?? false}
+  preparedNamedSecretLength={transport.expiry?.preparedNamedSecretLength ?? null}
   expiryBounded={transport.expiry?.bounded ?? false}
   expiryMaxMs={transport.expiry?.maxMs ?? null}
   shortenOnlyExpiry={transport.expiry?.shortenOnly ?? null}
