@@ -465,30 +465,1631 @@ for (const target of ['family', 'individual'] as const) {
   });
 }
 
-test('owner settings: an earlier voiceprint is not shown as in use, and can be deleted', async ({ page }) => {
-  await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
-  const at = '2026-12-01T10:00:00Z';
-  const overview: BiometricsOverview = {
-    enabled: true, hasHistory: true,
-    status: {
-      voiceprint: 'none', hasActiveRelease: true, activeReleaseAt: at, withdrawnAt: null, purgedAt: null,
-      templateStored: true, recordAgain: true, lastEventType: 'template_stored', activeDelegationCount: 0,
-    },
-    voiceprintMetadata: {
-      releaseId: 'release', biometricType: 'voiceprint', modelId: 'titanet-test', processingSurface: 'on_device',
-      purpose: 'voiceprint_self', createdAt: at, expiresAt: null, lastUsedAt: null, channelType: 'close_talk',
-    },
-    delegations: [], activityLog: [], receipts: [],
+test.describe('owner settings: voiceprint states and deletion', () => {
+  const AT = '2026-12-01T10:00:00Z';
+  const METADATA = {
+    releaseId: 'release-1',
+    biometricType: 'voiceprint',
+    modelId: 'titanet-test',
+    processingSurface: 'on_device',
+    purpose: 'voiceprint_self',
+    createdAt: AT,
+    expiresAt: null,
+    lastUsedAt: null,
+    channelType: 'close_talk',
   };
-  await page.route('**/api/biometrics/manage/overview', (route) => route.fulfill({ json: overview }));
-  await page.goto('/dashboard/settings/biometrics');
-  await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
-  await expect(page.getByText(
-    'Your earlier voiceprint is still stored but no longer used. You can delete it below. To use voice matching again, record your voice at voiceprints.tinycloud.xyz. If that doesn\'t work, delete the earlier voiceprint first.',
-  )).toBeVisible();
-  await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveAttribute('href', 'https://voiceprints.tinycloud.xyz');
-  await expect(page.getByText('titanet-test')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+
+  function makeOverview(
+    overrides: Partial<Omit<BiometricsOverview, 'status'>> & {
+      status?: Partial<BiometricsOverview['status']>;
+    } = {},
+  ): BiometricsOverview {
+    const { status, ...rest } = overrides;
+    return {
+      enabled: true,
+      hasHistory: true,
+      voiceprintMetadata: null,
+      delegations: [],
+      activityLog: [],
+      receipts: [],
+      ...rest,
+      status: {
+        voiceprint: 'none',
+        hasActiveRelease: false,
+        activeReleaseAt: null,
+        withdrawnAt: null,
+        purgedAt: null,
+        templateStored: false,
+        lastEventType: null,
+        activeDelegationCount: 0,
+        ...status,
+      },
+    };
+  }
+
+  for (const layout of [
+    { name: 'desktop', viewport: { width: 1280, height: 800 } },
+    { name: '390 px', viewport: { width: 390, height: 844 } },
+  ] as const) {
+    test.describe(`at ${layout.name}`, () => {
+      test.use({ viewport: layout.viewport });
+
+      test('old API (recordAgain omitted): active, withdrawn, expired with metadata, and empty', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
+        let current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'active',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: METADATA,
+        });
+        await page.route('**/api/biometrics/manage/overview', (route) => route.fulfill({ json: current }));
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Active');
+        await expect(page.getByText('titanet-test')).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'withdrawn',
+            hasActiveRelease: false,
+            withdrawnAt: AT,
+            templateStored: true,
+            lastEventType: 'consent_withdrawn',
+          },
+          voiceprintMetadata: METADATA,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(page.getByText('titanet-test')).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'expired',
+            hasActiveRelease: false,
+            templateStored: true,
+            lastEventType: 'release_granted',
+          },
+          voiceprintMetadata: METADATA,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent expired');
+        await expect(page.getByText('titanet-test')).toBeVisible();
+        await noSideways(page);
+
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'deleted',
+            hasActiveRelease: false,
+            purgedAt: AT,
+            templateStored: false,
+            lastEventType: 'template_purged',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Deleted');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        await noSideways(page);
+      });
+
+      test('dark API (enabled: false, recordAgain: true): hides re-record link and metadata, allows deletion', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
+        let current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: true,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: null,
+        });
+        let deleteCalls = 0;
+        await page.route('**/api/biometrics/manage/**', (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path.endsWith('/overview')) return route.fulfill({ json: current });
+          if (path.endsWith('/delete-voiceprint') && request.method() === 'POST') {
+            deleteCalls++;
+            current = makeOverview({
+              enabled: false,
+              status: {
+                voiceprint: 'deleted',
+                hasActiveRelease: false,
+                purgedAt: AT,
+                templateStored: false,
+                recordAgain: false,
+                lastEventType: 'template_purged',
+              },
+              voiceprintMetadata: null,
+            });
+            return route.fulfill({ json: { purged: true, overview: current, webhooks: [] } });
+          }
+          return route.fulfill({ status: 404 });
+        });
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+        await expect(
+          page.getByText(
+            'An earlier or unfinished voiceprint may still be stored for this account, and is not in use. You can delete it below.',
+          ),
+        ).toBeVisible();
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByText(/record your voice/i)).toHaveCount(0);
+        await expect(
+          page.getByText(
+            'Revokes every access listed above, withdraws your consent and starts deleting any stored voiceprint. Your consent records stay so you can keep a copy.',
+          ),
+        ).toBeVisible();
+        await noSideways(page);
+
+        const deleteBtn = page.getByRole('button', { name: 'Delete my voiceprint' });
+        await expect(deleteBtn).toBeVisible();
+        await deleteBtn.click();
+        const dialog = page.getByRole('dialog');
+        await expect(dialog).toBeVisible();
+        await expect(dialog).toContainText(
+          'This revokes every app and person with access, withdraws your consent, and starts deleting any stored voiceprint. If deletion does not finish right away, you can try again here.',
+        );
+        await expect(dialog).not.toContainText('is erased');
+        await expect(dialog).not.toContainText('enrol from scratch');
+        await expect(dialog).not.toContainText('To use voice matching again');
+        await noSideways(page);
+        await dialog.getByRole('button', { name: 'Delete my voiceprint' }).click();
+
+        expect(deleteCalls).toBe(1);
+        await expect(page.getByText('Your voiceprint was deleted and all access to it was revoked.')).toBeVisible();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Deleted');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        await noSideways(page);
+      });
+
+      test('enabled API (enabled: true): recordAgain links to voiceprints.tinycloud.xyz without retry caveat; active own-key shows metadata', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
+        let current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: true,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: METADATA,
+        });
+        await page.route('**/api/biometrics/manage/overview', (route) => route.fulfill({ json: current }));
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+        await expect(
+          page.getByText(
+            'An earlier or unfinished voiceprint may still be stored for this account, and is not in use. You can delete it below. To use voice matching again, record your voice at voiceprints.tinycloud.xyz.',
+          ),
+        ).toBeVisible();
+        const link = page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' });
+        await expect(link).toHaveAttribute('href', 'https://voiceprints.tinycloud.xyz');
+        await expect(link).toHaveAttribute('target', '_blank');
+        await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+        await expect(page.getByText(/If that doesn't work/)).toHaveCount(0);
+        await expect(page.getByText('titanet-test')).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        const enabledDialog = page.getByRole('dialog');
+        await expect(enabledDialog).toBeVisible();
+        await expect(enabledDialog).toContainText(
+          'This revokes every app and person with access, withdraws your consent, and starts deleting any stored voiceprint. If deletion does not finish right away, you can try again here. To use voice matching again you would enrol from scratch.',
+        );
+        await expect(enabledDialog).not.toContainText('is erased');
+        await enabledDialog.getByRole('button', { name: 'Cancel' }).click();
+        await expect(enabledDialog).toHaveCount(0);
+        await noSideways(page);
+
+        // Post-503 withdrawn earlier voiceprint while enabled: Consent withdrawn badge + enabled earlier-voiceprint copy
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'withdrawn',
+            hasActiveRelease: false,
+            withdrawnAt: AT,
+            templateStored: true,
+            recordAgain: true,
+            lastEventType: 'consent_withdrawn',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText(
+            'An earlier or unfinished voiceprint may still be stored for this account, and is not in use. You can delete it below. To use voice matching again, record your voice at voiceprints.tinycloud.xyz.',
+          ),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toBeVisible();
+        await noSideways(page);
+
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'active',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: METADATA,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Active');
+        await expect(page.getByText('titanet-test')).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+      });
+
+      test('consent-only, failed-write, retained without metadata, and empty/deleted states', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: false });
+        // Consent-only ledger on new API: templateStored is true, recordAgain is false, lastEventType is release_granted
+        let current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'release_granted',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.route('**/api/biometrics/manage/overview', (route) => route.fulfill({ json: current }));
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('No voiceprint');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Voiceprint details aren’t available/)).toHaveCount(0);
+        await expect(page.getByText(/A voiceprint is stored/)).toHaveCount(0);
+        await noSideways(page);
+
+        // Failed-write ledger on new API: templateStored is true, recordAgain is false, lastEventType is template_store_failed
+        current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'template_store_failed',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('No voiceprint');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Voiceprint details aren’t available/)).toHaveCount(0);
+        await expect(page.getByText(/A voiceprint is stored/)).toHaveCount(0);
+        await noSideways(page);
+
+        // Active without metadata on new API (recordAgain: false, templateStored: true, canDelete: true)
+        current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'active',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Active');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account. You can use Delete my voiceprint below.', {
+            exact: true,
+          }),
+        ).toBeVisible();
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        // Withdrawn without metadata on new API (recordAgain: false, templateStored: true, canDelete: true):
+        // shows unavailable-details-with-delete copy on load/reload, never "No voiceprint is stored" or false pending deletion
+        current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'withdrawn',
+            hasActiveRelease: false,
+            withdrawnAt: AT,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'consent_withdrawn',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account. You can use Delete my voiceprint below.', {
+            exact: true,
+          }),
+        ).toBeVisible();
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByText(/A voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        // Expired without metadata on new API (recordAgain: false, templateStored: true, canDelete: true):
+        // shows unavailable-details-with-delete copy, never "No voiceprint is stored" or false pending deletion
+        current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'expired',
+            hasActiveRelease: false,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'release_granted',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent expired');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account. You can use Delete my voiceprint below.', {
+            exact: true,
+          }),
+        ).toBeVisible();
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByText(/A voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        // First write_started reservation (< 5m) on new API (recordAgain: false, templateStored: true, voiceprint: 'none', lastEventType: template_stored): does not contradict 'No voiceprint' badge
+        current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('No voiceprint');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Voiceprint details aren’t available/)).toHaveCount(0);
+        await expect(page.getByText(/A voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await noSideways(page);
+
+        // Legacy API retained without metadata (recordAgain omitted, templateStored true, voiceprintMetadata null)
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'active',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Active');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account. You can use Delete my voiceprint below.', {
+            exact: true,
+          }),
+        ).toBeVisible();
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByText(/may still be stored/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        // Legacy API withdrawn without metadata (recordAgain omitted, templateStored true, voiceprintMetadata null)
+        current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'withdrawn',
+            hasActiveRelease: false,
+            withdrawnAt: AT,
+            templateStored: true,
+            lastEventType: 'consent_withdrawn',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account. You can use Delete my voiceprint below.', {
+            exact: true,
+          }),
+        ).toBeVisible();
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByText(/may still be stored/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        // Legacy API expired without metadata (recordAgain omitted, templateStored true, voiceprintMetadata null)
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'expired',
+            hasActiveRelease: false,
+            templateStored: true,
+            lastEventType: 'release_granted',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent expired');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account. You can use Delete my voiceprint below.', {
+            exact: true,
+          }),
+        ).toBeVisible();
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByText(/may still be stored/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        // Legacy API contradiction guard: recordAgain omitted, templateStored true, voiceprintMetadata null, voiceprint 'none'
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            lastEventType: 'release_granted',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('No voiceprint');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Voiceprint details aren’t available/)).toHaveCount(0);
+        await expect(page.getByText(/may still be stored/)).toHaveCount(0);
+        await noSideways(page);
+
+        // Legacy API contradiction guard: recordAgain omitted, templateStored true, voiceprintMetadata null, voiceprint 'deleted'
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'deleted',
+            hasActiveRelease: false,
+            purgedAt: AT,
+            templateStored: true,
+            lastEventType: 'template_purged',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Deleted');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Voiceprint details aren’t available/)).toHaveCount(0);
+        await expect(page.getByText(/may still be stored/)).toHaveCount(0);
+        await noSideways(page);
+
+        // Empty (voiceprint: 'none', templateStored: false)
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: false,
+            templateStored: false,
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('No voiceprint');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Voiceprint details aren’t available/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        await noSideways(page);
+
+        // Deleted (voiceprint: 'deleted', templateStored: false)
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'deleted',
+            hasActiveRelease: false,
+            purgedAt: AT,
+            templateStored: false,
+            lastEventType: 'template_purged',
+          },
+          voiceprintMetadata: null,
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Deleted');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Voiceprint details aren’t available/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        await noSideways(page);
+      });
+
+      test('no-metadata active, withdrawn, and expired when canDelete is false omit Delete direction and button', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: false });
+        let current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'active',
+            hasActiveRelease: false,
+            templateStored: false,
+            recordAgain: false,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: null,
+          delegations: [],
+        });
+        await page.route('**/api/biometrics/manage/overview', (route) => route.fulfill({ json: current }));
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Active');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account.', { exact: true }),
+        ).toBeVisible();
+        await expect(page.getByText(/You can use Delete my voiceprint below/)).toHaveCount(0);
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        await noSideways(page);
+
+        current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'withdrawn',
+            hasActiveRelease: false,
+            withdrawnAt: AT,
+            templateStored: false,
+            recordAgain: false,
+            lastEventType: 'consent_withdrawn',
+          },
+          voiceprintMetadata: null,
+          delegations: [],
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account.', { exact: true }),
+        ).toBeVisible();
+        await expect(page.getByText(/You can use Delete my voiceprint below/)).toHaveCount(0);
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        await noSideways(page);
+
+        current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'expired',
+            hasActiveRelease: false,
+            templateStored: false,
+            lastEventType: 'release_granted',
+          },
+          voiceprintMetadata: null,
+          delegations: [],
+        });
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent expired');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account.', { exact: true }),
+        ).toBeVisible();
+        await expect(page.getByText(/You can use Delete my voiceprint below/)).toHaveCount(0);
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        await noSideways(page);
+      });
+
+      test('delete voiceprint handles error/retry, pending purge (purged: false), and completed purge (purged: true)', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
+        let current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: true,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: null,
+        });
+        let attempt = 0;
+        await page.route('**/api/biometrics/manage/**', (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path.endsWith('/overview')) return route.fulfill({ json: current });
+          if (path.endsWith('/delete-voiceprint') && request.method() === 'POST') {
+            attempt++;
+            if (attempt === 1) {
+              return route.fulfill({ status: 503, json: { error: 'node_revocation_failed' } });
+            }
+            if (attempt === 2) {
+              current = makeOverview({
+                enabled: false,
+                status: {
+                  voiceprint: 'withdrawn',
+                  hasActiveRelease: false,
+                  withdrawnAt: AT,
+                  templateStored: true,
+                  recordAgain: true,
+                  lastEventType: 'consent_withdrawn',
+                },
+                voiceprintMetadata: null,
+              });
+              return route.fulfill({
+                status: 503,
+                json: { error: 'template_purge_failed', overview: current, webhooks: [] },
+              });
+            }
+            current = makeOverview({
+              enabled: false,
+              status: {
+                voiceprint: 'deleted',
+                hasActiveRelease: false,
+                withdrawnAt: AT,
+                purgedAt: AT,
+                templateStored: false,
+                recordAgain: false,
+                lastEventType: 'template_purged',
+              },
+              voiceprintMetadata: null,
+            });
+            return route.fulfill({ json: { purged: true, overview: current, webhooks: [] } });
+          }
+          return route.fulfill({ status: 404 });
+        });
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+
+        // 1) Error keeps state intact and allows retry
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(page.getByRole('alert')).toContainText('Could not revoke access on your TinyCloud node. Try again.');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        // 2) Pending purge (503 template_purge_failed -> purged: false, real 96575961 post-503 shape: voiceprint 'withdrawn')
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByText(/An earlier or unfinished voiceprint/)).toHaveCount(0);
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+
+        // 3) Completed purge (200 -> purged: true)
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(page.getByText('Your voiceprint was deleted and all access to it was revoked.')).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(0);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Deleted');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        expect(attempt).toBe(3);
+        await noSideways(page);
+      });
+
+      test('delete during in-flight write returning pending shows neutral pending copy and retries cleanly to deleted', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
+        let current = makeOverview({
+          enabled: false,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: null,
+        });
+        let attempt = 0;
+        await page.route('**/api/biometrics/manage/**', (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path.endsWith('/overview')) return route.fulfill({ json: current });
+          if (path.endsWith('/delete-voiceprint') && request.method() === 'POST') {
+            attempt++;
+            if (attempt === 1) {
+              current = makeOverview({
+                enabled: false,
+                status: {
+                  voiceprint: 'withdrawn',
+                  hasActiveRelease: false,
+                  withdrawnAt: AT,
+                  templateStored: true,
+                  recordAgain: false,
+                  lastEventType: 'consent_withdrawn',
+                },
+                voiceprintMetadata: null,
+              });
+              return route.fulfill({
+                status: 503,
+                json: { error: 'template_purge_failed', overview: current, webhooks: [] },
+              });
+            }
+            current = makeOverview({
+              enabled: false,
+              status: {
+                voiceprint: 'deleted',
+                hasActiveRelease: false,
+                withdrawnAt: AT,
+                purgedAt: AT,
+                templateStored: false,
+                recordAgain: false,
+                lastEventType: 'template_purged',
+              },
+              voiceprintMetadata: null,
+            });
+            return route.fulfill({ json: { purged: true, overview: current, webhooks: [] } });
+          }
+          return route.fulfill({ status: 404 });
+        });
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('No voiceprint');
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+
+        // 1) First delete returns pending (purged: false, recordAgain: false, voiceprintMetadata: null)
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+
+        // 2) Opening Delete and canceling keeps both the pending alert and pending card copy
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        const cancelDialog = page.getByRole('dialog');
+        await expect(cancelDialog).toBeVisible();
+        await cancelDialog.getByRole('button', { name: 'Cancel' }).click();
+        await expect(cancelDialog).toHaveCount(0);
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await noSideways(page);
+
+        // 3) Reloading while still unpurged shows unavailable-details-with-delete copy (never false pending or "No voiceprint is stored") and keeps Delete usable
+        await page.reload();
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Voiceprint details aren’t available for this account. You can use Delete my voiceprint below.', {
+            exact: true,
+          }),
+        ).toBeVisible();
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+
+        // 4) Retry returns completed purge (purged: true)
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(page.getByText('Your voiceprint was deleted and all access to it was revoked.')).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(0);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Deleted');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByText(/Voiceprint details aren’t available/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        expect(attempt).toBe(2);
+        await noSideways(page);
+      });
+
+      test('pending purge with present metadata keeps metadata unchanged', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
+        let current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'active',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: METADATA,
+        });
+        await page.route('**/api/biometrics/manage/**', (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path.endsWith('/overview')) return route.fulfill({ json: current });
+          if (path.endsWith('/delete-voiceprint') && request.method() === 'POST') {
+            current = makeOverview({
+              enabled: true,
+              status: {
+                voiceprint: 'withdrawn',
+                hasActiveRelease: false,
+                withdrawnAt: AT,
+                templateStored: true,
+                recordAgain: false,
+                lastEventType: 'consent_withdrawn',
+              },
+              voiceprintMetadata: METADATA,
+            });
+            return route.fulfill({
+              status: 503,
+              json: { error: 'template_purge_failed', overview: current, webhooks: [] },
+            });
+          }
+          return route.fulfill({ status: 404 });
+        });
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Active');
+        await expect(page.getByText('titanet-test')).toBeVisible();
+
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(page.getByText('titanet-test')).toBeVisible();
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByText(/No voiceprint is stored/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await noSideways(page);
+      });
+
+      test('enabled recordAgain pending delete (503) hides re-record link across Cancel, receipt download, and in-flight retry until purged', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
+        const activityEntry = {
+          id: 'rec-1',
+          eventType: 'consent_withdrawn',
+          purpose: 'voiceprint_self',
+          processingSurface: 'on_device',
+          modelId: 'titanet-test',
+          requesterDid: null,
+          requesterName: null,
+          requesterLegalEntity: null,
+          delegationCid: null,
+          signatureMethod: 'openkey_esign_checkbox',
+          policyVersion: '2026-12-v1',
+          expiresAt: null,
+          createdAt: AT,
+        };
+        let current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: true,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: METADATA,
+          activityLog: [activityEntry],
+        });
+        let deleteAttempt = 0;
+        let receiptCalls = 0;
+        let releaseRetry: (() => void) | null = null;
+        let retryStarted: (() => void) | null = null;
+        const retryInFlight = new Promise<void>((resolve) => {
+          retryStarted = resolve;
+        });
+
+        await page.route('**/api/biometrics/receipt/**', (route) => {
+          receiptCalls++;
+          return route.fulfill({ json: { id: 'rec-1', eventType: 'consent_withdrawn' } });
+        });
+        await page.route('**/api/biometrics/manage/**', async (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path.endsWith('/overview')) return route.fulfill({ json: current });
+          if (path.endsWith('/delete-voiceprint') && request.method() === 'POST') {
+            deleteAttempt++;
+            if (deleteAttempt <= 2) {
+              current = makeOverview({
+                enabled: true,
+                status: {
+                  voiceprint: 'withdrawn',
+                  hasActiveRelease: false,
+                  withdrawnAt: AT,
+                  templateStored: true,
+                  recordAgain: true,
+                  lastEventType: 'consent_withdrawn',
+                },
+                voiceprintMetadata: METADATA,
+                activityLog: [activityEntry],
+              });
+              return route.fulfill({
+                status: 503,
+                json: { error: 'template_purge_failed', overview: current, webhooks: [] },
+              });
+            }
+            // Hold the 3rd attempt (retry while pending) open so we can assert in-flight UI
+            retryStarted?.();
+            await new Promise<void>((resolve) => {
+              releaseRetry = resolve;
+            });
+            current = makeOverview({
+              enabled: true,
+              status: {
+                voiceprint: 'deleted',
+                hasActiveRelease: false,
+                withdrawnAt: AT,
+                purgedAt: AT,
+                templateStored: false,
+                recordAgain: false,
+                lastEventType: 'template_purged',
+              },
+              voiceprintMetadata: null,
+              activityLog: [activityEntry],
+            });
+            return route.fulfill({ json: { purged: true, overview: current, webhooks: [] } });
+          }
+          return route.fulfill({ status: 404 });
+        });
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toBeVisible();
+
+        // 1) Immediately after 503: pending alert + pending card copy, no re-record link, Delete usable
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByText('titanet-test')).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+
+        // 2) Opening Delete and clicking Cancel keeps pending alert + pending card copy and hides re-record link
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        const dialog = page.getByRole('dialog');
+        await expect(dialog).toBeVisible();
+        await dialog.getByRole('button', { name: 'Cancel' }).click();
+        await expect(dialog).toHaveCount(0);
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+
+        // 3) Downloading a consent receipt while pending keeps pending alert + pending card copy and hides re-record link
+        const [download] = await Promise.all([
+          page.waitForEvent('download'),
+          page.getByRole('button', { name: /Download receipt:/ }).click(),
+        ]);
+        expect(download.suggestedFilename()).toBe('openkey-biometric-consent-rec-1.json');
+        expect(receiptCalls).toBe(1);
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+
+        // 4) Reloading returns to cautious recordAgain copy with re-record link and keeps Delete usable
+        await page.reload();
+        await expect(page.getByRole('alert')).toHaveCount(0);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText(
+            'An earlier or unfinished voiceprint may still be stored for this account, and is not in use. You can delete it below. To use voice matching again, record your voice at voiceprints.tinycloud.xyz.',
+          ),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toBeVisible();
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+
+        // 5) Re-enter pending via 503, then confirm retry while holding POST in-flight: pending copy stays, no re-record link flash
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await retryInFlight;
+        await expect(page.getByRole('button', { name: 'Deleting…' })).toBeDisabled();
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await noSideways(page);
+
+        // 6) Resolving retry with purged: true transitions cleanly to Deleted + notice, clearing alert
+        releaseRetry!();
+        await expect(page.getByText('Your voiceprint was deleted and all access to it was revoked.')).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(0);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Deleted');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        expect(deleteAttempt).toBe(3);
+        await noSideways(page);
+      });
+
+      test('pending delete survives receipt 404 and retry 502 while unpurged, then clears on authoritative deleted overview', async ({ page }) => {
+        await mockApi(page, { ...fresh(), signedIn: true, hasActiveRelease: true });
+        const activityEntry = {
+          id: 'rec-404',
+          eventType: 'consent_withdrawn',
+          purpose: 'voiceprint_self',
+          processingSurface: 'on_device',
+          modelId: 'titanet-test',
+          requesterDid: null,
+          requesterName: null,
+          requesterLegalEntity: null,
+          delegationCid: null,
+          signatureMethod: 'openkey_esign_checkbox',
+          policyVersion: '2026-12-v1',
+          expiresAt: null,
+          createdAt: AT,
+        };
+        let current = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'none',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: true,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: METADATA,
+          activityLog: [activityEntry],
+        });
+        let deleteAttempt = 0;
+        let receiptCalls = 0;
+
+        await page.route('**/api/biometrics/receipt/**', (route) => {
+          receiptCalls++;
+          return route.fulfill({ status: 404, json: { error: 'not_found' } });
+        });
+        await page.route('**/api/biometrics/manage/**', (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path.endsWith('/overview')) return route.fulfill({ json: current });
+          if (path.endsWith('/delete-voiceprint') && request.method() === 'POST') {
+            deleteAttempt++;
+            if (deleteAttempt === 1) {
+              current = makeOverview({
+                enabled: true,
+                status: {
+                  voiceprint: 'withdrawn',
+                  hasActiveRelease: false,
+                  withdrawnAt: AT,
+                  templateStored: true,
+                  recordAgain: true,
+                  lastEventType: 'consent_withdrawn',
+                },
+                voiceprintMetadata: METADATA,
+                activityLog: [activityEntry],
+              });
+              return route.fulfill({
+                status: 503,
+                json: { error: 'template_purge_failed', overview: current, webhooks: [] },
+              });
+            }
+            if (deleteAttempt === 2) {
+              // Retry fails with 502 while server overview remains unpurged withdrawn/recordAgain: true
+              return route.fulfill({ status: 502, json: { error: 'upstream_unavailable' } });
+            }
+            // Retry fails with 502, but server overview is now authoritatively deleted
+            current = makeOverview({
+              enabled: true,
+              status: {
+                voiceprint: 'deleted',
+                hasActiveRelease: false,
+                withdrawnAt: AT,
+                purgedAt: AT,
+                templateStored: false,
+                recordAgain: false,
+                lastEventType: 'template_purged',
+              },
+              voiceprintMetadata: null,
+              activityLog: [activityEntry],
+            });
+            return route.fulfill({ status: 502, json: { error: 'upstream_unavailable' } });
+          }
+          return route.fulfill({ status: 404 });
+        });
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+
+        // 1) 503 template_purge_failed enters deletePending
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        const pendingAlert = page.getByRole('alert').filter({
+          hasText: 'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        });
+        await expect(pendingAlert).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(1);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+
+        // 2) Receipt download 404 keeps deletePending alert and pending card copy while showing receipt error
+        await page.getByRole('button', { name: /Download receipt:/ }).click();
+        expect(receiptCalls).toBe(1);
+        await expect(pendingAlert).toBeVisible();
+        await expect(
+          page.getByRole('alert').filter({ hasText: 'Could not download the receipt. Try again.' }),
+        ).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(2);
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+
+        // 3) Retry 502 while load() still returns unpurged withdrawn/recordAgain keeps deletePending alert and card copy
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(pendingAlert).toBeVisible();
+        await expect(
+          page.getByRole('alert').filter({ hasText: 'Could not delete your voiceprint. Try again.' }),
+        ).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(2);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Consent withdrawn');
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+
+        // 4) Retry 502 followed by load() returning authoritative deleted overview clears deletePending cleanly
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(pendingAlert).toHaveCount(0);
+        await expect(
+          page.getByRole('alert').filter({ hasText: 'Could not delete your voiceprint. Try again.' }),
+        ).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(1);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Deleted');
+        await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toHaveCount(0);
+        expect(deleteAttempt).toBe(3);
+        await noSideways(page);
+      });
+
+      test('pending delete clears cleanly when the signed-in account switches', async ({ page }) => {
+        let activeUser = { id: 'user-a', email: 'user-a@example.test', name: 'User A', emailVerified: true };
+        const overviews: Record<string, BiometricsOverview> = {
+          'user-a': makeOverview({
+            enabled: true,
+            status: {
+              voiceprint: 'none',
+              hasActiveRelease: true,
+              activeReleaseAt: AT,
+              templateStored: true,
+              recordAgain: true,
+              lastEventType: 'template_stored',
+            },
+            voiceprintMetadata: METADATA,
+          }),
+          'user-b': makeOverview({
+            enabled: true,
+            status: {
+              voiceprint: 'none',
+              hasActiveRelease: true,
+              activeReleaseAt: AT,
+              templateStored: true,
+              recordAgain: true,
+              lastEventType: 'template_stored',
+            },
+            voiceprintMetadata: null,
+          }),
+        };
+        const loadedUsers: string[] = [];
+
+        await page.route('**/api/**', (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path === '/api/auth/get-session') {
+            return route.fulfill({
+              json: {
+                session: {
+                  id: `session-${activeUser.id}`,
+                  userId: activeUser.id,
+                  expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+                },
+                user: activeUser,
+              },
+            });
+          }
+          if (path === '/api/account/terms') return route.fulfill({ json: TERMS_ACCEPTED });
+          if (path === '/api/biometrics/manage/overview') {
+            loadedUsers.push(activeUser.id);
+            return route.fulfill({ json: overviews[activeUser.id] });
+          }
+          if (path === '/api/biometrics/manage/delete-voiceprint' && request.method() === 'POST') {
+            overviews['user-a'] = makeOverview({
+              enabled: true,
+              status: {
+                voiceprint: 'withdrawn',
+                hasActiveRelease: false,
+                withdrawnAt: AT,
+                templateStored: true,
+                recordAgain: true,
+                lastEventType: 'consent_withdrawn',
+              },
+              voiceprintMetadata: METADATA,
+            });
+            return route.fulfill({
+              status: 503,
+              json: { error: 'template_purge_failed', overview: overviews['user-a'], webhooks: [] },
+            });
+          }
+          return route.fulfill({ json: {} });
+        });
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+
+        // User A enters deletePending
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await expect(page.getByRole('alert')).toContainText(
+          'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+        );
+        await expect(
+          page.getByText('Deletion is still pending. Try Delete my voiceprint below to complete it.'),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toHaveCount(0);
+
+        // Switch active session in-place from user A to user B without page reload
+        activeUser = { id: 'user-b', email: 'user-b@example.test', name: 'User B', emailVerified: true };
+        await page.evaluate(async () => {
+          const modulePath = '/src/lib/auth-client.ts';
+          const { authClient } = await import(modulePath);
+          authClient.$store.notify('$sessionSignal');
+        });
+
+        // User B must never see user A's deletePending alert or pending card copy
+        await expect.poll(() => loadedUsers).toEqual(['user-a', 'user-b']);
+        await expect(page.getByRole('alert')).toHaveCount(0);
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+        await expect(
+          page.getByText(
+            'An earlier or unfinished voiceprint may still be stored for this account, and is not in use. You can delete it below. To use voice matching again, record your voice at voiceprints.tinycloud.xyz.',
+          ),
+        ).toBeVisible();
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toBeVisible();
+        await noSideways(page);
+      });
+
+      test('held delete on account A never blocks account B and ignores stale 503 after switching to B', async ({ page }) => {
+        let activeUser = { id: 'user-a', email: 'user-a@example.test', name: 'User A', emailVerified: true };
+        const overviews: Record<string, BiometricsOverview> = {
+          'user-a': makeOverview({
+            enabled: true,
+            status: {
+              voiceprint: 'none',
+              hasActiveRelease: true,
+              activeReleaseAt: AT,
+              templateStored: true,
+              recordAgain: true,
+              lastEventType: 'template_stored',
+            },
+            voiceprintMetadata: METADATA,
+          }),
+          'user-b': makeOverview({
+            enabled: true,
+            status: {
+              voiceprint: 'none',
+              hasActiveRelease: true,
+              activeReleaseAt: AT,
+              templateStored: true,
+              recordAgain: true,
+              lastEventType: 'template_stored',
+            },
+            voiceprintMetadata: null,
+          }),
+        };
+        const loadedUsers: string[] = [];
+        let deleteStarted: (() => void) | null = null;
+        const deleteInFlight = new Promise<void>((resolve) => {
+          deleteStarted = resolve;
+        });
+        let releaseDelete: (() => void) | null = null;
+
+        await page.route('**/api/**', async (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path === '/api/auth/get-session') {
+            return route.fulfill({
+              json: {
+                session: {
+                  id: `session-${activeUser.id}`,
+                  userId: activeUser.id,
+                  expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+                },
+                user: activeUser,
+              },
+            });
+          }
+          if (path === '/api/account/terms') return route.fulfill({ json: TERMS_ACCEPTED });
+          if (path === '/api/biometrics/manage/overview') {
+            loadedUsers.push(activeUser.id);
+            return route.fulfill({ json: overviews[activeUser.id] });
+          }
+          if (path === '/api/biometrics/manage/delete-voiceprint' && request.method() === 'POST') {
+            deleteStarted?.();
+            await new Promise<void>((resolve) => {
+              releaseDelete = resolve;
+            });
+            const staleOverviewA = makeOverview({
+              enabled: true,
+              status: {
+                voiceprint: 'withdrawn',
+                hasActiveRelease: false,
+                withdrawnAt: AT,
+                templateStored: true,
+                recordAgain: true,
+                lastEventType: 'consent_withdrawn',
+              },
+              voiceprintMetadata: METADATA,
+            });
+            return route.fulfill({
+              status: 503,
+              json: { error: 'template_purge_failed', overview: staleOverviewA, webhooks: [] },
+            });
+          }
+          return route.fulfill({ json: {} });
+        });
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+
+        // Start Delete on A and hold the response
+        const deleteResponse = page.waitForResponse((res) => res.url().includes('/api/biometrics/manage/delete-voiceprint'));
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await deleteInFlight;
+        await expect(page.getByRole('button', { name: 'Deleting…' })).toBeDisabled();
+
+        // Switch session to B while A's delete is still held
+        activeUser = { id: 'user-b', email: 'user-b@example.test', name: 'User B', emailVerified: true };
+        await page.evaluate(async () => {
+          const modulePath = '/src/lib/auth-client.ts';
+          const { authClient } = await import(modulePath);
+          authClient.$store.notify('$sessionSignal');
+        });
+
+        // B's overview loads and B's Delete button is immediately enabled with 'Delete my voiceprint'
+        await expect.poll(() => loadedUsers).toEqual(['user-a', 'user-b']);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+        await expect(page.getByRole('button', { name: 'Deleting…' })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+
+        // Release A's held 503 -> B must never show pending alert or A's overview
+        releaseDelete!();
+        await deleteResponse;
+        await expect(page.getByRole('alert')).toHaveCount(0);
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+        await expect(page.getByRole('link', { name: 'voiceprints.tinycloud.xyz' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+      });
+
+      test('stale held 503 from earlier session A does not overwrite fresh Active session after A -> B -> A switch', async ({ page }) => {
+        let activeUser = { id: 'user-a', email: 'user-a@example.test', name: 'User A', emailVerified: true };
+        const overviews: Record<string, BiometricsOverview> = {
+          'user-a': makeOverview({
+            enabled: true,
+            status: {
+              voiceprint: 'none',
+              hasActiveRelease: true,
+              activeReleaseAt: AT,
+              templateStored: true,
+              recordAgain: true,
+              lastEventType: 'template_stored',
+            },
+            voiceprintMetadata: METADATA,
+          }),
+          'user-b': makeOverview({
+            enabled: true,
+            status: {
+              voiceprint: 'none',
+              hasActiveRelease: true,
+              activeReleaseAt: AT,
+              templateStored: true,
+              recordAgain: true,
+              lastEventType: 'template_stored',
+            },
+            voiceprintMetadata: null,
+          }),
+        };
+        const loadedUsers: string[] = [];
+        let deleteStarted: (() => void) | null = null;
+        const deleteInFlight = new Promise<void>((resolve) => {
+          deleteStarted = resolve;
+        });
+        let releaseDelete: (() => void) | null = null;
+
+        await page.route('**/api/**', async (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path === '/api/auth/get-session') {
+            return route.fulfill({
+              json: {
+                session: {
+                  id: `session-${activeUser.id}-${loadedUsers.length}`,
+                  userId: activeUser.id,
+                  expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+                },
+                user: activeUser,
+              },
+            });
+          }
+          if (path === '/api/account/terms') return route.fulfill({ json: TERMS_ACCEPTED });
+          if (path === '/api/biometrics/manage/overview') {
+            loadedUsers.push(activeUser.id);
+            return route.fulfill({ json: overviews[activeUser.id] });
+          }
+          if (path === '/api/biometrics/manage/delete-voiceprint' && request.method() === 'POST') {
+            deleteStarted?.();
+            await new Promise<void>((resolve) => {
+              releaseDelete = resolve;
+            });
+            const staleOverviewA1 = makeOverview({
+              enabled: true,
+              status: {
+                voiceprint: 'withdrawn',
+                hasActiveRelease: false,
+                withdrawnAt: AT,
+                templateStored: true,
+                recordAgain: true,
+                lastEventType: 'consent_withdrawn',
+              },
+              voiceprintMetadata: METADATA,
+            });
+            return route.fulfill({
+              status: 503,
+              json: { error: 'template_purge_failed', overview: staleOverviewA1, webhooks: [] },
+            });
+          }
+          return route.fulfill({ json: {} });
+        });
+
+        await page.goto('/dashboard/settings/biometrics');
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Not in use');
+
+        // Start Delete on A1 and hold the 503 response
+        const deleteResponse = page.waitForResponse((res) => res.url().includes('/api/biometrics/manage/delete-voiceprint'));
+        await page.getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Delete my voiceprint' }).click();
+        await deleteInFlight;
+        await expect(page.getByRole('button', { name: 'Deleting…' })).toBeDisabled();
+
+        // Switch to B
+        activeUser = { id: 'user-b', email: 'user-b@example.test', name: 'User B', emailVerified: true };
+        await page.evaluate(async () => {
+          const modulePath = '/src/lib/auth-client.ts';
+          const { authClient } = await import(modulePath);
+          authClient.$store.notify('$sessionSignal');
+        });
+        await expect.poll(() => loadedUsers).toEqual(['user-a', 'user-b']);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+
+        // Switch back to fresh A2 whose overview is now Active
+        overviews['user-a'] = makeOverview({
+          enabled: true,
+          status: {
+            voiceprint: 'active',
+            hasActiveRelease: true,
+            activeReleaseAt: AT,
+            templateStored: true,
+            recordAgain: false,
+            lastEventType: 'template_stored',
+          },
+          voiceprintMetadata: METADATA,
+        });
+        activeUser = { id: 'user-a', email: 'user-a@example.test', name: 'User A', emailVerified: true };
+        await page.evaluate(async () => {
+          const modulePath = '/src/lib/auth-client.ts';
+          const { authClient } = await import(modulePath);
+          authClient.$store.notify('$sessionSignal');
+        });
+        await expect.poll(() => loadedUsers).toEqual(['user-a', 'user-b', 'user-a']);
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Active');
+        await expect(page.getByText('titanet-test')).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+
+        // Release A1's stale 503 -> fresh A2 must still show Active and no pending alert
+        releaseDelete!();
+        await deleteResponse;
+        await expect(page.getByTestId('voiceprint-status')).toHaveText('Active');
+        await expect(page.getByText('titanet-test')).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(0);
+        await expect(page.getByText(/Deletion is still pending/)).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Delete my voiceprint' })).toBeEnabled();
+        await noSideways(page);
+      });
+    });
+  }
 });
 
 test.describe('at 390 px', () => {
