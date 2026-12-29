@@ -11,6 +11,11 @@ import {
   siweWithResources,
 } from '../../../../packages/capability-review/test/fixtures/index';
 
+test.use({ timezoneId: 'UTC' });
+
+const now = new Date('2026-12-29T17:00:00.000Z');
+const at = (seconds: number) => new Date(now.getTime() + seconds * 1000).toISOString();
+const responseHeaders = { Date: now.toUTCString() };
 const address = '0xd559CCd9EB87c530A9a349262669386dE93cf412';
 const siwe = EXPLORER_PERMISSION_POPUP_REQUEST.replace(/^explorer\.tinycloud\.xyz/, HOST);
 const owner = `did:pkh:eip155:${FIXTURE_META.chainId}:${address}`;
@@ -20,13 +25,14 @@ const PREFIX_DECRYPT = {
 
 async function open(page: Page, request: Record<string, unknown>, message: string = siwe) {
   const previews: Array<Record<string, unknown>> = [];
+  await page.clock.setFixedTime(now);
   await page.addInitScript(() => sessionStorage.setItem('openkey_session_token', 'test-session'));
   await page.route('**/api/keys/**', (route) => route.fulfill({ json: { key: {
     id: 'selected-key', address, publicKey: '0x02', keyIndex: 0, label: 'Selected', keyType: 'MANAGED', createdAt: '2026-01-01T00:00:00Z',
   } } }));
   await page.route('**/api/auth/get-session**', (route) => route.fulfill({ json: { session: { id: 'test-session' }, user: { id: 'test-user' } } }));
   await page.route('**/api/account/terms', (route) => route.fulfill({ json: TERMS_ACCEPTED }));
-  await page.route('**/api/delegate/authorize-sign-prepare', (route) => route.fulfill({ headers: { Date: new Date().toUTCString() }, json: { authorizationContextToken: 'context-token', expiresAt: new Date(Date.now() + 300_000).toISOString() } }));
+  await page.route('**/api/delegate/authorize-sign-prepare', (route) => route.fulfill({ headers: responseHeaders, json: { authorizationContextToken: 'context-token', expiresAt: at(300) } }));
   await page.route('**/api/delegate/authorize-sign-preview', async (route) => {
     const body = route.request().postDataJSON() as Record<string, unknown>;
     previews.push(body);
@@ -38,7 +44,7 @@ async function open(page: Page, request: Record<string, unknown>, message: strin
     const signedMessage = typeof body.expirationTime === 'string'
       ? message.replace(/^Expiration Time:.*$/m, `Expiration Time: ${body.expirationTime}`)
       : message;
-    await route.fulfill({ headers: { Date: new Date().toUTCString() }, json: { signedMessage, authorizationContextToken: 'context-token', previewApprovalToken: 'preview-token', previewApprovalExpiresAt: new Date(Date.now() + 60_000).toISOString(), selectedActionKeys: ids, permissions } });
+    await route.fulfill({ headers: responseHeaders, json: { signedMessage, authorizationContextToken: 'context-token', previewApprovalToken: 'preview-token', previewApprovalExpiresAt: at(60), selectedActionKeys: ids, permissions } });
   });
   await page.goto('/__parity_harness');
   await page.evaluate(() => {
@@ -65,18 +71,20 @@ async function open(page: Page, request: Record<string, unknown>, message: strin
 }
 
 
-test('the announcement after a pick names the same end as the visible end, and the group is described by it', async ({ page }) => {
-  const decrypt = siweWithResources([makeRecapResource(PREFIX_DECRYPT)], { domain: HOST, uri: ORIGIN });
+test('the visible end, announcement, and accessible description agree across New Year', async ({ page }) => {
+  const decrypt = siweWithResources([makeRecapResource(PREFIX_DECRYPT)], {
+    domain: HOST, uri: ORIGIN, issuedAt: at(0), expirationTime: at(7 * 86_400),
+  });
   const { frame } = await open(page, {}, decrypt);
   const toggle = frame.getByTestId('approval-expiry-toggle');
   const end = frame.getByTestId('approval-expiry-end');
-  await expect(end).toHaveText(/^until \d{1,2}:\d{2}\s?[AP]M$/);
-  await expect(frame.getByTestId('approval-expiry-announcement')).toHaveText(/^Access lasts 1 hour, until \d{1,2}:\d{2}\s?[AP]M\.$/);
-  await expect(toggle).toHaveAccessibleDescription(`Covers every secret in your vault. ${await end.innerText()}`);
+  const announcement = frame.getByTestId('approval-expiry-announcement');
+  await expect(end).toHaveText('until 6:00 PM');
+  await expect(announcement).toHaveText('Access lasts 1 hour, until 6:00 PM.');
+  await expect(toggle).toHaveAccessibleDescription('Covers every secret in your vault. until 6:00 PM');
 
   await frame.getByRole('radio', { name: '7 days, as the app asked', exact: true }).check();
-  await expect(end).toHaveText(/^until [A-Z][a-z]{2} \d{1,2}$/);
-  const shown = (await end.innerText()).replace(/^until /, '');
-  await expect(frame.getByTestId('approval-expiry-announcement')).toHaveText(`Access lasts 7 days, until ${shown}.`);
-  await expect(toggle).toHaveAccessibleDescription(`Covers every secret in your vault. until ${shown}`);
+  await expect(end).toHaveText('until Jan 5, 2027');
+  await expect(announcement).toHaveText('Access lasts 7 days, until Jan 5, 2027.');
+  await expect(toggle).toHaveAccessibleDescription('Covers every secret in your vault. until Jan 5, 2027');
 });
