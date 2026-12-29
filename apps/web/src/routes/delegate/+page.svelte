@@ -99,6 +99,7 @@
     parseCapabilityReview,
     parseSiweFields,
     defaultSelection,
+    oneNamedSecret,
     siweExpirationTime,
     type CapabilityReviewModel,
   } from '@openkey/capability-review';
@@ -967,6 +968,28 @@
   // the owner narrows the request, and a name frozen into it would stay after a later message stops being named.
   const expiredRequesterName = $derived(reviewModel ? requester?.displayName?.trim() || '' : '');
   const reviewModelShown = $derived(withLiveRequester(reviewModel, requester));
+  // Only an ordinary, standalone signed link whose full request and prepared recap agree on one named secret.
+  const hostedNamedSecret = $derived.by(() => {
+    if (!approvalRequestMode || inIframe || !approvalIssuer || !approvalRequestScope ||
+        approvalRequestScope.renewal !== undefined || approvalRequestScope.context !== undefined ||
+        reviewModel?.protocol !== 'tinycloud-siwe-recap' || oneNamedSecret(reviewModel.permissions) === null ||
+        requestedPermissions.length !== 2) return false;
+    return reviewModel.permissions.every((grant) => requestedPermissions.some((permission) =>
+      permission.service === grant.service && permission.actions.length === 1 &&
+      permission.actions[0] === grant.actions[0]?.ability &&
+      (grant.service === 'tinycloud.encryption'
+        ? permission.space === 'encryption' && permission.path === grant.space
+        : permission.path === grant.path && (permission.space === grant.space || permission.space === 'secrets')),
+    ));
+  });
+  const hostedPreparedLength = $derived.by(() => {
+    if (!hostedNamedSecret) return null;
+    const parsed = parseSiweFields(siweMessage);
+    if (!parsed.ok || !parsed.fields.expirationTime) return null;
+    const { issuedAt, expirationTime } = parsed.fields;
+    const windowMs = requestedExpiryMs(issuedAt, expirationTime);
+    return windowMs === null ? null : { windowMs, endsAt: expirationTime };
+  });
   // A one-tap request for one named secret names its verified signer in its heading.
   const oneSecretWords = $derived(approvalRequestMode
     ? {
@@ -1250,8 +1273,14 @@
                 }
                 applyPreparedDelegation(boot.prepared);
                 editingPermissions = false;
-                step = 'consent';
                 hydratedPrepared = true;
+                // Keep the signed suggestion (or maximum if absent) as the default. A mismatched load preview
+                // needs an ordinary bounded prepare, not a synthetic owner choice.
+                if (hostedNamedSecret && hostedPreparedLength?.windowMs !== approvalRequestStartMs) {
+                  await onKeySelect(matched);
+                } else {
+                  step = 'consent';
+                }
               }
             }
           }
@@ -3065,7 +3094,8 @@
                 },
                 expiry: {
                   chosenMs: expiryChoiceMs ?? deviceRenewalDefaultMs,
-                  onceDefault: true,
+                  onceDefault: !hostedNamedSecret,
+                  preparedNamedSecretLength: hostedPreparedLength,
                   // The requester signed its longest time (signed request, device), or the link asked for exactly
                   // this much: a link without `expiryChangeable=true` is shorter-only.
                   bounded: approvalRequestMode || Boolean(deviceTransactionId) || !linkExpiryChangeable,

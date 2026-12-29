@@ -7,7 +7,11 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { createFakeBootstrapStore, type FakeBootstrapStore } from './fake-bootstrap-state';
 import { originProvisionAuthority } from '../services/provision-authority';
 import { refusesThirdPartySpaceHost } from '../services/space-host-signing';
-import { ensureTinyCloudBootstrapForApprovedSign, setTinyCloudBootstrapExecutorForTests } from '../services/tinycloud-bootstrap';
+import {
+  ensureTinyCloudBootstrapForApprovedSign,
+  setTinyCloudBootstrapExecutorForTests,
+  setTinyCloudBootstrapProbeForTests,
+} from '../services/tinycloud-bootstrap';
 
 const privateKey = '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const account = privateKeyToAccount(privateKey);
@@ -30,10 +34,12 @@ beforeEach(() => {
   delete process.env.TINYCLOUD_BOOTSTRAP_ON_SIGN;
   executor.mockClear();
   setTinyCloudBootstrapExecutorForTests(executor);
+  setTinyCloudBootstrapProbeForTests(async () => undefined);
 });
 
 afterEach(() => {
   setTinyCloudBootstrapExecutorForTests();
+  setTinyCloudBootstrapProbeForTests();
   for (const [name, value] of Object.entries({ TINYCLOUD_BOOTSTRAP_HOST: savedEnv.host, NODE_ENV: savedEnv.node, TINYCLOUD_BOOTSTRAP_ON_SIGN: savedEnv.on })) {
     if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
