@@ -24,71 +24,102 @@
 
   let overview = $state<BiometricsOverview | null>(null);
   let loadError = $state('');
-  let started = false;
+  let loadedUserId: string | null = null;
+  let sessionEpoch = 0;
   let revokingCid = $state<string | null>(null);
   let notice = $state('');
   let error = $state('');
+  let deletePending = $state(false);
   let confirmingDelete = $state(false);
   let deleting = $state(false);
   let downloadingId = $state<string | null>(null);
   let cancelButton = $state<HTMLButtonElement | null>(null);
   let returnFocus: HTMLElement | null = null;
 
+  function hasDeletableState(next: BiometricsOverview): boolean {
+    return next.status.templateStored || next.status.hasActiveRelease || next.delegations.length > 0;
+  }
+
+  function applyOverview(next: BiometricsOverview) {
+    overview = next;
+    if (next.status.voiceprint === 'deleted' || next.status.voiceprint === 'active' || !hasDeletableState(next)) {
+      deletePending = false;
+    }
+  }
+
+  function resetAccountState(userId: string | null) {
+    sessionEpoch += 1;
+    loadedUserId = userId;
+    overview = null;
+    loadError = '';
+    deletePending = false;
+    confirmingDelete = false;
+    deleting = false;
+    revokingCid = null;
+    downloadingId = null;
+    error = '';
+    notice = '';
+  }
+
   const metadata = $derived(overview?.voiceprintMetadata ?? null);
-  const canDelete = $derived(
-    !!overview && (overview.status.templateStored || overview.status.hasActiveRelease || overview.delegations.length > 0),
-  );
+  const canDelete = $derived(!!overview && hasDeletableState(overview));
   const activity = $derived(overview ? [...overview.activityLog].reverse() : []);
 
   $effect(() => {
     if ($session.isPending) return;
-    if (!$session.data) {
+    const userId = $session.data?.user?.id ?? null;
+    if (!userId) {
+      resetAccountState(null);
       goto(`/auth/login?redirect=${encodeURIComponent(BIOMETRICS_SETTINGS_PATH)}`);
-    } else if (!started) {
-      started = true;
-      void load();
+    } else if (userId !== loadedUserId) {
+      resetAccountState(userId);
+      void load(sessionEpoch);
     }
   });
 
-  async function load() {
+  async function load(expectedEpoch = sessionEpoch) {
     loadError = '';
     try {
-      overview = await loadBiometricsOverview(API_BASE);
+      const next = await loadBiometricsOverview(API_BASE);
+      if (expectedEpoch !== sessionEpoch) return;
+      applyOverview(next);
     } catch (cause) {
+      if (expectedEpoch !== sessionEpoch) return;
       loadError = cause instanceof Error ? cause.message : text.loadFailed;
     }
   }
 
   async function revoke(delegation: BiometricsDelegation) {
     if (revokingCid || deleting) return;
+    const epoch = sessionEpoch;
     revokingCid = delegation.delegationCid;
     notice = '';
     error = '';
     const name = text.requesterLabel(delegation);
     try {
       const result = await revokeBiometricDelegation(API_BASE, delegation.delegationCid);
-      overview = result.overview;
+      if (epoch !== sessionEpoch) return;
+      applyOverview(result.overview);
       const parts = [delegation.family ? text.revokedFamily(name, delegation.family.name) : text.revoked(name)];
       if (result.webhooks.length > 0) {
         parts.push(result.webhooks.every((report) => report.delivered) ? text.notified : text.notNotified);
       }
       notice = parts.join(' ');
     } catch (cause) {
+      if (epoch !== sessionEpoch) return;
       // `node_revocation_failed`: nothing was recorded, so the delegation stays listed and its button retries.
       error = cause instanceof BiometricsSettingsError && cause.code === 'node_revocation_failed'
         ? text.nodeRevocationFailed
         : cause instanceof Error ? cause.message : text.revokeFailed;
-      if (cause instanceof BiometricsSettingsError && (cause.code === 'not_active' || cause.code === 'not_found')) await load();
+      if (cause instanceof BiometricsSettingsError && (cause.code === 'not_active' || cause.code === 'not_found')) await load(epoch);
     } finally {
-      revokingCid = null;
+      if (epoch === sessionEpoch) revokingCid = null;
     }
   }
 
   function requestDelete() {
     if (deleting) return;
     returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    error = '';
-    notice = '';
     confirmingDelete = true;
     void tick().then(() => cancelButton?.focus());
   }
@@ -100,36 +131,45 @@
 
   async function confirmDelete() {
     if (deleting) return;
+    const epoch = sessionEpoch;
     confirmingDelete = false;
     deleting = true;
     error = '';
     notice = '';
     try {
       const result = await deleteVoiceprint(API_BASE);
-      if (result.overview) overview = result.overview;
-      else await load();
-      if (result.purged) notice = text.deleted;
-      else error = text.deletePending;
+      if (epoch !== sessionEpoch) return;
+      if (result.purged) {
+        deletePending = false;
+        notice = text.deleted;
+      } else {
+        deletePending = true;
+      }
+      if (result.overview) applyOverview(result.overview);
+      else await load(epoch);
     } catch (cause) {
+      if (epoch !== sessionEpoch) return;
       error = cause instanceof BiometricsSettingsError && cause.code === 'node_revocation_failed'
         ? text.nodeRevocationFailed
         : cause instanceof Error ? cause.message : text.deleteFailed;
-      await load();
+      await load(epoch);
     } finally {
-      deleting = false;
+      if (epoch === sessionEpoch) deleting = false;
     }
   }
 
   async function download(id: string) {
     if (downloadingId) return;
+    const epoch = sessionEpoch;
     downloadingId = id;
     error = '';
     try {
       await downloadBiometricReceipt(API_BASE, id);
     } catch (cause) {
+      if (epoch !== sessionEpoch) return;
       error = cause instanceof Error ? cause.message : text.receiptFailed;
     } finally {
-      downloadingId = null;
+      if (epoch === sessionEpoch) downloadingId = null;
     }
   }
 </script>
@@ -147,13 +187,14 @@
   <div aria-live="polite" class="mt-4">
     {#if notice}<p class="break-words rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{notice}</p>{/if}
   </div>
+  {#if deletePending}<p role="alert" class="mt-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{text.deletePending}</p>{/if}
   {#if error}<p role="alert" class="mt-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>{/if}
 
   {#if !overview}
     <Card class="mt-6">
       {#if loadError}
         <p class="text-sm text-red-700" role="alert">{loadError}</p>
-        <Button class="mt-4" variant="secondary" onclick={load}>Try again</Button>
+        <Button class="mt-4" variant="secondary" onclick={() => load()}>Try again</Button>
       {:else}
         <p class="py-8 text-center text-surface-400">Loading…</p>
       {/if}
@@ -163,10 +204,17 @@
       <div class="flex items-center justify-between gap-3">
         <h2 class="text-xl font-semibold text-surface-900">{text.voiceprintHeading}</h2>
         <span class="rounded-full border border-surface-200 bg-surface-50 px-3 py-1 text-xs font-medium text-surface-700" data-testid="voiceprint-status">
-          {text.statusLabel(overview.status.voiceprint)}
+          {overview.status.recordAgain && overview.status.voiceprint === 'none' ? text.notInUse : text.statusLabel(overview.status.voiceprint)}
         </span>
       </div>
-      {#if metadata}
+      {#if deletePending && (!metadata || overview.status.recordAgain)}
+        <p class="mt-3 text-sm text-surface-500">{text.voiceprintDeletePending}</p>
+      {:else if overview.status.recordAgain && overview.enabled}
+        <p class="mt-3 text-sm text-surface-500">{text.recordAgain[0]}<a href={text.recordSite.href} target="_blank" rel="noopener noreferrer"
+          class="font-medium text-surface-700 underline underline-offset-4 hover:text-surface-900">{text.recordSite.label}</a>{text.recordAgain[1]}</p>
+      {:else if overview.status.recordAgain}
+        <p class="mt-3 text-sm text-surface-500">{text.recordAgainDark}</p>
+      {:else if metadata}
         <dl class="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">
           <div><dt class="text-surface-500">{text.model}</dt><dd class="font-medium text-surface-900">{metadata.modelId ?? '—'}</dd></div>
           <div><dt class="text-surface-500">{text.processing}</dt><dd class="font-medium text-surface-900">{text.surfaceLabel(metadata.processingSurface)}</dd></div>
@@ -175,6 +223,8 @@
           <div><dt class="text-surface-500">{text.lastUsed}</dt><dd class="font-medium text-surface-900">{formatBiometricsDate(metadata.lastUsedAt) ?? text.never}</dd></div>
           <div><dt class="text-surface-500">{text.expires}</dt><dd class="font-medium text-surface-900">{formatBiometricsDate(metadata.expiresAt) ?? text.noExpiry}</dd></div>
         </dl>
+      {:else if overview.status.voiceprint !== 'none' && overview.status.voiceprint !== 'deleted'}
+        <p class="mt-3 text-sm text-surface-500">{canDelete ? text.voiceprintDetailsUnavailableWithDelete : text.voiceprintDetailsUnavailable}</p>
       {:else}
         <p class="mt-3 text-sm text-surface-500">{text.noVoiceprint}</p>
       {/if}
@@ -277,7 +327,7 @@
       aria-labelledby="delete-voiceprint-title" aria-describedby="delete-voiceprint-description" tabindex="-1"
       onkeydown={(event) => { if (event.key === 'Escape') { event.preventDefault(); dismissDelete(); } }}>
       <h2 id="delete-voiceprint-title" class="text-xl font-semibold text-surface-900">{text.deleteConfirmTitle}</h2>
-      <p id="delete-voiceprint-description" class="mt-3 text-sm leading-6 text-surface-600">{text.deleteConfirmBody}</p>
+      <p id="delete-voiceprint-description" class="mt-3 text-sm leading-6 text-surface-600">{overview?.enabled ? text.deleteConfirmBody : text.deleteConfirmBodyDark}</p>
       <div class="mt-6 flex justify-end gap-3">
         <button type="button" bind:this={cancelButton} onclick={dismissDelete}
           class="rounded-lg border border-surface-300 bg-white px-4 py-2 text-sm font-medium text-surface-700 hover:border-surface-400">{text.cancel}</button>

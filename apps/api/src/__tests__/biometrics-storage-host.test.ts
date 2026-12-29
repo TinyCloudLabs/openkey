@@ -27,7 +27,13 @@ const ADDRESS = new Wallet(TEST_PK).address;
 const OWNER_DID = `did:pkh:eip155:1:${ADDRESS}`;
 const NODE_URL = 'https://node.tinycloud.xyz';
 const OWN_NODE = 'https://node.example.org';
+const NODE_DID = 'did:key:z6MkjHi79SMX4doJyo2w7jDTM6Fa7iX6EVZWXNbJ6RzBm3Wi';
+const OWN_NODE_DID = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
 const KEY_RECORD = { id: 'k1', userId: 'user-1', address: ADDRESS, sealedBlob: 'sealed', sealingContext: null };
+const activeKey = () => ({
+  async describeKey() { return { state: 'active', keyVersion: 1 }; },
+  async createKey() { return { state: 'active', keyVersion: 1 }; },
+});
 
 /** An `accountSetupRequest` table holding `latest` as the key's most recently approved setup (or failing). */
 function setupRequests(latest: { placement: string; nodeUrl: string } | null | Error) {
@@ -176,6 +182,7 @@ describe('the writer and template store use the template\'s node', () => {
   function harness(options: { deleteResult?: { ok: boolean; error?: { code?: string } }; refuse?: boolean } = {}) {
     const sessions: Array<{ host: string; userNode: boolean }> = [];
     const runs: string[] = [];
+    const destroyed: string[] = [];
     const runUserNode: UserNodeRunner = async (host, fn) => {
       runs.push(host);
       if (options.refuse) throw new TypeError('private_address');
@@ -189,10 +196,10 @@ describe('the writer and template store use the template\'s node', () => {
         async ensureEncryptionNetwork() {},
         kv: { async delete() { return options.deleteResult ?? { ok: true }; } },
         vault: {
-          async unlock() {},
           async put() { return { ok: true }; },
           async get() { return { ok: true, data: { value: { schema: 'tinycloud.biometrics.voiceprint/v1', dim: 4 } } }; },
         },
+        namedKeys: activeKey,
       };
       return session;
     };
@@ -200,12 +207,14 @@ describe('the writer and template store use the template\'s node', () => {
       nodeUrl: NODE_URL,
       unsealKey: async () => TEST_PK,
       createNode,
+      readNodeInfo: async (host: string) => ({ nodeDid: host === NODE_URL ? NODE_DID : OWN_NODE_DID, namedKeys: true }),
+      destroyKey: async (access: { host: string }) => { destroyed.push(access.host); return 'destroyed' as const; },
       runUserNode,
       // The registry step is not under test here.
       registryTimeoutMs: 1,
       createRegistryNode: () => { throw new Error('no registry'); },
     };
-    return { sessions, runs, writer: createTinyCloudBiometricsSpaceWriter(deps), store: createTinyCloudBiometricsTemplateStore(deps) };
+    return { sessions, runs, destroyed, writer: createTinyCloudBiometricsSpaceWriter(deps), store: createTinyCloudBiometricsTemplateStore(deps) };
   }
 
   const template = () => ({
@@ -224,13 +233,16 @@ describe('the writer and template store use the template\'s node', () => {
     expect(await tinycloud.store.deleteTemplate(KEY_RECORD, null)).toBe('deleted');
     expect(tinycloud.runs).toEqual([]);
     expect(tinycloud.sessions).toEqual(Array.from({ length: 3 }, () => ({ host: NODE_URL, userNode: false })));
+    expect(tinycloud.destroyed).toEqual([NODE_URL]);
 
     const own = harness();
     await write(own.writer, OWN_NODE);
     expect(await own.store.readTemplate(KEY_RECORD, OWN_NODE)).not.toBeNull();
     expect(await own.store.deleteTemplate(KEY_RECORD, OWN_NODE)).toBe('deleted');
-    expect(own.runs).toEqual([OWN_NODE, OWN_NODE, OWN_NODE]);
+    // Write, read, and for the delete the node's identity and then the session.
+    expect(own.runs).toEqual([OWN_NODE, OWN_NODE, OWN_NODE, OWN_NODE]);
     expect(own.sessions).toEqual(Array.from({ length: 3 }, () => ({ host: OWN_NODE, userNode: true })));
+    expect(own.destroyed).toEqual([OWN_NODE]);
   });
 
   test('a recorded TinyCloud name goes to the configured node, not through a node session', async () => {
@@ -322,6 +334,7 @@ describe('ensureBiometricsSpace', () => {
     const writer = createTinyCloudBiometricsSpaceWriter({
       nodeUrl: NODE_URL,
       unsealKey: async () => TEST_PK,
+      readNodeInfo: async (host: string) => ({ nodeDid: host === NODE_URL ? NODE_DID : OWN_NODE_DID, namedKeys: true }),
       runUserNode: async (host, fn) => { runs.push(host); return await fn(new URL(host).origin); },
       createNode: ({ host, userNode }) => {
         const entry = { host, userNode: userNode === true, put: false };
@@ -329,13 +342,14 @@ describe('ensureBiometricsSpace', () => {
         return {
           async signIn() {},
           async ensureEncryptionNetwork() {},
-          vault: { async unlock() {}, async put() { entry.put = true; return { ok: true }; } },
+          vault: { async put() { entry.put = true; return { ok: true }; } },
+          namedKeys: activeKey,
         };
       },
     });
     await writer.ensureSpace!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD, storageHost: OWN_NODE });
     await writer.ensureSpace!({ ownerDid: OWNER_DID, keyRecord: KEY_RECORD, storageHost: null });
-    expect(runs).toEqual([OWN_NODE]);
+    expect(runs).toEqual([OWN_NODE, OWN_NODE]);
     expect(sessions).toEqual([{ host: OWN_NODE, userNode: true, put: false }, { host: NODE_URL, userNode: false, put: false }]);
     const other = `did:pkh:eip155:1:${new Wallet(`0x${'2'.repeat(64)}`).address}`;
     await expect(writer.ensureSpace!({ ownerDid: other, keyRecord: KEY_RECORD, storageHost: null })).rejects.toThrow();

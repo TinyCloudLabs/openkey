@@ -68,7 +68,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
 
   const context = { surface: 'web', requestOrigin: null };
   /** The default template paths for a voiceprint enrollment. */
-  const PATHS = ['biometrics/voiceprint/v1/active.json'];
+  const PATHS = ['biometrics/voiceprint/v1/template.json', 'biometrics/voiceprint/v1/active.json'];
 
   async function enrolled(input: Partial<Consent.ReleaseInput> = {}) {
     const userId = `retention-user-${randomUUID()}`;
@@ -147,7 +147,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
       expect(sweeper.resolveInactivityRetentionMs(1.5)).toBe(1);
     });
 
-    test('template paths default to the active template, or BIOMETRIC_TEMPLATE_PATHS', async () => {
+    test('template paths default to the two paths a voiceprint can be at, or BIOMETRIC_TEMPLATE_PATHS', async () => {
       const { userId } = await enrolled();
       const release = (await ledger(userId))[0]!;
       expect(sweeper.defaultTemplatePaths(release, {})).toEqual(PATHS);
@@ -758,7 +758,7 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
       expect(await client()(params)).toEqual({ deletedPaths: PATHS, remainingTombstones: 0 });
       expect(requests).toEqual([
         { method: 'POST', path: '/node/purge', auth: 'Bearer node-token', body: { userId: 'u', ownerDid: 'did:key:z6Mk', space: 'biometrics', paths: PATHS, reason: 'inactivity_cap' } },
-        { method: 'HEAD', path: '/node/objects/biometrics/biometrics/voiceprint/v1/active.json', auth: 'Bearer node-token', body: null },
+        ...PATHS.map((path) => ({ method: 'HEAD', path: `/node/objects/biometrics/${path}`, auth: 'Bearer node-token', body: null })),
       ]);
       expect(sweeper.encodeObjectPath('voice print/v1//a b.json')).toBe('voice%20print/v1/a%20b.json');
     });
@@ -811,6 +811,19 @@ if (process.env.OPENKEY_BIOMETRIC_RETENTION_TEST_CHILD !== '1') {
       const ok = await sweep();
       expect(ok.actions).toEqual([{ userId, trigger: 'withdrawal_or_deletion', delegationCidsRevoked: [], deletedPaths: [] }]);
       expect(await events(userId)).toEqual(['release_granted', 'consent_withdrawn', 'template_purged']);
+    });
+
+    test('with TINYCLOUD_BIOMETRIC_PURGE_URL a stored template is also deleted, and its key destroyed, with the owner\'s key', async () => {
+      const { userId, release, t0 } = await enrolled();
+      await append(prisma, release, { eventType: 'template_stored', signatureMethod: 'openkey_session', context, storageOutcome: 'own_key' });
+      await append(prisma, release, { eventType: 'consent_withdrawn', signatureMethod: 'openkey_session', context });
+      // The endpoint answers for the entries, but there is no managed key to destroy the voiceprint's key with.
+      route = { purge: confirmed, head: gone };
+      const pass = await sweeper.runBiometricRetentionSweepOnce(prisma, {
+        now: () => new Date(t0 + DAY), env: { TINYCLOUD_BIOMETRIC_PURGE_URL: base },
+      });
+      expect(pass.actions[0]?.errorCode).toBe('biometric_purge_failed');
+      expect(await events(userId)).toEqual(['release_granted', 'template_stored', 'consent_withdrawn']);
     });
 
     test('revokes through TINYCLOUD_BIOMETRIC_REVOKE_URL, failing closed unless every CID is confirmed', async () => {

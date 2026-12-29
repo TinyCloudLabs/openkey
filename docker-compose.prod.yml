@@ -75,7 +75,7 @@ services:
       # Biometrics (voiceprint consent, consent links, match): public settings, written here rather than sealed.
       # BIOMETRICS_ENABLED is on only when exactly `true`; templates live in each owner's `biometrics` space on the
       # production node. The verify token stays optional (unset: that path answers 503).
-      - BIOMETRICS_ENABLED=true
+      - BIOMETRICS_ENABLED=false
       - TINYCLOUD_BIOMETRICS_NODE_URL=https://node.tinycloud.xyz
       - BIOMETRICS_DELEGATION_VERIFY_TOKEN=${BIOMETRICS_DELEGATION_VERIFY_TOKEN:-}
     restart: unless-stopped

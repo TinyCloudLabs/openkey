@@ -491,7 +491,7 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       });
       const write = writes.at(-1)!;
       const ownerDid = `did:pkh:eip155:1:${keys.get(guest.userId)!.address}`;
-      expect(write).toMatchObject({ userId: guest.userId, ownerDid, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json' });
+      expect(write).toMatchObject({ userId: guest.userId, ownerDid, space: 'biometrics', path: 'biometrics/voiceprint/v1/template.json' });
       expect(write.embeddingAtWrite).toBe(EMBEDDING);
       expect(spaces.has(`${ownerDid}:biometrics`)).toBe(true);
       // The space is registered once the write is committed, with the account row no longer held.
@@ -574,13 +574,13 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
 
       // The ledger records the delegation for the requester, with its CID and expiry.
       const ledger = await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
-      expect(ledger.map((row) => row.eventType)).toEqual(['release_granted', 'template_stored', 'delegation_granted']);
-      expect(ledger[2]).toMatchObject({
+      expect(ledger.map((row) => row.eventType)).toEqual(['release_granted', 'template_stored', 'template_stored', 'delegation_granted']);
+      expect(ledger[3]).toMatchObject({
         delegationCid: callback.delegationCid, requesterDid: 'did:key:z6MkRequesterExample', requesterName: 'Example Meetings',
         requesterLegalEntity: 'Example Meetings Ltd', purpose: 'voiceprint_peer_match', processingSurface: 'attested_tee',
         surface: 'web', requestOrigin: web, requesterUserId: requester.userId, requesterClientId: requester.clientId,
       });
-      expect(ledger[2]!.expiresAt!.toISOString()).toBe(callback.expiresAt);
+      expect(ledger[3]!.expiresAt!.toISOString()).toBe(callback.expiresAt);
 
       // The link is answered: a second approval or a decline is refused.
       expect((await approve(linkId, guest.cookie)).status).toBe(409);
@@ -646,10 +646,10 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       const template = clientTemplate();
       const enrolled = await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template }, guest.cookie), 200);
       expect(enrolled).toMatchObject({ enrolled: true, metadata: { modelId: 'browser-ecapa', channelType: 'close_talk' } });
-      expect(writes.at(-1)).toMatchObject({ userId: guest.userId, space: 'biometrics', path: 'biometrics/voiceprint/v1/active.json' });
+      expect(writes.at(-1)).toMatchObject({ userId: guest.userId, space: 'biometrics', path: 'biometrics/voiceprint/v1/template.json' });
       expect(writes.at(-1)!.embeddingAtWrite).toBe(template.embedding_fp32_b64);
       const ledgerAfterEnroll = await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId } });
-      expect(ledgerAfterEnroll.map((row) => row.eventType).sort()).toEqual(['release_granted', 'template_stored']);
+      expect(ledgerAfterEnroll.map((row) => row.eventType).sort()).toEqual(['release_granted', 'template_stored', 'template_stored']);
       expect(JSON.stringify(ledgerAfterEnroll)).not.toContain(template.embedding_fp32_b64);
 
       // The passkey offer needs the account holder's session; without a passkey approval mode none is required.
@@ -1461,10 +1461,10 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       })).map((row) => row.eventType);
       if (approved.status === 200) {
         // The withdrawal revokes the grant it finds.
-        expect(events).toEqual(['release_granted', 'template_stored', 'delegation_granted', 'delegation_revoked', 'consent_withdrawn']);
+        expect(events).toEqual(['release_granted', 'template_stored', 'template_stored', 'delegation_granted', 'delegation_revoked', 'consent_withdrawn']);
       } else {
         expect(approved.status).toBe(403);
-        expect(events).toEqual(['release_granted', 'template_stored', 'consent_withdrawn']);
+        expect(events).toEqual(['release_granted', 'template_stored', 'template_stored', 'consent_withdrawn']);
       }
     });
 
@@ -1524,7 +1524,7 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       expect(writes.at(-1)).toMatchObject({ userId: guest.userId, storageHost: null });
       expect(registeredHosts.at(-1)).toBeNull();
       const stored = (await prisma.biometricConsentRecord.findMany({ where: { userId: guest.userId, eventType: 'template_stored' } }));
-      expect(stored.map((row) => row.storageHost)).toEqual([null]);
+      expect(stored.map((row) => row.storageHost)).toEqual([null, null]);
     });
 
     test('an owner with their own node chooses it; the ledger, the write and the registry record name it', async () => {
@@ -1633,14 +1633,17 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       const events = (await prisma.biometricConsentRecord.findMany({
         where: { userId: guest.userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       })).map((row) => row.eventType);
-      expect(events.at(-1)).not.toBe('template_stored');
-      expect(events).toContain('consent_withdrawn');
+      // The purge waited for the write, whose own clean-up left nothing: the sweep records it.
+      expect(events).toEqual(['release_granted', 'template_stored', 'consent_withdrawn', 'template_stored', 'template_store_failed']);
     });
 
     describe('a node write that does not complete', () => {
       const ledger = async (userId: string) => await prisma.biometricConsentRecord.findMany({
         where: { userId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       });
+      /** The ledger with each `template_stored` as how far that write got. */
+      const steps = async (userId: string) => (await ledger(userId))
+        .map((row) => (row.eventType === 'template_stored' ? row.storageOutcome : row.eventType));
 
       test('a failed first write erases the template, records template_store_failed and keeps the release', async () => {
         flag(true);
@@ -1657,17 +1660,17 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
         expect(erased.filter((entry) => entry.userId === guest.userId))
           .toEqual([{ userId: guest.userId, storageHost: 'https://node.example.org' }]);
         const rows = await ledger(guest.userId);
-        expect(rows.map((row) => row.eventType)).toEqual(['release_granted', 'template_stored', 'template_store_failed']);
+        expect(await steps(guest.userId)).toEqual(['release_granted', 'write_started', 'write_started', 'template_store_failed']);
         expect(rows.at(-1)).toMatchObject({ storageHost: 'https://node.example.org', storageOutcome: 'deleted' });
 
         // Nothing is stored now: the node is not fixed, the release still stands and a retry enrolls.
         expect(await storage(linkId, guest.cookie)).toMatchObject({ choose: true, fixed: false });
         expect((await json(await get('/api/biometrics/status', guest.cookie), 200)).hasActiveRelease).toBe(true);
         await json(await post(`/api/biometrics/consent-links/${linkId}/enroll`, { template: clientTemplate() }, guest.cookie), 200);
-        expect((await ledger(guest.userId)).map((row) => row.eventType).at(-1)).toBe('template_stored');
+        expect((await steps(guest.userId)).at(-1)).toBe('own_key');
       });
 
-      test('when the erase is not confirmed, the reservation stays so a later deletion still erases that node', async () => {
+      test('when the erase is not confirmed, it stays recorded for a later deletion, is not enrolled, and can be recorded again', async () => {
         flag(true);
         const { linkId } = await createInvite();
         const guest = await signedIn();
@@ -1676,21 +1679,41 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
         eraseFailure = true;
         const failed = await enroll(linkId, guest.cookie);
         expect(failed.status).toBe(502);
-        expect((await ledger(guest.userId)).map((row) => row.eventType)).toEqual(['release_granted', 'template_stored']);
+        expect(await steps(guest.userId)).toEqual(['release_granted', 'write_started', 'write_started', 'write_unconfirmed']);
+        expect(await json(await get(`/api/biometrics/consent-links/${linkId}`, guest.cookie), 200)).toMatchObject({ hasEnrolledVoiceprint: false });
+        eraseFailure = false;
+        await json(await enroll(linkId, guest.cookie), 200);
+        expect((await steps(guest.userId)).at(-1)).toBe('own_key');
       });
 
-      test('a failed replacement keeps the stored template: nothing is erased or undone', async () => {
+      test('a replacement deletes the stored template before writing; when the write fails, none is stored', async () => {
         flag(true);
         const { linkId } = await createInvite();
         const guest = await signedIn();
         await release(guest.cookie);
         await json(await enroll(linkId, guest.cookie), 200);
-        const erasedBefore = erased.length;
+        expect(erased.filter((entry) => entry.userId === guest.userId)).toEqual([]);
+        duringWrite = async () => {
+          expect(erased.filter((entry) => entry.userId === guest.userId)).toEqual([{ userId: guest.userId, storageHost: null }]);
+        };
         writeFailure = new Error('node_write_failed');
         expect((await enroll(linkId, guest.cookie)).status).toBe(502);
-        expect(erased).toHaveLength(erasedBefore);
-        expect((await ledger(guest.userId)).map((row) => row.eventType))
-          .toEqual(['release_granted', 'template_stored', 'template_stored']);
+        expect(await steps(guest.userId))
+          .toEqual(['release_granted', 'write_started', 'own_key', 'write_started', 'write_started', 'template_store_failed']);
+        // The consent stands, so recording again works.
+        await json(await enroll(linkId, guest.cookie), 200);
+      });
+
+      test('a replacement whose delete is not confirmed writes nothing', async () => {
+        flag(true);
+        const { linkId } = await createInvite();
+        const guest = await signedIn();
+        await release(guest.cookie);
+        await json(await enroll(linkId, guest.cookie), 200);
+        const written = writes.length;
+        eraseFailure = true;
+        expect((await enroll(linkId, guest.cookie)).status).toBe(502);
+        expect(writes).toHaveLength(written);
       });
 
       test('a timed-out write is undone once it has finished, not before', async () => {
@@ -1719,13 +1742,103 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
         await expect(attempt).rejects.toMatchObject({ failure: { status: 502, body: { error: 'template_storage_failed' } } });
         // The write may still land: the reservation stands and nothing is erased yet.
         expect(erasedHere).toEqual([]);
-        expect((await ledger(guest.userId)).map((row) => row.eventType)).toEqual(['release_granted', 'template_stored']);
+        expect(await steps(guest.userId)).toEqual(['release_granted', 'write_started']);
         finishWrite();
         await undo;
         expect(erasedHere).toEqual([null]);
-        expect((await ledger(guest.userId)).map((row) => row.eventType))
-          .toEqual(['release_granted', 'template_stored', 'template_store_failed']);
+        expect(await steps(guest.userId)).toEqual(['release_granted', 'write_started', 'write_started', 'template_store_failed']);
       });
+
+      test('the voice cannot be recorded again until a timed-out write is over; then it can', async () => {
+        flag(true);
+        const { linkId } = await createInvite();
+        const guest = await signedIn();
+        await release(guest.cookie);
+        const [granted] = await ledger(guest.userId);
+        const { promise: writeDone, resolve: finishWrite } = Promise.withResolvers<void>();
+        let undo: Promise<void> | null = null;
+        const erasedLate: string[] = [];
+        await expect(consentLink.storeTemplateUnderRelease(prisma, {
+          async provisionAndStoreTemplate() { await writeDone; },
+        }, () => new Date(), {
+          userId: guest.userId,
+          release: granted!,
+          key: { id: `key-${guest.userId}`, userId: guest.userId, address: keys.get(guest.userId)!.address, sealedBlob: 'sealed', sealingContext: null },
+          template: { ...clientTemplate(), consent_record_id: granted!.id },
+          context: { surface: 'web', requestOrigin: null },
+          storageHost: null,
+          eraseTemplate: async ({ userId }) => { erasedLate.push(userId); return 'deleted'; },
+          nodeWriteTimeoutMs: 50,
+          onReservationUndone: (pending) => { undo = pending; },
+        })).rejects.toMatchObject({ failure: { status: 502 } });
+        const written = writes.length;
+        expect(await json(await enroll(linkId, guest.cookie), 409)).toEqual({ error: 'enrollment_interrupted' });
+        expect(writes).toHaveLength(written);
+        finishWrite();
+        await undo;
+        expect(erasedLate).toEqual([guest.userId]);
+        await json(await enroll(linkId, guest.cookie), 200);
+        expect((await steps(guest.userId)).at(-1)).toBe('own_key');
+      });
+    });
+  });
+
+  describe('a voiceprint enrolled before it had its own key', () => {
+    /** The ledger as it was then: the template's row says nothing about how it is sealed. */
+    async function former() {
+      flag(true);
+      const { linkId, requester } = await createInvite();
+      const guest = await signedIn();
+      const { record } = await release(guest.cookie);
+      await json(await enroll(linkId, guest.cookie), 200);
+      const { callback } = await json(await approve(linkId, guest.cookie), 200);
+      const granted = await prisma.biometricConsentRecord.findUniqueOrThrow({ where: { id: record.id } });
+      const { appendBiometricEvent } = await import('../services/biometrics-consent');
+      await appendBiometricEvent(prisma, granted, {
+        eventType: 'template_stored', signatureMethod: 'openkey_session', context: { surface: 'web', requestOrigin: null },
+      });
+      const probe = {
+        delegationCid: callback.delegationCid as string, embedding_fp32_b64: EMBEDDING, dim: 64, model_id: ENROLL_TEMPLATE.model_id,
+      };
+      const grants = () => prisma.biometricConsentRecord.findMany({
+        where: { userId: guest.userId, eventType: { in: ['delegation_granted', 'delegation_revoked'] } },
+      });
+      return { linkId, requester, guest, probe, grants };
+    }
+
+    test('a match answers as with no voiceprint: nothing is read, and it is not a use', async () => {
+      const { requester, guest, probe } = await former();
+      const before = reads.length;
+      expect(await json(await match(requester.bearer, probe), 409)).toEqual({ error: 'template_not_enrolled' });
+      expect(reads).toHaveLength(before);
+      expect(await prisma.verification.findMany({
+        where: { userId: guest.userId, OR: [{ identifier: `biometric-meta:${guest.userId}` }, { identifier: { startsWith: 'biometric:activity:' } }] },
+      })).toEqual([]);
+    });
+
+    test('the screens ask for a new recording, and it works; an earlier permission then keeps its own terms', async () => {
+      const { requester, guest, probe, grants } = await former();
+      const settings = async () => await json(await get('/api/biometrics/manage/overview', guest.cookie), 200);
+      expect((await settings()).status).toMatchObject({ voiceprint: 'none', recordAgain: true, templateStored: true, activeDelegationCount: 1 });
+
+      // Another request asks for the voice again, and cannot be approved without it.
+      const next = await createInvite();
+      expect(await json(await get(`/api/biometrics/consent-links/${next.linkId}`, guest.cookie), 200))
+        .toMatchObject({ hasActiveRelease: true, hasEnrolledVoiceprint: false });
+      expect(await json(await approve(next.linkId, guest.cookie), 409)).toEqual({ error: 'enrollment_required' });
+
+      const permissions = await grants();
+      duringWrite = async () => {
+        expect(erased.filter((entry) => entry.userId === guest.userId)).toHaveLength(1);
+      };
+      await json(await enroll(next.linkId, guest.cookie), 200);
+      expect((await settings()).status).toMatchObject({ voiceprint: 'active', recordAgain: false, activeDelegationCount: 1 });
+
+      // The permission given before works again until its own end: not revoked, renewed or widened.
+      expect(await grants()).toEqual(permissions);
+      expect(await json(await match(requester.bearer, probe), 200)).toEqual({ match: true });
+      // Nobody else gained one.
+      expect(await json(await match(next.requester.bearer, probe), 404)).toEqual({ error: 'delegation_not_found' });
     });
   });
 

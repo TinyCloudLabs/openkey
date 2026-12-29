@@ -85,7 +85,7 @@
       {/if}
       <p>Kept in your Biometrics space, on the storage node shown on this screen. The site gets yes or no answers, never the voiceprint.</p>
       {#if canEnroll}
-        <p>Can save a voiceprint only if you do not have one yet. Replace, revoke, or delete anytime in Settings → Biometrics.</p>
+        <p>Can save a voiceprint only if you do not have one in use. Revoke or delete anytime in Settings → Biometrics.</p>
       {:else}
         <p>Revoke this or delete your voiceprint anytime in Settings → Biometrics.</p>
       {/if}

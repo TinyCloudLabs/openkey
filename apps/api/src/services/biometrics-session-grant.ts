@@ -45,7 +45,7 @@ import {
   type SignedDelegation,
 } from './biometrics-consent-link';
 import { evaluateUserDelegations } from './biometrics-delegation-verify';
-import { hasStoredTemplate } from './biometrics-template-erasure';
+import { hasUsableTemplate } from './biometrics-template-erasure';
 import { enforceBiometricGuards, type BiometricReleaseProvider } from './biometric-guards';
 import { checkSiweOrigin } from './siwe-origin';
 import { readBuildInfo } from '../build-info';
@@ -370,7 +370,7 @@ export function createBiometricsSessionGrantService(database: GrantDatabase, dep
         if ([...evaluateUserDelegations(records, cids, issuedAt).values()].includes('active')) {
           return fail(409, 'biometric_grant_exists');
         }
-        if (!request.actions.includes('enroll') && !hasStoredTemplate(records)) return fail(409, 'enrollment_required');
+        if (!request.actions.includes('enroll') && !hasUsableTemplate(records)) return fail(409, 'enrollment_required');
         const storedHost = storedTemplateHost(records);
         if (storedHost !== undefined && storedHost !== ledgerHost) return fail(409, 'storage_host_fixed');
 

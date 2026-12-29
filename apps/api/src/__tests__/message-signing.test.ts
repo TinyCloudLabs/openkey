@@ -14,13 +14,15 @@ const PEER = 'did:key:z6MkjHi79SMX4doJyo2w7jDTM6Fa7iX6EVZWXNbJ6RzBm3Wi';
 const REFUSED = { error: "Apps can't be given this permission, so OpenKey didn't approve this request.", code: 'app_key_grant_refused' };
 
 let peerId = PEER;
+/** The identity in `/info`. A node of the owner's own may not have TinyCloud's. */
+let nodeId = PEER;
 let hosted = false;
 /** What the node was sent, as text: a delegation is base64url and holds the signed fields. */
 let received: string[] = [];
 const node = Bun.serve({ port: 0, fetch: (request) => {
   const { pathname } = new URL(request.url);
   if (pathname.startsWith('/peer/generate/')) return new Response(peerId);
-  if (pathname === '/info') return Response.json({ protocol: protocolVersion(), version: '1.0.0', features: [] });
+  if (pathname === '/info') return Response.json({ protocol: protocolVersion(), version: '1.0.0', nodeId, features: ['encryption-named-keys-v1'] });
   if (pathname !== '/delegate') return new Response('not found', { status: 404 });
   const delegation = Buffer.from(request.headers.get('authorization') ?? '', 'base64url').toString('latin1');
   received.push(delegation);
@@ -39,6 +41,7 @@ afterAll(async () => {
 });
 beforeEach(() => {
   peerId = PEER;
+  nodeId = PEER;
   hosted = false;
   received = [];
 });
@@ -46,7 +49,10 @@ beforeEach(() => {
 const biometrics = (storageHost: string | null) => createTinyCloudBiometricsSpaceWriter({
   nodeUrl: storageHost ? 'https://node.tinycloud.xyz' : host,
   unsealKey: async () => privateKey,
-  runUserNode: async (_host, run) => await run(host),
+  runUserNode: async (_host, run) => {
+    nodeId = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
+    return await run(host);
+  },
 }).ensureSpace!({
   ownerDid: `did:pkh:eip155:1:${address}`, storageHost,
   keyRecord: { id: 'key', userId: 'user', address, keyType: 'MANAGED', sealedBlob: 'sealed', sealingContext: null } as never,

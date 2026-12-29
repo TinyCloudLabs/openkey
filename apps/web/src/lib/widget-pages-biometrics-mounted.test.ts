@@ -345,7 +345,7 @@ describe.each([
     expect(result.screenText).toContain('voiceprints.tinycloud.xyz makes your voiceprint on your device. TinyCloud receives only a voiceprint, never audio.');
     expect(result.screenText).toContain('on the storage node shown on this screen');
     for (const phrase of ['No audio is stored', 'enclave', 'confidential', 'extracted']) expect(result.screenText).not.toContain(phrase);
-    expect(result.screenText).toContain('only if you do not have one yet');
+    expect(result.screenText).toContain('only if you do not have one in use. Revoke or delete anytime');
     expect(result.screenText).not.toContain('operated by');
     if (surface === 'embed') {
       expect(result.resizes.some((resize) => resize.step === 'biometrics')).toBe(true);

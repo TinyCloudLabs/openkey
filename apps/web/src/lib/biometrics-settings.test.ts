@@ -6,6 +6,7 @@ import {
   biometricsCopy,
   BiometricsSettingsError,
   deleteVoiceprint,
+  loadBiometricsOverview,
   revokeBiometricDelegation,
   showsBiometricsEntry,
 } from './biometrics-settings';
@@ -60,5 +61,80 @@ describe('the client', () => {
       .toMatchObject({ purged: false });
     const nothing = await deleteVoiceprint('https://api.test', answer(409, { error: 'no_active_biometric_template' })).catch((e) => e);
     expect(nothing.code).toBe('no_active_biometric_template');
+  });
+
+  test('loadBiometricsOverview accepts both legacy responses (recordAgain omitted) and recordAgain responses', async () => {
+    const legacy = {
+      enabled: true,
+      hasHistory: true,
+      status: {
+        voiceprint: 'active',
+        hasActiveRelease: true,
+        activeReleaseAt: '2026-12-01T10:00:00Z',
+        withdrawnAt: null,
+        purgedAt: null,
+        templateStored: true,
+        lastEventType: 'template_stored',
+        activeDelegationCount: 0,
+      },
+      voiceprintMetadata: null,
+      delegations: [],
+      activityLog: [],
+      receipts: [],
+    };
+    const loadedLegacy = await loadBiometricsOverview('https://api.test', answer(200, legacy));
+    expect(loadedLegacy.status.recordAgain).toBeUndefined();
+
+    const withRecordAgain = {
+      ...legacy,
+      enabled: false,
+      status: { ...legacy.status, voiceprint: 'none', recordAgain: true },
+    };
+    const loadedRecordAgain = await loadBiometricsOverview('https://api.test', answer(200, withRecordAgain));
+    expect(loadedRecordAgain.status.recordAgain).toBe(true);
+  });
+});
+
+describe('Settings -> Biometrics copy', () => {
+  test('earlier voiceprint, delete pending, and unavailable-details copy match dark and enabled contracts', () => {
+    expect(biometricsCopy.notInUse).toBe('Not in use');
+    expect(biometricsCopy.recordAgainDark).toBe(
+      'An earlier or unfinished voiceprint may still be stored for this account, and is not in use. You can delete it below.',
+    );
+    expect(biometricsCopy.recordAgainDark).not.toContain('voiceprints.tinycloud.xyz');
+    expect(`${biometricsCopy.recordAgain[0]}${biometricsCopy.recordSite.label}${biometricsCopy.recordAgain[1]}`).toBe(
+      'An earlier or unfinished voiceprint may still be stored for this account, and is not in use. You can delete it below. To use voice matching again, record your voice at voiceprints.tinycloud.xyz.',
+    );
+    expect(biometricsCopy.recordAgain.join('')).not.toContain("If that doesn't work");
+    expect(biometricsCopy.recordSite).toEqual({
+      label: 'voiceprints.tinycloud.xyz',
+      href: 'https://voiceprints.tinycloud.xyz',
+    });
+    expect('voiceprintStored' in biometricsCopy).toBe(false);
+    expect(biometricsCopy.voiceprintDetailsUnavailable).toBe(
+      'Voiceprint details aren’t available for this account.',
+    );
+    expect(biometricsCopy.voiceprintDetailsUnavailable).not.toContain('Delete my voiceprint');
+    expect(biometricsCopy.voiceprintDetailsUnavailableWithDelete).toBe(
+      'Voiceprint details aren’t available for this account. You can use Delete my voiceprint below.',
+    );
+    expect(biometricsCopy.voiceprintDeletePending).toBe(
+      'Deletion is still pending. Try Delete my voiceprint below to complete it.',
+    );
+    expect(biometricsCopy.noVoiceprint).toBe('No voiceprint is stored for this account.');
+    expect(biometricsCopy.deleteBody).toBe(
+      'Revokes every access listed above, withdraws your consent and starts deleting any stored voiceprint. Your consent records stay so you can keep a copy.',
+    );
+    expect(biometricsCopy.deleteConfirmBodyDark).toBe(
+      'This revokes every app and person with access, withdraws your consent, and starts deleting any stored voiceprint. If deletion does not finish right away, you can try again here.',
+    );
+    expect(biometricsCopy.deleteConfirmBodyDark).not.toContain('enrol from scratch');
+    expect(biometricsCopy.deleteConfirmBodyDark).not.toContain('To use voice matching again');
+    expect(biometricsCopy.deleteConfirmBody).toBe(
+      'This revokes every app and person with access, withdraws your consent, and starts deleting any stored voiceprint. If deletion does not finish right away, you can try again here. To use voice matching again you would enrol from scratch.',
+    );
+    expect(biometricsCopy.deletePending).toBe(
+      'Access was revoked and no active consent remains. Deletion did not finish; try again below to complete it.',
+    );
   });
 });

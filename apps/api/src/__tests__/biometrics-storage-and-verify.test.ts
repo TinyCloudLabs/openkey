@@ -27,7 +27,9 @@ import {
   parseVerifyDelegationsBody,
 } from '../services/biometrics-delegation-verify';
 import {
+  biometricsSpaceDeleteManifest,
   biometricsSpaceManifest,
+  biometricsSpaceReadManifest,
   biometricsSpaceWriterFromEnv,
   createTinyCloudBiometricsSpaceWriter,
   parseBiometricsNodeUrl,
@@ -99,7 +101,7 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
     expect(parseBiometricsNodeUrl('http://127.0.0.1:8787', { NODE_ENV: 'development', BIOMETRICS_ALLOW_INSECURE_LOCALHOST: 'true' })).toBe('http://127.0.0.1:8787');
   });
 
-  test('biometricsSpaceManifest is strictly write-only on vault/biometrics/voiceprint/v1/active.json (no get/list/decrypt)', () => {
+  test('biometricsSpaceManifest is strictly write-only on the template (no get/list/decrypt)', () => {
     const manifest = biometricsSpaceManifest(TEST_WALLET.address);
     expect(manifest.space).toBe(BIOMETRICS_SPACE);
     expect(manifest.includePublicSpace).toBe(false);
@@ -111,8 +113,24 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
       path: `vault/${BIOMETRICS_VOICEPRINT_TEMPLATE_PATH}`,
       actions: ['put'],
     });
-    const encPerm = perms.find((p) => p.service === 'tinycloud.encryption');
-    expect(encPerm?.actions).toEqual(['network.create']);
+    const network = `urn:tinycloud:encryption:did:pkh:eip155:1:${TEST_WALLET.address}:default`;
+    expect(perms.filter((p) => p.service === 'tinycloud.encryption')).toEqual([
+      { service: 'tinycloud.encryption', path: network, actions: ['network.create'] },
+      { service: 'tinycloud.encryption', path: `${network}/biometrics/voiceprint/v1`, actions: ['key.create'] },
+    ]);
+  });
+
+  test('a match reads the template under its own key only: no session can decrypt with the network key', () => {
+    const network = `urn:tinycloud:encryption:did:pkh:eip155:1:${TEST_WALLET.address}:default`;
+    expect(biometricsSpaceReadManifest(TEST_WALLET.address).permissions).toEqual([
+      { service: 'tinycloud.kv', path: 'vault/biometrics/voiceprint/v1/template.json', actions: ['get'] },
+      { service: 'tinycloud.encryption', path: `${network}/biometrics/voiceprint/v1`, actions: ['decrypt'] },
+    ]);
+    // The earlier path can be deleted, and nothing else.
+    expect(biometricsSpaceDeleteManifest().permissions).toEqual([
+      { service: 'tinycloud.kv', path: 'vault/biometrics/voiceprint/v1/template.json', actions: ['del', 'metadata'] },
+      { service: 'tinycloud.kv', path: 'vault/biometrics/voiceprint/v1/active.json', actions: ['del'] },
+    ]);
   });
 
   test('biometricsSpaceWriterFromEnv fails closed when TINYCLOUD_BIOMETRICS_NODE_URL is unset', () => {
@@ -139,9 +157,17 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
         return {
           async signIn() { steps.push('signIn'); },
           async ensureEncryptionNetwork() { steps.push('ensureEncryptionNetwork'); },
+          namedKeys: () => ({
+            async describeKey(keyPath, { ability }) {
+              steps.push(`describeKey ${keyPath} ${ability}`);
+              return steps.includes('createKey') ? { state: 'active', keyVersion: 1 } : null;
+            },
+            async createKey() { steps.push('createKey'); return { state: 'active', keyVersion: 1 }; },
+          }),
           vault: {
-            async put(key, value) {
+            async put(key, value, options) {
               steps.push('vault.put');
+              expect(options).toEqual({ keyPath: 'biometrics/voiceprint/v1', ifNoneMatch: '*' });
               storedKey = key;
               storedRecordRef = value as StoredVoiceprintRecordV1;
               storedSnapshot = { ...(value as StoredVoiceprintRecordV1) };
@@ -163,7 +189,8 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
       storageHost: null,
     });
 
-    expect(steps).toEqual(['signIn', 'ensureEncryptionNetwork', 'vault.put']);
+    const describe = 'describeKey biometrics/voiceprint/v1 tinycloud.encryption/key.create';
+    expect(steps).toEqual(['signIn', 'ensureEncryptionNetwork', describe, 'createKey', 'vault.put', describe]);
     expect(storedKey).toBe(BIOMETRICS_VOICEPRINT_TEMPLATE_PATH);
     expect(storedSnapshot).toMatchObject({
       schema: 'tinycloud.biometrics.voiceprint/v1',
@@ -188,6 +215,10 @@ describe('TinyCloudBiometricsSpaceWriter', () => {
       createNode: () => ({
         async signIn() {},
         async ensureEncryptionNetwork() {},
+        namedKeys: () => ({
+          async describeKey() { return { state: 'active', keyVersion: 1 }; },
+          async createKey() { throw new Error('not used'); },
+        }),
         vault: {
           async put(_k, value) {
             ref = value as StoredVoiceprintRecordV1;
@@ -465,6 +496,7 @@ describe('cross-device consent-link result claim & webhook delivery', () => {
 
     // Guest has active release + enrolled sealed template, then approves on their own device.
     ledger.push(ledgerRow({ id: 'rel-1', userId: 'user-hunter', eventType: 'release_granted', createdAt: new Date('2026-12-08T11:00:00Z') }));
+    ledger.push(ledgerRow({ id: 'tpl-1', userId: 'user-hunter', eventType: 'template_stored', storageOutcome: 'own_key', createdAt: new Date('2026-12-08T11:05:00Z') }));
     enrolled.set('user-hunter', {
       modelId: 'nemo-en-titanet-small',
       modelVersion: '1',
@@ -517,6 +549,7 @@ describe('cross-device consent-link result claim & webhook delivery', () => {
     }, ROMAN);
 
     ledger.push(ledgerRow({ id: 'rel-1', userId: 'user-hunter', eventType: 'release_granted', createdAt: new Date('2026-12-08T11:00:00Z') }));
+    ledger.push(ledgerRow({ id: 'tpl-1', userId: 'user-hunter', eventType: 'template_stored', storageOutcome: 'own_key', createdAt: new Date('2026-12-08T11:05:00Z') }));
     enrolled.set('user-hunter', {
       modelId: 'nemo-en-titanet-small', modelVersion: '1', channelType: 'close_talk',
       processingSurface: 'attested_tee', enrolledSpeechSecs: 12.5, consentRecordId: 'rel-1',
