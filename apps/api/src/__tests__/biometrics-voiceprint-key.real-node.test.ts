@@ -10,6 +10,8 @@ import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk-credentials';
 import { createNamedKeyClient } from '@tinycloud/node-sdk-credentials/encryption-keys';
 import { encodeBase58, Wallet } from 'ethers';
 import { generateKeyPairSync } from 'node:crypto';
+import { once } from 'node:events';
+import { connect } from 'node:net';
 import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import {
@@ -18,7 +20,13 @@ import {
   BIOMETRICS_VOICEPRINT_KEY_PATH as KEY,
   BIOMETRICS_VOICEPRINT_TEMPLATE_PATH as PATH,
 } from '../services/biometrics-consent-link';
-import { biometricsSpaceWriterFromEnv, biometricsTemplateStoreFromEnv, LEDGER_NAMED_HOST } from '../services/biometrics-space-writer';
+import {
+  biometricsSpaceWriterFromEnv,
+  biometricsTemplateStoreFromEnv,
+  createTinyCloudBiometricsSpaceWriter,
+  createTinyCloudBiometricsTemplateStore,
+  LEDGER_NAMED_HOST,
+} from '../services/biometrics-space-writer';
 import { createBiometricsSessionGrantService } from '../services/biometrics-session-grant';
 import { currentBiometricConsentCopy } from '../services/biometrics-consent-copy';
 import {
@@ -28,7 +36,9 @@ import {
   readVoiceprintNodeInfo,
   voiceprintKeyUrn,
 } from '../services/biometrics-voiceprint-key';
-import { isNodeProtocolPath } from '../services/node-egress-gate';
+import { checkOwnVoiceprintNode } from '../services/biometrics-own-node';
+import { egressUserNodeRunner } from '../services/biometrics-storage-host';
+import { isNodeProtocolPath, uninstallNodeEgressGate } from '../services/node-egress-gate';
 import { startRealNode, type RealNode } from './real-node';
 import { DELETIONS, embedding, openLedgerDatabase, voiceprintOwners, type VoiceprintOwner, type VoiceprintOwners } from './voiceprint-owners';
 
@@ -196,6 +206,35 @@ if (process.env.OPENKEY_VOICEPRINT_KEY_REAL_NODE_CHILD !== '1') {
     await refused.body?.cancel();
     const raw = await (await ownerSession(owner)).kv.get('vault/late-test', { prefix: '', raw: true });
     expect(raw).toMatchObject({ ok: true, data: { data: 'first' } });
+  });
+
+  test('the owner\'s own node, over the egress: usable, and the deletion succeeds there; after that nothing is left on it', async () => {
+    const ownNode = 'https://node.example.org';
+    const { hostname, port } = new URL(current.host);
+    const egress = {
+      lookup: async () => ['93.184.216.34'],
+      connect: async () => {
+        const socket = connect({ host: hostname, port: Number(port) });
+        await once(socket, 'connect');
+        return socket;
+      },
+    };
+    const deps = { nodeUrl: current.host, runUserNode: egressUserNodeRunner(egress) };
+    const store = createTinyCloudBiometricsTemplateStore(deps);
+    const own = voiceprintOwners(database.prisma, { writer: createTinyCloudBiometricsSpaceWriter(deps), store: () => store });
+    const check = (userId: string) => checkOwnVoiceprintNode(database.prisma, userId, {
+      env: { ...process.env, TINYCLOUD_BIOMETRICS_NODE_URL: current.host }, egress,
+    });
+    try {
+      const owner = await own.create();
+      expect(await check(owner.userId)).toBe('not_on_own_node');
+      await own.enroll(owner, 3, { storageHost: ownNode });
+      expect(await check(owner.userId)).toBe('usable');
+      expect(await own.remove(owner, 'account deletion')).toBe(true);
+      expect(await check(owner.userId)).toBe('not_on_own_node');
+    } finally {
+      uninstallNodeEgressGate();
+    }
   });
 
   for (const how of DELETIONS) {
