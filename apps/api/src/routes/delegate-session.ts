@@ -21,6 +21,7 @@ import {
   shortServiceName,
 } from './delegate-validation';
 import { logPermissionEntryUnknownFields } from '../log';
+import { OWNER_ONLY_MESSAGE, permissionsAskSiteErase } from '../services/app-key-refusal';
 import { narrowSiwePreservingImmutable } from '../services/siwe-narrow';
 import { DEVICE_FLOW_ABILITIES, DEVICE_SECRETS_REFUSAL } from '../services/device-flow-abilities';
 
@@ -402,6 +403,7 @@ export function validatePermissions(permissions: unknown): DelegationPermissionE
   if (!Array.isArray(permissions) || permissions.length === 0) {
     throw new Error('permissions must be a non-empty array');
   }
+  if (permissionsAskSiteErase(permissions)) throw new Error(OWNER_ONLY_MESSAGE);
   const unknownFields = new Map<string, number>();
   const entries = permissions.map((entry, index) => {
     if (!entry || typeof entry !== 'object') {

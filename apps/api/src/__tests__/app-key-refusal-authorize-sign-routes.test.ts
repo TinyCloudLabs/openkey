@@ -87,6 +87,9 @@ await mockModules({
   }),
   '@tinycloud/sdk-core': () => ({ activateSessionWithHost: mock(async () => ({ success: true })) }),
   '../services/manifest-origin-fetch': () => ({ fetchAndBindWellKnownManifest }),
+  '@openkey/capability-review': (actual) => ({
+    messageAsksSiteErase: (message: string) => !allowAppKeys && actual.messageAsksSiteErase(message),
+  }),
   '../services/app-key-refusal': (actual) => ({
     appKeyRefusalForSiwe: (...args: Parameters<typeof actual.appKeyRefusalForSiwe>) =>
       allowAppKeys ? null : actual.appKeyRefusalForSiwe(...args),
@@ -131,6 +134,7 @@ function siweWith(rawAbilities: Record<string, string[]> = {}): string {
 }
 
 const APPS_KEY = { [urn('/apps/xyz.tinycloud.listen/k')]: ['tinycloud.encryption/decrypt', 'tinycloud.encryption/key.create'] };
+const SITE_ERASE = { [`tinycloud:site:${OWNER}/*`]: ['tinycloud.site/erase', 'tinycloud.site/publish'] };
 const APPS_PREFIX = { [urn('/apps/xyz.tinycloud.listen/')]: ['tinycloud.encryption/key.create', 'tinycloud.encryption/decrypt'] };
 
 function post(path: string, body: unknown) {
@@ -155,6 +159,7 @@ function prepareBody(siwe: unknown) {
 
 const NOT_DECLARED = "This website doesn't list the key this app asked for, so OpenKey didn't approve it.";
 const KEY_DELETE = "Apps can't be given permission to delete keys, so OpenKey didn't approve this request.";
+const OWNER_ONLY = "Apps can't be given this permission, so OpenKey didn't approve this request.";
 
 describe('POST /authorize-sign-prepare', () => {
   test.each([
@@ -171,6 +176,18 @@ describe('POST /authorize-sign-prepare', () => {
     const res = await post('/authorize-sign-prepare', prepareBody(siweWith({ [urn('/secrets/x')]: ['tinycloud.encryption/key.delete'] })));
     expect(res.status).toBe(403);
     await expect(res.json()).resolves.toEqual({ error: KEY_DELETE, code: 'key_delete_not_grantable' });
+  });
+
+  test('refuses tinycloud.site/erase', async () => {
+    const res = await post('/authorize-sign-prepare', prepareBody(siweWith(SITE_ERASE)));
+    expect(res.status).toBe(403);
+    await expect(res.json()).resolves.toEqual({ error: OWNER_ONLY, code: 'app_key_grant_refused' });
+  });
+
+  test.each(['https://tinycloud.site', 'https://openkey.so', undefined])('refuses it whoever asks: %s', async (requestOrigin) => {
+    const res = await post('/authorize-sign-prepare', { ...prepareBody(siweWith(SITE_ERASE)), requestOrigin });
+    expect(res.status).toBe(403);
+    await expect(res.json()).resolves.toMatchObject({ code: 'app_key_grant_refused' });
   });
 
   test('refuses an apps/ key written with a capital letter in the first segment', async () => {
@@ -262,6 +279,20 @@ describe('POST /authorize-sign-preview and /authorize-sign for a context bound t
     expect(signed.length).toBe(1);
   });
 
+  test('preview and sign refuse tinycloud.site/erase', async () => {
+    const { token, allowed } = await contextFor(SITE_ERASE);
+    const approved = await post('/authorize-sign-preview', { authorizationContextToken: token, selectedActionIds: allowed });
+    const { previewApprovalToken } = await approved.json() as { previewApprovalToken: string };
+    allowAppKeys = false;
+    const preview = await post('/authorize-sign-preview', { authorizationContextToken: token, selectedActionIds: allowed });
+    const sign = await post('/authorize-sign', { authorizationContextToken: token, previewApprovalToken, selectedActionIds: allowed, protocolVersion: 1 });
+    for (const res of [preview, sign]) {
+      expect(res.status).toBe(403);
+      await expect(res.json()).resolves.toEqual({ error: OWNER_ONLY, code: 'app_key_grant_refused' });
+    }
+    expect(signed).toEqual([]);
+  });
+
   test('sign refuses key.delete', async () => {
     const { token, allowed } = await contextFor({ [urn('/secrets/x')]: ['tinycloud.encryption/key.delete'] });
     const preview = await post('/authorize-sign-preview', { authorizationContextToken: token, selectedActionIds: allowed });
@@ -303,6 +334,7 @@ describe('POST /complete with a wallet-signed apps/ message', () => {
   test.each([
     ['an app key', APPS_KEY, 'app_key_grant_refused'],
     ['key.delete', { [urn('/secrets/x')]: ['tinycloud.encryption/key.delete'] }, 'key_delete_not_grantable'],
+    ['tinycloud.site/erase', SITE_ERASE, 'app_key_grant_refused'],
   ])('refuses %s', async (_name, raw, code) => {
     const siwe = siweWith(raw);
     const res = await post('/complete', {
@@ -327,6 +359,16 @@ describe('permissions that name an apps/ key', () => {
   });
 });
 
+describe('permissions that ask for tinycloud.site/erase', () => {
+  test.each(['/prepare', '/'])('%s signs nothing', async (path) => {
+    const permissions = [{ service: 'tinycloud.site', space: `tinycloud:site:${OWNER}`, path: '*', actions: ['tinycloud.site/erase'] }];
+    const res = await post(path, { keyId: keyRecord.id, jwk, host: 'https://node.tinycloud.xyz', permissions });
+    expect(res.status).toBe(400);
+    await expect(res.json()).resolves.toMatchObject({ error: OWNER_ONLY });
+    expect(signed).toEqual([]);
+  });
+});
+
 describe('POST /sign (session principal)', () => {
   function sign(message: string) {
     return post('/sign', { address, chainId: 1, message, type: 'siwe', keyId: keyRecord.id });
@@ -336,6 +378,13 @@ describe('POST /sign (session principal)', () => {
     const res = await sign(siweWith(APPS_KEY));
     expect(res.status).toBe(403);
     await expect(res.json()).resolves.toEqual({ approved: false, code: 'app_key_grant_refused', reason: "App keys can only be requested through a website's sign-in, not from the command line or a device sign-in, so OpenKey didn't approve this request." });
+    expect(signed).toEqual([]);
+  });
+
+  test('refuses tinycloud.site/erase', async () => {
+    const res = await sign(siweWith(SITE_ERASE));
+    expect(res.status).toBe(403);
+    await expect(res.json()).resolves.toEqual({ approved: false, code: 'app_key_grant_refused', reason: OWNER_ONLY });
     expect(signed).toEqual([]);
   });
 

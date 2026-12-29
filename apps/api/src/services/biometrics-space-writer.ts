@@ -17,7 +17,7 @@
 // inside a node egress session (biometrics-storage-host.ts, node-egress-gate.ts).
 import { TinyCloudNode, type Manifest, type TinyCloudNodeConfig } from '@tinycloud/node-sdk-credentials';
 import { createNamedKeyClient } from '@tinycloud/node-sdk-credentials/encryption-keys';
-import { Wallet } from 'ethers';
+import { getAddressFromPrivateKey } from '@openkey/tee';
 import {
   BIOMETRICS_SPACE,
   BIOMETRICS_VOICEPRINT_FORMER_TEMPLATE_PATH,
@@ -32,6 +32,7 @@ import {
   type VoiceprintTemplateV1,
 } from './biometrics-consent-link';
 import { unsealManagedKey } from './managed-key-signing';
+import { tinyCloudSigner } from './message-signing';
 import { biometricAuditLog } from './biometrics-consent';
 import {
   destroyVoiceprintKey,
@@ -206,7 +207,7 @@ export const LEDGER_NAMED_HOST: TinyCloudNodeConfig['registryVerdictCache'] = {
 function defaultCreateNode(input: Parameters<CreateBiometricsNode>[0]): BiometricsNodeSession {
   const node = new TinyCloudNode({
     host: input.host,
-    privateKey: input.privateKey,
+    signer: tinyCloudSigner(input.privateKey, { ownNode: input.userNode === true }),
     prefix: BIOMETRICS_SPACE,
     manifest: input.manifest,
     sessionExpirationMs: input.sessionExpirationMs ?? EPHEMERAL_SESSION_MS,
@@ -324,8 +325,7 @@ export function createTinyCloudBiometricsSpaceWriter(
 
       try {
         const rawPrivateKey = stripHexPrefix(await unsealKey(keyRecord, keyRecord.sealedBlob));
-        const wallet = new Wallet(`0x${rawPrivateKey}`);
-        const manifest = biometricsSpaceManifest(wallet.address);
+        const manifest = biometricsSpaceManifest(getAddressFromPrivateKey(`0x${rawPrivateKey}`));
         await onStorageNode(storageHost, deps.nodeUrl, runUserNode, async (host, userNode) => {
           // Given up meanwhile: no session is started, no key is made and nothing is written from here on.
           signal?.throwIfAborted();
@@ -379,7 +379,7 @@ export function createTinyCloudBiometricsSpaceWriter(
       }
       await requireStorage(storageHost);
       const rawPrivateKey = stripHexPrefix(await unsealKey(keyRecord, keyRecord.sealedBlob));
-      const manifest = biometricsSpaceManifest(new Wallet(`0x${rawPrivateKey}`).address);
+      const manifest = biometricsSpaceManifest(getAddressFromPrivateKey(`0x${rawPrivateKey}`));
       await onStorageNode(storageHost, deps.nodeUrl, runUserNode, async (host, userNode) => {
         const node = createNode({ host, privateKey: rawPrivateKey, manifest, ...(userNode ? { userNode } : {}) });
         await node.signIn();
@@ -509,19 +509,19 @@ export function createTinyCloudBiometricsTemplateStore(
   ): Promise<{ value: T; rawPrivateKey: string; ownerDid: string }> {
     if (!keyRecord.sealedBlob) throw new UnavailableError('managed_key_required');
     const rawPrivateKey = stripHexPrefix(await unsealKey(keyRecord, keyRecord.sealedBlob));
-    const wallet = new Wallet(`0x${rawPrivateKey}`);
+    const address = getAddressFromPrivateKey(`0x${rawPrivateKey}`);
     const value = await onStorageNode(storageHost, deps.nodeUrl, runUserNode, async (host, userNode) => {
       const node = createNode({
         host,
         privateKey: rawPrivateKey,
-        manifest: manifestFor(wallet.address),
+        manifest: manifestFor(address),
         autoCreateSpace: false,
         ...(userNode ? { userNode } : {}),
       });
       await node.signIn();
       return await fn(node, { host, privateKey: rawPrivateKey });
     });
-    return { value, rawPrivateKey, ownerDid: ownerDidOf(wallet.address) };
+    return { value, rawPrivateKey, ownerDid: ownerDidOf(address) };
   }
 
   /** Whether an entry is stored at `path`; throws when the node does not say. */

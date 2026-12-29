@@ -92,6 +92,21 @@ test('a passkey-less account deletes with an email code, step by step', async ({
   await expect(page.getByText("OpenKey doesn't delete data that apps keep with other services")).toBeVisible();
   await expect(page.getByText('OpenKey revokes its Apple tokens')).toBeVisible();
   await expect(page.getByText("This can't be undone.")).toBeVisible();
+  // Nothing cancels a paid plan here, so the page says it before the first button.
+  const plans = page.getByText("If you have a paid plan, cancel it first. Deleting your account doesn't cancel it. Your plan would go on, and you couldn't sign in to cancel.");
+  await expect(plans).toBeVisible();
+  const [text, next] = [await plans.boundingBox(), await page.getByRole('button', { name: 'Continue' }).boundingBox()];
+  expect(text!.y).toBeLessThan(next!.y);
+  for (const [name, href] of [
+    ['Check your TinyCloud plan', 'https://account.tinycloud.xyz/billing'],
+    ["Check an organization's plan at credentials.org", 'https://credentials.org/groups'],
+    ['Check your developer plan', 'https://admin.openkey.so/billing'],
+  ] as const) {
+    const link = page.getByRole('link', { name });
+    await expect(link).toHaveAttribute('href', href);
+    // The deletion stays open beside it.
+    await expect(link).toHaveAttribute('target', '_blank');
+  }
   await noHorizontalScroll(page);
   await shot(page, '2-explain');
   await page.getByRole('button', { name: 'Continue' }).click();

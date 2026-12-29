@@ -2,12 +2,13 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { compactVerify, importJWK, type JWK, type JWTPayload } from 'jose';
 import { verifyAuthenticationResponse, type AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { Prisma, PrismaClient } from '@openkey/db';
-import { createWalletFromPrivateKey, generatePrivateKey, getAddressFromPrivateKey, seal, unseal, type TeeClient } from '@openkey/tee';
+import { generatePrivateKey, getAddressFromPrivateKey, seal, unseal, type TeeClient } from '@openkey/tee';
 import type { Hex } from 'viem';
 import { canonicalSignatureHash, controllerDidForAddress, OrgKeyRefusal } from './org-keys';
 import { canonicalJcs, classifyOrgKeyMessage, ORG_ISSUER_AUTHORIZATION_TYPE, ORG_KEY_ORIGIN } from './org-key-signing';
 import { canonicalBytes, createIssuerMethodResolver, decodeObject, exactFields, IssuerDidUnavailable, issuerEd25519Jwk, ISSUER_DID, object, strictJson } from './issuer-jws';
 import { createSealingContext, deriveKeyForRecord } from './key-sealing';
+import { signMessageWithKey } from './message-signing';
 import { groupTermsInfo, recordTermsAcceptance, termsRelease, type GroupTermsInfo, type TermsRelease } from './terms';
 
 const INTENT_ISSUER = ISSUER_DID;
@@ -756,12 +757,11 @@ export async function bootstrapOrgIssuerKey(
     } finally {
       sealingKey.fill(0);
     }
-    const wallet = createWalletFromPrivateKey(privateKey);
-    if (controllerDidForAddress(wallet.address) !== binding.controllerDid) {
+    if (controllerDidForAddress(getAddressFromPrivateKey(privateKey)) !== binding.controllerDid) {
       console.warn('[org-registration] org key address mismatch during bootstrap', { orgId: binding.orgId });
       return false;
     }
-    const signature = await wallet.signMessage({ message: challenge.message });
+    const signature = await signMessageWithKey(privateKey, challenge.message);
 
     const authorizeRes = await fetcher(`https://witness.credentials.org/v1/org-issuers/${binding.orgId}/authorize`, {
       method: 'POST',

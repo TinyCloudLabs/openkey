@@ -46,6 +46,7 @@ import {
   signLease,
   type RenewalStage,
 } from '../services/renewal-lease';
+import { OWNER_ONLY_MESSAGE, permissionsAskSiteErase } from '../services/app-key-refusal';
 import { reservedLeaseAuthorization, reserveRenewalLease } from '../services/renewal-lease-revocation';
 import {
   BIOMETRIC_GUARD_MESSAGES,
@@ -258,6 +259,7 @@ async function resolveAndStoreApprovalRequest(id: string, reference: string): Pr
   validateGrantLifetime(opened.value);
   const request = parseOpenKeyApprovalRequest(opened.value, { issuer: opened.header.issuer });
   assertBiometricApprovalRequest(request.permissions, request.grantLifetimeSeconds);
+  if (permissionsAskSiteErase(request.permissions)) throw new ApprovalResultError('app_key_grant_refused', OWNER_ONLY_MESSAGE, 403);
   return store.register({ id, bodyCid: opened.header.bodyCid, issuer: opened.header.issuer, request, expiresAt: new Date(opened.header.expiresAt), createdAt: new Date(), resultRef: null, encryptedResult: null, resultExpiresAt: null });
 }
 

@@ -4,6 +4,7 @@ import type { PrismaClient } from '@openkey/db';
 import { requireBiometricRequester, type BiometricRequesterContext, type BiometricRequesterDeps } from '../middleware/biometric-requester';
 import { biometricsEnabled } from '../services/biometrics-consent';
 import { createBiometricsMatchService, MatchError, type BiometricsMatchDeps } from '../services/biometrics-match';
+import { SigningRefused } from '../services/message-signing';
 
 const NO_STORE = { 'Cache-Control': 'no-store' } as const;
 const matchBody = bodyLimit({ maxSize: 32 * 1024, onError: (c) => c.json({ error: 'invalid_request' }, 413) });
@@ -30,6 +31,7 @@ export function createBiometricsMatchRouter(
   });
 
   router.onError((error, c) => {
+    if (error instanceof SigningRefused) return error.getResponse();
     if (error instanceof MatchError) return c.json(error.failure.body, error.failure.status);
     console.error('biometric match: unexpected error', error instanceof Error ? error.name : 'unknown');
     return c.json({ error: 'internal_error' }, 500);

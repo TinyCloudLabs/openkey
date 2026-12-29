@@ -2,12 +2,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import { getAddress, type Hex } from 'viem';
 import { verifyAuthenticationResponse, type AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { PrismaClient } from '@openkey/db';
-import {
-  createWalletFromPrivateKey,
-  unseal,
-  type TeeClient,
-} from '@openkey/tee';
+import { unseal, type TeeClient } from '@openkey/tee';
 import { deriveKeyForRecord } from './key-sealing';
+import { signMessageWithKey } from './message-signing';
 import { logError } from '../log';
 import { createOrgKeyMailer, orgKeySignedMail, type OrgKeyMailer } from './org-key-notifications';
 import {
@@ -503,8 +500,7 @@ export async function signOrgKeyMessage(
       } finally {
         sealingKey.fill(0);
       }
-      const account = createWalletFromPrivateKey(privateKey);
-      const signature = await account.signMessage({ message: input.message });
+      const signature = await signMessageWithKey(privateKey, input.message);
       return {
         signature,
         address: key.address,

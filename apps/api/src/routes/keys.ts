@@ -1,6 +1,6 @@
 // Key management routes
 import { Hono } from 'hono';
-import { REGISTRY_RECORD_SIGN_REFUSED, registryRecordSignRefusal, registryTypedDataSignRefusal } from '@openkey/capability-review';
+import { messageAsksSiteErase, REGISTRY_RECORD_SIGN_REFUSED, registryRecordSignRefusal, registryTypedDataSignRefusal } from '@openkey/capability-review';
 import { createPrismaClient } from '@openkey/db';
 import { createTeeClient, seal, unseal, generatePrivateKey, getAddressFromPrivateKey, type TeeQuote } from '@openkey/tee';
 import { requireSession, type SessionContext } from '../middleware/session';
@@ -20,7 +20,7 @@ import { scheduleDefaultTinyCloudAccountForUser } from '../services/default-tiny
 import { deviceTransactionUnsupportedError } from './device-delegation-window';
 import { isPrimaryKey, PrimaryKeyConflictError, setPrimaryKey } from '../services/primary-key';
 import { listKeysForUser } from '../services/key-listing';
-import { checkSignableMessage } from '../services/siwe-origin';
+import { checkSignableMessage, hexBytes } from '../services/siwe-origin';
 import { invalidSiweMessage } from '../services/siwe-message-refusal';
 import { BIOMETRIC_REFUSAL_STATUS, biometricRefusalBody, enforceBiometricGuards } from '../services/biometric-guards';
 import {
@@ -56,6 +56,7 @@ import {
 } from '../services/approval-passkey';
 import { managedSigningCaller, messageApprovalSummary, type ApprovalStepUpContext } from '../services/approval-step-up';
 
+import { signMessageWithKey } from '../services/message-signing';
 import { log, logError } from '../log';
 const prisma = createPrismaClient();
 const tee = createTeeClient();
@@ -328,6 +329,11 @@ function registryTypedDataRefusalResponse(body: { domain?: unknown; types?: unkn
   return { error: REGISTRY_RECORD_SIGN_REFUSED.apiMessage, code: REGISTRY_RECORD_SIGN_REFUSED.code };
 }
 
+/** `tinycloud.site/erase` is signed for no site: refused first, before the requesting origin counts or a passkey is offered. */
+function siteEraseRefusalResponse(message: string) {
+  return messageAsksSiteErase(message) ? appKeyRefusalBody({ reason: 'owner_only' }, 'non_browser') : null;
+}
+
 function orgIssuerAuthorizationRefusal(value: unknown) {
   if (!containsOrgIssuerAuthorizationPrefix(value)) return null;
   return { error: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE };
@@ -392,6 +398,8 @@ keysRouter.post('/:keyId/sign/passkey', async (c) => {
   const keyId = c.req.param('keyId');
   const body = await c.req.json<SignBody>();
   if (typeof body.message !== 'string') return c.json({ error: 'message must be a string' }, 400);
+  const siteEraseRefusal = siteEraseRefusalResponse(body.message);
+  if (siteEraseRefusal) return c.json(siteEraseRefusal, 403);
   const orgIssuerRefusal = orgIssuerAuthorizationRefusal(body.message);
   if (orgIssuerRefusal) return c.json(orgIssuerRefusal, 403);
   const registryRefusal = registryRecordRefusalResponse(body);
@@ -449,9 +457,11 @@ keysRouter.post('/:keyId/sign', async (c) => {
   if (typeof body.message !== 'string') {
     return c.json({ error: 'message must be a string' }, 400);
   }
-  if (body.format === 'raw' && !/^0x(?:[0-9a-fA-F]{2})*$/.test(body.message)) {
+  if (body.format === 'raw' && !hexBytes(body.message)) {
     return c.json({ error: 'raw message must be even-length 0x hex' }, 400);
   }
+  const siteEraseRefusal = siteEraseRefusalResponse(body.message);
+  if (siteEraseRefusal) return c.json(siteEraseRefusal, 403);
   const orgIssuerRefusal = orgIssuerAuthorizationRefusal(body.message);
   if (orgIssuerRefusal) return c.json(orgIssuerRefusal, 403);
   const registryRefusal = registryRecordRefusalResponse(body);
@@ -538,9 +548,6 @@ keysRouter.post('/:keyId/sign', async (c) => {
   const sealingKey = await deriveKeyForRecord(tee, key);
   const privateKey = await unseal(key.sealedBlob!, sealingKey) as Hex;
 
-  const { createWalletFromPrivateKey } = await import('@openkey/tee');
-  const account = createWalletFromPrivateKey(privateKey);
-
   // personal_sign adds EIP-191 prefix, raw signs the message directly
   const format = body.format || 'personal_sign';
   // Bound bootstrap's synchronous wait; background work keeps its existing lock/heartbeat. A sign-in that
@@ -558,9 +565,7 @@ keysRouter.post('/:keyId/sign', async (c) => {
     log('error', 'tinycloud_bootstrap_failed', bootstrap.errorCode);
   }
 
-  const signature = await account.signMessage({
-    message: format === 'raw' ? { raw: body.message as Hex } : body.message,
-  });
+  const signature = await signMessageWithKey(privateKey, format === 'raw' ? { raw: body.message as Hex } : body.message);
 
   return c.json({
     signature,

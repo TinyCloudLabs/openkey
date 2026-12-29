@@ -7,7 +7,9 @@
 // ReCap cannot be read exactly is refused.
 
 import {
+  asksSiteErase,
   elevatedKindOf,
+  messageAsksSiteErase,
   signingActionRefusal,
   type SigningActionRefusalReason,
 } from '@openkey/capability-review';
@@ -16,6 +18,8 @@ import { decodeHexUtf8, isSiweShaped } from './siwe-origin';
 
 export type AppKeyRefusalReason =
   | 'key_delete'
+  /** An ability no app may hold (`asksSiteErase`). Same code as `apps_key`, its own words. */
+  | 'owner_only'
   | 'signing_witness_audience'
   | 'signing_unscoped'
   | 'signing_wildcard'
@@ -72,6 +76,7 @@ const GROUP_PARTIAL_MESSAGE =
   "App keys can only be approved together, so OpenKey didn't approve this request.";
 const KEY_DELETE_MESSAGE =
   "Apps can't be given permission to delete keys, so OpenKey didn't approve this request.";
+export const OWNER_ONLY_MESSAGE = "Apps can't be given this permission, so OpenKey didn't approve this request.";
 const SIGNING_WITNESS_MESSAGE =
   "Proof signing cannot target a credential issuer or witness, so OpenKey didn't approve this request.";
 const SIGNING_UNSCOPED_MESSAGE =
@@ -235,6 +240,7 @@ function refusalForResourcesAndCaveats(
 
   for (const [resource, abilities] of entryResources) {
     if (abilities.some(isKeyDeleteAbility)) return { reason: 'key_delete' };
+    if (abilities.some((ability) => asksSiteErase(resource, ability))) return { reason: 'owner_only' };
     if (isAppsKeyResource(resource) && !isAdmitted(resource, abilities, admitted)) {
       appsKey = parseKeyResource(resource) ? 'apps_key' : 'apps_key_unparsed';
     }
@@ -376,7 +382,22 @@ export function messageCarriesRenewalLease(message: string): boolean {
 }
 
 /**
- * Look for `apps/` key resources and `key.delete` abilities in every
+ * Do requested permission entries ask for `tinycloud.site/erase`? Read as sent, before a session or an
+ * approval is prepared: an action may be the full ability or the verb alone, under either spelling of the service.
+ */
+export function permissionsAskSiteErase(permissions: unknown): boolean {
+  return Array.isArray(permissions) && permissions.some((entry) => {
+    const { service, space, actions } = (entry ?? {}) as { service?: unknown; space?: unknown; actions?: unknown };
+    if (!Array.isArray(actions)) return false;
+    const resource = typeof space === 'string' ? space : '';
+    const prefix = String(service ?? '').replace(/^(?!tinycloud\.)/i, 'tinycloud.');
+    return actions.some((action) => typeof action === 'string'
+      && (asksSiteErase(resource, action) || asksSiteErase(resource, `${prefix}/${action}`)));
+  });
+}
+
+/**
+ * Look for `apps/` key resources, `key.delete` and owner-only abilities in every
  * `urn:recap:` resource of one SIWE message, and for a ReCap that cannot be
  * read. `key.delete` is reported ahead of an `apps/` resource. Text that is not
  * SIWE-shaped has no ReCap and passes.
@@ -395,6 +416,7 @@ export function appKeyRefusalForSiwe(
   entries?: readonly RecapEntryLike[],
   admitted?: readonly AdmittedAppKey[],
 ): AppKeyRefusal | null {
+  if (messageAsksSiteErase(siwe)) return { reason: 'owner_only' };
   const rawResources = recapResourceAbilityCaveats(siwe);
   if (rawResources === null) return { reason: 'recap_unreadable' };
   const entryResources: Array<[string, string[]]> = [];
@@ -428,6 +450,7 @@ export function appKeyRefusalStatus(refusal: AppKeyRefusal): 400 | 403 {
 
 export function appKeyRefusalMessage(refusal: AppKeyRefusal, source: AppKeyRequestSource): string {
   if (refusal.reason === 'key_delete') return KEY_DELETE_MESSAGE;
+  if (refusal.reason === 'owner_only') return OWNER_ONLY_MESSAGE;
   if (refusal.reason === 'signing_witness_audience') return SIGNING_WITNESS_MESSAGE;
   if (refusal.reason === 'signing_unscoped') return SIGNING_UNSCOPED_MESSAGE;
   if (refusal.reason === 'signing_wildcard') return SIGNING_WILDCARD_MESSAGE;

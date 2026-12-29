@@ -3,6 +3,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   buildStatements,
+  buildSummaryStatements,
   type CapabilityAction,
   type CapabilityGrant,
 } from "../src/index.js";
@@ -81,5 +82,83 @@ describe("secrets KV statements with a delete", () => {
     for (const other of ["tinycloud.kv/admin", "tinycloud.kv/grant", "tinycloud.kv/revoke"]) {
       expect(texts(["tinycloud.kv/del", other]).join(" ")).toContain(`nknown action: ${other}`);
     }
+  });
+});
+
+describe("secrets save summary", () => {
+  const values = (path: string, verbs = ["get", "put"]): CapabilityGrant => ({
+    ...secretsKvGrant(verbs.map((verb) => `tinycloud.kv/${verb}`)),
+    path,
+  });
+  const key = (path: string): CapabilityGrant => {
+    const resource = `urn:tinycloud:encryption:did:pkh:eip155:1:${ACCOUNT}:default/${path}`;
+    return {
+      ...secretsKvGrant(["tinycloud.encryption/key.create", "tinycloud.encryption/decrypt"]),
+      family: "encryption-decrypt",
+      service: "tinycloud.encryption",
+      space: resource,
+      path: "",
+    };
+  };
+  const secret = values("vault/secrets/DEMO_TOKEN");
+  const secretKey = key("secrets/demo_token");
+  const permissionCheck: CapabilityGrant = {
+    ...secretsKvGrant(["tinycloud.capabilities/read"]),
+    family: "bootstrap-capabilities",
+    service: "tinycloud.capabilities",
+    path: "",
+  };
+  const summary = (...grants: CapabilityGrant[]) => buildSummaryStatements(grants).map((row) => row.primaryText);
+
+  it("names the one secret whose value and key are requested alongside a permission check", () => {
+    expect(summary(permissionCheck, secret, secretKey)).toEqual([
+      "See which permissions are already granted",
+      "Read and update the secret DEMO_TOKEN",
+      "Read the secret DEMO_TOKEN",
+    ]);
+  });
+
+  it.each(["SECRETS", "secrets:extra"])("keeps the save row plural in the noncanonical space %s", (suffix) => {
+    const space = `tinycloud:pkh:eip155:1:${ACCOUNT}:${suffix}`;
+    expect(summary({ ...secret, space }, secretKey)).toEqual([
+      "Read and update secret values",
+      "Read the secret DEMO_TOKEN",
+    ]);
+  });
+
+  it("names the scope as well as the secret", () => {
+    expect(summary(values("vault/secrets/scoped/recipes/DEMO_TOKEN"), key("secrets/scoped/recipes/demo_token"))).toEqual([
+      "Read and update the secret DEMO_TOKEN from recipes",
+      "Read the secret DEMO_TOKEN from recipes",
+    ]);
+  });
+
+  it("keeps the value row plural when more than one exact secret is requested", () => {
+    expect(summary(secret, secretKey, values("vault/secrets/OTHER_TOKEN"), key("secrets/other_token"))).toContain(
+      "Read and update secret values",
+    );
+  });
+
+  it("keeps the value row plural for a scope prefix or all secrets, even beside an exact grant", () => {
+    for (const prefix of ["vault/secrets/scoped/recipes/", "vault/secrets/"]) {
+      expect(summary(secret, values(prefix))).toEqual(["Read and update secret values"]);
+    }
+    expect(summary(secret, key("secrets/"))).not.toContain("Read and update the secret DEMO_TOKEN");
+  });
+
+  it("does not turn a delete into a save or change a named read", () => {
+    expect(summary(values(secret.path, ["del"]))).toEqual(["Delete secret values"]);
+    const decrypt = { ...secretKey, actions: secretKey.actions.filter((action) => action.ability.endsWith("/decrypt")) };
+    expect(summary({ ...values(secret.path, ["get"]), family: "secret-read" }, decrypt)).toEqual([
+      "Read the secret DEMO_TOKEN",
+    ]);
+  });
+
+  it("does not change an ordinary app data request", () => {
+    expect(summary({
+      ...values("recipes/"),
+      family: "own-app-data",
+      space: `tinycloud:pkh:eip155:1:${ACCOUNT}:applications`,
+    })).toEqual(["Read and update application data"]);
   });
 });
