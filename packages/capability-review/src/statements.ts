@@ -497,6 +497,8 @@ const WHOLE_VAULT_PATHS = new Set([
   "secrets/",
 ]);
 
+const READ_UPDATE_SECRETS_ROW = "Read and update secret values";
+
 const KV_SERVICES = new Set(["tinycloud.kv", "kv"]);
 const SQL_SERVICES = new Set(["tinycloud.sql", "sql"]);
 const CAPABILITY_SERVICES = new Set(["tinycloud.capabilities", "capabilities"]);
@@ -1893,7 +1895,7 @@ export function buildStatement(input: CapabilityGrant): StatementEntry {
         primaryText:
           grant.ownedBySelf === false
             ? "Read and update another user's secret values"
-            : "Read and update secret values",
+            : READ_UPDATE_SECRETS_ROW,
         service,
         resource,
       };
@@ -2508,6 +2510,29 @@ function secretKeyRows(
 
 const KV_GET_ABILITIES = new Set(["tinycloud.kv/get", "kv/get"]);
 
+/** Name a save only for one exact record, its key, and the permission check used to apply the grant. */
+function oneSecretSaveText(grants: readonly CapabilityGrant[]): string | null {
+  const save = grants.find(({ actions }) => actions.length === 2 &&
+    actions.some(({ ability }) => KV_GET_ABILITIES.has(ability)) &&
+    actions.some(({ ability }) => ability === "tinycloud.kv/put" || ability === "kv/put"));
+  if (!save || !SIGNER_SECRETS_SPACE.test(save.space)) return null;
+  const secret = ownSecretKvOf(save);
+  if (!secret) return null;
+  for (const grant of grants) {
+    if (grant === save) continue;
+    if (grant.space === save.space && grant.ownedBySelf === true && grant.serviceMismatch !== true &&
+      grant.path === "" && CAPABILITY_SERVICES.has(grant.service) && grant.actions.length === 1 &&
+      RECOGNIZED_CAPABILITY_ACTIONS.has(grant.actions[0]!.ability)) continue;
+    if (ownSecretKeyPath(grant) !== secret.keyPath || grant.actions.length === 0 ||
+      !grant.actions.every(({ ability }) => {
+        const verb = namedKeyVerbOf(ability);
+        return verb === "create" || verb === "decrypt";
+      })) return null;
+  }
+  const scope = secretScopeOfKeyPath(secret.keyPath);
+  return `Read and update the secret ${secret.name}${scope === null ? "" : `${SECRET_SCOPE_JOIN}${scope}`}`;
+}
+
 /** The row a read of secrets the review cannot place reads as. */
 const READ_SECRETS_ROW = "Read secrets";
 
@@ -2567,6 +2592,7 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
     .map((row) => exactSecretRead(row.grant));
   const [firstRead] = reads;
   const namedRead = firstRead && reads.every((read) => read !== null && read.key === firstRead.key) ? firstRead.name : null;
+  const saveText = oneSecretSaveText(grants);
   const grouped = new Map<string, SummaryStatement>();
   for (const { grant, statements } of rows) {
     if (credentialsGrantVerbs(grant) !== null) {
@@ -2592,7 +2618,9 @@ export function buildSummaryStatements(grants: readonly CapabilityGrant[]): Summ
       continue;
     }
     for (const statement of statements) {
-      const primaryText = statement.primaryText === READ_SECRETS_ROW && namedRead !== null ? secretReadText(namedRead) : statement.primaryText;
+      let { primaryText } = statement;
+      if (primaryText === READ_SECRETS_ROW && namedRead !== null) primaryText = secretReadText(namedRead);
+      if (primaryText === READ_UPDATE_SECRETS_ROW && saveText !== null) primaryText = saveText;
       const isComputeOrSigning =
         grant.family === "signing-key" ||
         grant.family === "compute" ||

@@ -85,6 +85,24 @@ for (const surface of [
     });
   }
 
+  for (const format of ['text', 'hex'] as const) {
+    test(`${surface.name} refuses tinycloud.site/erase (${format}), its own origin included`, async ({ page }) => {
+      const apiCalls = await openFrame(page, surface.route, surface.query);
+      const origin = await page.evaluate(() => ({ origin: location.origin, host: location.host }));
+      const recap = Buffer.from(JSON.stringify({ att: { [`tinycloud:site:did:pkh:eip155:1:${address}/*`]: { 'tinycloud.site/erase': [{}] } }, prf: [] })).toString('base64url');
+      const siwe = [
+        `${origin.host} wants you to sign in with your Ethereum account:`, address, '', '', `URI: ${origin.origin}`, 'Version: 1', 'Chain ID: 1',
+        'Nonce: abcdefgh12345678', 'Issued At: 2026-01-01T00:00:00.000Z', 'Resources:', `- urn:recap:${recap}`,
+      ].join('\n');
+      await send(page, { type: 'openkey:sign:request', requestId: 'phase-1', protocolVersion: surface.proto, keyId: 'selected-key', message: format === 'hex' ? hex(siwe) : siwe });
+      const refusal = page.frameLocator('#sign').getByTestId('site-erase-refusal');
+      await expect(refusal).toContainText("It asks for a permission that apps can't be given. Nothing was signed.");
+      await expect(page.frameLocator('#sign').getByRole('button', { name: /approve/i })).toHaveCount(0);
+      await expect.poll(async () => (await received(page)).find((m) => m.type === 'openkey:sign:response')?.error?.message).toBe('APP_KEY_GRANT_REFUSED');
+      expect(apiCalls.filter((url) => url.includes('/sign') || url.includes('authorize-sign'))).toEqual([]);
+    });
+  }
+
   test(`${surface.name} still shows the approval card for an ordinary message`, async ({ page }) => {
     await openFrame(page, surface.route, surface.query);
     await send(page, {

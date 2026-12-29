@@ -1,4 +1,5 @@
 import { getTypesForEIP712Domain, hashDomain } from "viem";
+import { hexBytes } from "./siwe-origin.js";
 
 // Hardening: registry record signing. A signed location-registry record (v1 or v2) is signed as its canonical JSON,
 // text or the 0x hex of its UTF-8 bytes. Such a payload is signed only for the TinyCloud One, Home, Secrets and Share production
@@ -29,15 +30,14 @@ export const REGISTRY_RECORD_SIGN_REFUSED = {
 const V1_FIELDS = ["version", "subject", "multiaddrs", "updated_at", "sequence"] as const;
 const V2_FIELDS = ["version", "subject", "nodes", "spaces", "encryptionNode", "updated_at", "sequence"] as const;
 
-/** Even-length `0x` hex, either case of the digits. */
-const HEX_MESSAGE = /^0[xX](?:[0-9a-fA-F]{2})*$/;
+/** The bytes of even-length `0x` or `0X` hex. */
+function anyHexBytes(message: string): Uint8Array<ArrayBuffer> | null {
+  return hexBytes(message.startsWith("0X") ? `0x${message.slice(2)}` : message);
+}
 
 function hexToUtf8(message: string): string | null {
-  if (!HEX_MESSAGE.test(message)) return null;
-  const digits = message.slice(2);
-  const bytes = new Uint8Array(digits.length / 2);
-  for (let i = 0; i < bytes.length; i++) bytes[i] = Number.parseInt(digits.slice(i * 2, i * 2 + 2), 16);
-  return new TextDecoder("utf-8").decode(bytes);
+  const bytes = anyHexBytes(message);
+  return bytes && new TextDecoder().decode(bytes);
 }
 
 function isRecordObject(text: string): boolean {
@@ -208,10 +208,8 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 
 /** Strict UTF-8 decode of `0x` hex; null when the hex or the bytes are not valid. */
 function hexToStrictUtf8(message: string): string | null {
-  if (!HEX_MESSAGE.test(message)) return null;
-  const digits = message.slice(2);
-  const bytes = new Uint8Array(digits.length / 2);
-  for (let i = 0; i < bytes.length; i++) bytes[i] = Number.parseInt(digits.slice(i * 2, i * 2 + 2), 16);
+  const bytes = anyHexBytes(message);
+  if (!bytes) return null;
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch (error) {

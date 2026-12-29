@@ -169,12 +169,29 @@ export function checkSiweOrigin(text: string, requestOrigin: string | null | und
   return { siwe: true, ok: true };
 }
 
+/** The bytes `0x…` hex stands for, or null when it is not even-length hex. Read digit by digit, whatever its length. */
+export function hexBytes(value: string): Uint8Array<ArrayBuffer> | null {
+  if (value.length % 2 !== 0 || !value.startsWith('0x')) return null;
+  const bytes = new Uint8Array(value.length / 2 - 1);
+  for (let i = 0; i < bytes.length; i++) {
+    const high = hexDigit(value.charCodeAt(2 + i * 2));
+    const low = hexDigit(value.charCodeAt(3 + i * 2));
+    if (high < 0 || low < 0) return null;
+    bytes[i] = high * 16 + low;
+  }
+  return bytes;
+}
+
+function hexDigit(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 97 && code <= 102) return code - 87;
+  return code >= 65 && code <= 70 ? code - 55 : -1;
+}
+
 /** Decode `0x…` hex as UTF-8 text, or null when it is not hex text. */
 export function decodeHexUtf8(value: string): string | null {
-  if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(value)) return null;
-  const bytes = new Uint8Array((value.length - 2) / 2);
-  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(value.slice(2 + i * 2, 4 + i * 2), 16);
-  return new TextDecoder().decode(bytes);
+  const bytes = hexBytes(value);
+  return bytes?.length ? new TextDecoder().decode(bytes) : null;
 }
 
 /**

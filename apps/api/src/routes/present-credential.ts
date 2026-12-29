@@ -9,7 +9,7 @@
 // Every route needs an OpenKey browser Origin and a session. The site's audience comes from the screen, which takes it
 // only from the verified origin of the page that opened it.
 import { Hono, type Context } from 'hono';
-import { createWalletFromPrivateKey } from '@openkey/tee';
+import { SigningRefused, signMessageWithKey } from '../services/message-signing';
 import { createPrismaClient } from '@openkey/db';
 import { completeEmailProof, requestEmailProofCode } from '@tinycloud/node-sdk-credentials/credentials';
 import { rejectNonOpenKeySignRequest } from '../middleware/browser-control';
@@ -70,8 +70,7 @@ export function livePresentCredentialDeps(): PresentCredentialDeps {
     unsealKey: async (key) => await unsealManagedKey(key, sealed(key)),
     signText: async (key, message) => await signManagedKey(key, sealed(key), message),
     signBytes: async (key, bytes) => {
-      const privateKey = await unsealManagedKey(key, sealed(key));
-      return await createWalletFromPrivateKey(privateKey).signMessage({ message: { raw: bytes } });
+      return await signMessageWithKey(await unsealManagedKey(key, sealed(key)), { raw: bytes });
     },
     passkeyOffer: async (subject, binding, sensitivity) => await approvalPasskeyOffer(db(), subject, binding, sensitivity),
     passkeyCheck: async (subject, binding, sensitivity, assertion) =>
@@ -141,6 +140,7 @@ export function createPresentCredentialRouter(service: PresentCredentialService)
     try {
       return c.json(await service[method](subject, body));
     } catch (error) {
+      if (error instanceof SigningRefused) return error.getResponse();
       if (error instanceof PresentCredentialPasskeyRefusal) {
         return c.json({ ...error.refusal, passkey: error.passkey }, 403);
       }

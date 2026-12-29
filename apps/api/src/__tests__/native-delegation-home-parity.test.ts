@@ -172,5 +172,6 @@ describe('PAR stays inside the Home ceiling', () => {
     const narrow = accepted({ ...homeCeiling, kv: { ...homeCeiling.kv, actions: ['get', 'list'] } });
     expect(exceeds([homeRequest[14]], narrow)).toBe('KV permission exceeds ceiling');
     expect(exceeds([{ service: 'tinycloud.space', space: 'applications', path: '', actions: ['tinycloud.space/info'] }])).toBe('unsupported service');
+    expect(exceeds([{ service: 'tinycloud.site', space: 'applications', path: '', actions: ['tinycloud.site/erase'] }])).toBe('unsupported service');
   });
 });

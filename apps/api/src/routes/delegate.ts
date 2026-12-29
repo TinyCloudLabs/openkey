@@ -25,7 +25,7 @@ import {
   makeSpaceId,
   siweToDelegationHeaders,
 } from '@tinycloud/node-sdk-wasm';
-import { buildOwnerRevocationSiwe, parseSiweFields, siweExpirationTime, type PermissionPreset } from '@openkey/capability-review';
+import { buildOwnerRevocationSiwe, messageAsksSiteErase, parseSiweFields, siweExpirationTime, type PermissionPreset } from '@openkey/capability-review';
 import { expandPermissionPreset } from './delegate-preset';
 import {
   canonicalizeServiceName,
@@ -179,6 +179,7 @@ import { admitApprovalDelegation, approvalRenewalOffered, approvalResultService,
 import { ApprovalResultError, type ApprovalRequestRecord } from '../services/approval-results';
 import { bindSignInRenewalRequest, recordedSignInLease, setUpSignInLease, signInRenewalFailure, takePendingSignInLease, type SignInLease } from '../services/signin-renewal';
 import type { SignInRenewalRequest } from '../services/authorization-signing';
+import { SigningRefused, signMessageWithKey } from '../services/message-signing';
 import { isTinyCloudSpaceId, spaceActivationHosts } from '../services/tinycloud-registry-placement';
 import { assertLeaseableGrant, leaseNeedsSensitiveConfirm, MAX_LEASE_SECONDS, offeredLeaseSeconds, parseRenewalChoice, RenewalLeaseError, renewalLeasesEnabled, renewalUnavailableMessage, signLease } from '../services/renewal-lease';
 import {
@@ -1348,9 +1349,7 @@ async function signWithManagedPrivateKey(privateKey: Hex, message: string) {
   if (containsOrgIssuerAuthorizationPrefix(message)) {
     throw new Error(ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE);
   }
-  const { createWalletFromPrivateKey } = await import('@openkey/tee');
-  const account = createWalletFromPrivateKey(privateKey);
-  return account.signMessage({ message });
+  return signMessageWithKey(privateKey, message);
 }
 
 function coordinationosBootstrapTrigger(address: string): string {
@@ -1491,6 +1490,7 @@ delegateRouter.post('/sign', async (c) => {
       }
       return c.json({ approved: true, signature: result.value.signature, canonicalIdentity: result.value.identity });
     } catch (error) {
+      if (error instanceof SigningRefused) throw error;
       const message = error instanceof Error ? error.message : '';
       if (message === 'canonical_key_unavailable') return c.json({ approved: false, code: 'canonical_key_unavailable', reason: 'The canonical TinyCloud key is unavailable.' }, 403);
       if (message === HOST_SIGNING_FIRST_PARTY_ONLY) return c.json({ approved: false, code: HOST_SIGNING_FIRST_PARTY_ONLY, reason: HOST_SIGNING_FIRST_PARTY_ONLY_MESSAGE }, 403);
@@ -1657,7 +1657,8 @@ delegateRouter.post('/sign', async (c) => {
         decisionId: grant.decision.decisionId,
         policyVersion: grant.decision.policyVersion,
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof SigningRefused) throw error;
       try {
         const decision = await recordCoordinationosSignerError(prisma, policy.evidence, requestId);
         return c.json(
@@ -3579,6 +3580,10 @@ delegateRouter.post('/authorize-sign-prepare', async (c) => {
   if (containsOrgIssuerAuthorizationPrefix(body.siwe)) {
     return c.json({ error: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_MESSAGE, code: ORG_ISSUER_AUTH_PERSONAL_REFUSAL_CODE }, 403);
   }
+  if (messageAsksSiteErase(body.siwe)) {
+    const refusal = { reason: 'owner_only' } as const;
+    return c.json(appKeyRefusalBody(refusal, 'browser'), appKeyRefusalStatus(refusal));
+  }
   const invalidRequestSiwe = invalidSiweMessage(body.siwe, 'characters');
   if (invalidRequestSiwe) return c.json(invalidRequestSiwe, 400);
   const ticket = handoffTicket(body);
@@ -4611,6 +4616,7 @@ delegateRouter.post('/authorize-sign', async (c) => {
       signature = await signManagedKey(key, key.sealedBlob!, signedMessage);
     } catch (e) {
       if (ticket) await activePreparedHandoffService.releaseSigning(ticket, user.id, body.authorizationContextToken, key.id);
+      if (e instanceof SigningRefused) throw e;
       return c.json(
         { error: e instanceof Error ? e.message : 'Signing failed', code: 'sign_failed' },
         500,

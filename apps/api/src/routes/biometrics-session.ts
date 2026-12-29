@@ -15,6 +15,7 @@ import {
   type BiometricsInvokeDeps,
 } from '../services/biometrics-invoke';
 import { createBiometricsSessionGrantService, type BiometricsSessionGrantDeps } from '../services/biometrics-session-grant';
+import { SigningRefused } from '../services/message-signing';
 
 const NO_STORE = { 'Cache-Control': 'no-store' } as const;
 const smallBody = bodyLimit({ maxSize: 32 * 1024, onError: (c) => c.json({ error: 'invalid_request' }, 413) });
@@ -45,6 +46,7 @@ export function createBiometricsSessionGrantRouter(database: PrismaClient, deps:
   const router = new Hono<SessionContext>();
   gate(router);
   router.onError((error, c) => {
+    if (error instanceof SigningRefused) return error.getResponse();
     if (error instanceof ConsentLinkError) return c.json(error.failure.body, error.failure.status);
     console.error('biometric session grant: unexpected error', error instanceof Error ? error.name : 'unknown');
     return c.json({ error: 'internal_error' }, 500);
@@ -72,6 +74,7 @@ export function createBiometricsInvokeRouter(database: PrismaClient, deps: Biome
   const router = new Hono();
   gate(router);
   router.onError((error, c) => {
+    if (error instanceof SigningRefused) return error.getResponse();
     if (error instanceof InvocationError) return c.json(error.failure.body, error.failure.status);
     if (error instanceof MatchError) return c.json(error.failure.body, error.failure.status);
     if (error instanceof ConsentLinkError) return c.json(error.failure.body, error.failure.status);

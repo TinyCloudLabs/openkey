@@ -44,6 +44,7 @@ import {
 import { termsRelease } from './services/terms';
 import { allowBeforeTerms, allowBeforeTermsWhen, allowBrowserBeforeTerms, createTermsSessionGuard, createTermsSubjectGuard } from './middleware/terms';
 import { oauthAdminRouter } from './routes/oauth-admin';
+import { createResourceMcpConnectionRouter } from './routes/oauth-resource-mcp-connection';
 import { createResourceIntrospectRouter } from './routes/oauth-resource-introspect';
 import { MCP_AUDIENCES, oauthValidAudiences } from './oauth-config';
 import { createOauthBrandingRouter } from './routes/oauth-branding';
@@ -57,6 +58,7 @@ import { internalMetricsRouter } from './routes/internal-metrics';
 import { scoreboardMetricsRouter } from './routes/scoreboard-metrics';
 import { organizationsRouter } from './routes/organizations';
 import { createOrgKeysRouter } from './routes/org-keys';
+import { SigningRefused } from './services/message-signing';
 import { createOrgRegistrationRouter } from './routes/org-registration';
 import { createOrgOwnerCheckRouter } from './routes/org-owner-check';
 import { ORG_OWNER_CHECK_PATH } from './services/org-owner-check';
@@ -317,6 +319,9 @@ const readSigningKeys = () => jwtApi.getJwks();
 const tokenAudiences = oauthValidAudiences(process.env.BETTER_AUTH_URL!);
 const reviewerTokenVerifier = createAccessTokenVerifier({ issuer: oauthIssuer, getJwks: readSigningKeys });
 
+// Connection status check for the hosted MCP server: a person and an app it names, without a token.
+app.route('/api/oauth/resource/mcp-connection', createResourceMcpConnectionRouter({ prisma: authPrisma }));
+
 // Token status check for registered resource servers (the hosted MCP server).
 // The provider's own /oauth2/introspect, further down, is untouched.
 app.route('/api/oauth/resource/introspect', createResourceIntrospectRouter({
@@ -573,7 +578,7 @@ app.route(ORG_OWNER_CHECK_PATH, createOrgOwnerCheckRouter({ prisma: authPrisma }
 app.notFound((c) => c.json({ error: 'Not found' }, 404));
 
 // Error handler
-app.onError(apiErrorHandler);
+app.onError((error, c) => error instanceof SigningRefused ? error.getResponse() : apiErrorHandler(error, c));
 
 // One-time startup migration: ensure all OAuth clients have full scopes
 import { createPrismaClient } from '@openkey/db';
