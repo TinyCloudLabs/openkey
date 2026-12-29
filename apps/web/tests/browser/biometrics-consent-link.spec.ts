@@ -654,7 +654,7 @@ test.describe('owner settings: voiceprint states and deletion', () => {
         await noSideways(page);
         await dialog.getByRole('button', { name: 'Delete my voiceprint' }).click();
 
-        expect(deleteCalls).toBe(1);
+        await expect.poll(() => deleteCalls).toBe(1);
         await expect(page.getByText('Your voiceprint was deleted and all access to it was revoked.')).toBeVisible();
         await expect(page.getByTestId('voiceprint-status')).toHaveText('Deleted');
         await expect(page.getByText('No voiceprint is stored for this account.')).toBeVisible();
@@ -1685,7 +1685,7 @@ test.describe('owner settings: voiceprint states and deletion', () => {
 
         // 2) Receipt download 404 keeps deletePending alert and pending card copy while showing receipt error
         await page.getByRole('button', { name: /Download receipt:/ }).click();
-        expect(receiptCalls).toBe(1);
+        await expect.poll(() => receiptCalls).toBe(1);
         await expect(pendingAlert).toBeVisible();
         await expect(
           page.getByRole('alert').filter({ hasText: 'Could not download the receipt. Try again.' }),
