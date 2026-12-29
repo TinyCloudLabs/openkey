@@ -26,6 +26,23 @@ A token is active only while the OpenKey sign-in that authorized it is active; a
 
 A token is not active if it is older than the user's current consent. Disconnecting deletes the consent and connecting again creates a new one, so a token issued before the new consent stays inactive after the user reconnects: it is `active: false` when the token's `iat` is earlier than the consent's creation time. Both are compared in whole seconds (consent times have second precision), so a token issued in the same second as the consent is active, which is the token of the sign-in that created it. A consent time OpenKey cannot read ends the token.
 
+## Connection status for the hosted MCP server
+
+`POST /api/oauth/resource/mcp-connection` answers for a person and an OAuth client, for a server that has no token of theirs at hand. Same client authentication, body limit, `401`, `429` and `503` as above, with its own rate-limit counter. The registration must allow at least one hosted MCP resource; one that allows only other resources gets `403 {"error": "access_denied"}`.
+
+The body is `application/x-www-form-urlencoded` with `sub` (the user id, a token's `sub`) and `app_client_id` (the OAuth client the tokens are issued to, a token's `azp`), each exactly once. A missing, repeated, empty or garbled id (broken percent-encoding, or characters no id has), another media type and a body over the limit are `400 {"error": "invalid_request"}`. Other fields are ignored.
+
+It answers only for apps that may ask for MCP access, that is, whose registration allows `tinycloud:mcp`. Any other app gets `422 {"error": "not_an_mcp_app"}`. That is decided from the app's registration alone, before anything about the person is read, so the answer is the same whoever is named. Apps that register themselves may ask for `tinycloud:mcp` unless they register with a narrower `scope`, so a self-registered app counts as an MCP app even if it never uses MCP access: for such an app, `consent` also shows an approval without it.
+
+A registration for one hosted MCP resource is answered about the apps of all of them: a consent is given to an app, not to an address. OpenKey alone registers these servers.
+
+`200 {"consent": <string or null>, "active": <boolean>}`:
+
+- `consent` is an opaque value for the consent the person gave this client: 43 base64url characters, the SHA-256 of a fixed label and the id of the stored consent. Approving again keeps it, whatever scopes are approved, and so do signing out, the end of the 30 days and a locked account. Disconnecting removes the consent, and connecting again makes a new one with a new value. `null` means that there is no consent; an unknown person and an unknown or removed client get the same answer.
+- `active` is true while the consent includes `tinycloud:mcp`, a recorded MCP connection of the two is within its 30 days, the account is neither locked nor held, and the client is enabled. App-review accounts, and connections that were never recorded (see [Web session lifetime](web-session-lifetime.md)), are `active: false` here while their tokens may still be active, so `active` does not replace the token status check. After a consent was withdrawn at the provider directly (`/oauth2/delete-consent`, which Settings does not use), `active` can be true too early for the next one, before its code is exchanged; use it for notices, not to decide about access.
+
+Only a `200` says anything about the consent. Every other status, including a `404` from an OpenKey version without this route, means there is no answer: keep what you have and ask again later.
+
 ## Registering a resource server
 
 A resource server is a confidential client (`public: false`, `type: web`, `client_secret_basic`) whose `metadata` holds `tinycloudResourceServer.allowedResources`, the canonical resource URLs (token audiences) it may check, and optionally `rateLimitPerMinute`. It may hold several resources, for example `https://mcp.tinycloud.xyz/mcp` and `https://mcp.tinycloud.xyz/chatgpt/mcp`. Each must be an audience OpenKey issues tokens for (`OAUTH_VALID_AUDIENCES`, plus the built-in ones); registration names any that is not.

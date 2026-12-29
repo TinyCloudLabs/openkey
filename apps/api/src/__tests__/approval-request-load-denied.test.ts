@@ -92,6 +92,15 @@ describe.serial('/load reports whether the request was declined', () => {
     expect(typeof body.expiresAt).toBe('string');
   });
 
+  test('/load refuses a request for tinycloud.site/erase before the page shows anything', async () => {
+    const id = `${ID.slice(2)}ab`;
+    requestsById.set(id, { ...request, permissions: [...request.permissions, { service: 'tinycloud.site', space: 'synthetic', path: '*', actions: ['tinycloud.site/erase'] }] });
+    const response = await post(`/approval-requests/${id}/load`, { reference: REFERENCE.replace(ID, id) });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: 'app_key_grant_refused' });
+    expect(await client.approvalRequest.count()).toBe(0);
+  });
+
   test('/load rejects malformed, unsafe, and unrepresentable grant lifetimes before storing the request', async () => {
     const invalidId = `${ID.slice(1)}a`;
     const invalidReference = REFERENCE.replace(ID, invalidId);

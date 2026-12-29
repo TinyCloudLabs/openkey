@@ -6,10 +6,11 @@
 // here: the node takes no delegation for that, only one message signed by the owner, naming the node and exactly this
 // key. The key's seed is gone from the node once it answers.
 import { randomBytes } from 'node:crypto';
+import { getAddressFromPrivateKey } from '@openkey/tee';
 import { ensureEip55, siweToDelegationHeaders } from '@tinycloud/node-sdk-wasm';
-import { Wallet } from 'ethers';
 import { BIOMETRICS_VOICEPRINT_KEY_PATH } from './biometrics-consent-link';
 import { ed25519KeyOfDid } from './did-key';
+import { signMessageWithKey } from './message-signing';
 
 /** What a node lists in `/info` when it serves named keys. */
 export const NAMED_KEYS_FEATURE = 'encryption-named-keys-v1';
@@ -82,10 +83,12 @@ export async function destroyVoiceprintKey(input: {
 }): Promise<'destroyed' | 'absent' | 'unsupported'> {
   const { nodeDid, namedKeys } = input.node;
   if (!namedKeys) return 'unsupported';
-  const wallet = new Wallet(`0x${input.privateKey}`);
-  const siwe = buildVoiceprintKeyDeleteSiwe({ address: wallet.address, nodeDid, issuedAt: new Date() });
-  const authorization = siweToDelegationHeaders({ siwe, signature: await wallet.signMessage(siwe) }) as Record<string, string>;
-  const response = await fetch(`${input.host}/encryption/networks/${ownerEncryptionNetwork(wallet.address)}/key-actions/delete`, {
+  const privateKey = `0x${input.privateKey}` as const;
+  const address = getAddressFromPrivateKey(privateKey);
+  // Not `tinyCloudSigner`, which on the owner's own node signs only for a key DID as the URI: this one is a `urn:`.
+  const siwe = buildVoiceprintKeyDeleteSiwe({ address, nodeDid, issuedAt: new Date() });
+  const authorization = siweToDelegationHeaders({ siwe, signature: await signMessageWithKey(privateKey, siwe) }) as Record<string, string>;
+  const response = await fetch(`${input.host}/encryption/networks/${ownerEncryptionNetwork(address)}/key-actions/delete`, {
     method: 'POST',
     headers: { ...authorization, 'content-type': 'application/json' },
     body: JSON.stringify({ keyPath: BIOMETRICS_VOICEPRINT_KEY_PATH }),

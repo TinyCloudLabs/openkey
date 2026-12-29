@@ -5,7 +5,7 @@
 // Other messages (plain text, raw bytes) are not SIWEs and keep their bytes.
 
 import { hasForbiddenSiweCharacter, parseSiweFields } from '@openkey/capability-review';
-import { isSiweShaped } from './siwe-origin';
+import { hexBytes, isSiweShaped } from './siwe-origin';
 
 export const INVALID_SIWE_MESSAGE_CODE = 'invalid_siwe_message';
 
@@ -28,8 +28,8 @@ export type SiweMessageRule = 'grammar' | 'characters';
  * whether the bytes hold a sign-in message. Null when `message` is not hex.
  */
 function hexText(message: string): { text: string; utf8: boolean } | null {
-  if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(message)) return null;
-  const bytes = Uint8Array.from(message.slice(2).match(/../g)!, (pair) => parseInt(pair, 16));
+  const bytes = hexBytes(message);
+  if (!bytes?.length) return null;
   try {
     return { text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), utf8: true };
   } catch {

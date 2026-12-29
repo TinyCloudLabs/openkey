@@ -22,6 +22,8 @@ import { isListedErrorCode, log } from '../log';
 import { mayProvision, OWN_PAGE_APPROVAL_ENABLED, ownPageProvisionAuthority, type ProvisionAuthority } from './provision-authority';
 import { trackTinyCloudBootstrapBackground } from './tinycloud-bootstrap-background';
 import { TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS } from './tinycloud-hosts';
+import { signMessageWithKey } from './message-signing';
+import type { Hex } from 'viem';
 import {
   bootstrapExecutorOverridden,
   ensureTinyCloudBootstrap,
@@ -225,11 +227,7 @@ async function publishIfAbsent(
         subject: registryOwnerSubjectV1(address),
         signer: {
           type: 'did:pkh',
-          signMessage: async (message: string) => {
-            const teePackage = '@openkey/tee';
-            const { createWalletFromPrivateKey } = await import(teePackage);
-            return createWalletFromPrivateKey(privateKey).signMessage({ message });
-          },
+          signMessage: (message: string) => signMessageWithKey(privateKey as Hex, message),
         },
         memberships: BOOTSTRAP_SPACE_NAMES.map((name) => ({ space: accountSpaceUri(address, name), node, mode: 'read-write' as const })),
         encryptionNode: node,

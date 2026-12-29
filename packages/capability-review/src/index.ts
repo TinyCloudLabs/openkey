@@ -28,6 +28,7 @@ export * from "./owner-revocation.js";
 export * from "./secret-keys.js";
 export * from "./siwe-fields.js";
 export * from "./registry-record.js";
+export * from "./site-erase.js";
 export * from "./credential-signing.js";
 export * from "./credentials-space.js";
 export * from "./renewal-sensitive.js";

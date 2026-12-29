@@ -8,6 +8,7 @@ import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk';
 import { createTeeClient, generatePrivateKey, getAddressFromPrivateKey, seal } from '@openkey/tee';
 import { Prisma, type PrismaClient } from '@openkey/db';
 import { createSealingContext } from './key-sealing';
+import { tinyCloudSigner } from './message-signing';
 import { lockReviewer, holdReviewer, settleReviewerVerifier, seedReviewerTerms } from './reviewer-accounts';
 import { TRUSTED_TINYCLOUD_BOOTSTRAP_HOSTS } from './tinycloud-hosts';
 import { logReviewer } from '../log';
@@ -116,7 +117,7 @@ export async function provisionReviewer(
   settleReviewerVerifier(store, binding.installEpoch);
   if (wasReset) logReviewer('reviewer_admin', 'reset', store);
   const node = new TinyCloudNode({
-    host: config.nodeHost, privateKey, prefix: 'applications', sessionExpirationMs: 3600_000,
+    host: config.nodeHost, signer: tinyCloudSigner(privateKey), prefix: 'applications', sessionExpirationMs: 3600_000,
     manifest: reviewerManifest(store),
     autoCreateSpace: true, autoBootstrapAccount: false, enablePublicSpace: false,
     includeAccountRegistryPermissions: false, autoDiscoverLocalNode: false,

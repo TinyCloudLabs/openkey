@@ -11,6 +11,7 @@ import { getAddress } from 'viem';
 import type { LocationRecordV2 } from '@tinycloud/sdk-core';
 import { heldPrefix, type HeldStoreReader } from '@tinycloud/sdk-core-credentials/held-credentials';
 import { accountSpaceUri, readNodeDid } from './account-setup';
+import { tinyCloudSigner } from './message-signing';
 import { canonicalOwnNodeOrigin } from './own-node-egress';
 import { fetchVerifiedLocationRecord, isTrustedTinyCloudNode } from './space-registration';
 import { trustedTinyCloudBootstrapHost } from './tinycloud-bootstrap';
@@ -68,7 +69,7 @@ export type CreateCredentialsNode = (input: {
 
 export const createCredentialsNode: CreateCredentialsNode = (input) => new TinyCloudNode({
   host: input.host,
-  privateKey: input.privateKey,
+  signer: tinyCloudSigner(input.privateKey, { ownNode: input.userNode }),
   prefix: CREDENTIALS_SPACE,
   manifest: input.manifest,
   sessionExpirationMs: CREDENTIALS_SESSION_MS,

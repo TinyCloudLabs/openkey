@@ -42,7 +42,7 @@ export default defineConfig({
     },
     {
       name: 'webkit-sign-handshake',
-      testMatch: ['**/sdk-sign-handshake.spec.ts', '**/sdk-modal-top-layer.spec.ts', '**/sdk-wallet-picker.spec.ts'],
+      testMatch: '**/sdk-{sign-handshake,modal-top-layer,wallet-picker,request-lifecycle}.spec.ts',
       use: { ...devices['Desktop Safari'] },
     },
   ],

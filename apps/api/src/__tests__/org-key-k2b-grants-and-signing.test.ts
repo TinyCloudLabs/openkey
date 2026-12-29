@@ -959,6 +959,15 @@ describe('Org Key K2b: Admin Invites, Roles, Org Signing, Audits, and Mail Notif
     expect(otherRes.status).toBe(403);
     expect((otherRes.body as { code: string }).code).toBe('org_space_outside_org_refused');
 
+    // So is tinycloud.site/erase
+    const siteEraseSiwe = buildRecapSiwe({
+      address: org.address,
+      att: { [`tinycloud:site:did:pkh:eip155:1:${org.address}/*`]: { 'tinycloud.site/erase': [{}] } },
+    });
+    const siteEraseRes = await challengeAndSign(owner, siteEraseSiwe);
+    expect(siteEraseRes.status).toBe(403);
+    expect((siteEraseRes.body as { code: string }).code).toBe('org_space_outside_org_refused');
+
     // Admin delegation > 30 days refused, renewal delegation > 365 days refused
     const over30dAdminSiwe = buildRecapSiwe({
       address: org.address,

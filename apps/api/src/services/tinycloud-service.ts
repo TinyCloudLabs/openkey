@@ -1,7 +1,8 @@
 // TinyCloud service - manages TinyCloud sessions and operations on behalf of users
 import { TinyCloudNode, type Manifest } from '@tinycloud/node-sdk';
 import { SECRETS_SPACE } from '@tinycloud/bootstrap';
-import { Wallet } from 'ethers';
+import { getAddressFromPrivateKey } from '@openkey/tee';
+import { tinyCloudSigner } from './message-signing';
 import { isReservedSecretKey } from './reserved-secret-scopes';
 
 const TINYCLOUD_URL = process.env.TINYCLOUD_URL || 'https://node.tinycloud.xyz';
@@ -63,9 +64,9 @@ export function sessionManifest(prefix: string, address: string): Manifest {
 export function createSessionNode(privateKey: string, prefix: string): TinyCloudNode {
   return new TinyCloudNode({
     host: TINYCLOUD_URL,
-    privateKey,
+    signer: tinyCloudSigner(privateKey),
     prefix,
-    manifest: sessionManifest(prefix, new Wallet(`0x${privateKey}`).address),
+    manifest: sessionManifest(prefix, getAddressFromPrivateKey(`0x${privateKey}`)),
     sessionExpirationMs: SESSION_EXPIRATION_MS,
     autoCreateSpace: true,
     includeAccountRegistryPermissions: false,
