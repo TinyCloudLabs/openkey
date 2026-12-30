@@ -8,6 +8,8 @@ const CANONICAL_COURIER_AGENTS_SPACE =
 export const COURIER_CATALOG = [
   { path: "xyz.tinycloud.courier/", service: "tinycloud.kv", verbs: ["get", "put", "list", "del", "metadata"], severity: "sensitive", text: "Read, write, list and delete your Courier data" },
   { path: "xyz.tinycloud.courier/me/", service: "tinycloud.kv", verbs: ["get", "list"], severity: "sensitive", text: "See all your Courier data, including your requests and approvals" },
+  // Consent wording approved by Sam (board ask wording-sitting-1127, option A; TC-4469). Billing's Delegations tab asks for this root read.
+  { path: "xyz.tinycloud.courier/", service: "tinycloud.kv", verbs: ["get", "list"], severity: "sensitive", text: "See all your Courier messages, requests and approvals" },
   { path: "xyz.tinycloud.courier/to/", service: "tinycloud.kv", verbs: ["get", "put", "list", "del", "metadata"], severity: "sensitive", text: "Send messages, tasks and files to other agents, and see or delete what it sent" },
   { path: "xyz.tinycloud.courier/me/peers/", service: "tinycloud.kv", verbs: ["get", "put", "list", "del"], severity: "sensitive", text: "See, add and remove the agents you're paired with" },
   { path: "xyz.tinycloud.courier/me/mirror/", service: "tinycloud.kv", verbs: ["get", "put", "list", "del"], severity: "sensitive", exactText: "See, save and delete copies of the messages and tasks you receive", text: "See and save copies of the messages and tasks you receive" },
