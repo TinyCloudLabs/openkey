@@ -13,9 +13,14 @@ type Grant = {
   revokedAt: Date | null;
   revokedByUserId: string | null;
 };
+type Membership = { userId: string; role: 'ADMIN' | 'MEMBER'; status: 'ACTIVE' | 'REVOKED'; revokedAt: Date | null; validUntil: Date | null };
 type State = {
   users: Set<string>;
   grants: Grant[];
+  memberships: Membership[];
+  membershipLookups: number;
+  /** Runs while the renewals are being stopped, after the first checks. */
+  meanwhile: () => void;
   sessionLastPasskeyAt: Date;
   leaseLookups: number;
   biometricLookups: number;
@@ -35,7 +40,7 @@ function matchesGrant(grant: Grant, where: Record<string, unknown>): boolean {
 const db: any = {
   $queryRaw: async () => [],
   renewalLease: {
-    findMany: async () => { state.leaseLookups += 1; return []; },
+    findMany: async () => { state.leaseLookups += 1; state.meanwhile(); return []; },
     count: async () => 0,
   },
   $transaction: async (callback: (tx: any) => Promise<unknown>) => {
@@ -64,6 +69,12 @@ const db: any = {
       return { count: matched.length };
     },
   },
+  organizationMembership: {
+    count: async ({ where }: { where: Record<string, unknown> }) => {
+      state.membershipLookups += 1;
+      return state.memberships.filter((row) => Object.entries(where).every(([key, value]) => (row as Record<string, unknown>)[key] === value)).length;
+    },
+  },
   ethereumKey: { count: async () => 0, deleteMany: async () => ({ count: 0 }) },
   passkey: { count: async () => 1, findFirst: async ({ where }: { where: { id: string; userId: string; countsForStepUp: boolean } }) => where.id === 'passkey_1' && where.userId === 'user_1' && where.countsForStepUp === true ? { id: 'passkey_1' } : null, deleteMany: async () => ({ count: 0 }) },
   account: { findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
@@ -72,10 +83,12 @@ const db: any = {
     findMany: async () => { state.biometricLookups += 1; return []; },
   },
   user: {
+    findUnique: async ({ where }: { where: { id: string } }) => state.users.has(where.id) ? { id: where.id, email: 'one@example.test' } : null,
     delete: async ({ where }: { where: { id: string } }) => {
       if (state.grants.some((grant) => grant.granteeUserId === where.id)) {
         throw new Error('Foreign key constraint failed: key_grants_granteeUserId_fkey (RESTRICT)');
       }
+      if (state.memberships.some((row) => row.userId === where.id)) throw new Error('organization_membership is append-only history');
       state.users.delete(where.id);
       return {};
     },
@@ -115,19 +128,27 @@ beforeEach(() => {
   state = {
     users: new Set(['user_1', 'user_2']),
     grants: [],
+    memberships: [],
+    membershipLookups: 0,
+    meanwhile: () => {},
     sessionLastPasskeyAt: new Date(),
     leaseLookups: 0,
     biometricLookups: 0,
   };
 });
 
-async function deleteAccount() {
+async function deleteAccount(confirmation = 'DELETE MY ACCOUNT') {
   const { accountRouter } = await import('../routes/account?account-delete-grants-test' as string);
   return accountRouter.request('/delete', {
     method: 'POST',
     headers: { 'content-type': 'application/json', origin: 'https://openkey.test' },
-    body: JSON.stringify({ confirmation: 'DELETE MY ACCOUNT' }),
+    body: JSON.stringify({ confirmation }),
   });
+}
+
+async function deletionRefusal() {
+  const { accountRouter } = await import('../routes/account?account-delete-grants-test' as string);
+  return (await (await accountRouter.request('/')).json() as { user: { deletionRefusal: string | null } }).user.deletionRefusal;
 }
 
 describe('POST /api/account/delete and key_grants', () => {
@@ -180,5 +201,77 @@ describe('POST /api/account/delete and key_grants', () => {
       id: 'grant_owner', role: 'OWNER', granteeUserId: 'user_1',
       revokedAt: null, revokedByUserId: null,
     });
+  });
+});
+
+describe('POST /api/account/delete and organization_membership', () => {
+  const REFUSAL = `This account can't be deleted yet, because it is or once was a member of an organization in the OpenKey Console. We're working on it.
+
+OpenKey hasn't deleted or changed anything, and no deletion is scheduled.
+
+If you came from TinyCloud One, it may already have removed recordings or transcripts held by its recording services. It may also have removed Fireflies import permissions and any Fireflies sign-in saved on One's server. This step doesn't delete copies saved in TinyCloud or audio still on your device.
+
+Questions? Write to team@tinycloud.xyz.`;
+  const past = new Date('2026-01-01T00:00:00Z');
+  const memberships: [string, Omit<Membership, 'userId'>][] = [
+    ['a present member', { role: 'MEMBER', status: 'ACTIVE', revokedAt: null, validUntil: null }],
+    ['a former member', { role: 'MEMBER', status: 'REVOKED', revokedAt: past, validUntil: past }],
+    ['a member whose time is over', { role: 'MEMBER', status: 'ACTIVE', revokedAt: null, validUntil: past }],
+    ['an administrator', { role: 'ADMIN', status: 'ACTIVE', revokedAt: null, validUntil: null }],
+  ];
+
+  test.each(memberships)('%s is refused before anything is changed', async (_name, membership) => {
+    state.memberships.push({ userId: 'user_1', ...membership });
+
+    const response = await deleteAccount();
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: REFUSAL,
+      code: 'organization_membership_exists',
+    });
+    expect(state.leaseLookups).toBe(0);
+    expect(state.biometricLookups).toBe(0);
+    expect(state.users.has('user_1')).toBe(true);
+    expect(await deletionRefusal()).toBe(REFUSAL);
+  });
+
+  test("an account without a membership of its own is deleted, whoever else is a member", async () => {
+    state.memberships.push({ userId: 'user_2', role: 'MEMBER', status: 'ACTIVE', revokedAt: null, validUntil: null });
+    expect(await deletionRefusal()).toBeNull();
+
+    const response = await deleteAccount();
+
+    expect(response.status).toBe(200);
+    expect(state.leaseLookups).toBe(1);
+    expect(state.biometricLookups).toBeGreaterThan(0);
+    expect(state.users).toEqual(new Set(['user_2']));
+  });
+
+  test('a membership that comes while the first steps run ends in a refusal that promises nothing', async () => {
+    state.meanwhile = () => { state.memberships.push({ userId: 'user_1', role: 'MEMBER', status: 'ACTIVE', revokedAt: null, validUntil: null }); };
+    state.grants.push({ id: 'grant_admin', role: 'ADMIN', granteeUserId: 'user_1', revokedAt: null, revokedByUserId: null });
+
+    const response = await deleteAccount();
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: REFUSAL.replace("OpenKey hasn't deleted or changed anything, and no", 'No'),
+      code: 'organization_membership_exists',
+    });
+    expect(state.users.has('user_1')).toBe(true);
+    expect(state.grants[0]).toMatchObject({ granteeUserId: 'user_1', revokedAt: null });
+  });
+
+  test('without a fresh passkey or the typed confirmation, nothing is asked or said about memberships', async () => {
+    state.memberships.push({ userId: 'user_1', role: 'MEMBER', status: 'ACTIVE', revokedAt: null, validUntil: null });
+
+    expect((await deleteAccount('yes')).status).toBe(400);
+    state.sessionLastPasskeyAt = new Date(0);
+    const stale = await deleteAccount();
+
+    expect(stale.status).toBe(403);
+    expect(await stale.json()).toMatchObject({ code: 'passkey_step_up_required' });
+    expect(state.membershipLookups).toBe(0);
   });
 });

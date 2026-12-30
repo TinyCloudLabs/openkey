@@ -2,7 +2,7 @@ import { personalKeyWhere } from '../services/primary-key';
 // Account management routes
 import { Hono, type Context } from 'hono';
 import { symmetricDecrypt } from 'better-auth/crypto';
-import { createPrismaClient } from '@openkey/db';
+import { createPrismaClient, type PrismaClient } from '@openkey/db';
 import { requireSession, type SessionContext } from '../middleware/session';
 import { parseAutoSignPreferencePatch } from './account-preferences';
 import {
@@ -253,7 +253,9 @@ accountRouter.get('/', async (c) => {
   const emailUndeliverable = userData ? await appleRelayEmailUndeliverable(prisma, user.id, userData.email) : false;
   // Passkeys that can confirm deletion and passkey changes (TC-1198).
   const stepUpPasskeys = userData ? await prisma.passkey.count({ where: { userId: user.id, countsForStepUp: true } }) : 0;
-  return c.json({ user: userData && { ...userData, emailUndeliverable, stepUpPasskeys } });
+  // Known before anybody confirms anything, so the deletion page can start with it.
+  const deletionRefusal = await hasMembership(prisma, user.id) ? membershipRefusal(false).error : null;
+  return c.json({ user: userData && { ...userData, emailUndeliverable, stepUpPasskeys, deletionRefusal } });
 });
 
 // Global stop control for OAuth tinycloud:manage-key signing. This is kept
@@ -694,6 +696,24 @@ function biometricsNotPurged(c: Context<SessionContext>) {
   }, 409);
 }
 
+/** Active, revoked and expired ones alike: membership rows are kept for good, and so is the account they refer to. */
+async function hasMembership(db: Pick<PrismaClient, 'organizationMembership'>, userId: string): Promise<boolean> {
+  return await db.organizationMembership.count({ where: { userId } }) > 0;
+}
+
+/** `late`: the first steps have already run, so the answer makes no promise about them. */
+function membershipRefusal(late: boolean) {
+  return {
+    error: [
+      "This account can't be deleted yet, because it is or once was a member of an organization in the OpenKey Console. We're working on it.",
+      late ? 'No deletion is scheduled.' : "OpenKey hasn't deleted or changed anything, and no deletion is scheduled.",
+      "If you came from TinyCloud One, it may already have removed recordings or transcripts held by its recording services. It may also have removed Fireflies import permissions and any Fireflies sign-in saved on One's server. This step doesn't delete copies saved in TinyCloud or audio still on your device.",
+      'Questions? Write to team@tinycloud.xyz.',
+    ].join('\n\n'),
+    code: 'organization_membership_exists',
+  } as const;
+}
+
 // Delete account permanently
 // Requires: cookie session from an OpenKey origin, typed confirmation, and a
 // fresh step-up on this session: a verification by a passkey that counts for
@@ -731,6 +751,8 @@ accountRouter.post('/delete', async (c) => {
     return c.json({ error: 'Account owns an organization key', message: 'Accounts holding an active organization key grant cannot be deleted' }, 409);
   }
 
+  if (await hasMembership(prisma, user.id)) return c.json(membershipRefusal(false), 409);
+
   // Stop every renewal lease before the keys go (TC-2946): once they are deleted nobody can revoke a lease
   // OpenKey signed, and the node would keep renewing its grant. A lease counts as stopped only when its node
   // confirmed; any other outcome deletes nothing, and a retry sends the ones still open again.
@@ -753,7 +775,7 @@ accountRouter.post('/delete', async (c) => {
   });
 
   // Delete all user data in transaction
-  let appleTokens: { refreshToken: string | null; appleClientId: string | null }[] | 'PASSKEY' | 'EMAIL' | 'LEASES' | 'BIOMETRICS' | 'OWNER';
+  let appleTokens: { refreshToken: string | null; appleClientId: string | null }[] | 'PASSKEY' | 'EMAIL' | 'LEASES' | 'BIOMETRICS' | 'OWNER' | 'MEMBER';
   try { appleTokens = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${user.id} FOR UPDATE`;
     // A lease approved since the revocations above would outlive the keys; a retry stops it first.
@@ -762,6 +784,7 @@ accountRouter.post('/delete', async (c) => {
     if (await hasPendingBiometricEnrollment(tx, user.id)) return 'BIOMETRICS';
     const activeOwnerGrants = await tx.keyGrant.count({ where: { granteeUserId: user.id, role: 'OWNER', revokedAt: null } });
     if (activeOwnerGrants > 0) return 'OWNER';
+    if (await hasMembership(tx, user.id)) return 'MEMBER';
     if (!passkeyStepUp) {
       // A passkey that counts, enrolled since the check, needs the passkey
       // step-up instead; the deletion code is spent only by a deletion that commits.
@@ -808,6 +831,7 @@ accountRouter.post('/delete', async (c) => {
     throw error;
   }
   if (appleTokens === 'OWNER') return c.json({ error: 'Account owns an organization key', message: 'Accounts holding an active organization key grant cannot be deleted' }, 409);
+  if (appleTokens === 'MEMBER') return c.json(membershipRefusal(true), 409);
   if (appleTokens === 'PASSKEY') return c.json(ACCOUNT_PASSKEY_STEP_UP_REQUIRED, 403);
   if (appleTokens === 'EMAIL') return c.json(EMAIL_STEP_UP_REQUIRED, 403);
   if (appleTokens === 'LEASES') return c.json({ error: 'A permission started renewing meanwhile. Nothing was deleted. Try again.', code: 'renewal_leases_not_stopped' }, 409);
