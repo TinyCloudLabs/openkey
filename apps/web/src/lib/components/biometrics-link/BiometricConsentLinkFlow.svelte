@@ -329,6 +329,12 @@
         }, 1500);
       }
     } catch (error) {
+      if (error instanceof ConsentLinkApiError && error.body.field === 'optionalDisplayName') {
+        consentChecked = false;
+        step = 'signin';
+        errorText = 'Enter a name, not a speaker label or contact details, or leave the field blank.';
+        return;
+      }
       if (error instanceof ConsentLinkApiError && error.code === 'family_scope_changed') {
         consentChecked = false;
         step = 'error';
@@ -461,7 +467,10 @@
 
           <div class="mt-4">
             <label class="block text-sm font-medium" for="bcl-display-name">Display name (shown in transcript labels)</label>
-            <input id="bcl-display-name" class="mt-1 w-full rounded-lg border border-surface-300 px-3 py-2 text-base" maxlength={MAX_DISPLAY_NAME} autocomplete="nickname" placeholder="Optional" bind:value={displayName} />
+            <input id="bcl-display-name" class="mt-1 w-full rounded-lg border border-surface-300 px-3 py-2 text-base" maxlength={invite.hasRecipientName ? 80 : MAX_DISPLAY_NAME} autocomplete="nickname" placeholder="Optional" bind:value={displayName} />
+            {#if invite.hasRecipientName}
+              <p class="mt-1 text-sm text-surface-600">Leave blank to keep the name your inviter chose, or enter the name you prefer.</p>
+            {/if}
           </div>
 
           <div class="mt-5 grid grid-cols-2 gap-3">
@@ -578,7 +587,10 @@
           <h1 class="text-lg font-semibold">Done</h1>
           <p class="mt-2 text-sm text-surface-600">
             <bdi>{invite.requesterName}</bdi> can match against your voiceprint{#if family} in {family.name} ({family.surfaces.join(', ')}){/if} until {new Date(callback.expiresAt).toLocaleString()}.
-            They received a match-only permission{callback.optionalDisplayName ? ` and your display name, ${callback.optionalDisplayName}` : ''}. OpenKey never gives them your voiceprint.
+            They received a match-only permission. OpenKey never gives them your voiceprint.
+            {#if callback.optionalDisplayName}
+              Transcript name: <bdi>{callback.optionalDisplayName}</bdi>.
+            {/if}
           </p>
           <p class="mt-2 break-all text-xs text-surface-500">Receipt: {callback.delegationCid}</p>
           <div class="mt-4 flex flex-col gap-2">

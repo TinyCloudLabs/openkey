@@ -429,6 +429,12 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       const cases: Array<[Record<string, unknown>, number, string]> = [
         [invite({ requesterDid: 'not-a-did' }), 400, 'invalid_request'],
         [invite({ requesterName: '   ' }), 400, 'invalid_request'],
+        [invite({ recipientName: '   ' }), 400, 'invalid_request'],
+        [invite({ recipientName: null }), 400, 'invalid_request'],
+        [invite({ recipientName: 'a'.repeat(81) }), 400, 'invalid_request'],
+        [invite({ recipientName: 'Speaker 2' }), 400, 'invalid_request'],
+        [invite({ recipientName: 'guest@example.test' }), 400, 'invalid_request'],
+        [invite({ recipientName: 'Alex', purpose: 'voiceprint_app_match' }), 400, 'invalid_request'],
         [invite({ requesterLegalEntity: '' }), 400, 'invalid_request'],
         [invite({ requesterName: 'x'.repeat(257) }), 400, 'invalid_request'],
         [invite({ purpose: 'voiceprint_self' }), 400, 'invalid_request'],
@@ -815,18 +821,47 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
       }
     }
 
+    test('single-client results use only the name chosen for that link', async () => {
+      flag(true);
+      const first = await createInvite({ recipientName: '  Zoë   Chen  ', callbackUrl: undefined });
+      const second = await createInvite({ recipientName: 'Original label', callbackUrl: undefined });
+      const third = await createInvite({ recipientName: 'Zoë', callbackUrl: undefined });
+      const owner = await enrolledOwner(first.linkId);
+      for (const [link, optionalDisplayName, expected] of [
+        [second, '  Z.   Chen  ', 'Z. Chen'],
+        [first, undefined, 'Zoë Chen'],
+        [third, null, 'Zoë'],
+      ] as const) {
+        const { linkId, requester } = link;
+        const preview = await json(await get(`${links}/${linkId}`), 200);
+        expect(preview.invite.hasRecipientName).toBe(true);
+        expect(preview.invite).not.toHaveProperty('recipientName');
+        const invalid = await json(await approve(linkId, owner.cookie, { optionalDisplayName: 'Unknown' }), 400);
+        expect(invalid.field).toBe('optionalDisplayName');
+        const answer = await json(await approve(linkId, owner.cookie, { optionalDisplayName }), 200);
+        expect(answer.callback.optionalDisplayName).toBe(expected);
+        const result = await json(await bearerCall('GET', `${links}/${linkId}/result`, requester.bearer), 200);
+        expect(result.callback.optionalDisplayName).toBe(expected);
+      }
+    });
+
     for (const from of ['web', 'native'] as const) {
       test(`${from} creator offline: the other client discovers and matches before result delivery; retries do not consume grants`, async () => {
         const { requester, browser, mac } = await family();
         const creator = from === 'web' ? browser : mac;
         const other = from === 'web' ? mac : browser;
-        const { linkId, disclosure, webhookSecret } = await familyLink(creator, from === 'web'
-          ? { callbackUrl: webRedirect, webhookUrl: `${webOrigin}/hook` }
-          : {});
+        const { linkId, disclosure, webhookSecret } = await familyLink(creator, {
+          recipientName: 'Alex Rivera',
+          ...(from === 'web' ? { callbackUrl: webRedirect, webhookUrl: `${webOrigin}/hook` } : {}),
+        });
         const owner = await enrolledOwner(linkId);
         const requesterDid = accountDid(requester.userId);
         expect(await discover(other)).toEqual({ familyScope, requesterDid, canInvite: true, grants: [] });
-        const approval = await json(await approve(linkId, owner.cookie, { familyDigest: disclosure.digest }), 200);
+        const expectedName = from === 'web' ? 'Alex Rivera' : 'Alex R.';
+        const approval = await json(await approve(linkId, owner.cookie, {
+          familyDigest: disclosure.digest, optionalDisplayName: from === 'web' ? '   ' : '  Alex R.  ',
+        }), 200);
+        expect(approval.callback.optionalDisplayName).toBe(expectedName);
         const callback = approval.callback as Callback;
         const { delegationCid, expiresAt } = callback;
         const ownerDid = accountDid(owner.userId);
@@ -849,10 +884,10 @@ if (process.env.OPENKEY_BIOMETRICS_LINK_TEST_CHILD !== '1') {
         const android = await oauthToken(requester.userId, mac.clientId, 'https://localhost');
         const expected = {
           familyScope, requesterDid, canInvite: true,
-          grants: [{ delegationCid, ownerDid, optionalDisplayName: 'Alex R.', purpose: 'voiceprint_peer_match', expiresAt }],
+          grants: [{ delegationCid, ownerDid, optionalDisplayName: expectedName, purpose: 'voiceprint_peer_match', expiresAt }],
         };
         await discover(other); // Response lost before persistence.
-        const concurrent = await Promise.all([other, ios, android, other].map(discover));
+        const concurrent = await Promise.all([other, ios, android, creator].map(discover));
         for (const result of concurrent) expect(result).toEqual(expected);
         for (const device of [other, ios, android, creator]) {
           expect(await json(await match(device.bearer, probe(delegationCid)), 200)).toEqual({ match: true });

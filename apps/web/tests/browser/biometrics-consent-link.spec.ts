@@ -42,6 +42,7 @@ type MockState = {
   requests: Array<{ path: string; body: any }>;
   enrollAudio: boolean;
   family?: BiometricFamily;
+  recipientName?: string;
   appName?: string | null;
   appOrigins?: string[];
   callbackHost?: string | null;
@@ -52,6 +53,7 @@ type MockState = {
 const invite = (status: MockState['status'], state?: MockState) => ({
   linkId: LINK_ID,
   ...(state?.family ? { family: state.family, requesterDid: ACCOUNT } : { requesterDid: 'did:key:z6MkRequesterExample' }),
+  hasRecipientName: Boolean(state?.recipientName),
   requesterName: 'Example Meetings',
   requesterLegalEntity: 'Example Meetings Ltd',
   purpose: 'voiceprint_peer_match',
@@ -131,7 +133,7 @@ async function mockApi(page: Page | BrowserContext, state: MockState) {
         delegationCid: 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy',
         delegation: 'eyJzaXdlIjoiLi4uIn0',
         ownerDid: 'did:pkh:eip155:1:0x0000000000000000000000000000000000000001',
-        optionalDisplayName: body.optionalDisplayName ?? null,
+        optionalDisplayName: body.optionalDisplayName ?? state.recipientName ?? null,
         purpose: 'voiceprint_peer_match',
         expiresAt: new Date(Date.now() + body.expiresInSeconds * 1000).toISOString(),
         biometricOnly: true,
@@ -316,11 +318,14 @@ const familyRequest = (): MockState => ({
 
 test('an enrolled owner explicitly approves the disclosed One apps without recording again', async ({ page }) => {
   const state = familyRequest();
+  state.recipientName = 'Alex Rivera';
   await page.setViewportSize({ width: 390, height: 844 });
   await mockApi(page, state);
   await page.goto(`/a/${LINK_ID}`);
   await expect(page.getByTestId('requester')).toContainText('Verified by OpenKey: TinyCloud One');
   await expect(page.getByTestId('requester')).toContainText('Declining leaves existing permissions unchanged');
+  await expect(page.getByTestId('step-signin')).toContainText('Leave blank to keep the name your inviter chose');
+  await expect(page.getByPlaceholder('Optional')).toHaveValue('');
   await page.getByRole('button', { name: 'Continue' }).click();
   await expect(page.getByTestId('enrolled-badge')).toBeVisible();
   const permission = page.getByTestId('step-permission');
@@ -351,6 +356,7 @@ test('an enrolled owner explicitly approves the disclosed One apps without recor
   await allow.click();
   const done = page.getByTestId('step-done');
   await expect(done).toContainText('TinyCloud One (Web, macOS, iOS, Android) until');
+  await expect(done).toContainText('Transcript name: Alex Rivera');
   await expect(done.getByRole('link')).toHaveAttribute('href', '/dashboard/settings/biometrics');
   expect(state.requests.some(({ path }) => /\/(enroll|release)$/.test(path))).toBe(false);
   expect(state.requests.filter(({ path }) => path.endsWith('/approve')).map(({ body }) => body)).toEqual([{
