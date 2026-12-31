@@ -9,7 +9,8 @@ const entrypointFixturePath = resolve(import.meta.dir, 'fixtures/dstack-ingress-
 
 // Pinned image digest in docker-compose.prod.yml and sha256 of its /scripts/entrypoint.sh
 // extracted and hash-verified from the public registry layer. Refresh both together when
-// bumping the dstack-ingress image pin.
+// bumping the dstack-ingress image pin, and run scripts/test-ingress-access-log.sh: the wrapper
+// doesn't start nginx if the new image's nginx.conf isn't the one it knows.
 const PINNED_INGRESS_IMAGE =
   'ghcr.io/tinycloudlabs/openkey-ingress@sha256:b9b8128b6e562c3c273d7725068282c3ed6eb7da781535eb6223c7b74848cb27';
 const PINNED_ENTRYPOINT_SHA256 =
@@ -224,6 +225,30 @@ process_domain() {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('ingress access records have a fixed label for every first path segment the API mounts', () => {
+  const { unescapedScript } = readIngressConfig();
+  const [, routes] = unescapedScript.match(/map \$uri \$tc_route \{\n([\s\S]*?)\n\}/)!;
+  const lines = routes!.split('\n').map((line) => line.trim());
+  expect(lines[0]).toMatch(/^default\s+"<other>";$/);
+  const labels = lines.slice(1).map((line) => {
+    const [, pattern, label] = line.match(/^~(\S+)\s+(\/[a-z./-]+);$/)!;
+    // The label is the pattern's own fixed text, so it can't hold anything from a request.
+    expect(pattern!.replace(/^\^|(\(\/\|\$\)|\$|\/)$/g, '').replaceAll('\\.', '.')).toBe(label!);
+    return label!;
+  });
+
+  const source = (file: string) => readFileSync(resolve(import.meta.dir, '..', file), 'utf8');
+  const segment = (path: string) => path.match(/^\/api\/[^/:*]+|^\/[^/:*]+/)?.[0];
+  const mounted = [
+    ...source('index.ts').matchAll(/^app\.(?:route|get|post|put|patch|delete)\(\s*'([^']+)'/gm),
+    ...[...source('routes/approval-requests.ts').matchAll(/^approvalRequestRouter\.(?:get|post|put|patch|delete)\(\s*'([^']+)'/gm)]
+      .map(([all, path]) => [all, `/api${path}`]),
+    ...source('services/org-owner-check.ts').matchAll(/ORG_OWNER_CHECK_PATH = '([^']+)'/g),
+  ].map(([, path]) => segment(path!)!);
+  const own = ['/evidences'];
+  expect([...new Set(labels)].sort()).toEqual([...new Set([...mounted.filter((path) => path !== '/api'), '/api/auth', ...own])].sort());
 });
 
 test('api service in docker-compose.prod.yml pins NODE_ENV=production and never test', () => {

@@ -1,0 +1,38 @@
+# Runs the ingress wrapper of docker-compose.prod.yml in the image that file pins. ingress-image.yml only runs when
+# deploy/ingress changes, so it doesn't see a change of the wrapper or of the pinned digest.
+name: Ingress wrapper
+
+on:
+  pull_request:
+    paths:
+      - 'docker-compose.prod.yml'
+      - 'scripts/test-ingress-access-log.sh'
+      - '.github/workflows/ingress-access-log.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ingress-wrapper:
+    name: Access records and TLS in the pinned ingress image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Access records
+        run: scripts/test-ingress-access-log.sh
+
+      - name: TLS, certificate and DNS behaviour of the wrapper
+        run: |
+          IMAGE=$(sed -nE 's/^    image: (ghcr\.io\/tinycloudlabs\/openkey-ingress@sha256:[0-9a-f]{64})$/\1/p' docker-compose.prod.yml)
+          [ -n "$IMAGE" ] || { echo '::error::no pinned ingress image in docker-compose.prod.yml' >&2; exit 1; }
+          docker pull -q "$IMAGE"
+          IMAGE="$IMAGE" deploy/ingress/test-pq-tls.sh

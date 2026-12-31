@@ -461,7 +461,8 @@ export function checkComposeParity({
   assert.deepEqual(Object.keys(api.networks ?? { default: null }).sort(), ['default']);
 
   const ingress = services['dstack-ingress'];
-  assert.equal(ingress.logging, undefined);
+  // Not shipped: a local file, capped.
+  assert.deepEqual(ingress.logging, { driver: 'json-file', options: { 'max-size': '10m', 'max-file': '3' } });
   assert.deepEqual(Object.keys(ingress.networks ?? { default: null }).sort(), ['default']);
 
   const vector = services.vector;
