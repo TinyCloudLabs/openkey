@@ -211,13 +211,20 @@ if [ "$TEST_MODE" = "fast" ]; then
         -out "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" >/dev/null 2>&1
 fi
 
-cat >/etc/nginx/conf.d/zz-fake-upstream.conf <<'UP'
-server {
-    listen 127.0.0.1:18080;
+# Run the synthetic upstream separately from the ingress config under test.
+cat >/tmp/pq-test-upstream.conf <<'UP'
+pid /tmp/pq-test-upstream.pid;
+error_log /dev/null;
+events {}
+http {
     access_log off;
-    location / { return 200 "ok\n"; }
+    server {
+        listen 127.0.0.1:18080;
+        location / { return 200 "ok\n"; }
+    }
 }
 UP
+nginx -e /dev/null -c /tmp/pq-test-upstream.conf
 
 WRAPPER=$(printf "%s" "$WRAPPER_B64" | base64 -d)
 exec /bin/bash -c "$WRAPPER" ingress-wrapper nginx -g "daemon off;"
